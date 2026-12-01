@@ -12,7 +12,7 @@ pub struct Project {
     pub name: String,
 }
 
-/// A unit enum is a closed string enum: `"low"`, `"normal"` or `"high"`.
+/// The wire values of this string enum are `"Low"`, `"Normal"` and `"High"`.
 #[derive(FlowerType, Clone, Copy, Debug, PartialEq)]
 pub enum Priority {
     Low,

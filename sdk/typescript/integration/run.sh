@@ -14,6 +14,17 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 1' INT TERM
 
+# Install exactly what an application receives. The consumer has no development
+# dependencies and resolves the SDK by its public package name.
+mkdir "$temp/consumer"
+archive=$(cd sdk/typescript && npm pack --silent --pack-destination "$temp")
+(
+  cd "$temp/consumer"
+  printf '%s\n' '{"type":"module","private":true}' > package.json
+  npm install --offline --ignore-scripts --no-audit --no-fund "$temp/$archive"
+)
+cp sdk/typescript/integration/calls.test.mjs "$temp/consumer/"
+
 cargo build --locked -p cargo-flower
 target=$(cargo metadata --format-version 1 --no-deps | node -pe 'JSON.parse(require("fs").readFileSync(0)).target_directory')
 cli="$target/debug/cargo-flower"
@@ -52,4 +63,4 @@ FLOWER_ADMIN_TOKEN="$admin" "$cli" deploy --db sdk --module provider --wasm "$te
 cd sdk/typescript
 export FLOWER_TEST_BEARER
 FLOWER_TEST_BEARER=$(FLOWER_ADMIN_TOKEN="$admin" node integration/provision.mjs)
-node --test integration/calls.test.mjs
+node --test "$temp/consumer/calls.test.mjs"

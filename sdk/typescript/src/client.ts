@@ -1,8 +1,15 @@
-import { type CallResult, decodeCall, transportError } from "./protocol.js";
+import {
+  type CallResult,
+  decodeCall,
+  invalidResponse,
+  transportError,
+  type WriteResult,
+} from "./protocol.js";
 
 /** JSON carried by the module's authorization hook. Omit credentials for anonymous calls. */
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 export interface ClientOptions {
+  /** Absolute HTTP(S) base URL, optionally including a reverse proxy path. */
   endpoint: string | URL;
   db: string;
   module: string;
@@ -18,7 +25,7 @@ export interface MutationOptions extends RequestOptions {
   idempotencyKey?: string;
 }
 
-export type MutationResult<T, E> = CallResult<T, E> & { idempotencyKey: string };
+export type MutationResult<T, E> = WriteResult<T, E> & { idempotencyKey: string };
 
 export interface PreparedMutation<T, E> {
   readonly idempotencyKey: string;
@@ -32,6 +39,32 @@ interface Method {
 }
 type Contract<C> = { [K in keyof C]: Method };
 type Alias<C> = Extract<keyof C, string>;
+// A dynamic alias can only be called with arguments accepted by every possible method.
+type Args<C extends Contract<C>, K extends Alias<C>> = {
+  [P in K]: (args: C[P]["args"]) => void;
+}[K] extends (args: infer A) => void
+  ? A
+  : never;
+
+export interface FlowerClient<Q extends Contract<Q>, M extends Contract<M>> {
+  /** Retire prepared intents when signing out or changing accounts. */
+  invalidateIdentity(): void;
+  query<K extends Alias<Q>>(
+    name: K,
+    args: NoInfer<Args<Q, K>>,
+    options?: RequestOptions,
+  ): Promise<CallResult<Q[K]["result"], Q[K]["errors"]>>;
+  mutate<K extends Alias<M>>(
+    name: K,
+    args: NoInfer<Args<M, K>>,
+    options?: MutationOptions,
+  ): Promise<MutationResult<M[K]["result"], M[K]["errors"]>>;
+  prepareMutation<K extends Alias<M>>(
+    name: K,
+    args: NoInfer<Args<M, K>>,
+    options?: Pick<MutationOptions, "idempotencyKey">,
+  ): PreparedMutation<M[K]["result"], M[K]["errors"]>;
+}
 
 // Reject inputs that JSON.stringify would silently replace or drop.
 // Optional members can be omitted. An explicit JSON null travels unchanged.
@@ -55,73 +88,185 @@ function newKey(): string {
   ).join("");
 }
 
-export function createClient<Q extends Contract<Q>, M extends Contract<M>>(options: ClientOptions) {
+export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
+  options: ClientOptions,
+): FlowerClient<Q, M> {
   const { db, module, credentials } = options;
   const endpoint = new URL(options.endpoint);
+  if (
+    !["http:", "https:"].includes(endpoint.protocol) ||
+    endpoint.username ||
+    endpoint.password ||
+    endpoint.search ||
+    endpoint.hash
+  ) {
+    throw new TypeError("Expected an HTTP(S) endpoint without user info, query or fragment");
+  }
+  if (!endpoint.pathname.endsWith("/")) endpoint.pathname += "/";
   const request = options.fetch ?? globalThis.fetch.bind(globalThis);
+  let identity = new AbortController();
+  let lastCredentials: string | undefined;
+
+  function invalidateIdentity() {
+    const previous = identity;
+    identity = new AbortController();
+    lastCredentials = undefined;
+    previous.abort();
+  }
+
+  function currentCredentials(): Json | undefined {
+    try {
+      const provided = credentials?.();
+      // Compare and send the same JSON snapshot. Object key order has no
+      // meaning to Flower, and getters/toJSON must only run once per read.
+      const snapshot: Json | undefined =
+        provided === undefined
+          ? undefined
+          : JSON.parse(serialize(provided), (_key, value: Json) => {
+              if (value === null || typeof value !== "object" || Array.isArray(value)) return value;
+              return Object.fromEntries(
+                Object.keys(value)
+                  .sort()
+                  .map((key) => [key, value[key]]),
+              );
+            });
+      const encoded = JSON.stringify(snapshot);
+      if (encoded !== lastCredentials) {
+        invalidateIdentity();
+        lastCredentials = encoded;
+      }
+      return snapshot;
+    } catch (cause) {
+      invalidateIdentity();
+      throw cause;
+    }
+  }
 
   function body(name: string, args: unknown, extra: Record<string, unknown> = {}) {
-    const identity = credentials?.();
+    const credential = currentCredentials();
     return serialize({
       db,
       module,
       name,
       args,
       ...extra,
-      ...(identity === undefined ? {} : { credentials: identity }),
+      ...(credential === undefined ? {} : { credentials: credential }),
     });
   }
 
+  function post(path: "query" | "mutate", payload: string, signal?: AbortSignal) {
+    return request(new URL(`v1/${path}`, endpoint), {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/json" },
+      redirect: "error",
+      body: payload,
+      ...(signal && { signal }),
+    });
+  }
+
+  function call<T, E>(
+    path: "mutate",
+    payload: string,
+    options: RequestOptions,
+  ): Promise<WriteResult<T, E>>;
+  function call<T, E>(
+    path: "query",
+    payload: string,
+    options: RequestOptions,
+  ): Promise<CallResult<T, E>>;
   async function call<T, E>(
     path: "query" | "mutate",
     payload: string,
     { signal }: RequestOptions,
   ): Promise<CallResult<T, E>> {
-    if (signal?.aborted) return { ok: false, error: transportError(signal.reason, "not_started") };
+    if (signal?.aborted)
+      return {
+        ok: false,
+        error: { ...transportError(signal.reason, "not_started"), retryable: false },
+      };
     let response: Response | undefined;
+    let bytes: ArrayBuffer;
     try {
-      response = await request(new URL(`/v1/${path}`, endpoint), {
-        method: "POST",
-        headers: { "content-type": "application/json", accept: "application/json" },
-        redirect: "error",
-        body: payload,
-        ...(signal && { signal }),
-      });
-      const raw = await response.text();
-      return decodeCall<T, E>(raw, response, path === "mutate");
+      response = await post(path, payload, signal);
+      bytes = await response.arrayBuffer();
     } catch (cause) {
-      return { ok: false, error: transportError(cause, "unknown", response) };
+      return {
+        ok: false,
+        error: { ...transportError(cause, "unknown", response), retryable: !signal?.aborted },
+      };
     }
+    let raw: string;
+    try {
+      raw = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    } catch {
+      return { ok: false, error: invalidResponse("Call response is not valid UTF-8", response) };
+    }
+    return decodeCall<T, E>(raw, response, path === "mutate");
   }
 
-  function prepareMutation<K extends Alias<M>>(
-    name: K,
-    args: NoInfer<M[K]["args"]>,
-    options: Pick<MutationOptions, "idempotencyKey"> = {},
-  ): PreparedMutation<M[K]["result"], M[K]["errors"]> {
-    const idempotencyKey = options.idempotencyKey ?? newKey();
-    if (!idempotencyKey) throw new TypeError("A mutation needs a nonempty idempotency key");
+  function mutation(
+    name: string,
+    args: unknown,
+    { idempotencyKey = newKey() }: Pick<MutationOptions, "idempotencyKey">,
+  ) {
+    if (typeof idempotencyKey !== "string" || !idempotencyKey) {
+      throw new TypeError("A mutation needs a nonempty string idempotency key");
+    }
     const payload = body(name, args, { idempotency_key: idempotencyKey });
-    return Object.freeze({
-      idempotencyKey,
-      async send(options: RequestOptions = {}) {
-        const outcome = await call<M[K]["result"], M[K]["errors"]>("mutate", payload, options);
-        return { ...outcome, idempotencyKey };
-      },
-    });
+    return { idempotencyKey, payload, owner: identity.signal };
+  }
+
+  async function deliver<T, E>(
+    intent: ReturnType<typeof mutation>,
+    options: RequestOptions,
+  ): Promise<MutationResult<T, E>> {
+    const { idempotencyKey, payload, owner } = intent;
+    if (owner.aborted) {
+      return {
+        ok: false,
+        idempotencyKey,
+        error: {
+          kind: "authorization",
+          code: "client_identity_changed",
+          message: "This mutation belongs to a previous credential context",
+          execution: "not_started",
+          retryable: false,
+        },
+      };
+    }
+    const outcome = await call<T, E>("mutate", payload, options);
+    return { ...outcome, idempotencyKey };
   }
 
   return {
-    query<K extends Alias<Q>>(name: K, args: NoInfer<Q[K]["args"]>, options: RequestOptions = {}) {
+    invalidateIdentity,
+    async query<K extends Alias<Q>>(
+      name: K,
+      args: NoInfer<Args<Q, K>>,
+      options: RequestOptions = {},
+    ): Promise<CallResult<Q[K]["result"], Q[K]["errors"]>> {
       return call<Q[K]["result"], Q[K]["errors"]>("query", body(name, args), options);
     },
-    prepareMutation,
-    mutate<K extends Alias<M>>(
+    prepareMutation<K extends Alias<M>>(
       name: K,
-      args: NoInfer<M[K]["args"]>,
+      args: NoInfer<Args<M, K>>,
+      options: Pick<MutationOptions, "idempotencyKey"> = {},
+    ): PreparedMutation<M[K]["result"], M[K]["errors"]> {
+      const intent = mutation(name, args, options);
+      return Object.freeze({
+        idempotencyKey: intent.idempotencyKey,
+        async send(options: RequestOptions = {}) {
+          if (!intent.owner.aborted && !options.signal?.aborted) currentCredentials();
+          return deliver<M[K]["result"], M[K]["errors"]>(intent, options);
+        },
+      });
+    },
+    async mutate<K extends Alias<M>>(
+      name: K,
+      args: NoInfer<Args<M, K>>,
       options: MutationOptions = {},
-    ) {
-      return prepareMutation(name, args, options).send(options);
+    ): Promise<MutationResult<M[K]["result"], M[K]["errors"]>> {
+      return deliver<M[K]["result"], M[K]["errors"]>(mutation(name, args, options), options);
     },
   };
 }

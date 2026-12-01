@@ -1,5 +1,6 @@
 export type {
   ClientOptions,
+  FlowerClient,
   Json,
   MutationOptions,
   MutationResult,
@@ -7,4 +8,11 @@ export type {
   RequestOptions,
 } from "./client.js";
 export { createClient } from "./client.js";
-export type { CallError, CallResult, Execution, Origin, ReadToken } from "./protocol.js";
+export type {
+  CallError,
+  CallMetadata,
+  CallResult,
+  Execution,
+  Origin,
+  ReadToken,
+} from "./protocol.js";

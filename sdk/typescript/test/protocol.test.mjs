@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 
-import { counter, decodeCall } from "../dist/protocol.js";
+import { counter, decodeCall, decodeFailure, parseWireObject } from "../dist/protocol.js";
 
 const fixtures = JSON.parse(
   readFileSync(
@@ -366,5 +366,37 @@ test("a decided business code can also be the name of an authorization refusal",
     }
     const denied = decodeCall(JSON.stringify({ ok: false, code, message }), http(403), true);
     assert.equal(denied.error.kind, "authorization");
+  }
+});
+
+test("application numeric data retains no wire counter sources", () => {
+  const full = "9007199254740993";
+  const body = parseWireObject(
+    `{"ok":true,"revision":${full},"revisions":{"east":${full}},"value":{"revision":${full},"samples":[0.25,1.25]}}`,
+  );
+  assert.equal(counter(body, "revision"), 9007199254740993n);
+  assert.equal(counter(body.revisions, "east"), 9007199254740993n);
+  assert.equal(body.value.revision, Number(full));
+  assert.deepEqual(body.value.samples, [0.25, 1.25]);
+  assert.throws(() => counter(body.value, "revision"), /exact unsigned integer/);
+});
+
+test("a query or watch error can share a receipt code without losing the reported certainty", () => {
+  const problem = {
+    status: 422,
+    code: "outcome_unavailable",
+    message: "no score",
+    origin: "application",
+    execution: "decided",
+    retryable: false,
+  };
+  const errorBody = { ok: false, code: problem.code, message: problem.message, problem };
+  const query = decodeCall(JSON.stringify(errorBody), http(422), false);
+  const event = decodeFailure(errorBody, http(422));
+  for (const error of [query.error, event]) {
+    assert.equal(error.kind, "business");
+    assert.equal(error.execution, "decided");
+    assert.equal(error.reportedExecution, undefined);
+    assert.equal(error.declared("outcome_unavailable").code, "outcome_unavailable");
   }
 });

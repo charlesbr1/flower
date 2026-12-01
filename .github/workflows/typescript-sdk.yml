@@ -5,6 +5,7 @@ on:
     paths: &sdk-paths
       - "sdk/typescript/**"
       - "crates/**"
+      - "vendor/**"
       - "examples/goblin-pizza/**"
       - "examples/typed-modules-*/**"
       - "web/docs/assets/protocol/**"

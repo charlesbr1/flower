@@ -677,3 +677,245 @@ test(
     await displayed(restored, "empty");
   },
 );
+
+test(
+  "a late 403 body respects a committed logout from a tab without Web Storage",
+  { timeout: 45_000 },
+  async (t) => {
+    const proxy = await harness(t);
+    const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN });
+    t.after(() => browser.close());
+    for (const { queued = false, logout = false, readBlocked = false, restrictReader = false } of [
+      {},
+      { logout: true },
+      { queued: true, logout: true },
+      { queued: true, readBlocked: true },
+      { restrictReader: true },
+      { restrictReader: true, logout: true },
+    ]) {
+      const context = await browser.newContext();
+      const writer = await pageAt(context, proxy.url);
+      const reader = await pageAt(context, proxy.url);
+      const restricted = restrictReader ? reader : writer;
+      await restricted.evaluate(() => {
+        Object.defineProperty(window, "localStorage", {
+          get() {
+            throw new DOMException("Web Storage unavailable", "SecurityError");
+          },
+        });
+      });
+      // Lose both notification transports in the reader, independent of which
+      // tab is denied Web Storage. Only the durable proof can settle the body.
+      await reader.evaluate(() => {
+        window.BroadcastChannel = undefined;
+        window.addEventListener("storage", (event) => event.stopImmediatePropagation(), true);
+      });
+      const pending = await reader.evaluate(
+        async ({ scope, queued, readBlocked, restrictReader }) => {
+          const { createClient } = await import("/sdk/index.js");
+          const headersErased = Promise.withResolvers();
+          const checked = Promise.withResolvers();
+          window.bodyChecked = checked.promise;
+          // Wait until the public watch has erased the view or journaled the failure,
+          // and until the later diagnostic has finished its shared-lock check.
+          const request = navigator.locks.request.bind(navigator.locks);
+          let bodySent = false;
+          let failErase = false;
+          const transaction = IDBDatabase.prototype.transaction;
+          IDBDatabase.prototype.transaction = function (stores, mode, options) {
+            if (failErase && mode === "readwrite") {
+              failErase = false;
+              throw new DOMException("Temporary erase failure", "UnknownError");
+            }
+            if (bodySent && readBlocked && mode === "readonly") {
+              throw new DOMException("Database still unavailable", "UnknownError");
+            }
+            return transaction.call(this, stores, mode, options);
+          };
+          navigator.locks.request = (name, options, work) =>
+            request(name, options, async (...args) => {
+              const value = await work(...args);
+              if (name.startsWith("flower.offline-admission.v1:")) {
+                if (options.mode === "exclusive") headersErased.resolve();
+                else if (bodySent) checked.resolve();
+              }
+              return value;
+            });
+          const client = createClient({
+            endpoint: location.origin,
+            db: "sdk",
+            module: "routes",
+            async fetch() {
+              failErase = queued;
+              return new Response(
+                new ReadableStream({
+                  start(controller) {
+                    window.releaseBody = () => {
+                      bodySent = true;
+                      controller.enqueue(
+                        new TextEncoder().encode(
+                          JSON.stringify({
+                            ok: false,
+                            code: "unauthorized",
+                            message: "private parcel address",
+                          }),
+                        ),
+                      );
+                      controller.close();
+                    };
+                  },
+                }),
+                { status: 403 },
+              );
+            },
+          });
+          window.diagnostics = [];
+          window.sub = client.watchOffline(
+            "my_route",
+            {},
+            {
+              scope,
+              version: "1",
+              onState() {},
+              onError(error) {
+                window.diagnostics.push(error.message);
+              },
+            },
+          );
+          await headersErased.promise;
+          return (
+            !restrictReader && localStorage.getItem("flower.offline-pending-erasures.v1") !== null
+          );
+        },
+        { scope: alice, queued, readBlocked, restrictReader },
+      );
+      assert.equal(pending, queued);
+      if (logout)
+        await writer.evaluate(async (scope) => {
+          const { createClient } = await import("/sdk/index.js");
+          const client = createClient({ endpoint: location.origin, db: "sdk", module: "routes" });
+          await client.invalidateOfflineScope(scope);
+        }, alice);
+      const result = await reader.evaluate(async () => {
+        window.releaseBody();
+        await window.bodyChecked;
+        return { kind: window.sub.latest?.kind, errors: window.diagnostics };
+      });
+      assert.deepEqual(result, { kind: "empty", errors: logout ? [] : ["private parcel address"] });
+      await context.close();
+    }
+  },
+);
+
+test(
+  "an unleased reader fences delayed live values and errors using IndexedDB",
+  { timeout: 45_000 },
+  async (t) => {
+    const proxy = await harness(t);
+    const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN });
+    t.after(() => browser.close());
+    for (const [full, logout] of [
+      [false, false],
+      [false, true],
+      [true, false],
+      [true, true],
+    ]) {
+      const context = await browser.newContext();
+      const reader = await pageAt(context, proxy.url);
+      const writer = await pageAt(context, proxy.url);
+      await (full ? writer : reader).evaluate(() => {
+        Object.defineProperty(window, "localStorage", {
+          get() {
+            throw new DOMException("Web Storage unavailable", "SecurityError");
+          },
+        });
+      });
+      await reader.evaluate(
+        async ({ scope, full }) => {
+          if (full) {
+            const { offlineStore } = await import("/sdk/offline-store.js");
+            // A full lease table still lets the reader observe IndexedDB's erase order.
+            await Promise.all(
+              Array.from({ length: 512 }, (_, i) => offlineStore.claim("capacity", String(i))),
+            );
+          }
+          window.BroadcastChannel = undefined;
+          window.addEventListener("storage", (event) => event.stopImmediatePropagation(), true);
+          const { createClient } = await import("/sdk/index.js");
+          const release = Promise.withResolvers();
+          window.releaseResponses = release.resolve;
+          window.results = {};
+          window.initial = [];
+          window.arrived = [];
+          for (const kind of ["value", "error"]) {
+            const client = createClient({
+              endpoint: location.origin,
+              db: "sdk",
+              module: "routes",
+              async fetch() {
+                window.arrived.push(kind);
+                await release.promise;
+                if (kind === "error")
+                  return Response.json(
+                    { ok: false, code: "PRIVATE", message: "private error" },
+                    { status: 422 },
+                  );
+                return new Response(
+                  new ReadableStream({
+                    start(controller) {
+                      controller.enqueue(
+                        new TextEncoder().encode(
+                          'event: snapshot\ndata: {"revision":1,"value":"private value"}\n\n',
+                        ),
+                      );
+                    },
+                  }),
+                  { headers: { "content-type": "text/event-stream" } },
+                );
+              },
+            });
+            client.watchOffline(
+              "my_route",
+              {},
+              {
+                scope,
+                version: kind,
+                onState(state) {
+                  if (!window.initial.includes(kind)) window.initial.push(kind);
+                  else window.results[kind] = state.snapshot?.value ?? state.kind;
+                },
+                onError(error) {
+                  window.results[kind] = error.message;
+                },
+              },
+            );
+          }
+        },
+        { scope: alice, full },
+      );
+      await reader.waitForFunction(
+        () => window.arrived.length === 2 && window.initial.length === 2,
+      );
+      if (logout) {
+        await writer.evaluate(async (scope) => {
+          const { createClient } = await import("/sdk/index.js");
+          await createClient({
+            endpoint: location.origin,
+            db: "sdk",
+            module: "routes",
+          }).invalidateOfflineScope(scope);
+        }, alice);
+      }
+      await reader.evaluate(() => window.releaseResponses());
+      await reader.waitForFunction(() => Object.keys(window.results).length === 2);
+      const results = await reader.evaluate(() => window.results);
+      assert.deepEqual(
+        results,
+        logout
+          ? { value: "empty", error: "empty" }
+          : { value: "private value", error: "private error" },
+      );
+      await context.close();
+    }
+  },
+);

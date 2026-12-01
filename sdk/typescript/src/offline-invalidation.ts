@@ -1,4 +1,4 @@
-import { erasureJournalKey } from "./offline-erasure.js";
+import { erasureJournalKey, seenErasureKey } from "./offline-erasure.js";
 
 /** Notifications clear idle screens. IndexedDB generations decide whether work may publish. */
 interface Notice {
@@ -87,6 +87,7 @@ function onStorage(event: StorageEvent) {
   // durable witness when its fallback journal is written.
   if (
     (event.key === stampKey && event.oldValue !== null) ||
+    event.key === seenErasureKey ||
     (event.key === erasureJournalKey && event.newValue !== null)
   ) {
     recheckAll();

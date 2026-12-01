@@ -18,7 +18,26 @@ const snapshot = (value, revision = 1n, incarnation = "1") => ({
 
 function memoryStore(initial) {
   let generation = 1;
+  let fence;
+  let order;
+  function erase(beforeErase) {
+    order = crypto.randomUUID();
+    beforeErase?.(
+      true,
+      () => {
+        fence = order;
+        return fence;
+      },
+      order,
+    );
+  }
   return {
+    async ifErasureCurrent(expected, effect, expectedOrder) {
+      if (expected !== fence || (expectedOrder !== undefined && expectedOrder !== (order ?? null)))
+        return false;
+      effect();
+      return true;
+    },
     entry: initial,
     async claim(scope, key) {
       return { scope, key, generation };
@@ -41,14 +60,14 @@ function memoryStore(initial) {
     },
     async invalidateView(lease, beforeErase) {
       if (lease.generation !== generation) return false;
-      beforeErase?.(true);
+      erase(beforeErase);
       generation++;
       this.entry = undefined;
       return true;
     },
     async invalidateScope(_scope, lease, beforeErase) {
       if (lease && lease.generation !== generation) return false;
-      beforeErase?.(true);
+      erase(beforeErase);
       generation++;
       this.entry = undefined;
       return true;
@@ -1114,6 +1133,10 @@ test("rotating a credential reuses the same local view and the exact serialized 
   assert.equal(reopened.at(-1)?.kind, "cached");
   const claimCalls = offlineStore.claim.mock.calls;
   assert.equal(claimCalls.length, 2);
-  assert.deepEqual(claimCalls[0].arguments, claimCalls[1].arguments);
+  const [firstAddress, repeatedAddress] = claimCalls.map(({ arguments: [scope, key] }) => [
+    scope,
+    key,
+  ]);
+  assert.deepEqual(firstAddress, repeatedAddress);
   assert.doesNotMatch(JSON.stringify(claimCalls[0].arguments), /credential/);
 });

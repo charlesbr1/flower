@@ -210,9 +210,15 @@ test("a credential provider unavailable on reconnect clears the screen and prese
   assert.deepEqual(restored.latest, { kind: "cached", ...entry });
 });
 
-async function eraseView(_lease, beforeErase) {
-  beforeErase(true);
-  return true;
+function mockViewErase(t) {
+  t.mock.method(offlineStore, "ifErasureCurrent", async (_fence, effect) => {
+    effect();
+    return true;
+  });
+  return t.mock.method(offlineStore, "invalidateView", async (_lease, beforeErase) => {
+    beforeErase(true);
+    return true;
+  });
 }
 
 test("HTTP denial fences a pending cache read before the error body arrives", async (t) => {
@@ -226,7 +232,7 @@ test("HTTP denial fences a pending cache read before the error body arrives", as
     effect();
     return true;
   });
-  const erase = t.mock.method(offlineStore, "invalidateView", eraseView);
+  const erase = mockViewErase(t);
   let body;
   const client = createClient({
     ...address,
@@ -271,7 +277,7 @@ test("HTTP denial fences a pending cache read before the error body arrives", as
 });
 
 test("an authorization hook's error code cannot revoke sibling views", async (t) => {
-  const viewErase = t.mock.method(offlineStore, "invalidateView", eraseView);
+  const viewErase = mockViewErase(t);
   const scopeErase = t.mock.method(offlineStore, "invalidateScope", assert.fail);
   t.mock.method(offlineStore, "claim", async (scope, key) => ({ scope, key, generation: "one" }));
   t.mock.method(offlineStore, "read", async () => undefined);

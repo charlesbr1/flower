@@ -9,6 +9,7 @@ import { announce, clearLocalScope, listen, revocationStamp } from "./offline-in
 import type { OfflineScope } from "./offline-key.js";
 import {
   offlineStore,
+  readErasureFence,
   StaleView,
   type StoredView,
   superseded,
@@ -35,6 +36,13 @@ export interface OfflineWatchOptions<T, E> {
   onError?: (error: CallError<E>, reconnecting: boolean) => void;
   onStorageError?: (error: unknown) => void;
   signal?: AbortSignal;
+}
+
+interface ErasureReceipt {
+  order: string | null | undefined;
+  stamp: string | undefined;
+  fence: string | undefined;
+  inTransaction: boolean;
 }
 
 export interface OfflineSubscription<T> {
@@ -68,7 +76,12 @@ export async function invalidateOfflineScope(scope: string): Promise<void> {
   const removal = withScopeLock(scope, "exclusive", async (locked) => {
     const mark = await prepareErasure(scope, undefined, locked);
     try {
-      await offlineStore.invalidateScope(scope, undefined, mark);
+      await offlineStore.invalidateScope(scope, undefined, (inTransaction, recordUnpublished) => {
+        if (mark(inTransaction) === undefined) {
+          recordUnpublished?.();
+          announce({ scope });
+        }
+      });
     } finally {
       announce({ scope });
     }
@@ -76,6 +89,10 @@ export async function invalidateOfflineScope(scope: string): Promise<void> {
   clearLocalScope(scope);
   await removal;
 }
+
+// A caller without Web Storage can still compare the database order it
+// last observed in this document with the order at admission.
+let lastObservedOrder: string | null = null;
 
 export function startOfflineWatch<T, E>(
   scope: string,
@@ -88,7 +105,7 @@ export function startOfflineWatch<T, E>(
 ): OfflineSubscription<T> {
   let active = true;
   let refused = false;
-  let erasing: Promise<{ stamp: string | undefined } | undefined> | undefined;
+  let erasing: Promise<ErasureReceipt | undefined> | undefined;
   let streamEnded = false;
   let received = false;
   const order: { history?: WatchSnapshot<T>["history"]; revision?: bigint } = {};
@@ -105,6 +122,9 @@ export function startOfflineWatch<T, E>(
   let lease: ViewLease | undefined;
   let starting: Promise<void> | undefined;
   let unlisten: (() => void) | undefined;
+  const openingOrder = lastObservedOrder;
+  let observedOrder: string | null | undefined;
+  const fence = readErasureFence();
   const stamp = revocationStamp();
   const admission = captureAdmission(stamp);
 
@@ -167,21 +187,33 @@ export function startOfflineWatch<T, E>(
     if (active) notify(() => options.onStorageError?.(error));
   }
 
+  function sameLiveSession() {
+    return stamp === revocationStamp() && fence === readErasureFence();
+  }
+
   async function recheck(matchingErasure = false, resumed = false) {
-    // When Web Storage is blocked, the targeted notice is the only evidence
-    // of a later erase while a denial body is still in flight.
+    // A targeted notice can retire a pending denial before its body arrives,
+    // even when Web Storage cannot supply a stamp.
     if (refused && matchingErasure && revocationStamp() === undefined) return clear();
     await starting; // An earlier notice can arrive while a new generation is being acquired.
     if (!active || refused) return;
     // A pageshow alone reports no erasure. In a storage outage, the same
     // unchanged stamp that permits live delivery also permits this resume.
-    const unchangedOnResume = () => resumed && stamp !== undefined && stamp === revocationStamp();
-    if (!lease) {
+    const unchangedOnResume = () => resumed && stamp !== undefined && sameLiveSession();
+    if (!lease && !sameLiveSession()) return clear();
+    if (!lease && (!resumed || observedOrder === undefined)) {
       if (!unchangedOnResume()) clear();
       return;
     }
     try {
-      if (!(await store.current(lease))) clear();
+      const current = lease
+        ? await store.current(lease)
+        : await store.ifErasureCurrent(
+            fence,
+            () => {},
+            stamp === undefined ? observedOrder : undefined,
+          );
+      if (!current) clear();
     } catch (error) {
       storageError(error);
       if (!unchangedOnResume()) clear();
@@ -191,22 +223,28 @@ export function startOfflineWatch<T, E>(
   async function deliver(source: "disk" | "stream", effect: () => void) {
     let delay = 100;
     while (active && !refused) {
-      if (!lease) {
-        if (stamp !== revocationStamp()) clear();
-        else effect();
+      let delivered = false;
+      const publishIfActive = () => {
+        if (!active || refused) return;
+        if (!lease && !sameLiveSession()) return clear();
+        delivered = true;
+        effect();
+      };
+      if (!lease && observedOrder === undefined) {
+        publishIfActive();
         return;
       }
-      let delivered = false;
       try {
-        if (
-          !(await store.ifCurrent(lease, () => {
-            if (active && !refused) {
-              delivered = true;
-              effect();
-            }
-          }))
-        )
-          clear();
+        // Some admissions read IndexedDB but cannot claim a view. Check for
+        // unpublished erasures there, or for every erase if Web Storage was blocked.
+        const current = lease
+          ? await store.ifCurrent(lease, publishIfActive)
+          : await store.ifErasureCurrent(
+              fence,
+              publishIfActive,
+              stamp === undefined ? observedOrder : undefined,
+            );
+        if (!current) clear();
         return;
       } catch (error) {
         if (delay === 100) storageError(error);
@@ -220,14 +258,13 @@ export function startOfflineWatch<T, E>(
         }
         // While IndexedDB is unreachable, a live value can still be displayed
         // if no invalidation has occurred anywhere on this application origin.
-        const current = revocationStamp();
-        if (stamp !== current) return clear();
+        if (!sameLiveSession()) return clear();
         if (stamp !== undefined) {
           effect();
           return;
         }
-        // Both stores are unavailable. Keep consuming/coalescing the stream
-        // while waiting for proof that its previously acquired lease still holds.
+        // Both stores are unavailable. Keep consuming the stream until the
+        // database can verify the lease or the last observed erasure again.
         await new Promise((resolve) => setTimeout(resolve, delay));
         delay = Math.min(delay * 2, 2000);
       }
@@ -302,9 +339,28 @@ export function startOfflineWatch<T, E>(
     const notice = wholeScope ? { scope } : { scope, key };
     // Component teardown after displaying the refusal cannot undo the erase.
     const mark = await prepareErasure(scope, notice.key, locked);
-    let receipt: { stamp: string | undefined } | undefined;
-    const beforeErase = (inTransaction: boolean) => {
-      receipt = { stamp: mark(inTransaction) };
+    let receipt: ErasureReceipt | undefined;
+    let announced = false;
+    const beforeErase = (
+      inTransaction: boolean,
+      recordUnpublished?: () => string,
+      order?: string,
+    ) => {
+      const published = mark(inTransaction);
+      receipt = {
+        // A reader without Web Storage cannot see even a normally published
+        // erase. Its own receipt must check the sequence of all durable erasures.
+        order: published === undefined ? (order ?? observedOrder) : undefined,
+        stamp: published,
+        fence: published === undefined && recordUnpublished ? recordUnpublished() : fence,
+        inTransaction,
+      };
+      // The writer may close immediately after commit. Send any available
+      // targeted notice while readers still serialize behind the erase.
+      if (inTransaction && published === undefined) {
+        announce(notice, recheck);
+        announced = true;
+      }
     };
     const currentStamp = () =>
       !identity.aborted && (receipt ? receipt.stamp : stamp) === revocationStamp();
@@ -313,8 +369,12 @@ export function startOfflineWatch<T, E>(
         ? wholeScope
           ? await store.invalidateScope(scope, lease, beforeErase)
           : await store.invalidateView(lease, beforeErase)
-        : await store.invalidateUnleased(scope, notice.key, currentStamp, beforeErase);
+        : await store.invalidateUnleased(scope, notice.key, currentStamp, beforeErase, {
+            fence,
+            ...(stamp === undefined && observedOrder !== undefined && { order: observedOrder }),
+          });
       if (!removed) return;
+      if (announced) return receipt;
     } catch (cause) {
       storageError(cause);
     }
@@ -351,11 +411,32 @@ export function startOfflineWatch<T, E>(
           (await canAdmit(afterErase, scope, key)) &&
           checking === revocationStamp();
       }
-      if (!active) return;
-      cancel();
-      latest = { kind: "empty" };
-      handle.finish(latest);
-      if (allowed) notify(() => options.onError?.(error, false));
+      function finish(report: boolean) {
+        if (!active) return;
+        cancel();
+        latest = { kind: "empty" };
+        handle.finish(latest);
+        if (report) notify(() => options.onError?.(error, false));
+      }
+      if (active && allowed && receipt && options.onError) {
+        // Another tab can commit a logout without publishing a Web Storage
+        // stamp. Check its durable fence while delivering the private body.
+        try {
+          await store.ifErasureCurrent(
+            receipt.fence,
+            () => finish(checking === revocationStamp()),
+            receipt.order,
+          );
+        } catch (cause) {
+          storageError(cause);
+          // When the refusal itself was queued because IndexedDB was down,
+          // its published stamp remains the fallback while that outage lasts.
+          if (!receipt.inTransaction && checking !== undefined && checking === revocationStamp()) {
+            finish(true);
+          }
+        }
+      }
+      finish(false);
     });
   }
 
@@ -444,17 +525,25 @@ export function startOfflineWatch<T, E>(
       if (locked && admission) {
         if (!(await canAdmit(admission, scope, key))) return admissionChanged();
         if (!active) return;
-      } else if (stamp !== revocationStamp()) return admissionChanged();
+      } else if (!sameLiveSession()) return admissionChanged();
       try {
-        lease = await store.claim(scope, key);
+        lease = await store.claim(scope, key, {
+          fence,
+          observeOrder(order: string | null) {
+            observedOrder = order;
+            lastObservedOrder = order;
+            if (stamp === undefined && openingOrder !== order) throw new StaleView();
+          },
+        });
       } catch (error) {
+        if (error instanceof StaleView) return admissionChanged();
         storageError(error);
       }
       // A coordinated erase of this scope cannot overtake the claim. An
       // uncoordinated erase may have created a new generation in the meantime.
       if (locked && admission && lease) {
         if (!stillCoordinated(admission)) admissionChanged();
-      } else if (stamp !== revocationStamp()) admissionChanged();
+      } else if (!sameLiveSession()) admissionChanged();
     });
     if (!active) return;
     // Acquire the session generation before the first request. The snapshot

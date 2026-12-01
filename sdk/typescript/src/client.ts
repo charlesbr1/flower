@@ -1,4 +1,5 @@
 import { type CallResult, decodeCall, transportError } from "./protocol.js";
+import { startWatch, type WatchOptions } from "./watch.js";
 
 /** JSON carried by the module's authorization hook. Omit credentials for anonymous calls. */
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
@@ -59,16 +60,53 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(optio
   const { db, module, credentials } = options;
   const endpoint = new URL(options.endpoint);
   const request = options.fetch ?? globalThis.fetch.bind(globalThis);
+  let identity = new AbortController();
+  let lastCredentials: string | undefined;
+
+  function invalidateIdentity() {
+    const previous = identity;
+    identity = new AbortController();
+    lastCredentials = undefined;
+    previous.abort();
+  }
+
+  function currentCredentials() {
+    try {
+      const value = credentials?.();
+      const encoded = value === undefined ? undefined : serialize(value);
+      if (encoded !== lastCredentials) {
+        invalidateIdentity();
+        lastCredentials = encoded;
+      }
+      return value;
+    } catch (cause) {
+      invalidateIdentity();
+      throw cause;
+    }
+  }
 
   function body(name: string, args: unknown, extra: Record<string, unknown> = {}) {
-    const identity = credentials?.();
+    const credential = currentCredentials();
     return serialize({
       db,
       module,
       name,
       args,
       ...extra,
-      ...(identity === undefined ? {} : { credentials: identity }),
+      ...(credential === undefined ? {} : { credentials: credential }),
+    });
+  }
+
+  function post(path: "query" | "mutate" | "watch", payload: string, signal?: AbortSignal) {
+    return request(new URL(`/v1/${path}`, endpoint), {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        accept: path === "watch" ? "text/event-stream" : "application/json",
+      },
+      redirect: "error",
+      body: payload,
+      ...(signal && { signal }),
     });
   }
 
@@ -80,13 +118,7 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(optio
     if (signal?.aborted) return { ok: false, error: transportError(signal.reason, "not_started") };
     let response: Response | undefined;
     try {
-      response = await request(new URL(`/v1/${path}`, endpoint), {
-        method: "POST",
-        headers: { "content-type": "application/json", accept: "application/json" },
-        redirect: "error",
-        body: payload,
-        ...(signal && { signal }),
-      });
+      response = await post(path, payload, signal);
       const raw = await response.text();
       return decodeCall<T, E>(raw, response, path === "mutate");
     } catch (cause) {
@@ -112,6 +144,28 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(optio
   }
 
   return {
+    /** Clear all active and reconnecting watches synchronously at an account switch. */
+    invalidateIdentity,
+    watch<K extends Alias<Q>>(
+      name: K,
+      args: NoInfer<Q[K]["args"]>,
+      options: WatchOptions<Q[K]["result"], Q[K]["errors"]>,
+    ) {
+      const payload = body(name, args, { deltas: false });
+      let first = true;
+      return startWatch(
+        (signal) => {
+          // The first request already captured its credentials. Never continue a
+          // subscription in a new identity, even after a disconnected interval.
+          if (!first) currentCredentials();
+          first = false;
+          signal.throwIfAborted();
+          return post("watch", payload, signal);
+        },
+        identity.signal,
+        options,
+      );
+    },
     query<K extends Alias<Q>>(name: K, args: NoInfer<Q[K]["args"]>, options: RequestOptions = {}) {
       return call<Q[K]["result"], Q[K]["errors"]>("query", body(name, args), options);
     },

@@ -32,6 +32,24 @@ if (receipt.ok) console.log(receipt.value, receipt.revision, receipt.duplicate);
 
 `userToken()` comes from your application's sign-in flow. The provider returns the module's JSON credentials on each query and when preparing a mutation. Omit the provider for public methods. Serve the app and Flower on the same origin or use an application proxy. `query`, `mutate` and `send` accept an optional `{ signal }`.
 
+## Watch a query
+
+```ts
+const subscription = app.watch("pizza.shop", shop, {
+  onSnapshot({ value, reset }) {
+    console.log(reset ? "Current snapshot" : "Update", value.tips);
+  },
+  onError(error, reconnecting) {
+    console.log(error.message, reconnecting);
+  },
+});
+const latest = subscription.latest; // undefined until the first snapshot
+// When leaving this view:
+subscription.cancel();
+```
+
+Flower delivers full snapshots. The first snapshot on each connection has `reset: true`, so a view can replace its state after missed updates. Reconnects use increasing, cancellable delays and honor the server's retry hint. An access refusal stops the subscription and clears its cached value. Call `app.invalidateIdentity()` synchronously when switching accounts or signing out, then open a watch for the new account. A credential change observed on another call or reconnect also clears watches from the old context. A watch accepts `signal` as an alternative to calling `cancel()`.
+
 ## Mutation outcomes and recovery
 
 For a single delivery, `await app.mutate("pizza.tip", { shop, amount: 3 })` includes the generated `idempotencyKey` in its result. To retain the intent before making a request, call `prepareMutation` as above. Pass `{ idempotencyKey: savedKey }` to use your own key. Each send uses the serialized arguments, credentials and key captured at preparation. Discard prepared intents on sign-out. Every delivery is explicit.
@@ -50,4 +68,4 @@ Numeric protocol counters (including revision and position) are `bigint`. Decima
 
 ## Development
 
-Run `npm ci`, `npm test`, `npm run check` and `npm run test:pack`. The latter installs the archive in an empty consumer, compiles the repository example in `sdk/typescript/test/example.ts` and checks its ESM import. Run `npm run test:integration` with the workspace Rust build tools and the `wasm32-unknown-unknown` target. It builds Flower and the example modules, checks the generated contracts and starts a temporary local node.
+Run `npm ci`, `npm test`, `npm run check` and `npm run test:pack`. The latter installs the archive in an empty consumer, compiles the repository example in `sdk/typescript/test/example.ts` and checks its ESM import. For `npm run test:integration`, install the workspace Rust build tools and the `wasm32-unknown-unknown` target. Set `CHROME_BIN` to an installed Chrome executable or run `npx playwright-core install chromium` first. The harness builds Flower and the example modules, checks the generated contracts and starts a temporary local node. Two browser pages exercise live updates, reconnection, cancellation and authorization through a same-origin proxy. Playwright is a development dependency used only to drive the browser.

@@ -52,4 +52,4 @@ FLOWER_ADMIN_TOKEN="$admin" "$cli" deploy --db sdk --module provider --wasm "$te
 cd sdk/typescript
 export FLOWER_TEST_BEARER
 FLOWER_TEST_BEARER=$(FLOWER_ADMIN_TOKEN="$admin" node integration/provision.mjs)
-node --test integration/calls.test.mjs
+node --test --test-concurrency=1 integration/calls.test.mjs integration/browser.test.mjs

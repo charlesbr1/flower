@@ -2,7 +2,7 @@
   "name": "@flower-local/browser",
   "version": "0.1.0",
   "private": true,
-  "description": "Typed browser client for Flower queries and mutations",
+  "description": "Typed browser client for Flower queries, mutations and subscriptions",
   "type": "module",
   "license": "MIT",
   "exports": {
@@ -22,11 +22,12 @@
     "check": "biome check . && tsc -p tsconfig.test.json",
     "test": "npm run build && node --test test/*.test.mjs",
     "test:pack": "node test/pack.mjs",
-    "test:integration": "bash integration/run.sh",
+    "test:integration": "npm run build && bash integration/run.sh",
     "prepack": "npm run build"
   },
   "devDependencies": {
     "@biomejs/biome": "2.3.8",
+    "playwright-core": "1.65.2",
     "typescript": "5.9.3"
   }
 }

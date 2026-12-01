@@ -25,6 +25,18 @@ export async function checkTypes(endpoint: string) {
   // @ts-expect-error The tip is a number.
   app.prepareMutation("pizza.tip", { shop: ["a", "b"], amount: "1" });
 
+  const watch = app.watch("pizza.shop", ["tenant-1", "store-0"], {
+    onSnapshot({ value, revision, reset }) {
+      const current: [number, bigint, boolean] = [value.tips, revision, reset];
+      void current;
+    },
+  });
+  watch.cancel();
+  // @ts-expect-error Only public query aliases can be watched.
+  app.watch("pizza.tip", { shop: ["a", "b"], amount: 1 }, { onSnapshot() {} });
+  // @ts-expect-error The watched query requires its own argument shape.
+  app.watch("pizza.shop", "a", { onSnapshot() {} });
+
   const tasks = createClient<TaskQueries, TaskMutations>({ endpoint, db: "test", module: "tasks" });
   const outcome = await tasks.mutate("put_task", {
     id: "a",

@@ -20,7 +20,9 @@ async function harness(t) {
     }
     if (/^\/sdk\/[\w-]+\.js$/.test(req.url)) {
       try {
-        const js = await readFile(new URL(`../dist/${req.url.slice(5)}`, import.meta.url));
+        const entry = new URL(process.env.FLOWER_TEST_ENTRY);
+        const source = req.url === "/sdk/index.js" ? entry : new URL(req.url.slice(5), entry);
+        const js = await readFile(source);
         res.writeHead(200, { "content-type": "text/javascript" }).end(js);
       } catch {
         res.writeHead(404).end();
@@ -128,8 +130,11 @@ test(
     });
     await a.waitForFunction(() => window.snapshots.length === 1);
     const initial = await a.evaluate(() => window.snapshots[0].tips);
+    assert.equal(await a.evaluate(() => window.snapshots[0].reset), true);
     assert.equal(await tip(), initial + 1);
     await a.waitForFunction((wanted) => window.snapshots.at(-1)?.tips === wanted, initial + 1);
+    assert.equal(await a.evaluate(() => window.snapshots.at(-1).reset), false);
+    assert.equal(proxy.attempts, 1);
 
     proxy.disconnect();
     await a.waitForFunction(() => window.errors.some((event) => event.reconnecting));

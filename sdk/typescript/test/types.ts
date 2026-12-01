@@ -37,6 +37,21 @@ export async function checkTypes(endpoint: string) {
   // @ts-expect-error The watched query requires its own argument shape.
   app.watch("pizza.shop", "a", { onSnapshot() {} });
   const alias = Math.random() > 0.5 ? "pizza.world" : "pizza.shop";
+  // @ts-expect-error The same dynamic alias must also be narrowed before subscribing.
+  app.watch(alias, {}, { onSnapshot() {} });
+  const provider = createClient<TaskQueries, TaskMutations>({
+    endpoint,
+    db: "sdk",
+    module: "provider",
+  });
+  provider.watch(
+    "get_task",
+    { id: "one" },
+    {
+      // @ts-expect-error This observer cannot handle a missing task.
+      onSnapshot: (s: { value: { owner: string } }) => console.log(s.value.owner),
+    },
+  );
   // @ts-expect-error A possibly selected shop method cannot receive world arguments.
   await app.query(alias, {});
   const tips = await app.mutate("pizza.tip", { shop: ["a", "b"], amount: 1 });

@@ -15,13 +15,13 @@ export interface WatchSnapshot<T> {
   readonly revision: bigint;
   readonly id?: bigint;
   readonly history?: { readonly group: string; readonly incarnation: string } | null;
-  /** The first full value on this connection, including after a reconnect. */
+  /** The first full value on this connection or in a newly established history. */
   readonly reset: boolean;
 }
 
 export interface WatchOptions<T, E> {
-  onSnapshot(snapshot: WatchSnapshot<T>): void;
-  onError?(error: CallError<E>, reconnecting: boolean): void;
+  onSnapshot: (snapshot: WatchSnapshot<T>) => void;
+  onError?: (error: CallError<E>, reconnecting: boolean) => void;
   signal?: AbortSignal;
 }
 
@@ -97,6 +97,11 @@ async function consume<T, E>(
   deliver: (update: WatchSnapshot<T>) => void,
 ): Promise<CallError<E>> {
   try {
+    const version = response.headers.get("x-flower-protocol-version");
+    if (version !== null && version !== "1") {
+      void response.body?.cancel().catch(() => {});
+      return invalidResponse(`Unsupported protocol version ${version}`, response);
+    }
     if (response.status !== 200) {
       const text = await readErrorText(response.body, signal);
       const result = decodeCall<never, E>(text, response, false);
@@ -108,16 +113,12 @@ async function consume<T, E>(
       ?.split(";", 1)[0]
       ?.trim()
       .toLowerCase();
-    const version = response.headers.get("x-flower-protocol-version");
-    if (version !== null && version !== "1") {
-      void response.body?.cancel().catch(() => {});
-      return invalidResponse(`Unsupported protocol version ${version}`, response);
-    }
     if (contentType !== "text/event-stream" || !response.body) {
       void response.body?.cancel().catch(() => {});
       return invalidResponse("Watch requires a text/event-stream body", response);
     }
     let first = true;
+    let history: WatchSnapshot<T>["history"];
     for await (const frame of readEvents(response.body, signal)) {
       let update: WatchSnapshot<T>;
       try {
@@ -138,6 +139,13 @@ async function consume<T, E>(
           cause instanceof Error ? cause.message : "Invalid watch event",
           response,
         );
+      }
+      if (update.history) {
+        const { group, incarnation } = update.history;
+        if (group !== history?.group || incarnation !== history.incarnation) {
+          update = { ...update, reset: true };
+          history = { group, incarnation };
+        }
       }
       first = false;
       deliver(update);
@@ -206,13 +214,23 @@ export function startWatch<T, E>(
     let delay = INITIAL_DELAY;
     while (!signal.aborted && connect) {
       let error: CallError<E>;
+      // Fetch can hang before a response body exists. Flower's native client
+      // bounds this part of each attempt separately from the stream heartbeat.
+      const request = new AbortController();
+      const abort = () => request.abort(signal.reason);
+      signal.addEventListener("abort", abort, { once: true });
+      const timeout = setTimeout(() => {
+        request.abort(new Error("No watch response headers within 20 seconds"));
+      }, 20_000);
       try {
-        const response = await connect(signal);
-        if (signal.aborted) {
+        const response = await connect(request.signal);
+        clearTimeout(timeout);
+        if (request.signal.aborted) {
           void response.body?.cancel().catch(() => {});
-          return;
+          throw request.signal.reason;
         }
-        error = await consume<T, E>(response, signal, (update) => {
+        if (response.status === 401 || response.status === 403) latest = undefined;
+        error = await consume<T, E>(response, request.signal, (update) => {
           if (signal.aborted) return;
           latest = update;
           delay = INITIAL_DELAY;
@@ -220,6 +238,10 @@ export function startWatch<T, E>(
         });
       } catch (cause) {
         error = transportError(cause);
+      } finally {
+        clearTimeout(timeout);
+        signal.removeEventListener("abort", abort);
+        request.abort();
       }
       if (signal.aborted) return;
       const revoked =
@@ -229,7 +251,9 @@ export function startWatch<T, E>(
         error.code === "watch_scope_changed";
       // An intermediary may send its own 502/503 page before Flower answers.
       const gatewayFailure =
-        error.kind === "invalid-response" && [429, 502, 503, 504].includes(error.status ?? 0);
+        error.kind === "invalid-response" &&
+        !error.headers?.has("x-flower-protocol-version") &&
+        [429, 502, 503, 504].includes(error.status ?? 0);
       const retry = !revoked && (error.retryable || gatewayFailure);
       if (revoked) latest = undefined;
       notify((listener) => listener.onError?.(error, retry));

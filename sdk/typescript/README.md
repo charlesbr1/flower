@@ -7,7 +7,7 @@ Use the public HTTP aliases and wire types from your deployed Rust module in a b
 From this directory, run `npm ci && npm pack`. In your TypeScript application, install the resulting archive and generate the types from the manifest used for deployment:
 
 ```sh
-npm install /path/to/flower-local-browser-0.1.0.tgz
+npm install /path/to/flower-local-browser-0.2.0.tgz
 cargo flower contract typescript --manifest goblin-pizza.manifest.json --out goblin-pizza.ts
 ```
 
@@ -70,4 +70,4 @@ Numeric protocol counters (including revision and position) are `bigint`. Decima
 
 The SDK development checks run on Node.js 24 in CI.
 
-Run `npm ci`, `npm test`, `npm run check` and `npm run test:pack`. The latter installs the archive in an empty consumer, compiles the repository example in `sdk/typescript/test/example.ts` and checks its ESM import. For `npm run test:integration`, install the workspace Rust build tools and the `wasm32-unknown-unknown` target. Set `CHROME_BIN` to an installed Chrome executable or run `npx playwright-core install chromium` first. The harness builds Flower and the example modules, checks the generated contracts and starts a temporary local node. Two browser pages exercise live updates, reconnection, cancellation and authorization through a same-origin proxy. Playwright is a development dependency used only to drive the browser.
+Run `npm ci`, `npm test`, `npm run check` and `npm run test:pack`. The latter installs the archive in an empty consumer, compiles the repository example in `sdk/typescript/test/example.ts` and checks its ESM import. For `npm run test:integration`, install the workspace Rust build tools and the `wasm32-unknown-unknown` target. Set `CHROME_BIN` to an installed Chrome executable or run `npx playwright-core install chromium` first. The harness installs the tarball in a fresh consumer, builds Flower and the example modules, checks the generated contracts and starts a temporary local node. Two browser pages import the installed ESM and exercise live updates, reconnection, cancellation and authorization through a same-origin proxy. Playwright is a development dependency used only to drive the browser.

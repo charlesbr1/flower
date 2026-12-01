@@ -63,8 +63,8 @@ test(
           readRejected: await stale(() => offlineStore.read(lease)),
           saveRejected: await stale(() => offlineStore.save(lease, view)),
           current: await offlineStore.ifCurrent(lease, () => effects++),
-          clearedScope: await offlineStore.invalidateScope("alice", lease),
-          clearedView: await offlineStore.invalidateView(lease),
+          clearedScope: await offlineStore.invalidateScope("alice", lease, () => effects++),
+          clearedView: await offlineStore.invalidateView(lease, () => effects++),
           effects,
         };
       }, first),
@@ -148,7 +148,9 @@ test(
                 value: revision.toString(),
                 revision,
                 reset,
-                history: { group: "group", incarnation },
+                ...(incarnation === undefined
+                  ? {}
+                  : { history: incarnation && { group: "group", incarnation } }),
               },
               confirmedAt: Date.now(),
             },
@@ -169,6 +171,14 @@ test(
     // ordinary frame from the retired history cannot restore its rows.
     assert.deepEqual(await save(a, high, "7", false), [false, 1n]);
     assert.deepEqual(await save(b, 0n, "9", false, true), [true, 0n]);
+    // Older servers omit history or send null. A delayed ordinary frame
+    // cannot cross a reset between identified and unidentified subscriptions.
+    assert.deepEqual(await save(a, high, undefined, false), [false, 0n]);
+    assert.deepEqual(await save(a, high, null, false), [false, 0n]);
+    assert.deepEqual(await save(a, 2n, null, true), [true, 2n]);
+    assert.deepEqual(await save(b, 3n, "9", false), [false, 2n]);
+    assert.deepEqual(await save(a, 1n, undefined, false), [true, 1n]);
+    assert.deepEqual(await save(b, 3n, "9", false, true), [true, 3n]);
 
     const validation = await b.evaluate(async (lease) => {
       const { offlineStore } = await import("/sdk/offline-store.js");
@@ -302,9 +312,19 @@ test(
     });
     const { alice, sibling, otherAccount } = leases;
     await assert.rejects(
-      offline.evaluate((lease) => store.invalidateView(lease), alice),
+      offline.evaluate(
+        (lease) =>
+          store.invalidateView(lease, (inTransaction) => {
+            window.erasePhase = [
+              inTransaction,
+              localStorage.getItem("flower.offline-pending-erasures.v1"),
+            ];
+          }),
+        alice,
+      ),
       /Temporary erase failure/,
     );
+    assert.deepEqual(await offline.evaluate(() => window.erasePhase), [false, null]);
     const checks = await other.evaluate(async ({ alice, sibling, otherAccount }) => {
       async function stale(operation) {
         try {
@@ -397,8 +417,82 @@ test(
   },
 );
 
+test("a failed logout can replace a full journal of narrower denials", async (t) => {
+  const proxy = await harness(t);
+  const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.goto(proxy.url);
+  const observation = await page.evaluate(async () => {
+    const { offlineStore: store } = await import("/sdk/offline-store.js");
+    const journal = "flower.offline-pending-erasures.v1";
+    const sibling = await store.claim("a", "still-cached");
+    const issuer = await store.claim("a", "issuer");
+    const other = await store.claim("b", "unaffected");
+    for (const lease of [sibling, other]) {
+      await store.save(lease, {
+        snapshot: { value: "private", revision: 1n, reset: true },
+        confirmedAt: 12,
+      });
+    }
+    const original = IDBDatabase.prototype.transaction;
+    IDBDatabase.prototype.transaction = () => {
+      throw new DOMException("Temporary erase failure", "UnknownError");
+    };
+    let before;
+    let after;
+    try {
+      async function queue(operation) {
+        try {
+          await operation;
+          throw new Error("Missing failed erase");
+        } catch (error) {
+          if (error.name !== "UnknownError") throw error;
+        }
+      }
+      await queue(store.invalidateUnleased("b", "denied", () => true));
+      await queue(store.invalidateView(issuer));
+      await queue(store.invalidateScope("a", issuer));
+      // This wider intent is still conditional. It must leave independent
+      // generations and unconditional denials eligible for replay.
+      await queue(store.invalidateView(sibling));
+      for (let i = 0; i < 61; i++) {
+        await queue(store.invalidateUnleased("a", String(i), () => true));
+      }
+      before = JSON.parse(localStorage.getItem(journal));
+      await queue(store.invalidateScope("a"));
+      after = JSON.parse(localStorage.getItem(journal));
+    } finally {
+      IDBDatabase.prototype.transaction = original;
+    }
+    const fresh = await store.claim("a", sibling.key);
+    return {
+      full: before.length,
+      compacted: after.length,
+      unrelatedKept: before[0].id === after.find((intent) => intent.scope === "b")?.id,
+      logoutHasNewId: before.every(
+        (intent) => intent.id !== after.find((item) => item.scope === "a")?.id,
+      ),
+      regained: fresh.generation !== sibling.generation && !(await store.read(fresh)),
+      unrelated: (await store.read(other)).snapshot.value,
+      remaining: JSON.parse(localStorage.getItem(journal)),
+      expectedRemaining: [before[0]],
+    };
+  });
+  const { remaining, expectedRemaining, ...checks } = observation;
+  assert.deepEqual(remaining, expectedRemaining);
+  assert.deepEqual(checks, {
+    full: 64,
+    compacted: 2,
+    unrelatedKept: true,
+    logoutHasNewId: true,
+    regained: true,
+    unrelated: "private",
+  });
+});
+
 test(
-  "v2 discards ambiguous v1 origins and preserves known deployment prefixes",
+  "upgrading from v1 discards ambiguous origins and preserves known deployment prefixes",
   { timeout: 45_000 },
   async (t) => {
     const proxy = await harness(t);
@@ -422,6 +516,7 @@ test(
       // The v1 SDK removed exactly one trailing slash. This is the "//" mount.
       const double = lease("/");
       const denied = lease("/a", "denied");
+      const ambiguousNumber = lease("/a", JSON.stringify(["v", "tasks", { id: 42 }]));
       const saved = (value) => ({
         confirmedAt: 12,
         snapshot: { revision: 1n, reset: true, value },
@@ -445,6 +540,7 @@ test(
           [mount, "north"],
           [double, "double-slash"],
           [denied, "revoked"],
+          [ambiguousNumber, "rounded"],
         ]) {
           const id = [seed.scope, seed.key];
           tx.objectStore("leases").add({ generation: seed.generation }, id);
@@ -478,7 +574,9 @@ test(
       const lists = await Promise.all(
         ["leases", "views"].map((s) => request(tx.objectStore(s).getAllKeys())),
       );
-      const removed = lists.every((keys) => keys.every(([s]) => s !== old.scope));
+      const removed = lists.every((keys) =>
+        keys.every(([s, k]) => s !== old.scope && k !== ambiguousNumber.key),
+      );
       const version = migrated.version;
       migrated.close();
       let fenced = false;
@@ -492,6 +590,16 @@ test(
         const held = await offlineStore.claim(currentScope(path), "route");
         retained.push([held.generation, (await offlineStore.read(held))?.snapshot.value]);
       }
+      // This prefix has a real v1 payload and no lease-side history baseline.
+      const legacy = saved("delayed");
+      const oldBaselineProtected = !(await offlineStore.save(mount, {
+        ...legacy,
+        snapshot: {
+          ...legacy.snapshot,
+          reset: false,
+          history: { group: "other", incarnation: "1" },
+        },
+      }));
       // With a full v1 journal, the next failed erase still has room. The
       // pending denial for a valid prefix must survive exactly as originally recorded.
       const unrelated = currentScope("/b/");
@@ -534,12 +642,13 @@ test(
         preservedIntent,
         safeRoot,
         prefixErased,
+        oldBaselineProtected,
       };
     });
     assert.deepEqual(observed, {
       empty: true,
       removed: true,
-      version: 2,
+      version: 3,
       fenced: true,
       retained: [
         ["gen:/a:route", "north"],
@@ -549,9 +658,108 @@ test(
       preservedIntent: true,
       safeRoot: "current root",
       prefixErased: true,
+      oldBaselineProtected: true,
     });
   },
 );
+
+test("numeric migration frees v2 leases and fences late scope denials by generation", async (t) => {
+  const proxy = await harness(t);
+  const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.goto(proxy.url);
+  const observed = await page.evaluate(async () => {
+    const name = "flower.offline-views";
+    const journal = "flower.offline-pending-erasures.v1";
+    function done(tx) {
+      return new Promise((resolve, reject) => {
+        tx.oncomplete = resolve;
+        tx.onabort = () => reject(tx.error);
+      });
+    }
+    function result(req) {
+      return new Promise((resolve, reject) => {
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+    }
+    const opening = indexedDB.open(name, 2);
+    opening.onupgradeneeded = () => {
+      opening.result.createObjectStore("leases");
+      opening.result.createObjectStore("views").createIndex("confirmations", "confirmedAt");
+    };
+    const db = await result(opening);
+    const tx = db.transaction(["views", "leases"], "readwrite");
+    const numeric = (id) => JSON.stringify(["1", "task", { id }]);
+    const entry = {
+      snapshot: { value: "private", reset: true, revision: 1n },
+      confirmedAt: 12,
+    };
+    for (let i = 0; i < 510; i++) {
+      tx.objectStore("leases").put({ generation: String(i) }, ["a", numeric(i)]);
+    }
+    tx.objectStore("views").put(entry, ["a", numeric(1)]);
+    for (const scope of ["a", "b"]) {
+      tx.objectStore("leases").put({ generation: scope }, [scope, "kept"]);
+      tx.objectStore("views").put(entry, [scope, "kept"]);
+    }
+    await done(tx);
+    db.close();
+
+    const { offlineStore: store } = await import("/sdk/offline-store.js");
+    const fresh = await store.claim("a", `numeric:${numeric(1)}`);
+    const known = await store.claim("a", "kept");
+    const other = await store.claim("b", "kept");
+    const reopened = await result(indexedDB.open(name));
+    const tx2 = reopened.transaction(["leases", "views"]);
+    const [leaseKeys, viewKeys] = await Promise.all(
+      ["leases", "views"].map((s) => result(tx2.objectStore(s).getAllKeys())),
+    );
+    reopened.close();
+    const scopeDenial = { id: "late", scope: "a", guard: { key: numeric(1), generation: "1" } };
+    const staleNarrow = { id: "old-view", scope: "a", key: numeric(1) };
+    // These are written by a v2 page *after* migration and cannot be cleaned
+    // during the upgrade transaction. The old numeric generation cannot write.
+    const old = { scope: "a", key: numeric(1), generation: "1" };
+    const fenced = !(await store.current(old));
+    await store.save(fresh, entry);
+    localStorage.setItem(journal, JSON.stringify([staleNarrow]));
+    const retained = (await store.read(fresh))?.snapshot.value;
+    localStorage.setItem(journal, JSON.stringify([staleNarrow, scopeDenial]));
+    const blocked = !(await store.current(known));
+    const newSession = await store.claim("a", "kept");
+    const empty = !(await store.read(newSession));
+    // A repeat denial carrying the retired generation cannot cross logout.
+    await store.save(newSession, entry);
+    localStorage.setItem(journal, JSON.stringify([{ ...scopeDenial, id: "retry" }]));
+    const admitted = await store.claim("a", "kept");
+    return {
+      leaseCount: leaseKeys.length,
+      viewCount: viewKeys.length,
+      oldKeysGone: [...leaseKeys, ...viewKeys].every(([, key]) => key !== numeric(1)),
+      fenced,
+      retained,
+      blocked,
+      empty,
+      restored: (await store.read(admitted))?.snapshot.value,
+      other: (await store.read(other))?.snapshot.value,
+      journal: localStorage.getItem(journal),
+    };
+  });
+  assert.deepEqual(observed, {
+    leaseCount: 3,
+    viewCount: 2,
+    oldKeysGone: true,
+    fenced: true,
+    retained: "private",
+    blocked: true,
+    empty: true,
+    restored: "private",
+    other: "private",
+    journal: null,
+  });
+});
 
 test(
   "an inaccessible erasure journal cannot disclose a denied view or prevent physical logout",
@@ -675,6 +883,12 @@ test(
     const queued = await page.evaluate(async () => {
       const { offlineStore: store } = await import("/sdk/offline-store.js");
       await store.claim("a", "route");
+      const phases = [];
+      const remove = IDBObjectStore.prototype.delete;
+      IDBObjectStore.prototype.delete = function (key) {
+        if (this.name === "views") phases.push("delete views");
+        return remove.call(this, key);
+      };
       const completed = Promise.withResolvers();
       const descriptor = Object.getOwnPropertyDescriptor(IDBTransaction.prototype, "oncomplete");
       Object.defineProperty(IDBTransaction.prototype, "oncomplete", {
@@ -690,19 +904,22 @@ test(
         return set(fn, delay, ...args);
       };
       try {
-        const erase = store.invalidateScope("a");
+        const erase = store.invalidateScope("a", undefined, (inTransaction) =>
+          phases.push(inTransaction),
+        );
         // The database has committed, but the SDK's completion notification was delayed.
         const notify = await completed.promise;
         expire();
         notify();
         await erase;
-        return localStorage.getItem("flower.offline-pending-erasures.v1");
+        return [localStorage.getItem("flower.offline-pending-erasures.v1"), phases];
       } finally {
+        IDBObjectStore.prototype.delete = remove;
         window.setTimeout = set;
         Object.defineProperty(IDBTransaction.prototype, "oncomplete", descriptor);
       }
     });
-    assert.equal(queued, null);
+    assert.deepEqual(queued, [null, [true, "delete views"]]);
   },
 );
 

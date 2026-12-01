@@ -1,4 +1,4 @@
-import { isLegacyOriginScope } from "./offline-key.js";
+import { isLegacyNumericView, isLegacyOriginScope } from "./offline-key.js";
 
 /** Durable fallback for a failed IndexedDB erase. Entries contain only local
  * view addresses and generation stamps; snapshot data stays in IndexedDB. */
@@ -12,7 +12,7 @@ interface Intent extends EraseTarget {
   id: string;
 }
 
-const JOURNAL = "flower.offline-pending-erasures.v1";
+export const erasureJournalKey = "flower.offline-pending-erasures.v1";
 const LIMIT = 64;
 
 function nonempty(value: unknown): value is string {
@@ -37,7 +37,7 @@ function validIntent(item: unknown): item is Intent {
 }
 
 function read(storage: Storage): Intent[] {
-  const value = storage.getItem(JOURNAL);
+  const value = storage.getItem(erasureJournalKey);
   if (value === null) return [];
   const intents: unknown = JSON.parse(value);
   if (
@@ -63,43 +63,51 @@ export function pendingErasures(scope: string, key?: string): Intent[] {
 
 // localStorage has no compare-and-swap. Serialize changes to the single
 // bounded journal; normal IndexedDB operations never need a Web Lock.
-async function update(openedV2: boolean, edit: (items: Intent[]) => Intent[]) {
+async function update(openedCurrentSchema: boolean, edit: (items: Intent[]) => Intent[]) {
   const locks = globalThis.navigator?.locks;
   if (!locks || !globalThis.localStorage)
     throw new Error("Durable offline erasure retry is unavailable");
-  await locks.request(JOURNAL, { signal: AbortSignal.timeout(5_000) }, () => {
+  await locks.request(erasureJournalKey, { signal: AbortSignal.timeout(5_000) }, () => {
     const storage = globalThis.localStorage;
     const items = read(storage);
-    // A v1 tab can still enqueue an origin-only erase after its connection
-    // closes. Once v2 has removed those scopes, discard their obsolete intents
-    // under the same lock as admission to the bounded journal.
-    const live = openedV2 ? items.filter((item) => !isLegacyOriginScope(item.scope)) : items;
+    // Older tabs can still enqueue after migration. Keep scope-wide intents:
+    // v3 can verify even those guarded by a migrated numeric generation.
+    const live = openedCurrentSchema
+      ? items.filter(
+          (item) =>
+            !isLegacyOriginScope(item.scope) &&
+            (item.key === undefined || !isLegacyNumericView(item.key)),
+        )
+      : items;
     const next = edit(live.length === items.length ? items : live);
     if (next === items) return;
-    if (next.length) storage.setItem(JOURNAL, JSON.stringify(next));
-    else storage.removeItem(JOURNAL);
+    if (next.length) storage.setItem(erasureJournalKey, JSON.stringify(next));
+    else storage.removeItem(erasureJournalKey);
   });
+}
+
+// A broader erase subsumes another only when it also runs under the same
+// generation guard, or unconditionally.
+function covers(outer: EraseTarget, inner: EraseTarget): boolean {
+  return (
+    outer.scope === inner.scope &&
+    (outer.key === undefined || outer.key === inner.key) &&
+    (!outer.guard ||
+      (outer.guard.key === inner.guard?.key && outer.guard.generation === inner.guard.generation))
+  );
 }
 
 export function rememberErasure(
   target: EraseTarget,
   stillCurrent: () => boolean,
-  openedV2: boolean,
+  openedCurrentSchema: boolean,
 ) {
-  return update(openedV2, (items) => {
-    if (
-      !stillCurrent() ||
-      items.some(
-        (item) =>
-          item.scope === target.scope &&
-          item.key === target.key &&
-          item.guard?.key === target.guard?.key &&
-          item.guard?.generation === target.guard?.generation,
-      )
-    )
-      return items;
-    if (items.length >= LIMIT) throw new Error("Offline erasure retry limit reached");
-    return [...items, { ...target, id: crypto.getRandomValues(new Uint32Array(4)).join("-") }];
+  return update(openedCurrentSchema, (items) => {
+    if (!stillCurrent() || items.some((item) => covers(item, target))) return items;
+    const keep = items.filter((item) => !covers(target, item));
+    if (keep.length >= LIMIT) throw new Error("Offline erasure retry limit reached");
+    // In-flight cleanup of a narrower erase must not consume its replacement.
+    return [...keep, { ...target, id: crypto.getRandomValues(new Uint32Array(4)).join("-") }];
   });
 }
 

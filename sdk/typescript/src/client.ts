@@ -1,5 +1,5 @@
 import { normalizeEndpoint } from "./endpoint.js";
-import { type Json, sortJsonObject } from "./json.js";
+import { type Json, parseSortedJson } from "./json.js";
 import { type OfflineScope, scopeKey, viewKey } from "./offline-key.js";
 import {
   invalidateOfflineScope,
@@ -139,7 +139,7 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
       // Compare and send the same JSON snapshot. Object key order has no
       // meaning to Flower, and getters/toJSON must only run once per read.
       const snapshot: Json | undefined =
-        provided === undefined ? undefined : JSON.parse(serialize(provided), sortJsonObject);
+        provided === undefined ? undefined : parseSortedJson(serialize(provided));
       // A provider or toJSON hook can sign out while producing its snapshot.
       if (before.aborted) return { credential: snapshot, owner: before };
       const encoded = JSON.stringify(snapshot);
@@ -318,10 +318,13 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
       args: NoInfer<Args<Q, K>>,
       options: OfflineWatchOptions<Q[K]["result"], Q[K]["errors"]>,
     ) {
+      const owner = identity.signal;
       if (options.signal?.aborted) return { latest: undefined, cancel() {} };
       const scope = scopeKey(endpoint, db, module, options.scope);
+      // A scope accessor can sign out while supplying the previous account's address.
+      if (owner.aborted) return { latest: undefined, cancel() {} };
       const request = body(name, args, { deltas: false });
-      const key = viewKey(options.version, name, JSON.parse(request.payload).args);
+      const key = viewKey(options.version, name, request.payload);
       return startOfflineWatch<Q[K]["result"], Q[K]["errors"]>(
         scope,
         key,

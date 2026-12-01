@@ -2,7 +2,12 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { normalizeEndpoint } from "../dist/endpoint.js";
-import { isLegacyOriginScope, scopeKey, viewKey } from "../dist/offline-key.js";
+import {
+  isLegacyNumericView,
+  isLegacyOriginScope,
+  scopeKey,
+  viewKey,
+} from "../dist/offline-key.js";
 
 const endpoint = normalizeEndpoint("https://flower.test");
 const scope = { account: "alice", organization: "garden" };
@@ -48,7 +53,7 @@ test("the deployment base, db, module and local scope isolate views", () => {
 });
 
 test("view keys normalize wire objects while preserving arrays, types and data properties", () => {
-  const key = (wire) => viewKey("contract-1", "tasks.route", JSON.parse(wire));
+  const key = (wire) => viewKey("contract-1", "tasks.route", `{"args":${wire}}`);
   assert.equal(
     key('{"q":[{"z":0,"__proto__":null,"10":1,"2":3,"01":"a"}],"a":true}'),
     key('{ "a": true, "q": [{"01":"a","2":3,"10":1,"__proto__":null,"z":0}] }'),
@@ -63,15 +68,31 @@ test("view keys normalize wire objects while preserving arrays, types and data p
   ]) {
     assert.notEqual(key(left), key(right));
   }
-  assert.notEqual(key("[]"), viewKey("contract-2", "tasks.route", []));
-  assert.notEqual(key("[]"), viewKey("contract-1", "tasks.other", []));
+  assert.notEqual(key("[]"), viewKey("contract-2", "tasks.route", '{"args":[]}'));
+  assert.notEqual(key("[]"), viewKey("contract-1", "tasks.other", '{"args":[]}'));
+});
+
+test("only legacy numeric arguments need a new address", () => {
+  for (const [wire, numeric] of [
+    ["9007199254740992", true],
+    ['{"n":[null,0]}', true],
+    ['{"123":"45","items":[null]}', false],
+    ['"zero"', false],
+  ]) {
+    const old = `["1","route",${wire}]`;
+    const current = viewKey("1", "route", `{"args":${wire}}`);
+    assert.equal(isLegacyNumericView(old), numeric);
+    assert.equal(current === old, !numeric);
+    assert.equal(isLegacyNumericView(current), false);
+  }
+  assert.equal(isLegacyNumericView('["view",17,null]'), false);
 });
 
 test("missing local identities and versions fail before persistence", () => {
   for (const invalid of [{}, { account: "" }, { account: "alice", organization: "" }]) {
     assert.throws(() => scopeKey(endpoint, "db", "tasks", invalid), TypeError);
   }
-  assert.throws(() => viewKey("", "tasks.route", null), TypeError);
+  assert.throws(() => viewKey("", "tasks.route", '{"args":null}'), TypeError);
   for (const invalid of [
     "file:///tasks",
     "https://user:password@flower.test/a",

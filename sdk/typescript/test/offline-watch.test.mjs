@@ -75,9 +75,6 @@ function openWatch(t, store, signal, key = "routes", render = () => {}) {
       return { cancel() {}, latest: undefined };
     },
     {
-      scope: { account: "local-alice" },
-      version: "v1",
-      signal,
       onState: (state) => {
         states.push(state);
         firstState.resolve();
@@ -89,6 +86,7 @@ function openWatch(t, store, signal, key = "routes", render = () => {}) {
       },
       onStorageError: (error) => storageErrors.push(error),
     },
+    signal,
     store,
   );
   t.after(() => subscription.cancel());
@@ -762,10 +760,9 @@ test("unobserved disconnects check storage only when they downgrade a confirmed 
       return { cancel() {}, latest: undefined };
     },
     {
-      scope: { account: "local-alice" },
-      version: "v1",
       onState: (state) => states.push(state.kind),
     },
+    undefined,
     store,
   );
   t.after(() => subscription.cancel());

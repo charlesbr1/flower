@@ -32,6 +32,54 @@ test("sign-out while obtaining the old scope cannot open it with the next accoun
   assert.equal(send.mock.callCount(), 0);
 });
 
+test("a view keeps the component's original cancellation signal through argument serialization", async (t) => {
+  const claim = t.mock.method(offlineStore, "claim", async () => ({ generation: "old" }));
+  const send = t.mock.fn(() => new Promise(() => {}));
+  const client = createClient({ ...address, fetch: send });
+  const states = [];
+  let component = new AbortController();
+  const args = {
+    toJSON() {
+      component.abort();
+      component = new AbortController();
+      return { id: "previous-route" };
+    },
+  };
+  const sub = client.watchOffline("route", args, {
+    ...view,
+    get signal() {
+      return component.signal;
+    },
+    onState: (state) => states.push(state),
+  });
+  t.after(() => sub.cancel());
+  await settled();
+  assert.equal(claim.mock.callCount(), 0);
+  assert.equal(send.mock.callCount(), 0);
+  assert.equal(sub.latest, undefined);
+  assert.deepEqual(states, []);
+});
+
+test("cancellation during offline scope selection skips credential and argument hooks", async () => {
+  const component = new AbortController();
+  const client = createClient({ ...address, credentials: () => assert.fail("read credentials") });
+  const sub = client.watchOffline(
+    "route",
+    { toJSON: () => assert.fail("read arguments") },
+    {
+      get scope() {
+        component.abort();
+        return view.scope;
+      },
+      version: view.version,
+      signal: component.signal,
+      onState: assert.fail,
+    },
+  );
+  assert.equal(sub.latest, undefined);
+  sub.cancel();
+});
+
 test("raw numeric arguments select their exact wire view and credentials retain their precision", async (t) => {
   const keys = [];
   t.mock.method(offlineStore, "claim", async (_scope, key) => {

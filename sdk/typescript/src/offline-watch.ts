@@ -82,7 +82,8 @@ export function startOfflineWatch<T, E>(
   key: string,
   identity: AbortSignal,
   subscribe: (options: WatchOptions<T, E>, onAccessRefused: () => void) => WatchSubscription<T>,
-  options: OfflineWatchOptions<T, E>,
+  options: Pick<OfflineWatchOptions<T, E>, "onState" | "onError" | "onStorageError">,
+  external?: AbortSignal,
   store = offlineStore,
 ): OfflineSubscription<T> {
   let active = true;
@@ -103,7 +104,6 @@ export function startOfflineWatch<T, E>(
   let lease: ViewLease | undefined;
   let starting: Promise<void> | undefined;
   let unlisten: (() => void) | undefined;
-  const external = options.signal;
   const stamp = revocationStamp();
   const admission = captureAdmission(stamp);
 

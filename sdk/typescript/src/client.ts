@@ -394,10 +394,11 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
       options: OfflineWatchOptions<Q[K]["result"], Q[K]["errors"]>,
     ) {
       const owner = identity.signal;
-      if (options.signal?.aborted) return { latest: undefined, cancel() {} };
+      const signal = options.signal;
+      if (signal?.aborted) return { latest: undefined, cancel() {} };
       const scope = scopeKey(endpoint, db, module, options.scope);
-      // A scope accessor can sign out while supplying the previous account's address.
-      if (owner.aborted) return { latest: undefined, cancel() {} };
+      // A scope accessor can sign out or close the view while supplying its address.
+      if (owner.aborted || signal?.aborted) return { latest: undefined, cancel() {} };
       const request = body(name, args, { deltas: false });
       const key = viewKey(options.version, name, request.payload);
       return startOfflineWatch<Q[K]["result"], Q[K]["errors"]>(
@@ -406,6 +407,7 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
         request.owner,
         (observer, onAccessRefused) => watchPayload(request, observer, onAccessRefused),
         options,
+        signal,
       );
     },
     invalidateOfflineScope(scope: OfflineScope) {

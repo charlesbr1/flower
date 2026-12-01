@@ -7,7 +7,7 @@ test(
   "browser clients observe live, recovered, cancelled and forbidden watches",
   { timeout: 60_000 },
   async (t) => {
-    const proxy = await harness(t);
+    const proxy = await harness(t, { "/flower": process.env.FLOWER_ENDPOINT });
     const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN });
     t.after(() => browser.close());
     const a = await browser.newPage();
@@ -18,7 +18,7 @@ test(
       await page.evaluate(async (bearer) => {
         const { createClient } = await import("/sdk/index.js");
         window.client = createClient({
-          endpoint: location.origin,
+          endpoint: `${location.origin}/flower`,
           db: "sdk",
           module: "pizza",
           credentials: () => ({ bearer }),
@@ -26,6 +26,11 @@ test(
         window.shop = ["garden", "store-0"];
       }, process.env.FLOWER_TEST_BEARER);
     }
+    const before = await b.evaluate(async () => {
+      const current = await window.client.query("pizza.shop", window.shop);
+      if (!current.ok) throw new Error(current.error.message);
+      return current.value.tips;
+    });
     const tip = () =>
       b.evaluate(async () => {
         const reply = await window.client.mutate("pizza.tip", { shop: window.shop, amount: 1 });
@@ -42,8 +47,10 @@ test(
         onError: (error, reconnecting) => window.errors.push({ code: error.code, reconnecting }),
       });
     });
-    await a.waitForFunction(() => window.snapshots.length === 1);
+    await a.waitForFunction(() => window.snapshots.length > 0 || window.errors.length > 0);
+    assert.deepEqual(await a.evaluate(() => window.errors), []);
     const initial = await a.evaluate(() => window.snapshots[0].tips);
+    assert.equal(initial, before);
     assert.equal(await a.evaluate(() => window.snapshots[0].reset), true);
     assert.equal(await tip(), initial + 1);
     await a.waitForFunction((wanted) => window.snapshots.at(-1)?.tips === wanted, initial + 1);

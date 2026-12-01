@@ -394,7 +394,10 @@ test("watch_scope_changed fences all watches in the old scope before a late call
   const { events, states } = await observe(t, store);
   events.onSnapshot(snapshot("Alice"));
   await settled();
-  events.onError({ kind: "server", status: 503, code: "watch_scope_changed" }, false);
+  events.onError(
+    { kind: "server", origin: "host", status: 503, code: "watch_scope_changed" },
+    false,
+  );
   await settled();
   assert.equal(scopeInvalidation.mock.callCount(), 1);
   assert.equal(store.entry, undefined);

@@ -245,7 +245,60 @@ test("revocation and server-side identity changes clear the last value before re
   }
 });
 
-test("identity invalidation and cancellation interrupt a pending read or open", async () => {
+test("a declared error can share the watch scope-change code", async () => {
+  const source = stream();
+  const code = "watch_scope_changed";
+  const errors = [];
+  const sub = startWatch(async () => source.response, new AbortController().signal, {
+    onSnapshot() {},
+    onError(error, reconnecting) {
+      errors.push([error.kind, error.code, reconnecting, sub.latest?.value]);
+    },
+  });
+  source.send(snapshot(2, "cached"));
+  const problem = {
+    status: 422,
+    code,
+    message: "Invalid filter",
+    details: { filter: "mine" },
+    origin: "application",
+    execution: "decided",
+    retryable: false,
+  };
+  source.send(
+    `event: error\ndata: ${JSON.stringify({ ok: false, code, message: problem.message, problem })}\n\n`,
+  );
+  await settled();
+  assert.deepEqual(errors, [["business", code, false, "cached"]]);
+  assert.equal(sub.latest, undefined);
+});
+
+test("respects the retry advice on a v1 terminal forward", async () => {
+  const source = stream();
+  const { errors } = observe(async () => source.response);
+  source.send(snapshot(19, "last"));
+  // v1's HubMessage::from_error calls status_of("forward"), which returns
+  // 500 even for NodeError::Forward. A payload-free guest failure can have
+  // the same wire shape. Only the server can distinguish its source.
+  const problem = {
+    status: 500,
+    code: "forward",
+    message: "leadership moved; leader is None",
+    origin: "host",
+    execution: "unknown",
+    retryable: false,
+  };
+  source.send(
+    `event: error\ndata: ${JSON.stringify({ ok: false, code: problem.code, message: problem.message, problem })}\n\n`,
+  );
+  await settled();
+  assert.equal(errors[0]?.error.status, 500);
+  assert.equal(errors[0]?.error.retryable, false);
+  assert.equal(errors[0]?.reconnecting, false);
+  assert.equal(source.canceled, true);
+});
+
+test("identity invalidation and cancellation interrupt a pending read or open", async (t) => {
   const source = stream();
   const identity = new AbortController();
   const { sub, values, errors } = observe(async () => source.response, identity.signal);
@@ -261,6 +314,8 @@ test("identity invalidation and cancellation interrupt a pending read or open", 
 
   const user = new AbortController();
   const late = stream();
+  const scheduled = t.mock.method(globalThis, "setTimeout");
+  const cleared = t.mock.method(globalThis, "clearTimeout");
   let resolve;
   let active;
   const pending = startWatch(
@@ -278,8 +333,10 @@ test("identity invalidation and cancellation interrupt a pending read or open", 
     },
   );
   await settled();
+  const timeout = scheduled.mock.calls.find((call) => call.arguments[1] === 20_000).result;
   user.abort();
   assert.equal(active.aborted, true);
+  assert.ok(cleared.mock.calls.some((call) => call.arguments[0] === timeout));
   resolve(late.response);
   await settled();
   assert.equal(late.canceled, true);
@@ -575,4 +632,51 @@ test("invalid UTF-8 in an HTTP refusal cannot become a declared error", async ()
   assert.equal(errors[0]?.error.kind, "invalid-response");
   assert.equal(errors[0]?.error.status, 422);
   assert.equal(errors[0]?.reconnecting, false);
+});
+
+test("pre-aborted watches skip credentials, and argument getters cannot revive a retired watch", async () => {
+  let reads = 0;
+  let opens = 0;
+  const app = createClient({
+    endpoint: "https://flower.test",
+    db: "sdk",
+    module: "test",
+    credentials() {
+      reads++;
+      return "old";
+    },
+    fetch() {
+      opens++;
+      return stream().response;
+    },
+  });
+  const observer = {
+    onSnapshot: () => assert.fail("stale snapshot"),
+    onError: () => assert.fail("stale error"),
+  };
+  const skipped = app.watch(
+    "q",
+    { toJSON: () => assert.fail("serialized aborted watch") },
+    {
+      ...observer,
+      signal: AbortSignal.abort(),
+    },
+  );
+  skipped.cancel();
+  assert.equal(reads, 0);
+  const stale = app.watch(
+    "q",
+    {
+      toJSON() {
+        app.invalidateIdentity();
+        return {};
+      },
+    },
+    observer,
+  );
+  await settled();
+  assert.equal(reads, 1);
+  assert.equal(opens, 0);
+  assert.equal(stale.latest, undefined);
+  stale.cancel();
 });

@@ -33,7 +33,7 @@ export interface WatchSubscription<T> {
 // The host emits this 503 when reauthorization changes an existing stream's principal.
 // Application errors and authorization hooks are free to choose their own error codes.
 export function isWatchScopeChanged<E>(error: CallError<E>): boolean {
-  return error.kind === "server" && error.status === 503 && error.code === "watch_scope_changed";
+  return error.origin === "host" && error.status === 503 && error.code === "watch_scope_changed";
 }
 
 function snapshot<T>(text: string, reset: boolean): WatchSnapshot<T> {
@@ -224,11 +224,14 @@ export function startWatch<T, E>(
       // Fetch can hang before a response body exists. Flower's native client
       // bounds this part of each attempt separately from the stream heartbeat.
       const request = new AbortController();
-      const abort = () => request.abort(signal.reason);
-      signal.addEventListener("abort", abort, { once: true });
       const timeout = setTimeout(() => {
         request.abort(new Error("No watch response headers within 20 seconds"));
       }, 20_000);
+      const abort = () => {
+        clearTimeout(timeout);
+        request.abort(signal.reason);
+      };
+      signal.addEventListener("abort", abort, { once: true });
       try {
         const response = await connect(request.signal);
         clearTimeout(timeout);

@@ -66,6 +66,7 @@ test(
     assert.equal(lost.ok, false);
     assert.equal(lost.error.kind, "transport");
     assert.equal(lost.error.execution, "unknown");
+    assert.equal(lost.idempotencyKey, intent.idempotencyKey);
     assert.equal(receipts[0].ok, true);
     assert.equal(receipts[0].duplicate, false);
     assert.equal(await tips(), before + 7);
@@ -136,3 +137,54 @@ test("the node rejects an oversized mutation before execution", { timeout: 10_00
   assert.equal(missing.ok, true);
   assert.equal(missing.value, null);
 });
+
+test(
+  "sign-out after Flower commits preserves the key for reconciliation",
+  { timeout: 10_000 },
+  async (t) => {
+    const config = {
+      endpoint: process.env.FLOWER_ENDPOINT,
+      db: "sdk",
+      module: "pizza",
+      credentials: () => ({ bearer: process.env.FLOWER_TEST_BEARER }),
+    };
+    const received = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    t.after(() => release.resolve());
+    const client = createClient({
+      ...config,
+      async fetch(url, init) {
+        try {
+          const response = await fetch(url, init);
+          const text = await response.text();
+          received.resolve(JSON.parse(text));
+          await release.promise;
+          return new Response(text, response);
+        } catch (error) {
+          received.reject(error);
+          throw error;
+        }
+      },
+    });
+    const args = { shop: ["garden", "store-0"], amount: 1 };
+    const intent = client.prepareMutation("pizza.tip", args);
+    const pending = intent.send();
+    const committed = await received.promise;
+    assert.equal(committed.ok, true);
+    assert.equal(committed.duplicate, false);
+    client.invalidateIdentity();
+    const interrupted = await pending;
+    assert.equal(interrupted.error.code, "client_identity_changed");
+    assert.equal(interrupted.error.execution, "unknown");
+    assert.equal(interrupted.idempotencyKey, intent.idempotencyKey);
+    const originalAccount = createClient(config);
+    const replay = await originalAccount.mutate("pizza.tip", args, {
+      idempotencyKey: interrupted.idempotencyKey,
+    });
+    assert.equal(replay.ok, true);
+    assert.equal(replay.duplicate, true);
+    assert.equal(replay.value, committed.value);
+    const current = await originalAccount.query("pizza.shop", args.shop);
+    assert.equal(current.value.tips, committed.value);
+  },
+);

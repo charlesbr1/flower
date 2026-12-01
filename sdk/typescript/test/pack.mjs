@@ -60,24 +60,36 @@ try {
       example,
     ].join("\n"),
   );
-  run(process.execPath, [
-    join(sdk, "node_modules/typescript/bin/tsc"),
-    "--strict",
-    "--declaration",
-    "--exactOptionalPropertyTypes",
-    "--target",
-    "es2022",
-    "--module",
-    "nodenext",
-    "example.ts",
-    "types.ts",
-    "offline-example.ts",
-  ]);
+  // Check the published declarations with both the oldest supported compiler
+  // and the development compiler, using common ESM consumer resolutions.
+  for (const compiler of ["typescript-minimum", "typescript"]) {
+    for (const resolution of ["nodenext", "bundler"]) {
+      run(process.execPath, [
+        join(sdk, "node_modules", compiler, "bin/tsc"),
+        "--strict",
+        "--declaration",
+        "--exactOptionalPropertyTypes",
+        "--target",
+        "es2022",
+        "--module",
+        resolution === "bundler" ? "esnext" : "nodenext",
+        "--moduleResolution",
+        resolution,
+        "--outDir",
+        resolution,
+        "example.ts",
+        "types.ts",
+        "offline-example.ts",
+      ]);
+    }
+  }
   run(process.execPath, [
     "--input-type=module",
     "-e",
     [
-      'import { kitchen } from "./example.js";',
+      'import { kitchen } from "./nodenext/example.js";',
+      'import { createClient } from "@flower-local/browser";',
+      'if (typeof createClient !== "function") throw new Error("Missing packaged createClient");',
       'const app = kitchen("http://localhost", () => "user");',
       'for (const name of ["query", "mutate", "watch", "watchOffline", "invalidateOfflineScope"]) {',
       '  if (typeof app[name] !== "function") throw new Error("Missing packaged method " + name);',

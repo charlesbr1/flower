@@ -16,7 +16,7 @@ test("query sends the v1 envelope with the current app credentials and signal", 
       assert.equal(String(url), "https://flower.test/v1/query");
       assert.equal(init.method, "POST");
       assert.equal(init.headers["content-type"], "application/json");
-      assert.equal(init.signal, ac.signal);
+      assert.equal(init.signal.aborted, false);
       calls.push(JSON.parse(init.body));
       return success();
     },
@@ -197,44 +197,194 @@ test("invalid UTF-8 cannot turn a damaged server reply into a successful write",
   assert.equal(result.error.status, 200);
 });
 
-test("requests keep their original identity when encoding arguments synchronously logs out", async (t) => {
-  let bearer = 0;
-  let sent = 0;
+test("an already-cancelled call skips credentials and arguments and preserves the mutation key", async () => {
   const app = createClient({
     ...address,
-    credentials: () => ({ bearer }),
-    fetch: async () => {
-      sent++;
-      return success();
+    credentials: () => assert.fail("cancelled call read credentials"),
+    fetch: () => assert.fail("cancelled call dispatched"),
+  });
+  const args = { toJSON: () => assert.fail("cancelled call serialized arguments") };
+  const signal = AbortSignal.abort(new Error("user cancelled"));
+  const offline = app.watchOffline("list", args, {
+    scope: { account: "old" },
+    version: "v1",
+    signal,
+    onState: assert.fail,
+  });
+  assert.equal(offline.latest, undefined);
+  offline.cancel();
+  const query = await app.query("list", args, { signal });
+  const write = await app.mutate("tip", args, { signal, idempotencyKey: "chosen" });
+  const generated = await app.mutate("tip", args, { signal });
+  for (const result of [query, write, generated]) {
+    assert.equal(result.error.kind, "transport");
+    assert.equal(result.error.execution, "not_started");
+    assert.equal(result.error.cause, signal.reason);
+    assert.equal(result.error.retryable, false);
+  }
+  assert.equal(write.idempotencyKey, "chosen");
+  assert.ok(generated.idempotencyKey);
+});
+
+test("invalidation withdraws pending responses and keeps a dispatched write uncertain", async () => {
+  let token = "old";
+  const pending = [];
+  const app = createClient({
+    ...address,
+    credentials: () => token,
+    fetch: (_url, { signal }) => new Promise((resolve) => pending.push({ resolve, signal })),
+  });
+  const read = app.query("list", {});
+  const write = app.mutate("tip", {}, { idempotencyKey: "one-tip" });
+  token = "new";
+  const current = app.query("list", {});
+  assert.equal(pending.length, 3);
+  assert.deepEqual(
+    pending.map((p) => p.signal.aborted),
+    [true, true, false],
+  );
+  const [oldRead, oldWrite] = await Promise.all([read, write]);
+  for (const result of [oldRead, oldWrite]) {
+    assert.equal(result.error.kind, "authorization");
+    assert.equal(result.error.code, "client_identity_changed");
+    assert.equal(result.error.execution, "unknown");
+    assert.equal(result.error.retryable, false);
+    assert.equal("value" in result, false);
+  }
+  assert.equal(oldWrite.idempotencyKey, "one-tip");
+  let abandoned = 0;
+  for (const request of pending.slice(0, 2)) {
+    request.resolve(new Response(new ReadableStream({ cancel: () => abandoned++ })));
+  }
+  pending[2].resolve(success());
+  assert.equal((await current).ok, true);
+  assert.equal(abandoned, 2);
+});
+
+test("caller cancellation reaches a dispatched write while its response body is pending", async () => {
+  const caller = new AbortController();
+  const reading = Promise.withResolvers();
+  let signal;
+  let body;
+  const cancelled = Promise.withResolvers();
+  const app = createClient({
+    ...address,
+    fetch: async (_url, init) => {
+      signal = init.signal;
+      body = new ReadableStream(
+        {
+          pull() {
+            reading.resolve();
+          },
+          cancel(reason) {
+            cancelled.resolve(reason);
+          },
+        },
+        { highWaterMark: 0 },
+      );
+      return new Response(body);
     },
   });
-  const switchWhileEncoding = {
+  const pending = app.mutate("tip", {}, { signal: caller.signal, idempotencyKey: "retry-this" });
+  await reading.promise;
+  caller.abort(new Error("cancelled by caller"));
+  const result = await pending;
+  assert.equal(await cancelled.promise, caller.signal.reason);
+  // pipeThrough releases its source lock after the underlying cancel settles.
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(body.locked, false);
+  assert.equal(result.error.status, 200);
+  assert.equal(signal.reason, caller.signal.reason);
+  assert.equal(result.error.cause, caller.signal.reason);
+  assert.equal(result.error.execution, "unknown");
+  assert.equal(result.idempotencyKey, "retry-this");
+});
+
+test("identity changes inside JSON hooks cannot relabel a previous account's request", async () => {
+  const app = createClient({
+    ...address,
+    credentials: () => "old",
+    fetch: () => assert.fail("stale request dispatched"),
+  });
+  const args = {
     toJSON() {
-      bearer++;
       app.invalidateIdentity();
       return {};
     },
   };
-  const mutation = app.prepareMutation("tip", switchWhileEncoding);
-  const receipts = [
-    await mutation.send(),
-    await app.query("count", switchWhileEncoding),
-    await app.mutate("tip", switchWhileEncoding),
-  ];
-  for (const result of receipts) {
-    assert.equal(result.error.code, "client_identity_changed");
-    assert.equal(result.error.execution, "not_started");
-  }
-  const ordinary = app.watch("count", switchWhileEncoding, { onSnapshot: assert.fail });
-  const offline = app.watchOffline("count", switchWhileEncoding, {
+  const ordinary = app.watch("list", args, { onSnapshot: assert.fail });
+  const offline = app.watchOffline("list", args, {
     scope: { account: "old" },
     version: "v1",
     onState: assert.fail,
   });
-  t.after(() => ordinary.cancel());
-  t.after(() => offline.cancel());
   await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(sent, 0);
-  assert.equal((await app.query("count", {})).ok, true);
-  assert.equal(sent, 1, "The new context remains usable");
+  assert.equal(ordinary.latest, undefined);
+  assert.equal(offline.latest, undefined);
+  ordinary.cancel();
+  offline.cancel();
+  const prepared = app.prepareMutation("tip", args);
+  for (const result of [
+    await prepared.send(),
+    await app.query("list", args),
+    await app.mutate("tip", args),
+  ]) {
+    assert.equal(result.error.code, "client_identity_changed");
+    assert.equal(result.error.execution, "not_started");
+  }
+  const reentrant = createClient({
+    ...address,
+    credentials() {
+      reentrant.invalidateIdentity();
+      return "old";
+    },
+    fetch: () => assert.fail("stale credentials dispatched"),
+  });
+  assert.equal((await reentrant.query("list", {})).error.execution, "not_started");
+});
+
+test("an abort listener can switch identity again during credential rotation", async () => {
+  let token = "A";
+  const sent = [];
+  const app = createClient({
+    ...address,
+    credentials: () => token,
+    fetch: async (_url, init) => {
+      sent.push(JSON.parse(init.body).credentials);
+      if (sent.length === 1) {
+        init.signal.addEventListener("abort", () => {
+          token = "C";
+          app.invalidateIdentity();
+        });
+        return new Promise(() => {});
+      }
+      return success();
+    },
+  });
+  const a = app.query("list", {});
+  token = "B";
+  const b = await app.query("list", {});
+  assert.equal(b.error.code, "client_identity_changed");
+  assert.equal(b.error.execution, "not_started");
+  assert.equal((await a).error.execution, "unknown");
+  assert.equal((await app.query("list", {})).ok, true);
+  assert.deepEqual(sent, ["A", "C"]);
+});
+
+test("an error from a retired provider cannot cancel a healthy request in the new account", async () => {
+  let switching = true;
+  let healthy;
+  const app = createClient({
+    ...address,
+    credentials() {
+      if (!switching) return "new";
+      switching = false;
+      app.invalidateIdentity();
+      healthy = app.query("list", {});
+      throw new Error("old provider signed out");
+    },
+    fetch: async () => success(),
+  });
+  await assert.rejects(app.query("list", {}), /old provider signed out/);
+  assert.equal((await healthy).ok, true);
 });

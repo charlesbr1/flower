@@ -5,7 +5,14 @@ import { createServer, request } from "node:http";
 
 // Serve the installed tarball on the application origin and proxy Flower API calls.
 // Closing a watch socket affects A alone: B's calls still reach Flower.
-export async function harness(t) {
+export async function harness(
+  t,
+  mounts = {
+    "": process.env.FLOWER_ENDPOINT,
+    "/a": process.env.FLOWER_ENDPOINT,
+    "/b": process.env.FLOWER_SECONDARY_ENDPOINT,
+  },
+) {
   const entry = new URL(process.env.FLOWER_TEST_ENTRY);
   const calls = new Set();
   const streams = new Set();
@@ -29,9 +36,9 @@ export async function harness(t) {
       }
       return;
     }
-    // The root and /a are served by the first node, /b by an independent one.
-    const api = /^\/(?:(a|b)\/)?(v1\/(query|mutate|watch))$/.exec(req.url);
-    if (!api) {
+    const api = /^(\/[^/]+)?\/(v1\/(query|mutate|watch))$/.exec(req.url);
+    const endpoint = api && mounts[api[1] ?? ""];
+    if (!endpoint) {
       res.writeHead(404).end();
       return;
     }
@@ -39,7 +46,7 @@ export async function harness(t) {
       res.destroy();
       return;
     }
-    const [, mount, path, operation] = api;
+    const [, , path, operation] = api;
     const watch = operation === "watch";
     if (watch) {
       attempts++;
@@ -50,22 +57,16 @@ export async function harness(t) {
     }
     // The API can go offline before Flower has sent any response headers.
     calls.add(res);
-    const upstream = request(
-      new URL(
-        path,
-        mount === "b" ? process.env.FLOWER_SECONDARY_ENDPOINT : process.env.FLOWER_ENDPOINT,
-      ),
-      {
-        method: req.method,
-        headers: { "content-type": "application/json", accept: req.headers.accept ?? "*/*" },
-      },
-      (reply) => {
-        res.writeHead(reply.statusCode, reply.headers);
-        if (watch && reply.statusCode === 200) streams.add(res);
-        reply.on("error", () => res.destroy());
-        reply.pipe(res);
-      },
-    );
+    const headers = {};
+    for (const name of ["accept", "content-type", "authorization"]) {
+      if (req.headers[name] !== undefined) headers[name] = req.headers[name];
+    }
+    const upstream = request(new URL(path, endpoint), { method: req.method, headers }, (reply) => {
+      res.writeHead(reply.statusCode, reply.headers);
+      if (watch && reply.statusCode === 200) streams.add(res);
+      reply.on("error", () => res.destroy());
+      reply.pipe(res);
+    });
     upstream.on("error", () => res.destroy());
     res.on("close", () => {
       calls.delete(res);

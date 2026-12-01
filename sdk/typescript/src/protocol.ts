@@ -73,7 +73,8 @@ function object(value: unknown): WireObject {
 }
 
 export function parseWireObject(text: string): WireObject {
-  return object(
+  const parsedSources = new WeakMap<object, Map<string, string>>();
+  const body = object(
     JSON.parse(
       text,
       function (this: object, key: string, value: unknown, context?: { source?: string }) {
@@ -82,13 +83,14 @@ export function parseWireObject(text: string): WireObject {
         }
         if (
           typeof value === "number" &&
+          Number.isInteger(value) &&
           context?.source !== undefined &&
           (!Number.isSafeInteger(value) || context.source !== String(value))
         ) {
-          let sources = numberSources.get(this);
+          let sources = parsedSources.get(this);
           if (!sources) {
             sources = new Map();
-            numberSources.set(this, sources);
+            parsedSources.set(this, sources);
           }
           sources.set(key, context.source);
         }
@@ -96,6 +98,15 @@ export function parseWireObject(text: string): WireObject {
       },
     ),
   );
+  // Only protocol objects need their original integer tokens after parsing. In
+  // particular, retaining a module's result must not retain a second copy of its numbers.
+  for (const owner of [body, body.problem, body.read_token, body.revisions, body.positions]) {
+    if (owner && typeof owner === "object") {
+      const sources = parsedSources.get(owner);
+      if (sources) numberSources.set(owner, sources);
+    }
+  }
+  return body;
 }
 
 const maxU64 = "18446744073709551615";
@@ -283,7 +294,11 @@ function legacyProblem(code: string, message: string, status: number) {
   return { code, message, origin, execution, retryable };
 }
 
-export function decodeFailure<E>(body: WireObject, response: HttpResponse): CallError<E> {
+export function decodeFailure<E>(
+  body: WireObject,
+  response: HttpResponse,
+  write = false,
+): CallError<E> {
   const { code } = body;
   // ApiError::Forward sends {ok:false, code:"forward", leader} without a message.
   const forward = response.status === 503 && code === "forward";
@@ -301,7 +316,7 @@ export function decodeFailure<E>(body: WireObject, response: HttpResponse): Call
     ...httpInfo(response),
     ...ordering(body, response),
   };
-  if (unresolvedReceipt.has(parsed.code) && parsed.execution !== "unknown") {
+  if (write && unresolvedReceipt.has(parsed.code) && parsed.execution !== "unknown") {
     if (problem) info.reportedExecution = parsed.execution;
     info.execution = "unknown";
   }
@@ -409,7 +424,7 @@ export function decodeCall<T, E>(
     }
     const body = parseWireObject(text);
     if (body.ok === false) {
-      const error = decodeFailure<E>(body, response);
+      const error = decodeFailure<E>(body, response, write);
       // A refused HTTP request can precede the write. Recorded outcomes include both counters.
       if (
         write &&

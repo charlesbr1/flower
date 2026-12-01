@@ -7,6 +7,7 @@ import { createServer, request } from "node:http";
 // Closing a watch socket affects A alone: B's calls still reach Flower.
 export async function harness(t) {
   const entry = new URL(process.env.FLOWER_TEST_ENTRY);
+  const calls = new Set();
   const streams = new Set();
   let disconnected = false;
   let offline = false;
@@ -47,6 +48,8 @@ export async function harness(t) {
         return;
       }
     }
+    // The API can go offline before Flower has sent any response headers.
+    calls.add(res);
     const upstream = request(
       new URL(
         path,
@@ -65,6 +68,7 @@ export async function harness(t) {
     );
     upstream.on("error", () => res.destroy());
     res.on("close", () => {
+      calls.delete(res);
       streams.delete(res);
       upstream.destroy();
     });
@@ -82,7 +86,7 @@ export async function harness(t) {
     url: `http://127.0.0.1:${server.address().port}`,
     offline(value) {
       offline = value;
-      if (offline) for (const stream of streams) stream.destroy();
+      if (offline) for (const response of calls) response.destroy();
     },
     disconnect() {
       assert.equal(streams.size, 1);

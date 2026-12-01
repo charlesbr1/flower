@@ -8,12 +8,19 @@ for (const [label, driver] of [
   ["alice", "Alice"],
   ["aliceRenewed", "Alice"],
   ["karim", "Karim"],
+  ["tabAlice", "tab-alice"],
+  ["tabKarim", "tab-karim"],
+  ["reauthenticated", "first-driver"],
+  ["outage", "outage-driver"],
   ["dispatcher", "dispatcher"],
   ["mounts", "mount-driver"],
 ]) {
   const token = randomUUID();
-  // The same credentials address independent route data on both nodes.
-  for (const endpoint of [process.env.FLOWER_ENDPOINT, process.env.FLOWER_SECONDARY_ENDPOINT]) {
+  // Only the mounted-deployment test needs the same accounts on both nodes.
+  const endpoints = [process.env.FLOWER_ENDPOINT];
+  if (label === "mounts" || label === "dispatcher")
+    endpoints.push(process.env.FLOWER_SECONDARY_ENDPOINT);
+  for (const endpoint of endpoints) {
     const response = await fetch(new URL("/v1/mutate", endpoint), {
       method: "POST",
       headers: {

@@ -66,7 +66,6 @@ test(
     assert.equal(lost.ok, false);
     assert.equal(lost.error.kind, "transport");
     assert.equal(lost.error.execution, "unknown");
-    assert.equal(lost.error.execution, "unknown");
     assert.equal(receipts[0].ok, true);
     assert.equal(receipts[0].duplicate, false);
     assert.equal(await tips(), before + 7);
@@ -75,7 +74,8 @@ test(
     assert.equal(replay.value, before + 7);
     assert.equal(replay.duplicate, true);
     assert.equal(deliveries.length, 2);
-    assert.equal(deliveries[0], deliveries[1]);
+    // The envelopes contain a bearer token. Keep failure diagnostics credential-free.
+    assert.ok(deliveries[0] === deliveries[1], "replay changed the request envelope");
     assert.equal(JSON.parse(deliveries[0]).idempotency_key, intent.idempotencyKey);
     assert.equal(await tips(), before + 7);
   },

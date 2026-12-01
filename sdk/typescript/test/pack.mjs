@@ -44,7 +44,10 @@ try {
     join(consumer, "node_modules/@flower-local/browser/README.md"),
     "utf8",
   );
-  const section = readme.split("## Keep a personal view offline\n")[1]?.split("\n## ")[0];
+  const section = readme
+    .replaceAll("\r\n", "\n")
+    .split("## Keep a personal view offline\n")[1]
+    ?.split("\n## ")[0];
   const example = section?.match(/```ts\n([\s\S]*?)\n```/)?.[1];
   if (!example) throw new Error("Missing offline TypeScript example in the packed README");
   writeFileSync(

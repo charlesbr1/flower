@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { hash } from "node:crypto";
+import { hash, randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -25,7 +25,7 @@ function dispatcher(endpoint = process.env.FLOWER_ENDPOINT) {
   };
 }
 
-async function browserProfile(t) {
+async function browserProfile(t, options = {}) {
   const directory = await mkdtemp(join(tmpdir(), "flower-offline-"));
   let context;
   t.after(async () => {
@@ -40,6 +40,7 @@ async function browserProfile(t) {
       await context?.close();
       context = await chromium.launchPersistentContext(directory, {
         executablePath: process.env.CHROME_BIN,
+        ...options,
       });
       context.setDefaultTimeout(10_000);
       return context;
@@ -209,6 +210,19 @@ test(
     assert.equal(cached.confirmedAt, first.confirmedAt);
     assert.equal(cached.revision, first.revision);
     await dispatch("assign", { parcel, driver: "Karim" });
+    const recipient = createClient({
+      endpoint: process.env.FLOWER_ENDPOINT,
+      db: "sdk",
+      module: "routes",
+      credentials: () => tokens.karim,
+    });
+    const reassigned = await recipient.query(
+      "my_route",
+      {},
+      { signal: AbortSignal.timeout(10_000) },
+    );
+    assert.ok(reassigned.ok);
+    assert.deepEqual(reassigned.value, [parcel]);
     assert.equal((await displayed(page, "cached", [parcel])).confirmedAt, first.confirmedAt);
 
     proxy.offline(false);
@@ -243,7 +257,6 @@ test(
     await page.waitForFunction(() => window.errors.some((e) => e.reconnecting));
     await displayed(page, "empty");
     assert.ok(await page.evaluate(() => window.displays.every((state) => state.kind === "empty")));
-    await dispatch("assign", { parcel, driver: "finished" });
   },
 );
 
@@ -284,18 +297,18 @@ test(
     const dispatch = dispatcher();
     const a = "alice-private-parcel";
     const k = "karim-private-parcel";
-    await dispatch("assign", { parcel: a, driver: "Alice" });
-    await dispatch("assign", { parcel: k, driver: "Karim" });
+    await dispatch("assign", { parcel: a, driver: "tab-alice" });
+    await dispatch("assign", { parcel: k, driver: "tab-karim" });
     let context = await profile.reopen();
     for (let attempt = 0; attempt < 2; attempt++) {
       proxy.offline(false);
       const active = await pageAt(context, proxy.url);
-      await start(active, tokens.alice, alice);
+      await start(active, tokens.tabAlice, alice);
       await displayed(active, "confirmed", [a]);
       await stored(active, a, true);
       const late = await pageAt(context, proxy.url);
       await delayNotices(late);
-      await start(late, tokens.alice, alice, { delay: true });
+      await start(late, tokens.tabAlice, alice, { delay: true });
       await displayed(late, "cached", [a]);
       await late.waitForFunction(() => !!window.releaseResponse);
       const rendered = await late.evaluate(() => window.displays.length);
@@ -306,7 +319,7 @@ test(
       }, alice);
       await displayed(active, "empty");
       const switched = await active.evaluate(() => window.displays.length);
-      await start(active, tokens.karim, karim);
+      await start(active, tokens.tabKarim, karim);
       await displayed(active, "confirmed", [k]);
       await stored(active, a, false);
       await late.waitForFunction(() => window.noticeCount() > 0);
@@ -342,14 +355,14 @@ test(
       proxy.offline(true);
       context = await profile.reopen();
       const restartedAlice = await pageAt(context, proxy.url);
-      await start(restartedAlice, tokens.alice, alice);
+      await start(restartedAlice, tokens.tabAlice, alice);
       await restartedAlice.waitForFunction(() => window.errors.some((e) => e.reconnecting));
       await displayed(restartedAlice, "empty");
       assert.ok(
         await restartedAlice.evaluate(() => window.displays.every((s) => s.kind === "empty")),
       );
       const restartedKarim = await pageAt(context, proxy.url);
-      await start(restartedKarim, tokens.karim, karim);
+      await start(restartedKarim, tokens.tabKarim, karim);
       await displayed(restartedKarim, "cached", [k]);
       await stored(restartedKarim, a, false);
       await restartedAlice.close();
@@ -366,8 +379,7 @@ test(
     const profile = await browserProfile(t);
     const dispatch = dispatcher();
     const parcel = "principal-change-parcel";
-    const token = tokens.aliceRenewed;
-    await dispatch("grant", { digest: hash("sha256", token), driver: "first-driver" });
+    const token = tokens.reauthenticated;
     await dispatch("assign", { parcel, driver: "first-driver" });
 
     const context = await profile.reopen();
@@ -406,10 +418,9 @@ test(
     const profile = await browserProfile(t);
     const dispatch = dispatcher();
     const driver = "outage-driver";
-    const token = tokens.aliceRenewed;
+    const token = tokens.outage;
     const first = "offline-1";
     const second = "offline-2";
-    await dispatch("grant", { digest: hash("sha256", token), driver });
     await dispatch("assign", { parcel: first, driver });
 
     // Keep reads functional so the browser can find an actual saved value.
@@ -495,19 +506,22 @@ test(
       const canonical = mount.replace(/\/$/, "");
       const parcel = routes.get(canonical);
       const page = await pageAt(context, proxy.url);
-      const watch = page.waitForRequest(
-        (req) => req.method() === "POST" && new URL(req.url()).pathname === `${canonical}/v1/watch`,
-      );
-      await start(page, tokens.mounts, alice, { mount });
-      await watch;
-      const state = await displayed(page, kind, [parcel]);
-      if (kind === "cached")
+      await Promise.all([
+        page.waitForRequest(
+          (req) =>
+            req.method() === "POST" && new URL(req.url()).pathname === `${canonical}/v1/watch`,
+        ),
+        start(page, tokens.mounts, alice, { mount }),
+      ]);
+      const state = await displayed(page, kind, kind === "empty" ? undefined : [parcel]);
+      if (kind !== "confirmed")
         await page.waitForFunction(() => window.errors.some((e) => e.reconnecting));
       // Include all callbacks, even a wrong cached route immediately replaced by Flower.
       const renders = await page.evaluate(() => window.displays);
       for (const render of renders) {
         if (render.kind !== "empty") assert.deepEqual(render.value, [parcel], mount);
         if (kind === "cached") assert.notEqual(render.kind, "confirmed", mount);
+        if (kind === "empty") assert.equal(render.kind, "empty", mount);
       }
       await page.close();
       return state;
@@ -524,5 +538,72 @@ test(
       assert.equal(cached.confirmedAt, confirmed.confirmedAt, mount);
       assert.equal(cached.revision, confirmed.revision, mount);
     }
+
+    // Logging out through the equivalent /a/ spelling must erase only /a.
+    const control = await pageAt(context, proxy.url);
+    await control.evaluate(async (scope) => {
+      const { createClient } = await import("/sdk/index.js");
+      const app = createClient({
+        endpoint: new URL("/a/", location.origin),
+        db: "sdk",
+        module: "routes",
+      });
+      await app.invalidateOfflineScope(scope);
+    }, alice);
+    context = await profile.reopen();
+    await observe("/a", "empty");
+    assert.equal((await observe("/b", "cached")).confirmedAt, confirmations.get("/b").confirmedAt);
+  },
+);
+
+test(
+  "an idle tab and a restored page clear revoked data without BroadcastChannel",
+  { timeout: 45_000 },
+  async (t) => {
+    const proxy = await harness(t);
+    const profile = await browserProfile(t, {
+      ignoreDefaultArgs: ["--disable-back-forward-cache"],
+    });
+    const context = await profile.reopen();
+    const token = randomUUID();
+    const parcel = "idle-private-parcel";
+    const driver = "idle-driver";
+    const dispatch = dispatcher();
+    await dispatch("grant", { digest: hash("sha256", token), driver });
+    await dispatch("assign", { parcel, driver });
+    const idle = await pageAt(context, proxy.url);
+    const restored = await pageAt(context, proxy.url);
+    for (const page of [idle, restored]) {
+      await page.evaluate(() => {
+        window.BroadcastChannel = undefined;
+      });
+    }
+    await restored.evaluate(() => {
+      // A resumed page can miss the notification that would clear an active tab.
+      window.addEventListener("storage", (e) => e.stopImmediatePropagation(), true);
+      window.addEventListener("pageshow", (e) => {
+        window.restoredFromCache = e.persisted;
+      });
+    });
+    for (const page of [idle, restored]) {
+      await start(page, token, alice);
+      await displayed(page, "confirmed", [parcel]);
+    }
+    proxy.offline(true);
+    for (const page of [idle, restored]) await displayed(page, "cached", [parcel]);
+    await restored.goto("about:blank");
+
+    const sender = await pageAt(context, proxy.url);
+    await sender.evaluate(async (scope) => {
+      const { createClient } = await import("/sdk/index.js");
+      const client = createClient({ endpoint: location.origin, db: "sdk", module: "routes" });
+      await client.invalidateOfflineScope(scope);
+    }, alice);
+    await displayed(idle, "empty");
+
+    // Restoring a document fires pageshow, without a new load event.
+    await restored.goBack({ waitUntil: "commit" });
+    await restored.waitForFunction(() => window.restoredFromCache === true);
+    await displayed(restored, "empty");
   },
 );

@@ -51,13 +51,13 @@ mod app {
     #[derive(FlowerType)]
     pub struct Task {
         pub title: String,
-        pub project: String,
+        pub project: Option<String>,
         pub owner: String,
     }
 
     #[collection(name = "tasks", key = String, value = Task,
         index(name = "by_owner", fields(owner), types(String)),
-        index(name = "by_project", fields(project), types(String)),
+        index(name = "by_project", fields(project)),
         reference(target = Projects, fields(project), on_delete = cascade))]
     pub struct Tasks;
 
@@ -74,6 +74,12 @@ mod app {
         pub task_title: String,
         pub project_name: Omittable<String>,
     }
+    #[derive(FlowerType)]
+    pub struct LeftJoined {
+        pub task_title: String,
+        pub project_name: Omittable<Option<String>>,
+    }
+
     #[component]
     static MONO_PLAN: SqlQuery<Filter, Title> = SqlQuery::new(
         "mono",
@@ -86,6 +92,16 @@ mod app {
         "inner_tasks",
         "SELECT t.title AS task_title, p.name AS project_name
          FROM tasks AS t INNER JOIN projects AS p ON t.project = p._key
+         WHERE t.owner = :owner ORDER BY t._key LIMIT 100",
+        SqlBudget::new(200, 1_000_000, 1_000_000),
+    )
+    .require_index();
+
+    #[component]
+    static LEFT: SqlQuery<Filter, LeftJoined> = SqlQuery::new(
+        "left_tasks",
+        "SELECT t.title AS task_title, p.name AS project_name
+         FROM tasks AS t LEFT JOIN projects AS p ON t.project = p._key
          WHERE t.owner = :owner ORDER BY t._key LIMIT 100",
         SqlBudget::new(200, 1_000_000, 1_000_000),
     )
@@ -106,6 +122,33 @@ mod app {
         INNER.run(ctx, &Filter { owner })
     }
     #[query(http)]
+    fn left_joined(
+        ctx: &mut QueryCtx<'_, '_>,
+        owner: String,
+        view: u32,
+    ) -> Result<Vec<LeftJoined>> {
+        let _ = view;
+        LEFT.run(ctx, &Filter { owner })
+    }
+
+    fn cached_project<'a>(
+        ctx: &mut QueryCtx<'_, '_>,
+        parents: &'a mut HashMap<String, Option<Project>>,
+        key: Option<String>,
+    ) -> Result<Option<&'a Project>> {
+        use std::collections::hash_map::Entry;
+        let Some(key) = key else { return Ok(None) };
+        let parent = match parents.entry(key) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let parent = Projects::get(ctx, entry.key())?;
+                entry.insert(parent)
+            }
+        };
+        Ok(parent.as_ref())
+    }
+
+    #[query(http)]
     fn manual(ctx: &mut QueryCtx<'_, '_>, owner: String, view: u32) -> Result<Vec<Joined>> {
         let _ = view;
         let tasks = Tasks::BY_OWNER.prefix((owner,)).page(ctx, 100)?;
@@ -114,16 +157,7 @@ mod app {
         // The entire owner bucket has exactly 100 entries in the fixture.
         // Equal index values are delivered in ascending primary-key order.
         for task in tasks.rows {
-            let key = task.value.project;
-            use std::collections::hash_map::Entry;
-            let parent = match parents.entry(key) {
-                Entry::Occupied(entry) => entry.into_mut(),
-                Entry::Vacant(entry) => {
-                    let parent = Projects::get(ctx, entry.key())?;
-                    entry.insert(parent)
-                }
-            };
-            if let Some(parent) = parent {
+            if let Some(parent) = cached_project(ctx, &mut parents, task.value.project)? {
                 rows.push(Joined {
                     task_title: task.value.title,
                     project_name: Omittable::Present(parent.name.clone()),
@@ -134,16 +168,48 @@ mod app {
         Ok(rows)
     }
 
+    #[query(http)]
+    fn manual_left(
+        ctx: &mut QueryCtx<'_, '_>,
+        owner: String,
+        view: u32,
+    ) -> Result<Vec<LeftJoined>> {
+        let _ = view;
+        let tasks = Tasks::BY_OWNER.prefix((owner,)).page(ctx, 100)?;
+        let mut parents = HashMap::new();
+        let mut rows = Vec::with_capacity(tasks.rows.len());
+        for task in tasks.rows {
+            let parent = cached_project(ctx, &mut parents, task.value.project)?;
+            rows.push(LeftJoined {
+                task_title: task.value.title,
+                project_name: Omittable::Present(parent.map(|p| p.name.clone())),
+            });
+        }
+        PROBES.set(parents.len());
+        Ok(rows)
+    }
+
     #[mutation(http)]
     fn write_project(ctx: &mut MutationCtx<'_, '_>, key: String, name: String) -> Result<()> {
-        Projects::set(
-            ctx,
-            &key,
-            &Project {
-                name,
-                visible: true,
-            },
-        )
+        store_project(ctx, key, name, true)
+    }
+
+    #[mutation(http)]
+    fn write_hidden_project(
+        ctx: &mut MutationCtx<'_, '_>,
+        key: String,
+        name: String,
+    ) -> Result<()> {
+        store_project(ctx, key, name, false)
+    }
+
+    fn store_project(
+        ctx: &mut MutationCtx<'_, '_>,
+        key: String,
+        name: String,
+        visible: bool,
+    ) -> Result<()> {
+        Projects::set(ctx, &key, &Project { name, visible })
     }
 
     #[mutation(http)]
@@ -164,6 +230,31 @@ mod app {
 
     #[mutation(http)]
     fn seed_tasks(ctx: &mut MutationCtx<'_, '_>, parents: u32) -> Result<()> {
+        seed_children(ctx, parents, false)
+    }
+
+    #[mutation(http)]
+    fn seed_half_null_tasks(ctx: &mut MutationCtx<'_, '_>) -> Result<()> {
+        seed_children(ctx, 1, true)
+    }
+
+    #[mutation(http)]
+    fn set_match_rate(ctx: &mut MutationCtx<'_, '_>, parents: u32, matches: u32) -> Result<()> {
+        for i in 0..parents {
+            let key = format!("p{i:05}");
+            Projects::set(
+                ctx,
+                &key,
+                &Project {
+                    name: key.clone(),
+                    visible: matches == 100 || (matches == 50 && i % 2 == 0),
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    fn seed_children(ctx: &mut MutationCtx<'_, '_>, parents: u32, half_null: bool) -> Result<()> {
         for i in 0..200 {
             let key = format!("t{i:05}");
             Tasks::set(
@@ -171,7 +262,7 @@ mod app {
                 &key,
                 &Task {
                     title: key.clone(),
-                    project: format!("p{:05}", i % parents),
+                    project: (!half_null || i % 2 == 0).then(|| format!("p{:05}", i % parents)),
                     owner: if i < 100 { "ada" } else { "bob" }.into(),
                 },
             )?;
@@ -192,19 +283,21 @@ fn plan() -> String {
     std::env::var("FLOWER_JOIN_METHOD").unwrap_or_else(|_| "manual".to_string())
 }
 
-fn manifest(joins: bool) -> Value {
+fn manifest(method: &str) -> Value {
     let mut manifest = NativeRuntime::new(&app::APP).manifest().unwrap();
-    // Exactly the same harness builds at the unmodified upstream revision.
-    // The historical application has no join in its deployed catalog.
-    if !joins {
-        let Value::Object(root) = &mut manifest else {
-            unreachable!()
-        };
-        let Value::Array(sql) = root.get_mut("sql").unwrap() else {
-            unreachable!()
-        };
-        sql.retain(|entry| entry.as_object().unwrap()["name"] != Value::from("inner_tasks"));
-    }
+    // Only the plan under measurement is deployed. The same source compiles on
+    // BASE and INNER, whose binders cannot deploy the newer operators.
+    let Value::Object(root) = &mut manifest else {
+        unreachable!()
+    };
+    let Value::Array(sql) = root.get_mut("sql").unwrap() else {
+        unreachable!()
+    };
+    sql.retain(|entry| {
+        let name = &entry.as_object().unwrap()["name"];
+        (name != &Value::from("inner_tasks") || method == "joined")
+            && (name != &Value::from("left_tasks") || method == "left_joined")
+    });
     manifest
 }
 
@@ -231,7 +324,7 @@ fn measure(mut call: impl FnMut(), n: usize) -> Vec<u64> {
         .collect()
 }
 
-fn fixture(joins: bool) -> (tempfile::TempDir, Engine) {
+fn fixture(method: &str) -> (tempfile::TempDir, Engine) {
     let dir = tempfile::tempdir().unwrap();
     let mut engine = Engine::new(GroupStore::create(dir.path().join("store")).unwrap());
     engine
@@ -240,7 +333,7 @@ fn fixture(joins: bool) -> (tempfile::TempDir, Engine) {
             "app",
             [29; 32],
             b"",
-            &manifest(joins),
+            &manifest(method),
             Box::new(NativeRuntime::new(&app::APP)),
         )
         .unwrap();
@@ -264,7 +357,7 @@ fn projects(engine: &mut Engine, start: usize, count: usize) {
 #[test]
 #[ignore = "release measurement"]
 fn historical() {
-    let (_dir, mut engine) = fixture(false);
+    let (_dir, mut engine) = fixture("manual");
     projects(&mut engine, 0, 10);
     mutate(&mut engine, "seed_tasks", args(json!({"parents": 10})));
     let reader = engine.reader();
@@ -326,13 +419,29 @@ fn historical() {
 fn indexed_parents() {
     let method = plan();
     let n = numeric("FLOWER_JOIN_N", 64);
+    let matches = numeric("FLOWER_JOIN_MATCHES", 100);
+    assert!([0, 50, 100].contains(&matches));
+    let outer = matches!(method.as_str(), "left_joined" | "manual_left");
     for parents in [1, 10, 100] {
         for unrelated in [0, 2_000] {
             // Complete the fixture before the first certified read anchors its
             // revision. Direct Engine mutations bypass the replicated journal.
-            let (_dir, mut engine) = fixture(method == "joined");
+            let (_dir, mut engine) = fixture(&method);
             projects(&mut engine, 0, parents + unrelated);
-            mutate(&mut engine, "seed_tasks", args(json!({"parents":parents})));
+            if matches != 100 {
+                mutate(
+                    &mut engine,
+                    "set_match_rate",
+                    args(json!({"parents":parents,"matches":matches})),
+                );
+            }
+            if matches == 50 && parents == 1 {
+                // With a single visible target, nullable references split the
+                // children exactly in half without introducing a second key.
+                mutate(&mut engine, "seed_half_null_tasks", args(json!({})));
+            } else {
+                mutate(&mut engine, "seed_tasks", args(json!({"parents":parents})));
+            }
             let reader = engine.reader();
             let p = args(json!({"owner":"ada","view":0}));
             let call = |method| {
@@ -341,9 +450,18 @@ fn indexed_parents() {
                     .unwrap()
             };
             reader.set_query_cache_bytes(0);
-            let reference = call("manual");
+            let reference = call(if outer { "manual_left" } else { "manual" });
             assert_eq!(app::PROBES.get(), parents);
-            let expected: Vec<_> = (0..100).map(|i| json!({"task_title":format!("t{i:05}"), "project_name":format!("p{:05}",i%parents)})).collect();
+            let mut expected = Vec::new();
+            for i in 0..100 {
+                let key = i % parents;
+                let visible = matches == 100
+                    || (matches == 50 && (if parents == 1 { i } else { key }) % 2 == 0);
+                if visible || outer {
+                    expected.push(json!({"task_title":format!("t{i:05}"), "project_name":visible.then(|| format!("p{key:05}"))}));
+                }
+            }
+            assert_eq!(expected.len(), if outer { 100 } else { matches });
             assert_eq!(reference, args(json!(expected)));
             let view = reader.view().unwrap();
             let options = CallOptions::default();
@@ -375,7 +493,7 @@ fn indexed_parents() {
                     "parents",
                     &samples,
                     json!({"method":method, "parents":parents, "unrelated":unrelated,
-                    "cache":cache, "rows":100, "manual_probes":parents, "dependencies":certificate.dependencies(), "broad":certificate.is_broad(), "certificate_bytes":certificate.allocation_cost(), "hits":hits, "misses":misses}),
+                    "cache":cache, "matches":matches, "rows":expected.len(), "visible_names":matches, "manual_probes":parents, "dependencies":certificate.dependencies(), "broad":certificate.is_broad(), "certificate_bytes":certificate.allocation_cost(), "hits":hits, "misses":misses}),
                 );
             }
         }
@@ -410,11 +528,37 @@ async fn event(rx: &mut mpsc::Receiver<HubMessage>) -> serde_json::Value {
     serde_json::from_slice(&event.value).unwrap()
 }
 
+// A masked rename leaves the value unchanged, so there is no snapshot to await.
+// The same completion check is used on the SQL and Rust arms.
+async fn hidden_refresh(hub: &Hub, views: &mut [mpsc::Receiver<HubMessage>], target: u64) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while hub.evaluations() < target {
+            tokio::time::sleep(Duration::from_micros(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    for rx in views {
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "release measurement"]
 async fn subscriptions() {
     let n = numeric("FLOWER_JOIN_TICKS", 32);
     let width = numeric("FLOWER_JOIN_WIDTH", 0);
+    let matches = numeric("FLOWER_JOIN_MATCHES", 100);
+    let parents = numeric("FLOWER_JOIN_SUBSCRIPTION_PARENTS", 10);
+    assert!([0, 50, 100].contains(&matches) && [1, 10, 100].contains(&parents));
+    let rename_method = if matches == 0 {
+        "write_hidden_project"
+    } else {
+        "write_project"
+    };
     let method = plan();
     let period = Duration::from_micros(numeric("FLOWER_JOIN_PERIOD_US", 10_000) as u64);
     let dir = tempfile::tempdir().unwrap();
@@ -443,7 +587,7 @@ async fn subscriptions() {
             "app",
             [29; 32],
             b"bench",
-            &manifest(width != 0 && method == "joined"),
+            &manifest(if width == 0 { "manual" } else { &method }),
         )
         .await
         .unwrap();
@@ -452,8 +596,25 @@ async fn subscriptions() {
         "{:?}",
         response.outcome
     );
-    write(&node, "seed_projects", args(json!({"start":0,"count":10}))).await;
-    write(&node, "seed_tasks", args(json!({"parents":10}))).await;
+    write(
+        &node,
+        "seed_projects",
+        args(json!({"start":0,"count":parents})),
+    )
+    .await;
+    if matches != 100 {
+        write(
+            &node,
+            "set_match_rate",
+            args(json!({"parents":parents,"matches":matches})),
+        )
+        .await;
+    }
+    if matches == 50 && parents == 1 {
+        write(&node, "seed_half_null_tasks", args(json!({}))).await;
+    } else {
+        write(&node, "seed_tasks", args(json!({"parents":parents}))).await;
+    }
     let node = Arc::new(node);
     let hub = Arc::new(Hub::new(node.clone()));
     let (stop, stopped) = watch::channel(false);
@@ -480,34 +641,42 @@ async fn subscriptions() {
             )
             .await
             .unwrap();
+        let rows: Vec<serde_json::Value> = serde_json::from_slice(&initial.value).unwrap();
+        let outer = matches!(method.as_str(), "left_joined" | "manual_left");
+        assert_eq!(rows.len(), if outer { 100 } else { matches });
         assert_eq!(
-            serde_json::from_slice::<Vec<serde_json::Value>>(&initial.value)
-                .unwrap()
-                .len(),
-            100
+            rows.iter()
+                .filter(|row| row["project_name"].is_string())
+                .count(),
+            matches
         );
         views.push(rx);
     }
     let mut isolated = Vec::new();
     if width > 0 {
+        let before = hub.evaluations();
         for tick in 0..n {
             let at = Instant::now();
             let title = format!("warm{tick}");
             write(
                 &node,
-                "write_project",
+                rename_method,
                 args(json!({"key":"p00000","name":title})),
             )
             .await;
-            for rx in &mut views {
-                assert_eq!(event(rx).await[0]["project_name"], title);
+            if matches == 0 {
+                hidden_refresh(&hub, &mut views, before + ((tick + 1) * width) as u64).await;
+            } else {
+                for rx in &mut views {
+                    assert_eq!(event(rx).await[0]["project_name"], title);
+                }
             }
             isolated.push(nanos(at));
         }
         raw(
             "rename_watch",
             &isolated,
-            json!({"width":width,"method":method,"evaluations":hub.evaluations(),"ticks":n}),
+            json!({"width":width,"matches":matches,"parents":parents,"method":method,"evaluations":hub.evaluations(),"ticks":n}),
         );
     }
     let initial_evaluations = hub.evaluations();
@@ -528,7 +697,7 @@ async fn subscriptions() {
         let at = Instant::now();
         write(
             &node,
-            "write_project",
+            rename_method,
             args(json!({"key":if shared {"p00000"} else {"unused"}, "name":title})),
         )
         .await;
@@ -551,8 +720,14 @@ async fn subscriptions() {
         assert_eq!(event(&mut ordinary).await["name"], title);
         historical_watch.push(nanos(at));
         if shared {
-            for rx in &mut views {
-                assert_eq!(event(rx).await[0]["project_name"], title);
+            if matches == 0 {
+                let elapsed_ticks = tick + 1;
+                let expected = elapsed_ticks + elapsed_ticks.div_ceil(2) * width;
+                hidden_refresh(&hub, &mut views, initial_evaluations + expected as u64).await;
+            } else {
+                for rx in &mut views {
+                    assert_eq!(event(rx).await[0]["project_name"], title);
+                }
             }
             relevant.push(nanos(rename));
         } else {
@@ -577,7 +752,7 @@ async fn subscriptions() {
         raw(
             case,
             &samples,
-            json!({"width":width,"method":method,"evaluations":expected,"ticks":n,"missed_period":missed,"period_us":period.as_micros()}),
+            json!({"width":width,"matches":matches,"parents":parents,"method":method,"evaluations":expected,"ticks":n,"missed_period":missed,"period_us":period.as_micros()}),
         );
     }
     stop.send(true).unwrap();

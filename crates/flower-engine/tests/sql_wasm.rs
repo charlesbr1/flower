@@ -18,6 +18,7 @@ fn typed_sql_example_executes_through_real_wasm() {
     let module = flower_engine::descriptors::load_module(&manifest).unwrap();
     assert!(module.sql.contains_key("orders.open"));
     assert!(module.sql.contains_key("tasks.with_project"));
+    assert!(module.sql.contains_key("tasks.with_optional_project"));
     assert_eq!(module.sql_endpoints.len(), 1);
     assert!(module.http.contains_key("sql"));
     assert_eq!(
@@ -138,9 +139,8 @@ fn typed_sql_example_executes_through_real_wasm() {
             json!({"id":title, "task":{"title":title,"owner":"ada","project":project}}),
         );
     }
-    let tasks = |name, owner: &str, limit, principal| {
-        let args = parse_value(&serde_json::to_vec(&json!({"owner":owner,"limit":limit})).unwrap())
-            .unwrap();
+    let run = |name, args, principal, external| {
+        let args = parse_value(&serde_json::to_vec(&args).unwrap()).unwrap();
         let value = engine
             .invoke_query(
                 b"db",
@@ -149,7 +149,7 @@ fn typed_sql_example_executes_through_real_wasm() {
                 &args,
                 &CallOptions {
                     principal,
-                    external: true,
+                    external,
                     ..Default::default()
                 },
             )
@@ -157,14 +157,38 @@ fn typed_sql_example_executes_through_real_wasm() {
         serde_json::from_slice::<serde_json::Value>(&flower_engine::json::render(&value).unwrap())
             .unwrap()
     };
+    let tasks = |name, owner: &str, limit, principal: Option<flower_sdk::Principal>| {
+        let args = json!({"owner":owner,"limit":limit});
+        let sql = run(name, args.clone(), principal.clone(), true);
+        let mut reference = args;
+        reference["keep_unmatched"] = json!(name == "all_project_tasks");
+        assert_eq!(
+            sql,
+            run("reference_project_tasks", reference, principal, false)
+        );
+        sql
+    };
     let visible = json!([{"task_title":"a","project_name":"p"},{"task_title":"b","project_name":"p"},{"task_title":"e"}]);
+    let owner = json!([visible[0], visible[1], {"task_title":"d","project_name":"hidden"},{"task_title":"e","project_name":"masked"}]);
+    let ada = || Some(flower_sdk::Principal::new("ada".into(), None, None).unwrap());
     assert_eq!(tasks("project_tasks", "ada", 10, None), visible);
     assert_eq!(tasks("project_tasks", "ada", 1, None), json!([visible[0]]));
     assert_eq!(tasks("project_tasks", "nobody", 10, None), json!([]));
-    let ada = || Some(flower_sdk::Principal::new("ada".into(), None, None).unwrap());
+    assert_eq!(tasks("project_tasks", "ada", 10, ada()), owner);
+    let no_reference = json!({"task_title":"c","project_name":null});
+    let hidden = json!({"task_title":"d","project_name":null});
     assert_eq!(
-        tasks("project_tasks", "ada", 10, ada()),
-        json!([visible[0], visible[1], {"task_title":"d","project_name":"hidden"},{"task_title":"e","project_name":"masked"}])
+        tasks("all_project_tasks", "ada", 10, None),
+        json!([visible[0], visible[1], no_reference, hidden, visible[2]])
+    );
+    assert_eq!(
+        tasks("all_project_tasks", "ada", 3, None),
+        json!([visible[0], visible[1], no_reference])
+    );
+    assert_eq!(tasks("all_project_tasks", "nobody", 10, None), json!([]));
+    assert_eq!(
+        tasks("all_project_tasks", "ada", 10, ada()),
+        json!([owner[0], owner[1], no_reference, owner[2], owner[3]])
     );
     drop(engine);
     std::fs::remove_file(path).unwrap();

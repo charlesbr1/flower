@@ -50,6 +50,8 @@ mod shop {
     pub struct Tasks;
 
     // ANCHOR: project-tasks
+    const TASK_BUDGET: SqlBudget = SqlBudget::new(1_000, 1_048_576, 1_000_000);
+
     #[derive(FlowerType)]
     pub struct TaskFilter {
         pub owner: String,
@@ -68,7 +70,7 @@ mod shop {
         "SELECT t.title AS task_title, p.name AS project_name
          FROM tasks AS t INNER JOIN projects AS p ON t.project = p._key
          WHERE t.owner = :owner ORDER BY t._key ASC LIMIT :limit",
-        SqlBudget::new(1_000, 1_048_576, 1_000_000),
+        TASK_BUDGET,
     )
     .require_index();
 
@@ -82,6 +84,90 @@ mod shop {
     }
 
     // ANCHOR_END: project-tasks
+
+    // ANCHOR: all-project-tasks
+    #[derive(FlowerType)]
+    pub struct OptionalProjectTask {
+        pub task_title: String,
+        pub project_name: Omittable<Option<String>>,
+    }
+
+    #[component]
+    static ALL_PROJECT_TASKS_PLAN: SqlQuery<TaskFilter, OptionalProjectTask> = SqlQuery::new(
+        "tasks.with_optional_project",
+        "SELECT t.title AS task_title, p.name AS project_name
+         FROM tasks AS t LEFT JOIN projects AS p ON t.project = p._key
+         WHERE t.owner = :owner ORDER BY t._key ASC LIMIT :limit",
+        TASK_BUDGET,
+    )
+    .require_index();
+
+    #[query(http)]
+    pub fn all_project_tasks(
+        ctx: &mut QueryCtx<'_, '_>,
+        owner: String,
+        limit: u32,
+    ) -> Result<Vec<OptionalProjectTask>> {
+        ALL_PROJECT_TASKS_PLAN.run(ctx, &TaskFilter { owner, limit })
+    }
+    // ANCHOR_END: all-project-tasks
+
+    /// Reference implementation for checking both plans under the caller's policies.
+    #[query]
+    pub fn reference_project_tasks(
+        ctx: &mut QueryCtx<'_, '_>,
+        owner: String,
+        limit: u32,
+        keep_unmatched: bool,
+    ) -> Result<Vec<OptionalProjectTask>> {
+        use alloc::collections::{BTreeMap, btree_map::Entry};
+        let mut parents: BTreeMap<String, Option<Project>> = BTreeMap::new();
+        let mut result = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut candidates = 0;
+        while result.len() < limit as usize {
+            let mut range = Tasks::BY_OWNER.prefix((owner.clone(),));
+            if let Some(after) = &cursor {
+                range = range.after(after);
+            }
+            let page = range.page(ctx, 100)?;
+            for row in page.rows {
+                candidates += 1;
+                if candidates > TASK_BUDGET.candidates {
+                    return Err(fail("SQL_BUDGET", "too many candidate tasks"));
+                }
+                let task = row.value;
+                let parent = match task.project {
+                    Some(id) => match parents.entry(id) {
+                        Entry::Occupied(entry) => entry.into_mut().as_ref(),
+                        Entry::Vacant(entry) => {
+                            let parent = Projects::get(ctx, entry.key())?;
+                            entry.insert(parent).as_ref()
+                        }
+                    },
+                    None => None,
+                };
+                let project_name = match parent.map(|p| &p.name) {
+                    Some(Omittable::Present(name)) => Omittable::Present(Some(name.clone())),
+                    Some(Omittable::Missing) => Omittable::Missing,
+                    None if keep_unmatched => Omittable::Present(None),
+                    None => continue,
+                };
+                result.push(OptionalProjectTask {
+                    task_title: task.title,
+                    project_name,
+                });
+                if result.len() == limit as usize {
+                    return Ok(result);
+                }
+            }
+            cursor = page.cursor;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        Ok(result)
+    }
 
     #[mutation(http)]
     pub fn put_project(ctx: &mut MutationCtx<'_, '_>, id: String, project: Project) -> Result<()> {

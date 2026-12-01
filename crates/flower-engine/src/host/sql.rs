@@ -255,30 +255,34 @@ impl Host<'_> {
                 else {
                     continue;
                 };
-                let Some(foreign @ Value::String(id)) = row
+                let reference = row
                     .as_object()
-                    .and_then(|fields| fields.get(&join.foreign_key))
-                else {
-                    // A missing, redacted, or NULL reference cannot match.
-                    continue;
+                    .and_then(|fields| fields.get(&join.foreign_key));
+                let matched = match reference {
+                    Some(foreign @ Value::String(id)) => cached_parent(&mut parents, id, || {
+                        let Some(row) =
+                            self.sql_join_point(target, &render(foreign)?, &mut evaluator)?
+                        else {
+                            return Ok(None);
+                        };
+                        self.sql_join_shown(
+                            module,
+                            right_guard.as_deref(),
+                            foreign,
+                            row,
+                            &mut evaluator,
+                        )
+                    })?
+                    .map(|parent| (foreign, parent)),
+                    // Masking, omission and NULL all suppress the probe.
+                    _ => None,
                 };
-                let parent = cached_parent(&mut parents, id, || {
-                    let Some(row) =
-                        self.sql_join_point(target, &render(foreign)?, &mut evaluator)?
-                    else {
-                        return Ok(None);
-                    };
-                    self.sql_join_shown(
-                        module,
-                        right_guard.as_deref(),
-                        foreign,
-                        row,
-                        &mut evaluator,
-                    )
-                })?;
-                if let Some(parent) = parent {
+                if let Some((foreign, parent)) = matched {
                     evaluator.limit_work(self.session.fuel_left());
                     evaluator.push_joined(key, &row, foreign, parent)?;
+                } else if join.kind == flower_sql::JoinKind::Left {
+                    evaluator.limit_work(self.session.fuel_left());
+                    evaluator.push_unmatched(key, &row)?;
                 }
             }
             evaluator.limit_work(self.session.fuel_left());

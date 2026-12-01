@@ -230,22 +230,25 @@ fn reject_invalid_join_scopes_types_and_contracts() {
 
 #[test]
 fn join_is_rejected_by_both_single_source_entry_points() {
-    let sql =
-        "SELECT p.name FROM tasks AS t INNER JOIN projects AS p ON t.project = p._key LIMIT 1";
-    assert_eq!(flower_sql::collection(sql).unwrap_err().code, SQL_INVALID);
-    assert_eq!(
-        Plan::bind_dynamic(
-            sql,
-            String::SCHEMA,
-            Task::SCHEMA,
-            &Value::Null,
-            SqlBudget::new(10, 1024, 1024),
-            false
-        )
-        .unwrap_err()
-        .code,
-        SQL_INVALID
-    );
+    for kind in ["INNER", "LEFT"] {
+        let sql = format!(
+            "SELECT p.name FROM tasks AS t {kind} JOIN projects AS p ON t.project = p._key LIMIT 1"
+        );
+        assert_eq!(flower_sql::collection(&sql).unwrap_err().code, SQL_INVALID);
+        assert_eq!(
+            Plan::bind_dynamic(
+                &sql,
+                String::SCHEMA,
+                Task::SCHEMA,
+                &Value::Null,
+                SqlBudget::new(10, 1024, 1024),
+                false
+            )
+            .unwrap_err()
+            .code,
+            SQL_INVALID
+        );
+    }
 }
 
 #[test]
@@ -301,4 +304,247 @@ fn rejected_pairs_spend_the_candidate_budget() {
     };
     push(&mut ev).unwrap();
     assert_eq!(push(&mut ev).unwrap_err().code, SQL_BUDGET);
+}
+
+#[derive(FlowerType, Debug, PartialEq)]
+struct NullableOutput {
+    id: String,
+    parent: Option<String>,
+    name: Omittable<Option<String>>,
+}
+
+const LEFT_SELECT: &str = "SELECT t._key AS id, p._key AS parent, p.name
+    FROM tasks AS t LEFT JOIN projects AS p ON t.project = p._key";
+
+fn bind_left<R: FlowerType>(statement: &str, budget: SqlBudget) -> flower_sdk::Result<Plan> {
+    Plan::bind_join(
+        statement,
+        source::<Task>(false),
+        source::<Project>(true),
+        Args::SCHEMA,
+        R::SCHEMA,
+        budget,
+    )
+}
+
+fn left_rows(filter: &str, limit: u32) -> Vec<Value> {
+    let sql = format!("{LEFT_SELECT} {filter} ORDER BY p.name ASC LIMIT :limit");
+    let plan = bind_left::<NullableOutput>(&sql, SqlBudget::new(10, 20_000, 20_000)).unwrap();
+    let args = Args {
+        owner: "Alpha".into(),
+        limit,
+    }
+    .encode()
+    .unwrap();
+    let mut ev = plan.join_evaluator(&args, 0).unwrap();
+    let parent = Project {
+        name: "Alpha".into(),
+    }
+    .encode()
+    .unwrap();
+    let masked = Value::Object(Default::default());
+    for (id, reference, right) in [
+        ("visible", Some("p"), Some(&parent)),
+        ("hidden", Some("hidden"), None),
+        ("optional", None, None),
+        ("masked_name", Some("q"), Some(&masked)),
+    ] {
+        let row = Task {
+            owner: "ada".into(),
+            project: reference.map(String::from),
+        }
+        .encode()
+        .unwrap();
+        if let Some(right) = right {
+            ev.push_joined(
+                Value::from(id),
+                &row,
+                &Value::from(reference.unwrap()),
+                right,
+            )
+            .unwrap();
+        } else {
+            ev.push_unmatched(Value::from(id), &row).unwrap();
+        }
+    }
+    ev.finish().unwrap()
+}
+
+#[test]
+fn left_extension_distinguishes_unmatched_from_a_visible_masked_parent() {
+    let raw = left_rows("", 10);
+    let shown = raw
+        .iter()
+        .map(|r| r.as_object().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(shown[0]["id"], Value::from("hidden"));
+    assert_eq!(shown[0]["parent"], Value::Null);
+    assert_eq!(shown[0]["name"], Value::Null);
+    assert_eq!(shown[1]["id"], Value::from("masked_name"));
+    assert_eq!(shown[1]["parent"], Value::from("q"));
+    assert!(!shown[1].contains_key("name"));
+    assert_eq!(shown[2]["name"], Value::Null);
+    assert_eq!(shown[3]["name"], Value::from("Alpha"));
+    for row in raw {
+        assert_eq!(
+            NullableOutput::decode(row.clone())
+                .unwrap()
+                .encode()
+                .unwrap(),
+            row
+        );
+    }
+    let ids = |filter, limit| {
+        left_rows(filter, limit)
+            .into_iter()
+            .map(|r| NullableOutput::decode(r).unwrap().id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids("WHERE p.name = :owner", 10), ["visible"]);
+    assert_eq!(ids("WHERE p.name IS NULL", 10), ["hidden", "optional"]);
+    assert_eq!(ids("WHERE p.name IS NOT NULL", 10), ["visible"]);
+    assert_eq!(ids("WHERE NOT p.name = 'other'", 10), ["visible"]);
+    assert_eq!(
+        ids("WHERE p._key IS NOT NULL", 10),
+        ["masked_name", "visible"]
+    );
+    assert_eq!(ids("", 2), ["hidden", "masked_name"]);
+}
+
+#[test]
+fn right_key_and_redactable_value_need_independent_null_and_omission_contracts() {
+    #[derive(FlowerType)]
+    struct RequiredKey {
+        id: String,
+        parent: String,
+        name: Omittable<Option<String>>,
+    }
+    #[derive(FlowerType)]
+    struct RequiredName {
+        id: String,
+        parent: Option<String>,
+        name: Option<String>,
+    }
+    #[derive(FlowerType)]
+    struct NonNullName {
+        id: String,
+        parent: Option<String>,
+        name: Omittable<String>,
+    }
+    let sql = format!("{LEFT_SELECT} LIMIT 1");
+    let budget = SqlBudget::new(10, 20_000, 20_000);
+    assert!(
+        bind_left::<RequiredKey>(&sql, budget)
+            .unwrap_err()
+            .message
+            .contains("must accept NULL")
+    );
+    assert!(
+        bind_left::<NonNullName>(&sql, budget)
+            .unwrap_err()
+            .message
+            .contains("must accept NULL")
+    );
+    assert!(
+        bind_left::<RequiredName>(&sql, budget)
+            .unwrap_err()
+            .message
+            .contains("optional/redacted")
+    );
+    let plan = bind_left::<NullableOutput>(&sql, budget).unwrap();
+    assert_eq!(plan.join().unwrap().kind, flower_sql::JoinKind::Left);
+    let explain = plan.explain();
+    let join = explain.as_object().unwrap()["join"].as_object().unwrap();
+    assert_eq!(join["kind"], Value::from("left"));
+    assert_eq!(join["max_distinct_keys"], Value::Number(10.0));
+    // Probing the right primary key cannot satisfy require_index on the left.
+    assert!(plan.with_indexes(&[], false).is_err());
+}
+
+#[test]
+fn nested_right_fields_and_tuple_elements_propagate_extension_null() {
+    #[derive(FlowerType)]
+    struct Nested {
+        pair: (String, u32),
+    }
+    #[derive(FlowerType)]
+    struct Outer {
+        details: Nested,
+    }
+    #[derive(FlowerType)]
+    struct Row {
+        number: Option<u32>,
+    }
+    #[derive(FlowerType)]
+    struct BadRow {
+        number: u32,
+    }
+    let sql = "SELECT p.details.pair[1] AS number FROM tasks AS t LEFT JOIN projects AS p ON t.project = p._key ORDER BY p.details.pair[1] LIMIT 2";
+    let make = |row| {
+        Plan::bind_join(
+            sql,
+            source::<Task>(false),
+            source::<Outer>(false),
+            <()>::SCHEMA,
+            row,
+            SqlBudget::new(10, 20_000, 20_000),
+        )
+    };
+    assert!(make(BadRow::SCHEMA).is_err());
+    let plan = make(Row::SCHEMA).unwrap();
+    let mut ev = plan.join_evaluator(&Value::Null, 0).unwrap();
+    let task = Task {
+        owner: "ada".into(),
+        project: Some("p".into()),
+    }
+    .encode()
+    .unwrap();
+    let project = Outer {
+        details: Nested {
+            pair: ("score".into(), 7),
+        },
+    }
+    .encode()
+    .unwrap();
+    ev.push_joined(Value::from("a"), &task, &Value::from("p"), &project)
+        .unwrap();
+    // A nonmatching pair must be extended rather than disclosing any right field.
+    ev.push_joined(Value::from("z"), &task, &Value::from("other"), &project)
+        .unwrap();
+    let numbers = ev
+        .finish()
+        .unwrap()
+        .into_iter()
+        .map(|r| Row::decode(r).unwrap().number)
+        .collect::<Vec<_>>();
+    assert_eq!(numbers, [None, Some(7)]);
+}
+
+#[test]
+fn unmatched_rows_consume_the_candidate_and_intermediate_budgets_before_limit() {
+    let sql = format!("{LEFT_SELECT} LIMIT 1");
+    let task = Task {
+        owner: "ada".into(),
+        project: None,
+    }
+    .encode()
+    .unwrap();
+    let args = Args {
+        owner: "ada".into(),
+        limit: 1,
+    }
+    .encode()
+    .unwrap();
+    for budget in [
+        SqlBudget::new(1, 10_000, 10_000),
+        SqlBudget::new(10, 300, 10_000),
+    ] {
+        let plan = bind_left::<NullableOutput>(&sql, budget).unwrap();
+        let mut ev = plan.join_evaluator(&args, 0).unwrap();
+        ev.push_unmatched(Value::from("a"), &task).unwrap();
+        assert_eq!(
+            ev.push_unmatched(Value::from("b"), &task).unwrap_err().code,
+            SQL_BUDGET
+        );
+    }
 }

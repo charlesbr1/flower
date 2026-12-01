@@ -81,10 +81,21 @@ pub fn binding_work(statement: &str, params: &Value) -> u64 {
         .saturating_add(payload_size(params)) as u64
 }
 
+/// Result of an authorized left row without a matching right record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JoinKind {
+    /// Discard the unmatched row.
+    Inner,
+    /// Preserve the row and extend every right column to SQL NULL.
+    Left,
+}
+
 /// Catalog names requested by a named plan. The host resolves these only in
 /// the deploying module and proves the declared single-field foreign key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JoinSource {
+    /// Whether unmatched rows survive the ON clause.
+    pub kind: JoinKind,
     /// Right collection, addressed through its primary key.
     pub collection: String,
     /// Top-level field of the left collection that points to that key.
@@ -329,11 +340,20 @@ impl Plan {
                     "SQL projection and row contract must name the same columns",
                 ));
             }
+            let left_join = plan.join().is_some_and(|join| join.kind == JoinKind::Left);
             for (name, expr) in &plan.ast.projection {
                 let (schema, absent, nullable_parent) = plan.expr_schema(expr)?;
                 let field = fields.iter().find(|f| f.name == name).ok_or_else(|| {
                     invalid(format!("unknown projected column `{name}` in row contract"))
                 })?;
+                if left_join
+                    && matches!(expr, Expr::RightPath(_))
+                    && !field.schema.accepts(&Schema::Null)
+                {
+                    return Err(invalid(format!(
+                        "LEFT JOIN column `{name}` must accept NULL for unmatched rows"
+                    )));
+                }
                 let may_redact = expr.reads_value()
                     && match expr {
                         Expr::RightPath(_) => right.is_some_and(|source| source.redactable),
@@ -424,7 +444,13 @@ impl Plan {
         let right_probes = if let Some(join) = self.join() {
             let maximum = if bound { 1 } else { self.budget.candidates };
             let details = BTreeMap::from([
-                ("kind".into(), Value::from("inner")),
+                (
+                    "kind".into(),
+                    Value::from(match join.kind {
+                        JoinKind::Inner => "inner",
+                        JoinKind::Left => "left",
+                    }),
+                ),
                 ("collection".into(), Value::String(join.collection.clone())),
                 (
                     "foreign_key".into(),
@@ -852,6 +878,22 @@ impl JoinEvaluator<'_> {
         Ok(())
     }
 
+    /// Supply a visible left row whose reference is NULL, absent or redacted,
+    /// or whose exact parent lookup yielded no visible row.
+    pub fn push_unmatched(&mut self, key: Value, row: &Value) -> Result<()> {
+        self.candidate(&key, row)?;
+        self.unmatched(key, row)
+    }
+
+    fn unmatched(&mut self, key: Value, row: &Value) -> Result<()> {
+        match self.source.kind {
+            JoinKind::Inner => Ok(()),
+            // Both the right key and value are SQL NULL. The same path
+            // evaluation propagates this explicit NULL at any nesting depth.
+            JoinKind::Left => self.project(key, row, Some((&Value::Null, &Value::Null))),
+        }
+    }
+
     /// Supply a policy-visible pair after the host's exact parent lookup.
     /// The right row is borrowed so a shared parent can stay in the local cache.
     pub fn push_joined(
@@ -866,11 +908,11 @@ impl JoinEvaluator<'_> {
             .as_object()
             .and_then(|fields| fields.get(&self.source.foreign_key));
         let Some(id) = right_key.as_str() else {
-            return Ok(());
+            return self.unmatched(key, row);
         };
         self.spend((id.len() as u32).saturating_add(1))?;
         if reference != Some(right_key) {
-            return Ok(());
+            return self.unmatched(key, row);
         }
         // Visiting an already retained parent still consumes expression work.
         right_row.validate()?;

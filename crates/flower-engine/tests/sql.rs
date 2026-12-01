@@ -605,10 +605,15 @@ fn arbitrary_sql_keeps_named_policy_semantics_and_optional_typed_decoding() {
 fn arbitrary_sql_scope_and_limits_come_from_the_deployed_endpoint() {
     let f = Fixture::new("dynamic-capability");
     for query in ["dynamic", "dynamic_explain", "dynamic_spoof"] {
-        let join =
-            "SELECT a._key AS id FROM items AS i INNER JOIN audit AS a ON i.owner = a._key LIMIT 1";
-        let failure = f.query(query, dynamic_args(join, Value::Null)).unwrap_err();
-        assert_eq!(failure.code, flower_sql::SQL_INVALID);
+        for kind in ["INNER", "LEFT"] {
+            let join = format!(
+                "SELECT a._key AS id FROM items AS i {kind} JOIN audit AS a ON i.owner = a._key LIMIT 1"
+            );
+            let failure = f
+                .query(query, dynamic_args(&join, Value::Null))
+                .unwrap_err();
+            assert_eq!(failure.code, flower_sql::SQL_INVALID);
+        }
     }
     for query in ["dynamic", "dynamic_spoof"] {
         assert_eq!(

@@ -210,7 +210,9 @@ pub fn compatibility() -> &'static Compatibility {
         // receipt and snapshot-backed queue/timer conflicts are precise.
         // 13: deploy-time binding and execution of named INNER JOIN plans.
         // Entries deploying these plans are invalid under state machine 12.
-        state_machine: 13,
+        // 14: named LEFT JOIN plans retain unmatched rows with nullable
+        // right columns. State machine 13 rejects these manifests.
+        state_machine: 14,
         snapshot_format: SYNC_SNAPSHOT_VERSION,
         // 2: `$queue` rows split into ready (scope, priority, turn,
         // due), waiting, claimed, dead and completed classes under a
@@ -276,12 +278,15 @@ mod tests {
     #[test]
     fn join_manifests_require_homogeneous_members_and_a_fresh_store() {
         let current = compatibility();
-        let single_source = Compatibility {
-            state_machine: 12,
-            ..current.clone()
-        };
-        assert!(!current.compatible_with(&single_source));
-        assert_ne!(current.stored(), single_source.stored());
+        assert_eq!(current.state_machine, 14);
+        for older in [12, 13] {
+            let previous = Compatibility {
+                state_machine: older,
+                ..current.clone()
+            };
+            assert!(!current.compatible_with(&previous));
+            assert_ne!(current.stored(), previous.stored());
+        }
         assert_eq!((current.raft_wire, current.value_format), (7, 4));
     }
 

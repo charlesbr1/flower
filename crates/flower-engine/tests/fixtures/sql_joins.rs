@@ -80,6 +80,42 @@ pub static JOIN: SqlQuery<Params, Joined> = SqlQuery::new(
 pub static SMALL: SqlQuery<Params, Joined> =
     SqlQuery::new("small", STATEMENT, SqlBudget::scan(10, 4_096, 10_000_000)).require_index();
 
+#[derive(FlowerType)]
+pub struct Preserved {
+    id: String,
+    parent: Option<String>,
+    name: Omittable<Option<String>>,
+}
+#[derive(FlowerType)]
+pub struct NamedParams {
+    owner: String,
+    name: String,
+    limit: u32,
+}
+const OUTER: &str = "SELECT t._key AS id, p._key AS parent, p.name AS name
+    FROM tasks AS t LEFT JOIN projects AS p ON t.project = p._key
+    WHERE t.owner = :owner ORDER BY p._key, t._key LIMIT :limit";
+const BUDGET: SqlBudget = SqlBudget::scan(6000, 4_000_000, 10_000_000);
+pub static LEFT: SqlQuery<Params, Preserved> = SqlQuery::new("left", OUTER, BUDGET).require_index();
+pub static SMALL_LEFT: SqlQuery<Params, Preserved> =
+    SqlQuery::new("small_left", OUTER, SqlBudget::scan(10, 4_096, 10_000_000)).require_index();
+pub static NAMED: SqlQuery<NamedParams, Preserved> = SqlQuery::new(
+    "left_named",
+    "SELECT t._key AS id, p._key AS parent, p.name AS name
+     FROM tasks AS t LEFT JOIN projects AS p ON t.project = p._key
+     WHERE t.owner = :owner AND p.name = :name ORDER BY p._key, t._key LIMIT :limit",
+    BUDGET,
+)
+.require_index();
+pub static IS_NULL: SqlQuery<Params, Preserved> = SqlQuery::new(
+    "left_null",
+    "SELECT t._key AS id, p._key AS parent, p.name AS name
+     FROM tasks AS t LEFT JOIN projects AS p ON t.project = p._key
+     WHERE t.owner = :owner AND p.name IS NULL ORDER BY p._key, t._key LIMIT :limit",
+    BUDGET,
+)
+.require_index();
+
 fn params(limit: u32) -> Params {
     Params {
         owner: "work".into(),
@@ -91,7 +127,27 @@ pub fn joined(ctx: &mut QueryCtx<'_, '_>, owner: String, limit: u32) -> Result<V
     JOIN.run(ctx, &Params { owner, limit })
 }
 #[query]
-pub fn manual(ctx: &mut QueryCtx<'_, '_>, owner: String, limit: u32) -> Result<Vec<Joined>> {
+pub fn preserved(ctx: &mut QueryCtx<'_, '_>, owner: String, limit: u32) -> Result<Vec<Preserved>> {
+    LEFT.run(ctx, &Params { owner, limit })
+}
+#[query]
+pub fn manual(ctx: &mut QueryCtx<'_, '_>, owner: String, limit: u32) -> Result<Vec<Preserved>> {
+    assemble(ctx, owner, limit, false)
+}
+#[query]
+pub fn manual_left(
+    ctx: &mut QueryCtx<'_, '_>,
+    owner: String,
+    limit: u32,
+) -> Result<Vec<Preserved>> {
+    assemble(ctx, owner, limit, true)
+}
+fn assemble(
+    ctx: &mut QueryCtx<'_, '_>,
+    owner: String,
+    limit: u32,
+    preserve: bool,
+) -> Result<Vec<Preserved>> {
     use std::collections::{HashMap, hash_map::Entry};
     let mut bounds = flower_sdk::RangeBounds::limited(100);
     bounds.prefix.push(Value::from(owner));
@@ -100,26 +156,35 @@ pub fn manual(ctx: &mut QueryCtx<'_, '_>, owner: String, limit: u32) -> Result<V
     let mut parents = HashMap::new();
     let mut rows = Vec::new();
     for child in children.rows {
-        let Some(Value::String(parent_id)) = child.value.as_object().unwrap().get("project") else {
-            continue;
-        };
-        let parent = match parents.entry(parent_id.clone()) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => {
-                let found = ctx.get(
-                    CollectionRef::local(Projects::NAME),
-                    &Value::from(parent_id.as_str()),
-                )?;
-                entry.insert(found)
+        let parent = match child.value.as_object().unwrap().get("project") {
+            Some(Value::String(id)) => {
+                let found = match parents.entry(id.clone()) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => {
+                        let found = ctx.get(
+                            CollectionRef::local(Projects::NAME),
+                            &Value::from(id.as_str()),
+                        )?;
+                        entry.insert(found)
+                    }
+                };
+                found.as_ref().map(|row| (id, row))
             }
+            _ => None,
         };
-        if let Some(parent) = parent {
-            rows.push(Joined {
-                id: String::decode(child.key)?,
-                parent: parent_id.clone(),
-                name: Omittable::decode_field(parent.as_object().unwrap().get("name").cloned())?,
-            });
-        }
+        let (parent, name) = match parent {
+            Some((id, row)) => (
+                Some(id.clone()),
+                Omittable::decode_field(row.as_object().unwrap().get("name").cloned())?,
+            ),
+            None if preserve => (None, Omittable::Present(None)),
+            None => continue,
+        };
+        rows.push(Preserved {
+            id: String::decode(child.key)?,
+            parent,
+            name,
+        });
     }
     rows.sort_by(|a, b| (&a.parent, &a.id).cmp(&(&b.parent, &b.id)));
     rows.truncate(limit as usize);
@@ -129,6 +194,13 @@ pub fn manual(ctx: &mut QueryCtx<'_, '_>, owner: String, limit: u32) -> Result<V
 #[query(name = "small")]
 pub fn small_method(ctx: &mut QueryCtx<'_, '_>) -> Result<Value> {
     Ok(match SMALL.run(ctx, &params(100)) {
+        Ok(rows) => rows.encode()?,
+        Err(error) => Value::String(error.code),
+    })
+}
+#[query(name = "small_left")]
+pub fn small_left_method(ctx: &mut QueryCtx<'_, '_>) -> Result<Value> {
+    Ok(match SMALL_LEFT.run(ctx, &params(100)) {
         Ok(rows) => rows.encode()?,
         Err(error) => Value::String(error.code),
     })
@@ -149,9 +221,10 @@ pub fn write(
 #[mutation]
 pub fn staged_abort(ctx: &mut MutationCtx<'_, '_>, project: Project) -> Result<()> {
     Projects::set(ctx, &"shared".into(), &project)?;
-    let rows = JOIN.run(ctx, &params(20))?;
+    let inner = JOIN.run(ctx, &params(20))?.encode()?;
+    let outer = LEFT.run(ctx, &params(20))?.encode()?;
     let mut error = flower_sdk::fail("abort_test", "discard the staged rename");
-    error.details = Some(rows.encode()?);
+    error.details = Some(Value::Array(vec![inner, outer]));
     Err(error)
 }
 
@@ -171,9 +244,11 @@ pub fn complete_reference(ctx: &mut MutationCtx<'_, '_>) -> Result<Value> {
     // The parent is absent in this snapshot. Establish the FK in the same
     // mutation before commit, then repeat against the updated overlay.
     let before = JOIN.run(ctx, &params(20))?.encode()?;
+    let outer_before = LEFT.run(ctx, &params(20))?.encode()?;
     Projects::set(ctx, &parent, &project("ada", true, "New"))?;
     let after = JOIN.run(ctx, &params(20))?.encode()?;
-    Ok(Value::Array(vec![before, after]))
+    let outer_after = LEFT.run(ctx, &params(20))?.encode()?;
+    Ok(Value::Array(vec![before, after, outer_before, outer_after]))
 }
 
 #[mutation]
@@ -216,6 +291,14 @@ static APP: App = App::new(&[
     &STAGED_ABORT,
     &SEED_PAIRS,
     &COMPLETE_REFERENCE,
+    &LEFT,
+    &SMALL_LEFT,
+    &NAMED,
+    &IS_NULL,
+    &PRESERVED,
+    &MANUAL_LEFT,
+    &SMALL_LEFT_METHOD,
+    &super::app::RAW,
 ]);
 
 fn fixture(name: &str) -> Fixture {
@@ -275,7 +358,7 @@ fn result(f: &Fixture, limit: u32) -> Value {
 }
 
 #[test]
-fn inner_applies_each_callers_rules_before_matching_and_projecting() {
+fn both_joins_apply_each_callers_rules_before_matching_and_projecting() {
     let mut f = fixture("inner-policy");
     assert_eq!(result(&f, 20), Value::Array(Vec::new()));
     permit(&mut f, "ada");
@@ -342,6 +425,60 @@ fn inner_applies_each_callers_rules_before_matching_and_projecting() {
             )
             .unwrap()
     );
+    let outer = f.query("preserved", params(20).encode().unwrap()).unwrap();
+    let expected = parse_value(
+        br#"[
+        {"id":"d","parent":null,"name":null},
+        {"id":"e","parent":null,"name":null},
+        {"id":"f","parent":null,"name":null},
+        {"id":"c","parent":"masked"},
+        {"id":"a","parent":"shared","name":"Alpha"},
+        {"id":"b","parent":"shared","name":"Alpha"}
+    ]"#,
+    )
+    .unwrap();
+    assert_eq!(outer, expected);
+    assert_eq!(
+        outer,
+        f.query("manual_left", params(20).encode().unwrap())
+            .unwrap()
+    );
+    let typed = Vec::<Preserved>::decode(outer.clone()).unwrap();
+    assert_eq!(typed[0].name, Omittable::Present(None));
+    assert_eq!(typed[0].parent, None);
+    assert_eq!(typed[3].name, Omittable::Missing);
+    assert_eq!(typed[4].name, Omittable::Present(Some("Alpha".into())));
+    let bob = |method| {
+        f.engine
+            .invoke_query(b"db", "sql", method, &params(20).encode().unwrap(), &as_bob)
+            .unwrap()
+    };
+    assert_eq!(bob("preserved"), bob("manual_left"));
+    assert_eq!(
+        ids(&f.query("preserved", params(2).encode().unwrap()).unwrap()),
+        ["d", "e"]
+    );
+    // The masked field of the matched "c" is missing, so IS NULL is
+    // unknown there. The extension of "d", "e" and "f" is explicit NULL.
+    assert_eq!(
+        ids(&f.sql("left_null", params(20).encode().unwrap()).unwrap()),
+        ["d", "e", "f"]
+    );
+    let named = |name: &str| {
+        f.sql(
+            "left_named",
+            NamedParams {
+                name: name.into(),
+                limit: 20,
+                owner: "work".into(),
+            }
+            .encode()
+            .unwrap(),
+        )
+        .unwrap()
+    };
+    assert_eq!(ids(&named("Alpha")), ["a", "b"]);
+    assert!(ids(&named("Secret")).is_empty());
     let aborted = f
         .mutate(
             "staged_abort",
@@ -353,15 +490,27 @@ fn inner_applies_each_callers_rules_before_matching_and_projecting() {
         )
         .unwrap_err();
     assert_eq!(aborted.code, "abort_test");
+    let details = aborted.details.unwrap();
+    let staged = details.as_array().unwrap();
     assert_eq!(
-        aborted.details.unwrap().as_array().unwrap()[1]
-            .as_object()
-            .unwrap()["name"],
+        staged[0].as_array().unwrap()[1].as_object().unwrap()["name"],
         Value::from("Temp")
+    );
+    assert_eq!(
+        staged[1].as_array().unwrap()[4].as_object().unwrap()["name"],
+        Value::from("Temp")
+    );
+    assert_eq!(
+        f.query("preserved", params(20).encode().unwrap()).unwrap(),
+        outer
     );
     assert_eq!(result(&f, 20), ours);
     write_row(&mut f, "projects", "shared", None);
     assert_eq!(ids(&result(&f, 20)), ["c"]);
+    assert_eq!(
+        ids(&f.query("preserved", params(20).encode().unwrap()).unwrap()),
+        ["d", "f", "c"]
+    );
 }
 
 #[test]
@@ -373,6 +522,11 @@ fn missing_parent_reads_observe_the_same_mutations_staged_insert() {
     assert!(answers[0].as_array().unwrap().is_empty());
     assert_eq!(ids(&answers[1]), ["new-task"]);
     assert_eq!(result(&f, 20), answers[1]);
+    assert_eq!(
+        answers[2],
+        parse_value(br#"[{"id":"new-task","parent":null,"name":null}]"#).unwrap()
+    );
+    assert_eq!(answers[3], answers[1]);
 }
 
 #[test]
@@ -422,7 +576,12 @@ fn parent_and_policy_point_dependencies_reuse_and_repair_the_cached_answer() {
         value
     };
     let joined = |hit| query("joined", params(20).encode().unwrap(), hit);
-    let small = |hit| query("small", empty(), hit);
+    let outer = |hit| query("preserved", params(20).encode().unwrap(), hit);
+    let small = |hit| {
+        let inner = query("small", empty(), hit);
+        assert_eq!(inner, query("small_left", empty(), hit));
+        inner
+    };
     let parent = |name: &str| Some(project("ada", true, name).encode().unwrap());
     let child = Some(
         Task {
@@ -440,14 +599,23 @@ fn parent_and_policy_point_dependencies_reuse_and_repair_the_cached_answer() {
     write("tasks", "a", child.clone());
     let original = joined(false);
     assert_eq!(joined(true), original);
+    assert_eq!(outer(false), original);
+    assert_eq!(outer(true), original);
     write("projects", "other", parent("Elsewhere"));
     assert_eq!(joined(true), original);
+    assert_eq!(outer(true), original);
     write("projects", "shared", parent("After"));
-    assert_ne!(joined(false), original);
+    let renamed = joined(false);
+    assert_ne!(renamed, original);
+    assert_eq!(outer(false), renamed);
     write("permits", "ada", None);
     assert!(joined(false).as_array().unwrap().is_empty());
+    let extended = parse_value(br#"[{"id":"a","parent":null,"name":null}]"#).unwrap();
+    assert_eq!(outer(false), extended);
+    assert_eq!(outer(true), extended);
     write("permits", "ada", permit.clone());
-    assert_eq!(ids(&joined(false)), ["a"]);
+    assert_eq!(joined(false), renamed);
+    assert_eq!(outer(false), renamed);
 
     // The guest catches a budget error and returns its code. Its cached
     // answer still tracks the offending record or overfull equality bucket.
@@ -475,6 +643,21 @@ fn parent_and_policy_point_dependencies_reuse_and_repair_the_cached_answer() {
         assert_eq!(ids(&small(false)), ["a"]);
         assert_eq!(ids(&small(true)), ["a"]);
     }
+    // Reading the oversized invisible parent fails before LEFT can extend.
+    // Once that row fits, the same committed child returns explicit NULLs.
+    write(
+        "projects",
+        "shared",
+        Some(project("ada", false, &"x".repeat(8192)).encode().unwrap()),
+    );
+    assert_eq!(query("small_left", empty(), false), budget);
+    write(
+        "projects",
+        "shared",
+        Some(project("ada", false, "Hidden").encode().unwrap()),
+    );
+    assert_eq!(query("small_left", empty(), false), extended);
+    write("projects", "shared", parent("Fits"));
     for i in 0..10 {
         write("tasks", &format!("extra-{i}"), child.clone());
     }

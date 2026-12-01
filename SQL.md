@@ -8,7 +8,7 @@ available. Parser diagnostics carry zero-based UTF-8 `start_byte` and exclusive
 `end_byte` offsets; an end-of-input error has an empty span. Evaluator budget
 errors include the exhausted budget dimension in `details.budget`.
 
-Status: **single-collection reads and named foreign-key INNER JOINs are implemented**. Named typed plans,
+Status: **single-collection reads and named foreign-key INNER and LEFT JOINs are implemented**. Named typed plans,
 request-time SQL through scoped SDK endpoints,
 deployment binding, bounded scans, primary-key lookups, complete index equality
 buckets, logical value ordering and `EXPLAIN` are implemented. Stored value-ordered
@@ -155,7 +155,8 @@ a plan does not read collection rows.
 
 ## Named foreign-key joins
 
-The `sql-queries` guest includes `project_tasks`, an ordinary watchable Rust query.
+The `sql-queries` guest exposes two watchable Rust queries, `project_tasks` (INNER)
+and `all_project_tasks` (LEFT).
 Each task has a nullable String reference to `projects`. The catalog declares
 `reference(target = Projects, fields(project), on_delete = cascade)` and the
 covering `by_project` index. A separate `by_owner` equality index drives this plan.
@@ -189,6 +190,22 @@ Declare the statement as `SqlQuery<TaskFilter, ProjectTask>`, register it with
   with a masked name **does** match. The name is omitted in JSON. Declare that
   result field as `Omittable<String>` so a Rust query can return it. Ties in
   logical ordering break on the left primary key.
+- Replace `INNER JOIN` with `LEFT JOIN` to keep a visible task whose reference
+  is null, absent or masked, or whose parent is absent or unreadable. The
+  extended right side yields explicit SQL NULL for every right expression,
+  including `p._key` and nested field paths. A visible parent still matches
+  when a requested field is absent or masked. For the name in this example,
+  `Omittable<Option<String>>` decodes a visible name as `Present(Some(name))`,
+  the name of an unmatched project as `Present(None)`, and a masked name
+  on a matched project as `Missing`. A projected right String key takes
+  `Option<String>`.
+- LEFT applies `WHERE` after the match or null extension. For example,
+  `WHERE t.owner = :owner AND p.name = :name` excludes unmatched tasks.
+  `WHERE t.owner = :owner AND p.name IS NULL` includes unmatched tasks; an
+  absent or masked name on a visible parent gives UNKNOWN and is filtered out. Ordering, the left-key
+  tie-breaker and LIMIT then apply to the surviving rows. A parent hidden
+  from the caller exposes neither its key nor a different diagnostic.
+  Reaching a resource ceiling fails the entire evaluation.
 - The byte and work ceilings include parent data and probes, per-entry
   allowances, policy reads and intermediate results. They apply before output
   truncation. Exhaustion fails the call. EXPLAIN keeps the left access and
@@ -211,7 +228,7 @@ One statement has this shape:
 
 ```sql
 SELECT expression [AS column], ... | *
-FROM local_collection [AS left_alias INNER JOIN right_collection AS right_alias ON foreign_key = right_key]
+FROM local_collection [AS left_alias] [{INNER | LEFT} JOIN right_collection [AS right_alias] ON foreign_key = right_key]
 [WHERE predicate]
 [ORDER BY expression [ASC | DESC], ...]
 LIMIT positive_integer_or_named_parameter
@@ -387,7 +404,8 @@ executes reads; the engine manifest loader rebinds at deployment.
 
 Host operations 35/36, named plans, scoped SDK endpoints and decimal schemas
 were introduced in **state_machine 10**. Named INNER JOINs require
-**state_machine 13** because every member validates deployments and executes
+**state_machine 13**. LEFT JOINs and their nullable right side require
+**state_machine 14**. Every member validates deployment entries and executes
 plans. The peer protocol remains **raft_wire 7**.
 Peer handshakes reject older members; deployments must not run in mixed
 groups. Storage-contract checks reject files claimed by earlier state machines.

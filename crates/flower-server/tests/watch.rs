@@ -573,7 +573,7 @@ async fn sse_streams_carry_identities_and_patches_when_asked() {
     assert!(patched_text.contains("\"base\":"), "{patched_text}");
 }
 
-/// A real Rust/Wasm module, two externally authorized SSE subscribers and
+/// A real Rust/Wasm module, four SSE subscriptions under two authorities and
 /// consensus-backed mutations. A relevant snapshot serves as a commit barrier
 /// before checking the hub's evaluation counter for the preceding unrelated write.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -641,23 +641,34 @@ async fn foreign_key_joins_follow_parents_and_rights() {
     write("put_task", task(None)).await;
     let mut anon = open("project_tasks", false).await.unwrap();
     let mut owner = open("project_tasks", true).await.unwrap();
+    let mut left_anon = open("all_project_tasks", false).await.unwrap();
+    let mut left_owner = open("all_project_tasks", true).await.unwrap();
+    let unmatched = json!([{"task_title":"Draft", "project_name":null}]);
     assert_eq!(rows(&mut anon).await, json!([]));
     assert_eq!(rows(&mut owner).await, json!([]));
+    assert_eq!(rows(&mut left_anon).await, unmatched);
+    assert_eq!(rows(&mut left_owner).await, unmatched);
+
     write("put_task", task(Some("p"))).await;
-    assert_eq!(rows(&mut anon).await, named("Original"));
-    assert_eq!(rows(&mut owner).await, named("Original"));
+    for stream in [&mut anon, &mut owner, &mut left_anon, &mut left_owner] {
+        assert_eq!(rows(stream).await, named("Original"));
+    }
 
     let before = served.hub.evaluations();
     write("put_project", project("unread", "Other", true)).await;
     write("put_project", project("p", "Renamed", true)).await;
-    assert_eq!(rows(&mut anon).await, named("Renamed"));
-    assert_eq!(rows(&mut owner).await, named("Renamed"));
-    assert_eq!(served.hub.evaluations() - before, 2);
+    for stream in [&mut anon, &mut owner, &mut left_anon, &mut left_owner] {
+        assert_eq!(rows(stream).await, named("Renamed"));
+    }
+    assert_eq!(served.hub.evaluations() - before, 4);
 
     write("put_project", project("p", "Private", false)).await;
     assert_eq!(rows(&mut anon).await, json!([]));
+    assert_eq!(rows(&mut left_anon).await, unmatched);
     assert_eq!(rows(&mut owner).await, named("Private"));
+    assert_eq!(rows(&mut left_owner).await, named("Private"));
     write("put_project", project("p", "Restored", true)).await;
-    assert_eq!(rows(&mut anon).await, named("Restored"));
-    assert_eq!(rows(&mut owner).await, named("Restored"));
+    for stream in [&mut anon, &mut owner, &mut left_anon, &mut left_owner] {
+        assert_eq!(rows(stream).await, named("Restored"));
+    }
 }

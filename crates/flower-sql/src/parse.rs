@@ -1,4 +1,4 @@
-use super::{JoinSource, invalid};
+use super::{JoinKind, JoinSource, invalid};
 use alloc::{boxed::Box, collections::BTreeSet, string::String, vec, vec::Vec};
 use flower_sdk::{Result, Value};
 
@@ -206,19 +206,23 @@ impl Parser {
         left_name: &str,
         left_alias: Option<&str>,
     ) -> Result<Option<(JoinSource, String)>> {
-        if !self.word("INNER") {
+        let kind = if self.word("INNER") {
+            JoinKind::Inner
+        } else if self.word("LEFT") {
+            JoinKind::Left
+        } else {
             if matches!(self.tokens.get(self.at), Some(Token::Word(kind)) if
-                ["JOIN", "RIGHT", "FULL", "CROSS", "NATURAL", "LEFT"].iter().any(|k| kind.eq_ignore_ascii_case(k)))
+                ["JOIN", "RIGHT", "FULL", "CROSS", "NATURAL"].iter().any(|k| kind.eq_ignore_ascii_case(k)))
             {
                 return Err(invalid(
-                    "expected explicit INNER JOIN between two local collections",
+                    "expected explicit INNER JOIN or LEFT JOIN between two local collections",
                 ));
             }
             if left_alias.is_some() {
                 return Err(invalid("source AS aliases require a named JOIN"));
             }
             return Ok(None);
-        }
+        };
         self.need("JOIN")?;
         let collection = self.ident()?;
         if left_name == collection {
@@ -249,6 +253,7 @@ impl Parser {
         };
         Ok(Some((
             JoinSource {
+                kind,
                 collection,
                 foreign_key: foreign_key.into(),
             },

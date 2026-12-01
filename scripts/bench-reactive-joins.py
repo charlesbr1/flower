@@ -32,6 +32,8 @@ def digest(binary):
 def run(output, case, width, pair, arm, binary, method, config):
     env = dict(os.environ, FLOWER_JOIN_METHOD=method, FLOWER_JOIN_N=str(config.n),
                FLOWER_JOIN_TICKS=str(config.ticks), FLOWER_JOIN_WIDTH=str(width),
+               FLOWER_JOIN_MATCHES=str(config.matches),
+               FLOWER_JOIN_SUBSCRIPTION_PARENTS=str(config.subscription_parents),
                FLOWER_JOIN_PERIOD_US=str(config.period_us))
     env["RUST_LOG"] = "warn"
     load = os.getloadavg()
@@ -79,11 +81,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--a", type=pathlib.Path, required=True)
     parser.add_argument("--b", type=pathlib.Path, required=True)
-    parser.add_argument("--method-a", default="manual", choices=["manual", "joined"])
-    parser.add_argument("--method-b", default="manual", choices=["manual", "joined"])
+    parser.add_argument("--method-a", default="manual", choices=["manual", "joined", "manual_left", "left_joined"])
+    parser.add_argument("--method-b", default="manual", choices=["manual", "joined", "manual_left", "left_joined"])
     parser.add_argument("--output", type=pathlib.Path, required=True)
     parser.add_argument("--pairs", type=int, default=7)
     parser.add_argument("--n", type=int, default=128)
+    parser.add_argument("--matches", type=int, choices=[0, 50, 100], default=100,
+                        help="percentage of tasks with a visible parent")
+    parser.add_argument("--subscription-parents", type=int, choices=[1, 10, 100], default=10)
     parser.add_argument("--ticks", type=int, default=48)
     parser.add_argument("--period-us", type=int, default=10000)
     parser.add_argument("--widths", type=int, nargs="+", default=[0, 1, 4, 16])

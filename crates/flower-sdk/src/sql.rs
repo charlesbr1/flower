@@ -105,7 +105,9 @@ pub struct SqlDef {
 /// Rust types; no macro relies on discovering declarations in another module.
 /// Use `Omittable<T>` for projected fields a policy can redact when returning
 /// rows from a typed callback; `typed::Field<T>` deliberately rejects encoding
-/// a redacted value.
+/// a redacted value. On the right of a LEFT JOIN, use `Option<T>` for an
+/// always-present field or key, and `Omittable<Option<T>>` for a field that
+/// a matched parent can omit. An unmatched row yields an explicit null.
 pub struct SqlQuery<P, R> {
     definition: SqlDef,
     marker: PhantomData<fn(P) -> R>,

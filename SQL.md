@@ -433,8 +433,10 @@ executes reads; the engine manifest loader rebinds at deployment.
 
 Host operations 35/36, named plans, scoped SDK endpoints and decimal schemas
 were introduced in **state_machine 10**. Indexed UPDATE introduced contract
-**0x5701**. The build supporting UPDATE and DELETE uses **0x5702** and
-**raft_wire 7**. It keeps durable partition plans and transaction footprints
+**0x5701** and DELETE introduced **0x5702**. The current write contract is
+**0x5703** with **raft_wire 7**. Peers must agree on exact-access proofs at
+deployment, on work charged to a batch, and on fatal mutation outcomes.
+The protocol keeps durable partition plans and transaction footprints
 with certified derived sources and precise receipt, timer and queue conflicts.
 Peer handshakes reject older members; deployments must not run in mixed
 groups. Storage-contract checks reject files claimed by earlier state machines.

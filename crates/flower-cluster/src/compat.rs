@@ -212,7 +212,9 @@ pub fn compatibility() -> &'static Compatibility {
         // distinct contract for its SQL-write ABI (0x57); independently
         // developed SQL extensions must negotiate a combined contract.
         // 0x5702: indexed DELETE plans use the same local write ABI.
-        state_machine: 0x5702,
+        // 0x5703: stricter exact-write proofs, bounded rollback and fuel
+        // accounting, and fatal errors take precedence over a guest failure.
+        state_machine: 0x5703,
         snapshot_format: SYNC_SNAPSHOT_VERSION,
         // 2: `$queue` rows split into ready (scope, priority, turn,
         // due), waiting, claimed, dead and completed classes under a
@@ -244,7 +246,7 @@ mod tests {
     #[test]
     fn members_must_support_every_write_plan_the_group_can_deploy() {
         let current = compatibility();
-        for previous in [12, 0x5701] {
+        for previous in [12, 0x5701, 0x5702] {
             let other = Compatibility {
                 state_machine: previous,
                 ..current.clone()

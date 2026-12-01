@@ -6,8 +6,12 @@ use flower_engine::{
 };
 use flower_sdk::Value;
 
-#[test]
-fn typed_sql_example_executes_through_real_wasm() {
+// A release qualification can replay this entire test with a previously
+// built guest. The normal suite builds the current SDK example.
+fn read_example() -> Vec<u8> {
+    if let Some(artifact) = std::env::var_os("FLOWER_TEST_SQL_READ_WASM") {
+        return std::fs::read(artifact).expect("prebuilt sql-queries Wasm");
+    }
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
@@ -33,7 +37,12 @@ fn typed_sql_example_executes_through_real_wasm() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let wasm = std::fs::read(target.join("wasm32-unknown-unknown/debug/sql_queries.wasm")).unwrap();
+    std::fs::read(target.join("wasm32-unknown-unknown/debug/sql_queries.wasm")).unwrap()
+}
+
+#[test]
+fn typed_sql_example_executes_through_real_wasm() {
+    let wasm = read_example();
     let mut runtime = WasmBackend::new().unwrap();
     runtime.register("sql", &wasm).unwrap();
     let manifest = runtime.manifest("sql").unwrap();

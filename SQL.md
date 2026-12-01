@@ -1,4 +1,4 @@
-# SQL: bounded, read-only queries over collections
+# Bounded SQL over Flower collections
 
 SDK convenience APIs accept any `FlowerType` parameter object, including `Value`.
 Both plan and endpoint handles offer `explain_typed`, returning `SqlExplain` with
@@ -8,17 +8,90 @@ available. Parser diagnostics carry zero-based UTF-8 `start_byte` and exclusive
 `end_byte` offsets; an end-of-input error has an empty span. Evaluator budget
 errors include the exhausted budget dimension in `details.budget`.
 
-Status: **implemented for single-collection reads**. Named typed plans,
+**Single-collection reads and indexed UPDATE are implemented.** Named typed plans,
 request-time SQL through scoped SDK endpoints,
 deployment binding, bounded scans, primary-key lookups, complete index equality
 buckets, logical value ordering and `EXPLAIN` are implemented. Stored value-ordered
 indexes, joins, aggregates, cursors and administrative ad hoc SQL remain future
 work, with their acceptance conditions below.
 
-SQL is another way to write a Flower read. A plan uses the invocation's pinned
+A read plan uses the invocation's pinned
 snapshot and staged overlay, existing collection policies, dependency tracking
-and shared fuel. It cannot write, cross databases, confer definer authority or
-create an HTTP endpoint. An ordinary query chooses the public API and access.
+and shared fuel. An ordinary query chooses its public API and access. A named
+write runs inside the declaring module’s mutation.
+
+## Indexed writes inside a Rust mutation
+
+Register a separate typed plan and its wrapping mutation in the module's `App`.
+The [compiled tasks example](web/docs/examples/snippets/src/collections.rs)
+uses the existing `by_project` index and maintains `by_owner_due` on reassignment.
+
+```rust
+use flower_sdk::{FlowerType, MutationCtx, Result, SqlBudget, SqlWrite, mutation};
+
+#[derive(FlowerType)]
+pub struct Reassign { pub project: String, pub new_owner: String }
+
+pub static REASSIGN: SqlWrite<Reassign> = SqlWrite::new(
+    "tasks.reassign",
+    "UPDATE tasks SET owner = :new_owner WHERE project = :project",
+    SqlBudget::new(256, 1_048_576, 1_000_000), 128,
+);
+
+#[mutation(http)]
+pub fn reassign_tasks(ctx: &mut MutationCtx<'_, '_>, project: String, new_owner: String)
+    -> Result<u32>
+{
+    REASSIGN.run(ctx, &Reassign { project, new_owner })
+}
+```
+
+The host binds a single local collection at deployment. WHERE must prove
+primary-key equality or equality on **every** component of a supported index.
+Legacy numeric keys/index components can encode signed zero in two ways. A
+numeric equality proves a single bucket for writes when its literal or the
+column/parameter contract excludes zero. Otherwise the planner needs another
+admissible equality. A primary key declared as a floating-point Number cannot
+supply this proof, because its legacy JSON codec can round fractional values
+during normalization. Integer primary keys use the ordinary safe-integer contract. These checks apply component by component to tuple
+keys. Decimal integer strings also lack an exact byte-equality proof.
+Additional predicates run on the policy-visible row. NULL comparison follows
+the read dialect. A partial composite prefix alone, a collection scan, joins
+and subqueries fail deployment. SET accepts a list of distinct stored,
+top-level fields and a named parameter or literal per field. The primary key is
+immutable. Parameter types must fit the target schema, including nullability,
+bounds and structural constraints. String patterns used by write parameters
+and assigned literals are compiled at deployment. A plan admits up to 64
+patterns of at most 4 KiB each with 1 MiB of compiled automata. Unsupported
+patterns fail deployment.
+
+`run` returns the number of distinct visible rows directly matched and admitted
+by the successful statement. An empty selection returns zero and an unchanged
+assignment counts once. Indirect writes from triggers do not add to the count.
+The host freezes targets in canonical key-byte order before staging the first
+change. Selection sees earlier writes in the same mutation. A missing key or
+empty index bucket registers a read dependency for conflict detection.
+Each row goes through ordinary write admission, field policy, validation and
+index maintenance. Untargeted hidden fields retain their stored values.
+
+Candidates count physical committed and staged entries, including hidden rows
+and entries shadowed by the overlay. The fourth argument bounds distinct
+targets from 1 through the candidate ceiling, inclusive. Temporary key lists,
+input, updated rows and old/new secondary index entries consume the logical
+byte and work budgets. Exhausting
+a statement ceiling returns `SQL_BUDGET`. A caught statement failure discards
+the whole batch and retains outside writes, dependencies and fuel charges.
+Fatal invocation errors abort the mutation. Settlement sees the entire batch.
+The preparation/replication path checks the final encoded transaction patch
+against the process limit (32 MiB by default), including downstream effects.
+Local direct execution does not encode a patch. Both paths enforce the SQL
+budgets and commit all staged effects atomically. Commit-time constraints can
+still reject the mutation after `run` succeeds.
+
+`SqlWrite::explain` is read-only. Write declarations live in the existing
+`sql` manifest array with `kind: "write"` and `targets`. The host accepts only
+a declared plan name, parameters and an explain flag on operation `0x57`.
+The read operations and request-time endpoints continue to accept only SELECT.
 
 ## Request-time SQL through a module query
 
@@ -183,7 +256,7 @@ LIMIT positive_integer_or_named_parameter
   `SELECT *` expands the collection's object fields, excluding the synthetic key.
   SQL reserves `_key`; a collection with a stored member of that name is refused.
 
-Unsupported syntax fails deployment. This includes qualified/cross-module
+Unsupported SELECT syntax fails deployment. This includes qualified/cross-module
 sources, joins, functions, arithmetic, `IN`, `BETWEEN`, `LIKE`, `DISTINCT`,
 aggregates, grouping, subqueries, CTEs, unions, windows and additional statements.
 Parser ceilings are 16KiB, 2,048 tokens, 128 predicate nodes, nesting/path depth
@@ -332,7 +405,7 @@ executes reads; the engine manifest loader rebinds at deployment.
 ## Compatibility and deployment
 
 Host operations 35/36, named plans, scoped SDK endpoints and decimal schemas
-were introduced in **state_machine 10**; the current build uses **state_machine 12**
+were introduced in **state_machine 10**; indexed UPDATE uses **state_machine 0x5701**
 and **raft_wire 7**, including durable partition plans and transaction footprints
 with certified derived sources and precise receipt, timer and queue conflicts.
 Peer handshakes reject older members; deployments must not run in mixed

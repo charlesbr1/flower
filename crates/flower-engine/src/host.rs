@@ -323,7 +323,14 @@ impl<'a> Host<'a> {
         }
         let saved_module = std::mem::replace(&mut self.session.module, module.to_string());
         let saved_caller = self.session.caller.replace(saved_module.clone());
+        // A query invoked inside a mutation or a planned transaction has its
+        // own read-only host context, including calls made through the raw ABI.
+        let saved_kind = self.session.kind;
+        if kind == CallKind::Query {
+            self.session.kind = CallerKind::Query;
+        }
         let outcome = self.invoke_runtime(kind, module, name, args);
+        self.session.kind = saved_kind;
         self.session.caller = saved_caller;
         self.session.module = saved_module;
         self.session.exit_call();
@@ -354,7 +361,14 @@ impl<'a> Host<'a> {
     }
 
     fn route(&mut self, op: u8, input: &[u8]) -> OpResult<Payload> {
-        self.session.spend(FUEL_OP)?;
+        // The write opcode accepts caller-provided parameters even if the
+        // plan name or envelope is invalid. Meter decoding before allocating.
+        let fuel = if op == HostOp::SqlWrite as u8 {
+            FUEL_OP.saturating_add(input.len() as u64)
+        } else {
+            FUEL_OP
+        };
+        self.session.spend(fuel)?;
         let args = Value::decode_binary(input)
             .map_err(|_| OpError::from(fail(codes::INVALID_VALUE, "bad host-call input")))?;
         let op = HostOp::from_u32(op as u32)
@@ -367,6 +381,7 @@ impl<'a> Host<'a> {
             HostOp::RawScan => Payload::Value(self.op_scan(args, true)?),
             HostOp::Range => Payload::Value(self.op_range(args)?),
             HostOp::Sql => Payload::Value(self.op_sql(args)?),
+            HostOp::SqlWrite => Payload::Value(self.op_sql_write(args)?),
             HostOp::SqlDynamic => Payload::Value(self.op_sql_dynamic(args)?),
             HostOp::Call => Payload::Envelope(self.op_call(args)?),
             HostOp::Set => {
@@ -604,7 +619,7 @@ impl<'a> Host<'a> {
     }
 
     /// Look up a collection descriptor.
-    pub(crate) fn collection_def(&self, module: &str, name: &str) -> OpResult<&CollectionDef> {
+    pub(crate) fn collection_def(&self, module: &str, name: &str) -> OpResult<&'a CollectionDef> {
         self.descriptors
             .get(module)
             .and_then(|defs| defs.collection(name))
@@ -1443,25 +1458,34 @@ impl<'a> Host<'a> {
                 )?
             }
         };
-        if let Err(error) = def.value_schema.parse(&value) {
-            return Err(OpError::from(fail(
-                codes::SCHEMA_MISMATCH,
-                format!(
-                    "value for `{name}` invalid at {}: {}",
-                    error.path, error.message
-                ),
-            )));
-        }
-        // Guest values that cannot render (non-finite numbers) are guest
-        // errors, not store corruption.
-        let json = render(&value)
-            .map_err(|_| OpError::from(fail(codes::INVALID_VALUE, "value is not storable")))?;
+        let json = Self::validated_record(&def, &value)?;
         let collection = self.collection_id(&module, &name)?;
         self.maintain_indexes(&module, &def, collection, &key, Some(&json))?;
         self.session
             .staged
             .stage_record(collection, key, Some(json));
         Ok(())
+    }
+
+    fn validate_record(def: &CollectionDef, value: &Value) -> OpResult<()> {
+        if let Err(error) = def.value_schema.parse(value) {
+            return Err(OpError::from(fail(
+                codes::SCHEMA_MISMATCH,
+                format!(
+                    "value for `{}` invalid at {}: {}",
+                    def.name, error.path, error.message
+                ),
+            )));
+        }
+        Ok(())
+    }
+
+    fn validated_record(def: &CollectionDef, value: &Value) -> OpResult<Vec<u8>> {
+        Self::validate_record(def, value)?;
+        // Guest values that cannot render (non-finite numbers) are guest
+        // errors, not store corruption.
+        render(value)
+            .map_err(|_| OpError::from(fail(codes::INVALID_VALUE, "value is not storable")))
     }
 
     /// Stage the delete of a descriptor row, recording the removed row
@@ -1500,6 +1524,22 @@ impl<'a> Host<'a> {
         new: Option<&[u8]>,
     ) -> OpResult<()> {
         let old = self.read_record(collection, key)?;
+        // Decode one frame at a time: an ordinary set need not retain both
+        // full records just to extract their index components.
+        self.maintain_indexes_from(module, def, key, old.as_deref(), new, |json, fields| {
+            Ok(index_components(json, fields)?)
+        })
+    }
+
+    fn maintain_indexes_from<T: Copy>(
+        &mut self,
+        module: &str,
+        def: &CollectionDef,
+        key: &[u8],
+        old: Option<T>,
+        new: Option<T>,
+        mut components: impl FnMut(T, &[String]) -> OpResult<Option<Vec<Vec<u8>>>>,
+    ) -> OpResult<()> {
         for index in &def.indexes {
             let qualified = qualify_index(module, &def.name, &index.name);
             let Some(id) = self
@@ -1508,19 +1548,14 @@ impl<'a> Host<'a> {
             else {
                 continue;
             };
-            if let Some(old) = old.as_ref()
-                && let Some(components) = index_components(old, &index.fields)?
-            {
-                self.session
-                    .staged
-                    .stage_index(id, components, key.to_vec(), false);
-            }
-            if let Some(new) = new
-                && let Some(components) = index_components(new, &index.fields)?
-            {
-                self.session
-                    .staged
-                    .stage_index(id, components, key.to_vec(), true);
+            for (image, present) in [(old, false), (new, true)] {
+                if let Some(image) = image
+                    && let Some(parts) = components(image, &index.fields)?
+                {
+                    self.session
+                        .staged
+                        .stage_index(id, parts, key.to_vec(), present);
+                }
             }
         }
         Ok(())
@@ -2456,16 +2491,27 @@ pub(crate) fn index_components(
     json: &[u8],
     fields: &[String],
 ) -> Result<Option<Vec<Vec<u8>>>, Error> {
-    let value = parse_value(json)?;
-    let map = match value {
-        Value::Object(map) => map,
-        _ => return Err(Error::corrupt("indexed row is not an object")),
+    index_parts(&parse_value(json)?, fields, fields.len(), |_| Ok(()))
+}
+
+fn index_parts<E: From<Error>>(
+    value: &Value,
+    fields: &[String],
+    capacity: usize,
+    mut charge: impl FnMut(usize) -> Result<(), E>,
+) -> Result<Option<Vec<Vec<u8>>>, E> {
+    let Value::Object(map) = value else {
+        return Err(Error::corrupt("indexed row is not an object").into());
     };
-    let mut components = Vec::with_capacity(fields.len());
+    let mut components = Vec::with_capacity(capacity);
     for field in fields {
         match map.get(field) {
             None | Some(Value::Null) => return Ok(None),
-            Some(value) => components.push(render(value)?),
+            Some(value) => {
+                let part = render(value)?;
+                charge(part.len().saturating_add(4))?;
+                components.push(part);
+            }
         }
     }
     Ok(Some(components))

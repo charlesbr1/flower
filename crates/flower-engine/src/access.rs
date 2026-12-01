@@ -1056,10 +1056,35 @@ impl Folded {
                 }
             }
         }
+        self.authorize_put(
+            collection,
+            key,
+            previous,
+            &next,
+            |name| cleared_hidden.contains(&name),
+            rows,
+            timed,
+        )?;
+        Ok(next)
+    }
+
+    /// Check the final stored image. Explicit writes to a field must be
+    /// authorized even when its hidden value coincides with the assignment.
+    #[allow(clippy::too_many_arguments)]
+    fn authorize_put(
+        &self,
+        collection: &str,
+        key: &Value,
+        previous: Option<&Value>,
+        next: &Value,
+        forced: impl Fn(&str) -> bool,
+        rows: &mut dyn Rows,
+        timed: &mut bool,
+    ) -> OpResult<()> {
         let at = At {
             key: Some(key),
             row: previous,
-            next: Some(&next),
+            next: Some(next),
             args: None,
         };
         let row_rule = if previous.is_some() {
@@ -1072,9 +1097,8 @@ impl Folded {
         }
         for field in &self.fields {
             let before = previous.and_then(|row| lookup(row, std::slice::from_ref(&field.name)));
-            let after = lookup(&next, std::slice::from_ref(&field.name));
-            let forced = cleared_hidden.contains(&field.name.as_str());
-            if before == after && !forced {
+            let after = lookup(next, std::slice::from_ref(&field.name));
+            if before == after && !forced(&field.name) {
                 continue;
             }
             let allowed = match (&field.write, &field.read) {
@@ -1082,7 +1106,7 @@ impl Folded {
                 // Change only what you can read: in the stored row, or in
                 // the new one for an insert.
                 (None, Some(_)) => {
-                    Folded::field_readable(field, key, previous.unwrap_or(&next), rows, timed)?
+                    Folded::field_readable(field, key, previous.unwrap_or(next), rows, timed)?
                 }
                 (None, None) => true,
             };
@@ -1090,7 +1114,7 @@ impl Folded {
                 return Err(denied(collection));
             }
         }
-        Ok(next)
+        Ok(())
     }
 
     /// When every row the caller may read holds one string in one
@@ -1268,6 +1292,33 @@ impl<'a> Host<'a> {
     ) -> OpResult<Value> {
         self.checking(module, |rows, timed| {
             policy.admit_put(collection, key, previous, next, clear, rows, timed)
+        })
+    }
+
+    /// Admit a SQL UPDATE whose post-image already retains every unassigned
+    /// field, including ones hidden from the predicate. Every named target
+    /// field requires write access; guessing a hidden value cannot bypass it.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn admit_assignments(
+        &mut self,
+        module: &str,
+        collection: &str,
+        policy: &Folded,
+        key: &Value,
+        previous: &Value,
+        next: &Value,
+        assignments: &[(&str, &Value)],
+    ) -> OpResult<()> {
+        self.checking(module, |rows, timed| {
+            policy.authorize_put(
+                collection,
+                key,
+                Some(previous),
+                next,
+                |field| assignments.iter().any(|(name, _)| *name == field),
+                rows,
+                timed,
+            )
         })
     }
 

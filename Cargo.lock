@@ -1520,6 +1520,7 @@ name = "flower-sql"
 version = "0.0.20261105"
 dependencies = [
  "flower-sdk",
+ "regex-automata",
 ]
 
 [[package]]

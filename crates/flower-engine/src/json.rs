@@ -136,6 +136,24 @@ mod tests {
     }
 
     #[test]
+    fn signed_zeros_have_distinct_storage_keys_and_index_components() {
+        let field = ["rank".to_string()];
+        for (text, json) in [
+            (b"0".as_slice(), br#"{"rank":0}"#.as_slice()),
+            (b"-0", br#"{"rank":-0}"#),
+        ] {
+            assert_eq!(parse_value(text).unwrap(), Value::Number(0.0));
+            assert_eq!(canonicalize_key(text).unwrap().unwrap(), text);
+            assert_eq!(
+                crate::host::index_components(json, &field)
+                    .unwrap()
+                    .unwrap(),
+                [text]
+            );
+        }
+    }
+
+    #[test]
     fn malformed_text_fails() {
         assert!(parse_value(b"").is_err());
         assert!(parse_value(b"{oops}").is_err());

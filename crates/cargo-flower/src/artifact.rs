@@ -250,7 +250,7 @@ fn summary(module: &ModuleDef, manifest: &serde_json::Value) -> Summary {
     let count = |kind: DefKind| module.def_kinds.values().filter(|k| **k == kind).count();
     Summary {
         sql_endpoints: module.sql_endpoints.len(),
-        sql_plans: module.sql.len(),
+        sql_plans: module.sql.len() + module.sql_writes.len(),
         collections: module.collections.len(),
         queries: count(DefKind::Query),
         mutations: count(DefKind::Mutation),

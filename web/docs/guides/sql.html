@@ -1,5 +1,5 @@
-<h1>SQL queries</h1>
-<p class="lede">Run bounded, read-only SQL through ordinary module queries. Declare a typed plan for a fixed statement, or a scoped endpoint for statements supplied at request time.</p>
+<h1>Bounded SQL</h1>
+<p class="lede">Run bounded SQL reads through module queries and indexed writes through mutations. Declare a typed plan for a fixed statement, or a scoped endpoint for statements supplied at request time.</p>
 
 <h2 id="endpoint">Request-time SQL</h2>
 <p>A <code>SqlEndpoint</code> fixes the local collections a statement may read and its resource ceilings. A wrapping query chooses the public name and access rules. The endpoint itself creates no HTTP route. SQL reads the invocation's pinned snapshot, sees staged writes, and applies the enclosing authority's row and field policies.</p>
@@ -27,7 +27,7 @@ cargo flower call --db demo --module shop --name sql_explain --args-file query.j
 
 <h2 id="dialect">Supported dialect</h2>
 <p>Statements select from one local collection, using <code>*</code> or projections, aliases, named parameters, comparisons, <code>IS NULL</code>, <code>IS NOT NULL</code>, <code>AND</code>, <code>OR</code>, <code>NOT</code>, ordering and a mandatory <code>LIMIT</code>. Access the primary key with <code>_key</code>, tuple keys with <code>_key[n]</code>, and declared nested fields through paths. LIMIT must be between 1 and 10,000.</p>
-<p>Ordering follows logical values, including exact decimal integers, with a deterministic key tie-breaker. Joins, aggregates, arbitrary functions, writes and continuation cursors are not implemented. Results are complete for the statement's limit at one snapshot.</p>
+<p>Ordering follows logical values, including exact decimal integers, with a deterministic key tie-breaker. Joins, aggregates, arbitrary functions and continuation cursors are not implemented. Results are complete for the statement's limit at one snapshot.</p>
 
 <h2 id="budgets">Access paths and limits</h2>
 <p>The planner can use primary-key equality, a complete secondary-index equality bucket, or a bounded collection scan. <code>require_index()</code> rejects a named plan at deployment, or a dynamic statement at execution, when no supported index path is proven. Legacy index ordering does not support SQL range pushdown or partial-prefix optimization.</p>
@@ -39,5 +39,16 @@ cargo flower call --db demo --module shop --name sql_explain --args-file query.j
 <p>The CLI command explains a named plan offline. For a request-time statement, call the module's <code>sql_explain</code> query.</p>
 <p><code>SQL_INVALID</code> covers syntax, binding and unsupported access paths. Parser diagnostics include zero-based UTF-8 <code>start_byte</code> and exclusive <code>end_byte</code>; end-of-input failures have an empty span. <code>SQL_BUDGET</code> reports exhaustion; evaluator failures identify the dimension in <code>details.budget</code>. Parameter contract errors use <code>INVALID_ARGUMENT</code>. An endpoint scope refusal uses <code>ACCESS_DENIED</code>.</p>
 
+<h2 id="writes">Reassign a project’s tasks</h2>
+<p>Register the write and its mutation alongside the collection. During deployment the host proves the WHERE clause can look up an exact primary key or a complete equality bucket of a local index. SET accepts distinct, stored top-level fields and compatible named parameters or literals.</p>
+<pre><code class="language-rust" data-include="examples/snippets/src/collections.rs#reassign-project"></code></pre>
+<p>This plan permits 256 physical candidates, including hidden and staged entries, 1 MiB of logical temporary data, 1,000,000 work units and 128 targets. At invocation it freezes the visible matching keys, applies each update under the mutation's write policies and preserves untargeted hidden fields. The returned count includes each directly matched row once, even when the owner was already correct. An empty group returns zero.</p>
+<p>A refused row or an exceeded statement ceiling rolls the entire statement back. A mutation can catch a recoverable error and keep its other writes. Fuel exhaustion is fatal. All rows and their secondary indexes publish together after transaction checks. A query may call <code>explain</code> to inspect the plan. Request-time SQL remains read-only.</p>
+
+<p>Build and deploy the task example, then use its <code>put_project</code> and <code>put_task</code> mutations to populate a project. With existing tasks in project <code>p</code>, reassign them in one call.</p>
+<pre><code class="language-bash">cargo flower build --manifest-path web/docs/examples/Cargo.toml --package doc-snippets
+cargo flower deploy --db demo --module tasks --wasm .flower/doc-snippets.wasm
+cargo flower call --db demo --module tasks --name reassign_tasks --mutation --args '{"project":"p","new_owner":"ada"}'</code></pre>
+
 <h2 id="compatibility">Compatibility</h2>
-<p>SQL host operations and decimal schemas require state-machine compatibility version 10. The stored value format remains 4. Existing store-contract checks require backup/restore into a fresh directory across a contract change; see <a href="../reference/cli.html#serve">the upgrade procedure</a>. Value-ordered indexes, snapshot-retaining pagination and cross-group recovery changes remain future work.</p>
+<p>SQL host operations and decimal schemas require state-machine compatibility version 10. Indexed writes require state-machine contract 0x5701. The stored value format remains 4. Existing store-contract checks require backup/restore into a fresh directory across a contract change; see <a href="../reference/cli.html#serve">the upgrade procedure</a>. Value-ordered indexes, snapshot-retaining pagination and cross-group recovery changes remain future work.</p>

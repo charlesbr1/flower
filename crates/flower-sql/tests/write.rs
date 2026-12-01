@@ -1,0 +1,337 @@
+extern crate alloc;
+
+use std::collections::BTreeMap;
+
+use flower_sdk::{FlowerType, SqlBudget, Value, error::codes, schema::v};
+use flower_sql::{Access, Index, Plan, SQL_BUDGET, SQL_INVALID, WritePlan, write_collection};
+
+#[derive(FlowerType)]
+struct Task {
+    project: String,
+    owner: String,
+    status: Option<String>,
+    rank: u32,
+}
+#[derive(FlowerType)]
+struct Params {
+    project: Option<String>,
+    owner: String,
+}
+
+fn budget() -> SqlBudget {
+    SqlBudget::new(4, 4096, 16_384)
+}
+
+fn catalog() -> Vec<Index> {
+    vec![Index {
+        name: "by_project_status".into(),
+        fields: vec!["project".into(), "status".into()],
+    }]
+}
+
+fn bind(sql: &str) -> flower_sdk::Result<WritePlan> {
+    WritePlan::bind(
+        sql,
+        String::SCHEMA,
+        Task::SCHEMA,
+        Params::SCHEMA,
+        budget(),
+        2,
+        &catalog(),
+    )
+}
+fn params(project: Option<&str>) -> Value {
+    Params {
+        project: project.map(Into::into),
+        owner: "bob".into(),
+    }
+    .encode()
+    .unwrap()
+}
+
+#[test]
+fn writes_require_a_local_exact_access_and_constant_assignments() {
+    for sql in [
+        "UPDATE tasks SET owner = :owner",
+        "UPDATE tasks SET owner = :owner WHERE project = :project",
+        "UPDATE tasks SET owner = :owner WHERE _key = :owner OR owner = :owner",
+        "UPDATE tasks SET owner = :owner WHERE project = :project AND status IS NULL",
+        "UPDATE tasks SET owner = project WHERE _key = 'x'",
+        "UPDATE tasks SET owner.first = 'a' WHERE _key = 'x'",
+        "UPDATE tasks SET _key = :owner WHERE _key = 'x'",
+        "UPDATE tasks SET owner = 'a', owner = 'b' WHERE _key = 'x'",
+        "UPDATE tasks SET rank = -1 WHERE _key = 'x'",
+        "UPDATE tasks SET rank = 1.5 WHERE _key = 'x'",
+        "UPDATE tasks SET owner = NULL WHERE _key = 'x'",
+        "UPDATE tasks SET owner = :project WHERE _key = 'x'",
+        "UPDATE tasks SET status = :missing WHERE _key = 'x'",
+        "UPDATE tasks SET absent = NULL WHERE _key = 'x'",
+        "UPDATE other.tasks SET owner = 'a' WHERE _key = 'x'",
+        "UPDATE tasks AS t SET owner = 'a' WHERE t._key = 'x'",
+        "UPDATE tasks SET owner = (SELECT owner FROM tasks LIMIT 1) WHERE _key = 'x'",
+        "UPDATE tasks JOIN users SET owner = 'a' WHERE _key = 'x'",
+        "UPDATE tasks SET owner = 'a' FROM users WHERE _key = 'x'",
+        "UPDATE tasks SET owner = 'a' WHERE _key = 'x' LIMIT 1",
+        "UPDATE tasks SET owner = 'a' WHERE _key = 'x'; SELECT owner FROM tasks LIMIT 1",
+        "SELECT owner FROM tasks LIMIT 1",
+    ] {
+        assert_eq!(bind(sql).unwrap_err().code, SQL_INVALID, "{sql}");
+    }
+    let sql = "update tasks set status = null, rank = 4, owner = :owner where project = :project and _key = 'a';";
+    let p = params(Some("project"));
+    let plan = bind(sql).unwrap();
+    assert_eq!(write_collection(sql).unwrap(), "tasks");
+    assert_eq!(
+        plan.access(&p).unwrap(),
+        Access::PrimaryKey(&Value::from("a"))
+    );
+    assert_eq!(
+        plan.assignments(&p).unwrap(),
+        [
+            ("status", &Value::Null),
+            ("rank", &Value::Number(4.0)),
+            ("owner", &Value::from("bob"))
+        ]
+    );
+    assert!(flower_sql::collection(sql).is_err());
+    assert!(Plan::bind_dynamic(sql, String::SCHEMA, Task::SCHEMA, &p, budget(), false).is_err());
+}
+
+#[test]
+fn complete_index_equality_and_null_follow_read_predicates() {
+    let plan =
+        bind("UPDATE tasks SET project = :owner WHERE status = 'open' AND :project = project")
+            .unwrap();
+    let p = params(Some("alpha"));
+    let Access::IndexEquality { index, components } = plan.access(&p).unwrap() else {
+        panic!()
+    };
+    assert_eq!(index, "by_project_status");
+    assert_eq!(components, [&Value::from("alpha"), &Value::from("open")]);
+    assert_eq!(plan.access(&params(None)).unwrap(), Access::Empty);
+    let mut selector = plan.selector(&p, 128).unwrap();
+    let key = Value::from("x");
+    let mut shown = BTreeMap::from([
+        ("project".into(), Value::from("alpha")),
+        ("status".into(), Value::from("open")),
+    ]);
+    assert!(
+        selector
+            .matches(&key, &Value::Object(shown.clone()))
+            .unwrap()
+    );
+    shown.remove("status");
+    assert!(
+        !selector
+            .matches(&key, &Value::Object(shown.clone()))
+            .unwrap()
+    );
+    shown.insert("status".into(), Value::Null);
+    assert!(!selector.matches(&key, &Value::Object(shown)).unwrap());
+    let info = plan.explain();
+    assert_eq!(info.as_object().unwrap()["max_targets"], Value::Number(2.0));
+    assert_eq!(
+        info.as_object().unwrap()["access"],
+        Value::from("index_equality")
+    );
+}
+
+#[test]
+fn invalid_arguments_are_rejected_before_target_access() {
+    let plan = bind("UPDATE tasks SET owner = :owner WHERE _key = :project").unwrap();
+    for invalid in [
+        Value::Null,
+        Value::Object(BTreeMap::new()),
+        Value::Object(BTreeMap::from([
+            ("owner".into(), Value::Number(1.0)),
+            ("project".into(), Value::Null),
+        ])),
+        Value::Object(BTreeMap::from([
+            ("owner".into(), Value::from("")),
+            ("project".into(), Value::Null),
+            ("extra".into(), Value::Null),
+        ])),
+    ] {
+        assert_eq!(
+            plan.access(&invalid).unwrap_err().code,
+            codes::INVALID_ARGUMENT
+        );
+    }
+    let sql = "UPDATE tasks SET rank = 0 WHERE _key = 'a'";
+    for cap in [0, 5] {
+        assert!(
+            WritePlan::bind(
+                sql,
+                String::SCHEMA,
+                Task::SCHEMA,
+                Params::SCHEMA,
+                budget(),
+                cap,
+                &[]
+            )
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn targets_and_postimage_amplification_are_bounded_before_copy() {
+    let plan = bind("UPDATE tasks SET owner = :owner WHERE _key = :project").unwrap();
+    let p = params(Some("a"));
+    let mut selector = plan.selector(&p, 128).unwrap();
+    selector.retain_target(&Value::from("a")).unwrap();
+    selector.retain_target(&Value::from("b")).unwrap();
+    let err = selector.retain_target(&Value::from("c")).unwrap_err();
+    assert_eq!(err.code, SQL_BUDGET);
+    assert_eq!(
+        err.details.unwrap().as_object().unwrap()["budget"],
+        Value::from("targets")
+    );
+    let mut selector = plan.selector(&p, 128).unwrap();
+    let row = Value::Object(BTreeMap::new());
+    let arg = Value::from("x".repeat(2200));
+    let before = selector.work();
+    assert_eq!(
+        selector
+            .charge_update(&row, &[("owner", &arg), ("status", &arg)])
+            .unwrap_err()
+            .code,
+        SQL_BUDGET
+    );
+    assert!(selector.work() > before);
+    let mut selector = plan.selector(&p, 128).unwrap();
+    selector.limit_work(1);
+    assert_eq!(
+        selector.matches(&Value::from("a"), &row).unwrap_err().code,
+        SQL_BUDGET
+    );
+}
+
+#[test]
+fn pattern_constraints_cover_literals_and_nested_parameters() {
+    const ID: flower_sdk::schema::Schema = v::string().pattern("^[A-Z]{2}$").build();
+    const IDS: flower_sdk::schema::Schema = v::array(&ID);
+    const TASK: flower_sdk::schema::Schema =
+        v::object(&[v::field("code", ID), v::field("ids", IDS)]);
+    const ARGS: flower_sdk::schema::Schema = v::object(&[v::field("ids", IDS)]);
+    let bind = |sql| WritePlan::bind(sql, String::SCHEMA, TASK, ARGS, budget(), 1, &[]);
+    assert!(bind("UPDATE tasks SET code = 'x' WHERE _key = 'a'").is_err());
+    let plan = bind("UPDATE tasks SET code = 'XY', ids = :ids WHERE _key = 'a'").unwrap();
+    for (id, valid) in [("US", true), ("a1", false)] {
+        let p = Value::Object(BTreeMap::from([(
+            "ids".into(),
+            Value::Array(vec![Value::from(id)]),
+        )]));
+        assert_eq!(plan.access(&p).is_ok(), valid);
+    }
+}
+
+#[test]
+fn signed_zero_cannot_make_a_write_skip_an_equal_key_or_index_component() {
+    const INT: flower_sdk::schema::Schema = v::int().build();
+    const NUM: flower_sdk::schema::Schema = v::number().build();
+    const POS: flower_sdk::schema::Schema = v::number().min(1.0).build();
+    const TASK: flower_sdk::schema::Schema =
+        v::object(&[v::field("rank", NUM), v::field("project", String::SCHEMA)]);
+    const ARGS: flower_sdk::schema::Schema = v::object(&[v::field("n", NUM), v::field("pos", POS)]);
+    let indexes = [
+        Index {
+            name: "by_rank".into(),
+            fields: vec!["rank".into()],
+        },
+        Index {
+            name: "by_project".into(),
+            fields: vec!["project".into()],
+        },
+    ];
+    let bind = |pred: &str| {
+        WritePlan::bind(
+            &format!("UPDATE tasks SET rank = 0 WHERE {pred}"),
+            INT,
+            TASK,
+            ARGS,
+            budget(),
+            1,
+            &indexes,
+        )
+    };
+    for pred in [
+        "_key = -0",
+        "_key = 0",
+        "rank = :n",
+        "_key = :n",
+        "rank = -0.0",
+    ] {
+        assert!(bind(pred).is_err(), "{pred}");
+    }
+    for pred in [
+        "_key = -1",
+        "_key = :pos",
+        "rank = :n AND rank = 2",
+        "_key = NULL",
+    ] {
+        assert!(bind(pred).is_ok(), "{pred}");
+    }
+    let p = bind("_key = 0 AND project = 'p'").unwrap();
+    assert_eq!(
+        p.explain().as_object().unwrap()["index"],
+        Value::from("by_project")
+    );
+    const TUPLE: flower_sdk::schema::Schema = v::tuple(&[INT, String::SCHEMA]);
+    const TUPLE_PARAMS: flower_sdk::schema::Schema = v::object(&[v::field("tuple", TUPLE)]);
+    assert!(
+        WritePlan::bind(
+            "UPDATE tasks SET rank = 0 WHERE _key = :tuple",
+            TUPLE,
+            TASK,
+            TUPLE_PARAMS,
+            budget(),
+            1,
+            &[]
+        )
+        .is_err()
+    );
+    for key in [NUM, POS] {
+        assert!(
+            WritePlan::bind(
+                "UPDATE tasks SET rank = 0 WHERE _key = :pos",
+                key,
+                TASK,
+                ARGS,
+                budget(),
+                1,
+                &[]
+            )
+            .is_err()
+        );
+    }
+    const FLOAT_TUPLE: flower_sdk::schema::Schema = v::tuple(&[POS, String::SCHEMA]);
+    const FLOAT_TUPLE_PARAMS: flower_sdk::schema::Schema =
+        v::object(&[v::field("tuple", FLOAT_TUPLE)]);
+    assert!(
+        WritePlan::bind(
+            "UPDATE tasks SET rank = 0 WHERE _key = :tuple",
+            FLOAT_TUPLE,
+            TASK,
+            FLOAT_TUPLE_PARAMS,
+            budget(),
+            1,
+            &[]
+        )
+        .is_err()
+    );
+    assert!(bind("rank = :pos").is_ok());
+    // A nonzero bound on the stored value is enough for a scalar parameter.
+    assert!(
+        WritePlan::bind(
+            "UPDATE tasks SET rank = 0 WHERE _key = :n",
+            v::int().min(1).build(),
+            TASK,
+            ARGS,
+            budget(),
+            1,
+            &[]
+        )
+        .is_ok()
+    );
+}

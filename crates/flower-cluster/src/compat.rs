@@ -208,7 +208,10 @@ pub fn compatibility() -> &'static Compatibility {
         // read footprints; managed X25519 shared handles scoped to each invocation.
         // 12: participant footprints certify cached derived sources;
         // receipt and snapshot-backed queue/timer conflicts are precise.
-        state_machine: 12,
+        // 0x5701: module-local indexed UPDATE plans. This branch uses a
+        // distinct contract for its SQL-write ABI (0x57); independently
+        // developed SQL extensions must negotiate a combined contract.
+        state_machine: 0x5701,
         snapshot_format: SYNC_SNAPSHOT_VERSION,
         // 2: `$queue` rows split into ready (scope, priority, turn,
         // due), waiting, claimed, dead and completed classes under a
@@ -236,6 +239,17 @@ pub fn contract() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_only_sql_members_cannot_join_a_write_capable_group() {
+        let current = compatibility();
+        let read_only = Compatibility {
+            state_machine: 12,
+            ..current.clone()
+        };
+        assert!(!current.compatible_with(&read_only));
+        assert_ne!(current.stored(), read_only.stored());
+    }
 
     #[test]
     fn builds_differing_only_in_version_are_compatible() {

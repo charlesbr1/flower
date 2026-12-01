@@ -287,14 +287,28 @@ impl Parser {
     }
 }
 
-pub(crate) fn parse(sql: &str) -> Result<Ast> {
+fn statement<T>(sql: &str, body: impl FnOnce(&mut Parser) -> Result<T>) -> Result<T> {
     let (tokens, spans) = lex(sql)?;
     let mut p = Parser {
         tokens,
         at: 0,
         nodes: 0,
     };
-    let result = (|| {
+    let result = body(&mut p).and_then(|value| {
+        p.symbol(';');
+        if p.at != p.tokens.len() {
+            return Err(invalid("unsupported SQL clause or additional statement"));
+        }
+        Ok(value)
+    });
+    result.map_err(|error| {
+        let (start, end) = spans.get(p.at).copied().unwrap_or((sql.len(), sql.len()));
+        at_span(error, start, end)
+    })
+}
+
+pub(crate) fn parse(sql: &str) -> Result<Ast> {
+    statement(sql, |p| {
         p.need("SELECT")?;
         let star = p.symbol('*');
         let mut projection = Vec::new();
@@ -352,10 +366,6 @@ pub(crate) fn parse(sql: &str) -> Result<Ast> {
         }
         p.need("LIMIT")?;
         let limit = p.expr()?;
-        p.symbol(';');
-        if p.at != p.tokens.len() {
-            return Err(invalid("unsupported SQL clause or additional statement"));
-        }
         Ok(Ast {
             collection,
             projection,
@@ -364,9 +374,50 @@ pub(crate) fn parse(sql: &str) -> Result<Ast> {
             order,
             limit,
         })
-    })();
-    result.map_err(|error| {
-        let (start, end) = spans.get(p.at).copied().unwrap_or((sql.len(), sql.len()));
-        at_span(error, start, end)
+    })
+}
+
+pub(crate) struct WriteAst {
+    pub collection: String,
+    pub predicate: Predicate,
+    pub assignments: Vec<(String, Expr)>,
+}
+
+pub(crate) fn parse_write(sql: &str) -> Result<WriteAst> {
+    statement(sql, |p| {
+        p.need("UPDATE")?;
+        let collection = p.ident()?;
+        p.need("SET")?;
+        let mut assignments = Vec::new();
+        let mut names = BTreeSet::new();
+        loop {
+            let name = p.ident()?;
+            if name == "_key" || !names.insert(name.clone()) {
+                return Err(invalid(
+                    "cannot assign the primary key or assign a field twice",
+                ));
+            }
+            if p.tokens.get(p.at) != Some(&Token::Op(Compare::Eq)) {
+                return Err(invalid("expected = after a top-level stored field"));
+            }
+            p.at += 1;
+            let rhs = p.expr()?;
+            if !matches!(rhs, Expr::Param(_) | Expr::Literal(_)) {
+                return Err(invalid("SET requires a named parameter or a literal"));
+            }
+            assignments.push((name, rhs));
+            if assignments.len() > 64 {
+                return Err(invalid("at most 64 SET assignments"));
+            }
+            if !p.symbol(',') {
+                break;
+            }
+        }
+        p.need("WHERE")?;
+        Ok(WriteAst {
+            collection,
+            predicate: p.predicate(0, 0)?,
+            assignments,
+        })
     })
 }

@@ -48,7 +48,11 @@ pub(crate) enum Path {
     },
 }
 
-fn equality<'a>(predicate: &'a Predicate, field: &str) -> Option<&'a Expr> {
+fn equality<'a>(
+    predicate: &'a Predicate,
+    field: &str,
+    exact: &impl Fn(&Expr) -> bool,
+) -> Option<&'a Expr> {
     fn side<'a>(left: &Expr, right: &'a Expr, field: &str) -> Option<&'a Expr> {
         if matches!(left, Expr::Path(parts) if matches!(parts.as_slice(), [Part::Field(name)] if name == field))
             && matches!(right, Expr::Param(_) | Expr::Literal(_))
@@ -59,8 +63,10 @@ fn equality<'a>(predicate: &'a Predicate, field: &str) -> Option<&'a Expr> {
         }
     }
     match predicate {
-        Predicate::And(a, b) => equality(a, field).or_else(|| equality(b, field)),
-        Predicate::Compare(a, Compare::Eq, b) => side(a, b, field).or_else(|| side(b, a, field)),
+        Predicate::And(a, b) => equality(a, field, exact).or_else(|| equality(b, field, exact)),
+        Predicate::Compare(a, Compare::Eq, b) => side(a, b, field)
+            .or_else(|| side(b, a, field))
+            .filter(|expr| exact(expr)),
         _ => None, // Equalities inside OR/NOT are not required conjuncts.
     }
 }
@@ -79,7 +85,7 @@ fn exact_bytes(schema: Schema, tuple_key: bool) -> bool {
     }
 }
 
-fn value<'a>(expr: &'a Expr, params: &'a Value) -> Result<&'a Value> {
+pub(super) fn value<'a>(expr: &'a Expr, params: &'a Value) -> Result<&'a Value> {
     match expr {
         Expr::Literal(value) => Ok(value),
         Expr::Param(name) => params
@@ -94,11 +100,26 @@ impl Plan {
     /// Choose a policy-equivalent access path from the deployed catalog.
     /// `allow_scan = false` rejects deployment when no safe path exists.
     /// Choosing indexes by name makes the result independent of catalog order.
-    pub fn with_indexes(mut self, indexes: &[Index], allow_scan: bool) -> Result<Self> {
+    pub fn with_indexes(self, indexes: &[Index], allow_scan: bool) -> Result<Self> {
+        self.choose_indexes::<false>(indexes, allow_scan)
+    }
+
+    pub(super) fn with_write_indexes(self, indexes: &[Index]) -> Result<Self> {
+        self.choose_indexes::<true>(indexes, false)
+    }
+
+    fn choose_indexes<const WRITE: bool>(
+        mut self,
+        indexes: &[Index],
+        allow_scan: bool,
+    ) -> Result<Self> {
         self.access = Path::Scan;
         if let Some(predicate) = &self.ast.predicate {
             if exact_bytes(self.key, true)
-                && let Some(expr) = equality(predicate, "_key")
+                && (!WRITE || crate::write::stable_write_key(self.key))
+                && let Some(expr) = equality(predicate, "_key", &|rhs| {
+                    !WRITE || self.exact_write_selector(self.key, rhs)
+                })
             {
                 self.access = Path::Key(expr.clone());
             } else if let Schema::Object { fields } = self.value {
@@ -115,7 +136,9 @@ impl Plan {
                         if !exact_bytes(field.schema, false) {
                             break;
                         }
-                        let Some(expr) = equality(predicate, name) else {
+                        let Some(expr) = equality(predicate, name, &|rhs| {
+                            !WRITE || self.exact_write_selector(field.schema, rhs)
+                        }) else {
                             break;
                         };
                         values.push(expr.clone());

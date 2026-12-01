@@ -2205,11 +2205,10 @@ async fn run(command: Command) -> Result<(), String> {
             let plan = module
                 .sql
                 .get(&plan)
+                .map(|read| read.explain())
+                .or_else(|| module.sql_writes.get(&plan).map(|write| write.explain()))
                 .ok_or_else(|| "SQL plan is not declared".to_string())?;
-            println!(
-                "{}",
-                plan.explain().canonical_json().map_err(|e| e.message)?
-            );
+            println!("{}", plan.canonical_json().map_err(|e| e.message)?);
             Ok(())
         }
         Command::Contract { command } => run_contract(command),
@@ -3359,11 +3358,16 @@ fn run_contract(command: ContractCommand) -> Result<(), String> {
                 println!("  {}: {}", trigger.name, trigger.source);
             }
             println!("sql plans:");
-            let plans: BTreeMap<_, _> = module.sql.iter().collect();
+            let plans: BTreeMap<_, _> = module
+                .sql
+                .iter()
+                .map(|(n, p)| (n, p.explain()))
+                .chain(module.sql_writes.iter().map(|(n, p)| (n, p.explain())))
+                .collect();
             for (name, plan) in plans {
                 println!(
                     "  {name}: {}",
-                    plan.explain().canonical_json().map_err(|e| e.message)?
+                    plan.canonical_json().map_err(|e| e.message)?
                 );
             }
             println!("sql endpoints:");
@@ -3495,6 +3499,21 @@ fn diff_modules(old: &ModuleDef, current: &ModuleDef) -> bool {
             }
             (Some(old), Some(current)) if old.source != current.source => {
                 println!("~ trigger {name} source changed to {}", current.source)
+            }
+            _ => {}
+        }
+    }
+    for name in old
+        .sql_writes
+        .keys()
+        .chain(current.sql_writes.keys())
+        .collect::<BTreeSet<_>>()
+    {
+        match (old.sql_writes.get(name), current.sql_writes.get(name)) {
+            (None, Some(_)) => println!("+ SQL write plan {name}"),
+            (Some(_), None) => println!("- SQL write plan {name}"),
+            (Some(old), Some(current)) if old != current => {
+                println!("~ SQL write plan {name} changed")
             }
             _ => {}
         }

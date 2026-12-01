@@ -1,5 +1,7 @@
 use super::*;
 
+mod write;
+
 struct SqlInput {
     rows: BTreeMap<Vec<u8>, Vec<u8>>,
     bytes: usize,
@@ -135,41 +137,7 @@ impl Host<'_> {
         let collection = self.collection_id(&module, name)?;
         let budget = plan.budget();
         let bytes = plan.input_bytes_limit(params)?.min(budget.work as usize);
-        let input = match access {
-            flower_sql::Access::CollectionScan => {
-                self.sql_scan(collection, budget.candidates as usize, bytes)
-            }
-            flower_sql::Access::PrimaryKey(key) => self.sql_key(collection, key, bytes),
-            flower_sql::Access::IndexEquality { index, components } => {
-                let (index, arity) = self.index_id(&module, name, index)?;
-                if arity != components.len() {
-                    return Err(fail(flower_sql::SQL_INVALID, "SQL index arity changed").into());
-                }
-                self.sql_index(
-                    collection,
-                    index,
-                    &components,
-                    budget.candidates as usize,
-                    bytes,
-                )
-            }
-            flower_sql::Access::Empty => Ok(SqlInput {
-                rows: BTreeMap::new(),
-                bytes: 0,
-            }),
-        };
-        let input = match input {
-            Ok(input) => input,
-            Err(error) => {
-                // A failed scan may already have decoded a prefix of its input.
-                // Charge its work ceiling so catching the failure cannot evade
-                // the invocation's shared fuel through repeated partial scans.
-                if error.failure.code == flower_sql::SQL_BUDGET {
-                    self.session.spend(budget.work.into())?;
-                }
-                return Err(error);
-            }
-        };
+        let input = self.sql_input(&module, name, collection, access, budget, bytes)?;
         let mut evaluator = plan.evaluator(params, input.bytes)?;
         let guard = self.guard(&module, name);
         let outcome = (|| {
@@ -195,6 +163,52 @@ impl Host<'_> {
         // SQL's work ceiling is in addition to the invocation's shared fuel.
         self.session.spend(evaluator.work().into())?;
         Ok(Value::Array(outcome?))
+    }
+
+    fn sql_input(
+        &mut self,
+        module: &str,
+        name: &str,
+        collection: u32,
+        access: flower_sql::Access<'_>,
+        budget: flower_sdk::SqlBudget,
+        bytes: usize,
+    ) -> OpResult<SqlInput> {
+        let input = match access {
+            flower_sql::Access::CollectionScan => {
+                self.sql_scan(collection, budget.candidates as usize, bytes)
+            }
+            flower_sql::Access::PrimaryKey(key) => self.sql_key(collection, key, bytes),
+            flower_sql::Access::IndexEquality { index, components } => {
+                let (index, arity) = self.index_id(module, name, index)?;
+                if arity != components.len() {
+                    return Err(fail(flower_sql::SQL_INVALID, "SQL index arity changed").into());
+                }
+                self.sql_index(
+                    collection,
+                    index,
+                    &components,
+                    budget.candidates as usize,
+                    bytes,
+                )
+            }
+            flower_sql::Access::Empty => Ok(SqlInput {
+                rows: BTreeMap::new(),
+                bytes: 0,
+            }),
+        };
+        match input {
+            Ok(input) => Ok(input),
+            Err(error) => {
+                // A failed scan may already have decoded a prefix of its input.
+                // Charge its work ceiling so catching the failure cannot evade
+                // the invocation's shared fuel through repeated partial scans.
+                if error.failure.code == flower_sql::SQL_BUDGET {
+                    self.session.spend(budget.work.into())?;
+                }
+                Err(error)
+            }
+        }
     }
 
     fn sql_record(&self, collection: u32, key: &[u8], bytes: usize) -> OpResult<Option<Vec<u8>>> {

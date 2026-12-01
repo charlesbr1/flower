@@ -1,0 +1,215 @@
+//! Bound SQL writes share the SQL reader's bounded probes and the mutation
+//! lane's ordinary admission, indexes, savepoints and commit-time effects.
+
+use super::*;
+use flower_sdk::schema::Schema;
+
+struct Target {
+    key: Vec<u8>,
+    parsed_key: Value,
+    stored: Vec<u8>,
+}
+
+impl Host<'_> {
+    pub(in crate::host) fn op_sql_write(&mut self, args: Value) -> OpResult<Value> {
+        let args = expect_array(args, 3, "SQL write takes [plan, params, explain]")?;
+        let name = expect_str(&args[0], "SQL write plan")?;
+        let Value::Bool(explain) = args[2] else {
+            return Err(fail(flower_sql::SQL_INVALID, "SQL explain must be boolean").into());
+        };
+        if !explain {
+            self.session.check_write()?;
+        }
+        let module = self.session.module.clone();
+        let plan = self
+            .descriptors
+            .get(&module)
+            .and_then(|module| module.sql_writes.get(name))
+            .cloned()
+            .ok_or_else(|| {
+                fail(
+                    flower_sql::SQL_INVALID,
+                    "SQL write plan is not declared by the calling module",
+                )
+            })?;
+        if explain {
+            return Ok(plan.explain());
+        }
+        let name = plan.collection();
+        self.check_read(&module, name, false)?;
+        self.check_write_target(&module, name)?;
+        self.policy
+            .allow_write(self.session.principal.as_ref(), &module, name)?;
+        let params = &args[1];
+        let budget = plan.budget();
+        // route charged the actual argument bytes before decoding; rejecting
+        // a small invalid argument need not consume a large plan's ceiling.
+        let access = plan.access(params)?;
+        if matches!(access, flower_sql::Access::CollectionScan) {
+            return Err(fail(
+                flower_sql::SQL_INVALID,
+                "SQL writes require an exact access path",
+            )
+            .into());
+        }
+        let collection = self.collection_id(&module, name)?;
+        let bytes = plan.input_bytes_limit(params)?.min(budget.work as usize);
+        let input = self.sql_input(&module, name, collection, access, budget, bytes)?;
+        let mut selector = match plan.selector(params, input.bytes) {
+            Ok(selector) => selector,
+            Err(error) => {
+                self.session.spend(input.bytes as u64)?;
+                return Err(error.into());
+            }
+        };
+        let guard = self.guard(&module, name);
+        let def = self.collection_def(&module, name)?;
+        self.session.push_savepoint();
+        let outcome = (|| {
+            let assignments = plan.assignments(params)?;
+            let preserve_wire = match def.value_schema {
+                Schema::Object { fields } => fields.iter().any(|field| {
+                    can_contain_number(field.schema)
+                        && !assignments.iter().any(|(name, _)| *name == field.name)
+                }),
+                _ => false,
+            };
+            let mut targets = Vec::new();
+            // The input is ordered by canonical primary key. Finish testing
+            // every WHERE on the same overlay, before admission or staging.
+            for (key, stored) in input.rows {
+                let parsed_key = parse_value(&key)?;
+                let row = parse_value(&stored)?;
+                let shown = match guard.as_deref() {
+                    Some(policy) => {
+                        self.session.spend(FUEL_ROW)?;
+                        let Some(shown) = self.shown(&module, policy, &parsed_key, row, &[])?
+                        else {
+                            continue;
+                        };
+                        shown
+                    }
+                    None => row,
+                };
+                selector.limit_work(self.session.fuel_left());
+                if selector.matches(&parsed_key, &shown)? {
+                    selector.retain_target(&parsed_key)?;
+                    targets.push(Target {
+                        key,
+                        parsed_key,
+                        stored,
+                    });
+                }
+            }
+            let count = targets.len();
+            for target in targets {
+                self.session.spend(FUEL_OP)?;
+                selector.limit_work(self.session.fuel_left());
+                let previous = parse_value(&target.stored)?;
+                selector.charge_update(&previous, &assignments)?;
+                let next = assigned_value(previous.clone(), &assignments)?;
+                if let Some(policy) = guard.as_deref() {
+                    self.admit_assignments(
+                        &module,
+                        name,
+                        policy,
+                        &target.parsed_key,
+                        &previous,
+                        &next,
+                        &assignments,
+                    )?;
+                }
+                let json = if preserve_wire {
+                    Self::validate_record(def, &next)?;
+                    patch_wire_fields(&target.stored, &assignments)?
+                } else {
+                    Self::validated_record(def, &next)?
+                };
+                if !def.indexes.is_empty() {
+                    // Index the stored representation just as a unitary set
+                    // does. The storage decoder and the ABI need not round an
+                    // arbitrary binary floating-point value in the same way.
+                    let indexed = parse_value(&json)?;
+                    self.maintain_indexes_from(
+                        &module,
+                        def,
+                        &target.key,
+                        Some(&previous),
+                        Some(&indexed),
+                        |image, fields| {
+                            // Even one secondary index can repeat a large component.
+                            selector.charge_index_bytes(target.key.len().saturating_add(128))?;
+                            index_parts(image, fields, fields.len().min(8), |bytes| {
+                                Ok(selector.charge_index_bytes(bytes)?)
+                            })
+                        },
+                    )?;
+                }
+                self.session
+                    .staged
+                    .stage_record(collection, target.key, Some(json));
+            }
+            Ok(Value::Number(count as f64))
+        })();
+        // Roll back even when final accounting exhausts invocation fuel.
+        // pop_savepoint restores staged effects; work and observed reads stay.
+        let outcome = self
+            .session
+            .spend(selector.work().into())
+            .map_err(OpError::from)
+            .and(outcome);
+        self.session.pop_savepoint(outcome.is_err());
+        outcome
+    }
+}
+
+fn assigned_value(mut previous: Value, assignments: &[(&str, &Value)]) -> OpResult<Value> {
+    let Value::Object(ref mut fields) = previous else {
+        return Err(Error::corrupt("bound UPDATE row is not an object").into());
+    };
+    for &(name, value) in assignments {
+        fields.insert(name.to_owned(), value.clone());
+    }
+    Ok(previous)
+}
+
+fn can_contain_number(schema: Schema) -> bool {
+    match schema {
+        Schema::Number { .. } | Schema::Int { .. } | Schema::Json => true,
+        Schema::Array { element } | Schema::Nullable { inner: element } => {
+            can_contain_number(*element)
+        }
+        Schema::Object { fields } => fields.iter().any(|f| can_contain_number(f.schema)),
+        Schema::Tuple { elements } => elements.iter().copied().any(can_contain_number),
+        _ => false,
+    }
+}
+
+/// Some stored floats change by one ULP on each decode/re-encode cycle.
+/// Carry over untouched fields verbatim so assigning another column cannot
+/// change their values, indexes or policy visibility.
+fn patch_wire_fields(stored: &[u8], assignments: &[(&str, &Value)]) -> OpResult<Vec<u8>> {
+    use serde_json::value::RawValue;
+    use std::borrow::Cow;
+    let original: BTreeMap<String, &RawValue> = serde_json::from_slice(stored)
+        .map_err(|_| Error::corrupt("bound UPDATE row is not a JSON object"))?;
+    let mut fields: BTreeMap<_, Cow<'_, str>> = original
+        .into_iter()
+        .map(|(name, field)| (name, Cow::Borrowed(field.get())))
+        .collect();
+    for &(name, value) in assignments {
+        fields.insert(name.to_owned(), Cow::Owned(value.canonical_json()?));
+    }
+    let mut out = Vec::with_capacity(stored.len());
+    out.push(b'{');
+    for (i, (name, field)) in fields.into_iter().enumerate() {
+        if i != 0 {
+            out.push(b',');
+        }
+        out.extend_from_slice(Value::String(name).canonical_json()?.as_bytes());
+        out.push(b':');
+        out.extend_from_slice(field.as_bytes());
+    }
+    out.push(b'}');
+    Ok(out)
+}

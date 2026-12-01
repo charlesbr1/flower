@@ -1,4 +1,4 @@
-//! A deliberately small, read-only SQL dialect. Parsing and binding happen at
+//! Bounded SQL reads and named set writes. Named plans are parsed and bound at
 //! deployment. Evaluation sees only policy-filtered rows supplied by the host.
 //! All scans, expression work and retained bytes have explicit ceilings.
 
@@ -8,7 +8,9 @@ extern crate alloc;
 mod access;
 mod dynamic;
 mod parse;
+mod write;
 pub use access::{Access, Index};
+pub use write::{WritePlan, WriteSelector, write_collection};
 
 use alloc::{
     collections::BTreeMap,

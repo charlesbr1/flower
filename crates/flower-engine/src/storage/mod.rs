@@ -20,6 +20,7 @@ pub mod keys;
 pub mod overlay;
 
 use std::cell::Cell;
+use std::ops::Bound;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
@@ -897,6 +898,25 @@ impl ReadTxn {
     ) -> Result<Option<Vec<Vec<u8>>>> {
         let scope = index_prefix(db, index, components)?;
         let end = prefix_end(&scope);
+        // A speculative overlay can contain arbitrarily many deletions
+        // invisible to the merged-row visitor. Stop after limit + 1 physical
+        // entries and retry on the materialized state. Invalidate the read set
+        // even if the guest catches this provisional budget failure.
+        if let Source::Overlay(_, overlay) = &self.source
+            && self.reads.is_some()
+        {
+            let entries = overlay.table(SnapshotTable::IndexEntries);
+            let upper = end.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
+            if entries.len() > limit
+                && entries
+                    .range::<[u8], _>((Bound::Included(scope.as_slice()), upper))
+                    .nth(limit)
+                    .is_some()
+            {
+                self.record_untracked();
+                return Ok(None);
+            }
+        }
         with_table!(self, SnapshotTable::IndexEntries, |table| {
             let mut keys = Vec::new();
             let mut used = 0usize;
@@ -1809,7 +1829,6 @@ impl WriteTxn {
         after: Option<&[u8]>,
         budget: usize,
     ) -> Result<(usize, Option<Vec<u8>>)> {
-        use std::ops::Bound;
         let after = after.filter(|cursor| !cursor.is_empty());
         if budget == 0 {
             return Ok((0, Some(after.map(<[u8]>::to_vec).unwrap_or_default())));
@@ -2130,6 +2149,37 @@ mod tests {
         let mut dir = std::env::temp_dir();
         dir.push(format!("flower-engine-test-{name}-{}", std::process::id()));
         dir
+    }
+
+    #[test]
+    fn bounded_index_read_reprepares_if_overlay_tombstones_exceed_candidate_budget() {
+        let db = redb::Database::builder()
+            .create_with_backend(redb::backends::InMemoryBackend::new())
+            .unwrap();
+        let store = GroupStore::from_database(db, None).unwrap();
+        let mut overlay = Overlay::default();
+        for group in [b"wanted", b"others"] {
+            for i in 0..5 {
+                let key = encode_index_key(b"db", 1, &[group], &[i]).unwrap();
+                overlay.set(SnapshotTable::IndexEntries, key, None);
+            }
+        }
+        let reads = Arc::new(Mutex::new(ReadSet::default()));
+        let read = store
+            .begin_overlay(Arc::new(overlay), Some(reads.clone()))
+            .unwrap();
+        assert_eq!(
+            read.index_keys_bounded(b"db", 1, &[b"wanted"], 5, 4096)
+                .unwrap(),
+            Some(vec![])
+        );
+        assert!(!reads.lock().unwrap().overflowed());
+        assert_eq!(
+            read.index_keys_bounded(b"db", 1, &[b"wanted"], 4, 4096)
+                .unwrap(),
+            None
+        );
+        assert!(reads.lock().unwrap().overflowed());
     }
 
     /// An in-memory file counting its syncs.

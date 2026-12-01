@@ -8,8 +8,9 @@ devices follow as synced replicas with offline intent queues.
 
 See `spec.md` for the architecture and API specification.
 
-Bounded read-only SQL is available through typed named plans and scoped SDK
-endpoints accepting SQL text through ordinary module queries.
+Bounded SQL reads are available through typed named plans and scoped SDK
+endpoints. Mutations can execute a deployment-bound indexed UPDATE with a
+`SqlWrite` handle.
 See [SQL semantics and limits](SQL.md) and the
 [working example](examples/sql-queries/src/lib.rs).
 

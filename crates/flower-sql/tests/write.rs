@@ -208,6 +208,27 @@ fn targets_and_postimage_amplification_are_bounded_before_copy() {
 }
 
 #[test]
+fn postimage_meter_stops_at_the_first_oversized_assignment() {
+    let plan = bind("UPDATE tasks SET owner = :owner WHERE _key = :project").unwrap();
+    let p = params(Some("a"));
+    let row = Value::Object(BTreeMap::new());
+    let large = Value::Array(vec![Value::Null; 4096]);
+    let debit = |values: &[(&str, &Value)]| {
+        let mut selector = plan.selector(&p, 0).unwrap();
+        let err = selector.charge_update(&row, values).unwrap_err();
+        assert_eq!(
+            err.details.unwrap().as_object().unwrap()["budget"],
+            Value::from("bytes")
+        );
+        selector.work()
+    };
+    assert_eq!(
+        debit(&[("a", &large)]),
+        debit(&[("a", &large), ("b", &large), ("c", &large)])
+    );
+}
+
+#[test]
 fn pattern_constraints_cover_literals_and_nested_parameters() {
     const ID: flower_sdk::schema::Schema = v::string().pattern("^[A-Z]{2}$").build();
     const IDS: flower_sdk::schema::Schema = v::array(&ID);

@@ -307,15 +307,16 @@ impl WriteSelector<'_> {
     /// assignment values. Reusing the same parameter for several fields costs
     /// its full size for every assignment, on every target.
     pub fn charge_update(&mut self, row: &Value, assignments: &[(&str, &Value)]) -> Result<()> {
-        let bytes =
-            assignments
-                .iter()
-                .fold(payload_size(row).saturating_add(128), |size, (name, v)| {
-                    size.saturating_add(4)
-                        .saturating_add(name.len())
-                        .saturating_add(payload_size(v))
-                });
-        self.reserve(bytes)
+        self.reserve(payload_size(row).saturating_add(128))?;
+        for (name, value) in assignments {
+            // Stop before traversing another (possibly repeated) nested value.
+            self.reserve(
+                4usize
+                    .saturating_add(name.len())
+                    .saturating_add(payload_size(value)),
+            )?;
+        }
+        Ok(())
     }
 
     /// Reserve the directly deleted image for the transaction's deletion

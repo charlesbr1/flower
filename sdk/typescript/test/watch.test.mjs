@@ -434,3 +434,145 @@ test("explicit identity invalidation clears every active watch and drops queued 
   assert.equal(fresh.latest.value, "new account");
   fresh.cancel();
 });
+
+test("times out a watch that never receives response headers and reopens it", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const source = stream();
+  let firstSignal;
+  let attempts = 0;
+  const { sub, errors } = observe(async (signal) => {
+    if (++attempts > 1) return source.response;
+    firstSignal = signal;
+    return new Promise((_resolve, reject) => {
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+    });
+  });
+  try {
+    await settled();
+    t.mock.timers.tick(20_000);
+    await settled();
+    assert.equal(firstSignal.aborted, true);
+    assert.equal(errors[0]?.error.kind, "transport");
+    assert.equal(errors[0]?.reconnecting, true);
+    t.mock.timers.tick(250);
+    source.send(snapshot(9, "recovered"));
+    await settled();
+    assert.equal(sub.latest.value, "recovered");
+    t.mock.timers.tick(20_000);
+    await settled();
+    assert.equal(source.canceled, false);
+    assert.equal(attempts, 2);
+  } finally {
+    sub.cancel();
+  }
+});
+
+test("honors a gateway's Retry-After and stops on an incompatible version", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let attempts = 0;
+  const { sub, errors } = observe(async () => {
+    if (++attempts === 1)
+      return new Response("Maintenance", { status: 503, headers: { "Retry-After": "3" } });
+    return Response.json(
+      { ok: false, code: "overloaded", message: "Busy" },
+      { status: 503, headers: { "x-flower-protocol-version": "2" } },
+    );
+  });
+  try {
+    await settled();
+    assert.equal(errors[0]?.reconnecting, true);
+    t.mock.timers.tick(2999);
+    await settled();
+    assert.equal(attempts, 1);
+    t.mock.timers.tick(1);
+    await settled();
+    assert.equal(attempts, 2);
+    assert.equal(errors[1]?.error.kind, "invalid-response");
+    assert.equal(errors[1]?.reconnecting, false);
+  } finally {
+    sub.cancel();
+  }
+});
+
+test("new watch histories establish fresh baselines even within one stream", async () => {
+  const source = stream();
+  const { sub, values } = observe(async () => source.response);
+  const send = (revision, history) =>
+    source.send(`event: snapshot\ndata: ${JSON.stringify({ revision, history, value: true })}\n\n`);
+  try {
+    send(27, { group: "east", incarnation: "1" });
+    send(28, { group: "east", incarnation: "1" });
+    send(0, { group: "east", incarnation: "2" });
+    send(1, { group: "west", incarnation: "2" });
+    await settled();
+    assert.deepEqual(
+      values.map(({ reset }) => reset),
+      [true, false, true, true],
+    );
+  } finally {
+    sub.cancel();
+  }
+});
+
+test("multiline data survives empty fields, trailing comments and a late event name", async () => {
+  const source = stream();
+  const { sub, values, errors } = observe(async () => source.response);
+  source.send(
+    [
+      "ignored",
+      "data",
+      "data: {",
+      'data:"revision": 1,',
+      ":heartbeat",
+      'data:"value": "été"',
+      "data:}",
+      "data:",
+      "event: snapshot",
+      "",
+      "",
+    ].join("\r\n"),
+  );
+  await settled();
+  assert.deepEqual(values, [{ reset: true, revision: 1n, value: "été" }]);
+  assert.deepEqual(errors, []);
+  sub.cancel();
+});
+
+test("a 403 on reconnect clears the previous snapshot while its body is still arriving", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const first = stream();
+  const denial = stream();
+  let attempts = 0;
+  const { sub, errors } = observe(async () =>
+    ++attempts === 1 ? first.response : new Response(denial.response.body, { status: 403 }),
+  );
+  try {
+    first.send(snapshot(9, "private"));
+    first.close();
+    await settled();
+    assert.equal(sub.latest.value, "private");
+    t.mock.timers.tick(250);
+    await settled();
+    assert.equal(sub.latest, undefined);
+    denial.send('{"ok":false,"code":"unauthorized","message":"expired"}');
+    denial.close();
+    await settled();
+    assert.equal(errors.at(-1).error.kind, "authorization");
+    assert.equal(errors.at(-1).reconnecting, false);
+  } finally {
+    sub.cancel();
+  }
+});
+
+test("invalid UTF-8 in an HTTP refusal cannot become a declared error", async () => {
+  const bytes = Uint8Array.of(
+    ...encoder.encode('{"ok":false,"code":"CLOSED","message":"'),
+    0xff,
+    ...encoder.encode('"}'),
+  );
+  const { errors } = observe(async () => new Response(bytes, { status: 422 }));
+  await settled();
+  assert.equal(errors[0]?.error.kind, "invalid-response");
+  assert.equal(errors[0]?.error.status, 422);
+  assert.equal(errors[0]?.reconnecting, false);
+});

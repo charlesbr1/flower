@@ -224,3 +224,124 @@ test("two read tokens for one response must agree in both scope and counters", (
     else assert.equal(result.error.kind, "invalid-response");
   }
 });
+
+test("only HTTP 200 confirms a completed call", () => {
+  for (const status of [201, 202, 206]) {
+    const { error } = decodeCall(
+      '{"ok":true,"value":null,"revision":0,"position":1}',
+      http(status),
+      true,
+    );
+    assert.equal(error.kind, "invalid-response");
+    assert.equal(error.execution, "unknown");
+    assert.equal(error.status, status);
+  }
+});
+
+test("v1 body-buffer refusals identify writes that never reached Flower", () => {
+  for (const [status, message] of [
+    [413, "request body too large"],
+    [400, "request body failed"],
+  ]) {
+    const headers = { "content-type": "text/plain; charset=utf-8" };
+    for (const version of [{}, { "x-flower-protocol-version": "1" }]) {
+      const refusal = decodeCall(message, http(status, { ...headers, ...version }), true).error;
+      assert.equal(refusal.kind, "server");
+      assert.equal(refusal.execution, "not_started");
+      assert.equal(refusal.status, status);
+      assert.equal(refusal.message, message);
+    }
+    for (const [body, metadata] of [
+      ["invalid upstream reply", headers],
+      [message, { ...headers, "x-flower-protocol-version": "2" }],
+      [message, { "content-type": "text/html" }],
+    ]) {
+      const failure = decodeCall(body, http(status, metadata), true).error;
+      assert.equal(failure.kind, "invalid-response");
+      assert.equal(failure.execution, "unknown");
+    }
+  }
+});
+
+test("a decided refusal to replay a released receipt leaves the original action unresolved", () => {
+  const receipt = {
+    ok: false,
+    code: "receipt_released",
+    message: "no longer retained",
+    revision: 3,
+    position: 4,
+    duplicate: false,
+  };
+  const problem = {
+    status: 422,
+    code: receipt.code,
+    message: receipt.message,
+    origin: "application",
+    execution: "decided",
+    retryable: false,
+  };
+  const { error } = decodeCall(JSON.stringify({ ...receipt, problem }), http(422), true);
+  assert.equal(error.execution, "unknown");
+  assert.equal(error.reportedExecution, "decided");
+  assert.equal(error.code, "receipt_released");
+  assert.equal(error.position, 4n);
+});
+
+test("effective backoff honors Retry-After on both Flower and gateway responses", (t) => {
+  const now = Date.UTC(2026, 11, 1, 0, 0, 0);
+  t.mock.method(Date, "now", () => now);
+  const retry = "Tue, 01 Dec 2026 00:00:02 GMT";
+  const refused = '{"ok":false,"code":"overloaded","message":"full","retry_after_ms":110}';
+  for (const header of [
+    "2",
+    retry,
+    "Tuesday, 01-Dec-26 00:00:02 GMT",
+    "Tue Dec  1 00:00:02 2026",
+  ]) {
+    const response = http(503, { "retry-after": header });
+    const { error } = decodeCall(refused, response, false);
+    assert.equal(error.retryAfterMs, 2000n);
+    assert.equal(error.reportedRetryAfterMs, 110n);
+    const malformed = decodeCall("<html>Unavailable</html>", response, false).error;
+    assert.equal(malformed.retryAfterMs, 2000n);
+    assert.equal(malformed.kind, "invalid-response");
+  }
+  assert.equal(
+    decodeCall(refused, http(503, { "retry-after": "1.5" }), false).error.retryAfterMs,
+    110n,
+  );
+});
+
+test("base64url read tokens reject nonzero unused bits that atob ignores", () => {
+  let text = JSON.stringify(fixtures.find((f) => f.name === "full-width-token").payload);
+  while (Buffer.byteLength(text) % 3 === 0) text += " ";
+  const canonical = Buffer.from(text).toString("base64url");
+  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+  const changed = canonical.slice(0, -1) + alphabet[alphabet.indexOf(canonical.at(-1)) + 1];
+  assert.deepEqual(Buffer.from(changed, "base64url"), Buffer.from(canonical, "base64url"));
+  assert.equal(
+    decodeCall('{"ok":true,"value":null}', http(200, { "x-flower-read-token": changed }), false)
+      .error.kind,
+    "invalid-response",
+  );
+});
+
+test("Flower values cannot silently overflow to a JavaScript infinity", () => {
+  const result = decodeCall('{"ok":true,"value":{"amount":1e400}}', http(), false);
+  assert.equal(result.error.kind, "invalid-response");
+  assert.match(result.error.message, /finite/);
+});
+
+test("rounding cannot turn a fractional token version or problem status into a supported integer", () => {
+  const token = JSON.stringify(fixtures.find((f) => f.name === "full-width-token").payload).replace(
+    '"version":1',
+    '"version":1.0000000000000000001',
+  );
+  assert.equal(
+    decodeCall(`{"ok":true,"value":null,"read_token":${token}}`, http(), false).error.kind,
+    "invalid-response",
+  );
+  const text =
+    '{"ok":false,"code":"E","message":"m","problem":{"status":422.000000000000000001,"code":"E","message":"m","origin":"application","execution":"decided","retryable":false}}';
+  assert.equal(decodeCall(text, http(422), false).error.kind, "invalid-response");
+});

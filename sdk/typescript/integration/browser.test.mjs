@@ -44,8 +44,11 @@ test(
     });
     await a.waitForFunction(() => window.snapshots.length === 1);
     const initial = await a.evaluate(() => window.snapshots[0].tips);
+    assert.equal(await a.evaluate(() => window.snapshots[0].reset), true);
     assert.equal(await tip(), initial + 1);
     await a.waitForFunction((wanted) => window.snapshots.at(-1)?.tips === wanted, initial + 1);
+    assert.equal(await a.evaluate(() => window.snapshots.at(-1).reset), false);
+    assert.equal(proxy.attempts, 1);
 
     proxy.disconnect();
     await a.waitForFunction(() => window.errors.some((event) => event.reconnecting));

@@ -197,7 +197,7 @@ export function startOfflineWatch<T, E>(
     pending = undefined;
     watch?.cancel();
     const notice = wholeScope ? { scope } : { scope, key };
-    const currentStamp = () => stamp === revocationStamp();
+    const currentStamp = () => active && !identity.aborted && stamp === revocationStamp();
     const removal = lease
       ? wholeScope
         ? store.invalidateScope(scope, lease)

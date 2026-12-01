@@ -1,3 +1,5 @@
+import { sortJsonObject } from "./json.js";
+
 /** Stable, opaque local identifiers supplied by the signed-in application. */
 export interface OfflineScope {
   readonly account: string;
@@ -12,12 +14,13 @@ function nonempty(value: string, label: string): string {
 }
 
 export function scopeKey(endpoint: URL, db: string, module: string, scope: OfflineScope): string {
-  // The client resolves its absolute /v1 paths against the endpoint origin.
   if (endpoint.protocol !== "http:" && endpoint.protocol !== "https:") {
     throw new TypeError("Offline views require an HTTP or HTTPS endpoint");
   }
+  // The client treats its base path as a directory, appending one slash when absent.
+  const path = endpoint.pathname.replace(/\/$/, "");
   return JSON.stringify([
-    endpoint.origin,
+    endpoint.origin + path,
     db,
     module,
     nonempty(scope.account, "account ID"),
@@ -29,14 +32,5 @@ export function viewKey(version: string, name: string, wireArgs: unknown): strin
   nonempty(version, "view version");
   // Work from the wire encoding. A getter or toJSON on the caller's arguments
   // must never run a second time and select a different view from the request.
-  return JSON.stringify([version, name, wireArgs], (_key, value: unknown) => {
-    if (value === null || typeof value !== "object" || Array.isArray(value)) return value;
-    const record = value as Record<string, unknown>;
-    // fromEntries creates own data properties, including "__proto__".
-    return Object.fromEntries(
-      Object.keys(record)
-        .sort()
-        .map((key) => [key, record[key]]),
-    );
-  });
+  return JSON.stringify([version, name, wireArgs], sortJsonObject);
 }

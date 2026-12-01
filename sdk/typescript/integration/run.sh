@@ -14,6 +14,17 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 1' INT TERM
 
+# Install exactly what an application receives. The consumer has no development
+# dependencies and resolves the SDK by its public package name.
+mkdir "$temp/consumer"
+archive=$(cd sdk/typescript && npm pack --silent --pack-destination "$temp")
+(
+  cd "$temp/consumer"
+  printf '%s\n' '{"type":"module","private":true}' > package.json
+  npm install --offline --ignore-scripts --no-audit --no-fund "$temp/$archive"
+)
+cp sdk/typescript/integration/calls.test.mjs "$temp/consumer/"
+
 cargo build --locked -p cargo-flower
 target=$(cargo metadata --format-version 1 --no-deps | node -pe 'JSON.parse(require("fs").readFileSync(0)).target_directory')
 cli="$target/debug/cargo-flower"
@@ -56,4 +67,6 @@ export FLOWER_TEST_BEARER
 FLOWER_TEST_BEARER=$(FLOWER_ADMIN_TOKEN="$admin" node integration/provision.mjs)
 export FLOWER_ROUTE_TOKENS
 FLOWER_ROUTE_TOKENS=$(FLOWER_ADMIN_TOKEN="$admin" node integration/provision-routes.mjs)
-node --test --test-concurrency=1 integration/*.test.mjs
+export FLOWER_TEST_ENTRY
+FLOWER_TEST_ENTRY=$(cd "$temp/consumer" && node --input-type=module -e 'console.log(import.meta.resolve("@flower-local/browser"))')
+node --test --test-concurrency=1 "$temp/consumer/calls.test.mjs" integration/browser.test.mjs integration/offline-*.test.mjs

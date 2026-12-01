@@ -6,13 +6,22 @@ import { scopeKey, viewKey } from "../dist/offline-key.js";
 const endpoint = new URL("https://flower.test");
 const scope = { account: "alice", organization: "garden" };
 
-test("only the deployment origin enters the key, along with db, module and local scope", () => {
+test("the deployment base, db, module and local scope isolate views", () => {
   const expected = scopeKey(endpoint, "db", "tasks", scope);
-  const withCredentials = new URL("https://user:password@FLOWER.test:443/path?token=secret#other");
-  assert.equal(scopeKey(withCredentials, "db", "tasks", scope), expected);
+  const north = scopeKey(new URL("https://flower.test/north"), "db", "tasks", scope);
+  const withCredentials = new URL(
+    "https://user:password@FLOWER.test:443/north/?token=secret#other",
+  );
+  assert.equal(scopeKey(withCredentials, "db", "tasks", scope), north);
+  assert.equal(scopeKey(new URL("https://flower.test/north/./"), "db", "tasks", scope), north);
+  assert.doesNotMatch(north, /user|password|secret|other/);
 
   const keys = [
     expected,
+    north,
+    scopeKey(new URL("https://flower.test/south"), "db", "tasks", scope),
+    scopeKey(new URL("https://flower.test/north/inner"), "db", "tasks", scope),
+    scopeKey(new URL("https://flower.test/north//"), "db", "tasks", scope),
     scopeKey(new URL("http://flower.test"), "db", "tasks", scope),
     scopeKey(new URL("https://flower.test:444"), "db", "tasks", scope),
     scopeKey(new URL("https://other.test"), "db", "tasks", scope),

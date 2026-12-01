@@ -4,10 +4,10 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { createClient } from "@flower-local/browser";
 import { chromium } from "playwright-core";
 import { harness } from "./harness.mjs";
 
+const { createClient } = await import(process.env.FLOWER_TEST_ENTRY);
 const tokens = JSON.parse(process.env.FLOWER_ROUTE_TOKENS);
 const alice = { account: "local-1", organization: "depot" };
 const karim = { account: "local-2", organization: "depot" };

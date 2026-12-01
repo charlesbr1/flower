@@ -36,6 +36,31 @@ export async function checkTypes(endpoint: string) {
   app.watch("pizza.tip", { shop: ["a", "b"], amount: 1 }, { onSnapshot() {} });
   // @ts-expect-error The watched query requires its own argument shape.
   app.watch("pizza.shop", "a", { onSnapshot() {} });
+  const alias = Math.random() > 0.5 ? "pizza.world" : "pizza.shop";
+  // @ts-expect-error The same dynamic alias must also be narrowed before subscribing.
+  app.watch(alias, {}, { onSnapshot() {} });
+  // @ts-expect-error Offline watches require arguments valid for every possible query alias.
+  app.watchOffline(alias, {}, { scope: { account: "a" }, version: "1", onState() {} });
+  const provider = createClient<TaskQueries, TaskMutations>({
+    endpoint,
+    db: "sdk",
+    module: "provider",
+  });
+  provider.watch(
+    "get_task",
+    { id: "one" },
+    {
+      // @ts-expect-error This observer cannot handle a missing task.
+      onSnapshot: (s: { value: { owner: string } }) => console.log(s.value.owner),
+    },
+  );
+  // @ts-expect-error A possibly selected shop method cannot receive world arguments.
+  await app.query(alias, {});
+  const tips = await app.mutate("pizza.tip", { shop: ["a", "b"], amount: 1 });
+  if (tips.ok) {
+    const ordering: [bigint, bigint] = [tips.revision, tips.position];
+    void ordering;
+  }
 
   const offline = app.watchOffline("pizza.shop", ["tenant-1", "store-0"], {
     scope: { account: "account-a", organization: "org-1" },

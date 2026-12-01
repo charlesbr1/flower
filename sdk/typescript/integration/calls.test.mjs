@@ -108,3 +108,31 @@ test(
     assert.deepEqual(current.value, task);
   },
 );
+
+test("the node rejects an oversized mutation before execution", { timeout: 10_000 }, async () => {
+  const client = createClient({
+    endpoint: process.env.FLOWER_ENDPOINT,
+    db: "sdk",
+    module: "provider",
+  });
+  const id = "oversized";
+  // A v1 call envelope is limited to 2 MiB before application dispatch.
+  const refused = await client.mutate("put_task", {
+    id,
+    task: { owner: "Pat", title: "x".repeat(3 * 1024 * 1024), done: true },
+  });
+  assert.equal(refused.ok, false);
+  // Flower may close while the HTTP client is still uploading. Only a
+  // received refusal can establish the outcome for the SDK.
+  if (refused.error.kind === "transport") {
+    assert.equal(refused.error.execution, "unknown");
+  } else {
+    assert.equal(refused.error.kind, "server");
+    assert.equal(refused.error.status, 413);
+    assert.equal(refused.error.message, "request body too large");
+    assert.equal(refused.error.execution, "not_started");
+  }
+  const missing = await client.query("get_task", { id });
+  assert.equal(missing.ok, true);
+  assert.equal(missing.value, null);
+});

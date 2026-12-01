@@ -7,7 +7,7 @@ Use the public HTTP aliases and wire types from your deployed Rust module in a b
 From this directory, run `npm ci && npm pack`. In your TypeScript application, install the resulting archive and generate the types from the manifest used for deployment:
 
 ```sh
-npm install /path/to/flower-local-browser-0.1.0.tgz
+npm install /path/to/flower-local-browser-0.3.0.tgz
 cargo flower contract typescript --manifest goblin-pizza.manifest.json --out goblin-pizza.ts
 ```
 
@@ -30,7 +30,7 @@ const receipt = await tip.send();
 if (receipt.ok) console.log(receipt.value, receipt.revision, receipt.duplicate);
 ```
 
-`userToken()` comes from your application's sign-in flow. The provider returns the module's JSON credentials on each query and when preparing a mutation. Omit the provider for public methods. Serve the app and Flower on the same origin or use an application proxy. `query`, `mutate` and `send` accept an optional `{ signal }`.
+`userToken()` comes from your application's sign-in flow. The provider returns the module's JSON credentials on each query and when preparing a mutation. Omit the provider for public methods. Use an absolute HTTP(S) endpoint. A reverse proxy mounted at `https://example.test/flower` receives requests at `/flower/v1/…`. Supply user credentials through the provider. `query`, `mutate` and `send` accept an optional `{ signal }`.
 
 ## Watch a query
 
@@ -91,7 +91,7 @@ async function leaveAccount() {
 
 `subscription.latest` holds the most recent state and is `undefined` before the first state or after `cancel()`. Restoring a saved value never overwrites a newer server result. Each server snapshot replaces the previous one, including rows and fields whose visibility changed. A new history may start at a lower revision. IndexedDB preserves the snapshot metadata, including `bigint` counters. During a disconnection, the saved value reflects the permissions in force at its last confirmation. Flower supplies current permissions and results when the stream reconnects.
 
-The view key includes the API origin, database, module, account, optional organization, version, query alias and wire arguments. Object property order is immaterial. Array order matters. Keep tokens in the client's credentials provider. Choose views whose arguments and returned fields are appropriate to retain on the device. The SDK stores those arguments and results, and excludes transport credentials and headers. When a token rotates for the same account, reopen the subscription with the same scope to reuse its saved view. Change `version` whenever the deployed result shape or its meaning changes. Generated types are erased at runtime. The SDK ignores unreadable snapshot envelopes and trusts the application value within a valid envelope.
+The view key includes the API origin and base path, database, module, account, optional organization, version, query alias and wire arguments. An API mounted at `/north` has a separate cache from one mounted at `/south` on the same origin. Object property order is immaterial. Array order matters. Keep tokens in the client's credentials provider. Choose views whose arguments and returned fields are appropriate to retain on the device. The SDK stores those arguments and results, and excludes transport credentials and headers. When a token rotates for the same account, reopen the subscription with the same scope to reuse its saved view. Change `version` whenever the deployed result shape or its meaning changes. Generated types are erased at runtime. The SDK ignores unreadable snapshot envelopes and trusts the application value within a valid envelope.
 
 On sign-out or an account or organization switch, await `leaveAccount()` before starting a watch with the next identity and its scope. It clears every saved query and version for the old scope in this deployment, database and module. Invalidation removes the records and revokes their write permission in one transaction. Other tabs receive a notification and check that permission in IndexedDB before delivering or saving more data. An access refusal invalidates the affected view. A server-reported change of principal invalidates the scope and stops the watch. Reopen under the new principal's local identity.
 
@@ -103,7 +103,7 @@ A failed erase rejects `invalidateOfflineScope` or calls `onStorageError` for a 
 
 ## Mutation outcomes and recovery
 
-For a single delivery, `await app.mutate("pizza.tip", { shop, amount: 3 })` includes the generated `idempotencyKey` in its result. To retain the intent before making a request, call `prepareMutation` as above. Pass `{ idempotencyKey: savedKey }` to use your own key. Each send uses the serialized arguments, credentials and key captured at preparation. Discard prepared intents on sign-out. Every delivery is explicit.
+For a single delivery, `await app.mutate("pizza.tip", { shop, amount: 3 })` includes the generated `idempotencyKey` in its result. To retain the intent before making a request, call `prepareMutation` as above. Pass `{ idempotencyKey: savedKey }` to use your own key. Each send rechecks the credential context before sending the captured arguments, credentials and key. Call `app.invalidateIdentity()` at sign-out or account switch. Retrying an old handle then returns `client_identity_changed` with `execution: "not_started"` without sending it. If credentials rotate for the same account, prepare the original arguments with the original key after confirming that identity. Every delivery is explicit.
 
 After an interrupted write, `!receipt.ok && receipt.error.execution === "unknown"` means the application can show **Confirmation pending**. Certainty describes each attempt. A later authorization refusal or an abort before dispatch leaves the first outcome pending until a receipt or reconciliation establishes what happened. Retain the prepared intent. Within the database's retry window, call `await tip.send()` to retrieve its recorded outcome. For recovery across reloads, retain the original key, module, database and arguments under the same signed-in identity. Flower can replay the outcome, including a recorded business failure, with `duplicate: true`.
 
@@ -113,10 +113,14 @@ A plain key identifies one intent. The server accepts different content under th
 
 The SDK checks the protocol envelope. Flower checks method arguments on the server. The client trusts the deployed module to produce the result and declared error shapes in its manifest. Generated TypeScript types provide editor completion and compile-time checks. Keep the generated contract aligned with the deployment. Omit optional fields or send explicit `null` where allowed. A successful response must contain `value`, even when its value is `null`.
 
-A failed call returns `error.kind` (`authorization`, `business`, `server`, `transport` or `invalid-response`), `execution` and `retryable`. When reported, status, headers, code, message, details, ordering, read token and retry delay remain available. On a business failure, `error.declared("TASK_DONE")` matches a code declared by a typed Rust method and returns its generated error shape or `undefined`. Host or validation codes can also occur. The SDK performs no runtime validation of method-specific payloads.
+A failed call returns `error.kind` (`authorization`, `business`, `server`, `transport` or `invalid-response`), `execution` and `retryable`. When reported, status, headers, code, message, details, ordering, read token and retry delay remain available. On a successful mutation, `revision` and `position` are both present. For conflicting receipt or retry advice, `reportedExecution` and `reportedRetryAfterMs` preserve the server’s values. Local configuration and JSON serialization errors reject the call promise. Invalid inputs to `prepareMutation` throw synchronously. On a business failure, `error.declared("TASK_DONE")` matches a code declared by a typed Rust method and returns its generated error shape or `undefined`. Host or validation codes can also occur. The SDK performs no runtime validation of method-specific payloads.
 
 Numeric protocol counters (including revision and position) are `bigint`. Decimal strings in read tokens and application wire types stay strings. JavaScript engines with JSON.parse source-text support decode the full u64 range. Older engines report an invalid response for counters they cannot represent exactly. Application values use ordinary JSON number semantics.
 
 ## Development
 
-Run `npm ci`, `npm test`, `npm run check` and `npm run test:pack`. The latter installs the archive in an empty consumer, compiles the offline example from the packaged README, checks strict consumer types and imports the ESM client. For `npm run test:integration`, install the workspace Rust build tools and the `wasm32-unknown-unknown` target. Set `CHROME_BIN` to an installed Chrome executable or run `npx playwright-core install chromium` first. The harness builds Flower and the example modules, checks the generated contracts and starts a temporary local node. Browser tests exercise live updates, cancellation, offline reloads, reassignment, access refusal and cross-tab account changes through a same-origin proxy. Playwright is a development dependency used only to drive the browser.
+The SDK development checks run on Node.js 24 in CI.
+
+Run `npm ci`, `npm test`, `npm run check` and `npm run test:pack`. The packaging test installs the archive in an empty consumer, compiles the examples from the packaged README and `test/example.ts`, checks strict consumer types and imports the ESM client.
+
+For `npm run test:integration`, install the workspace Rust build tools and the `wasm32-unknown-unknown` target. Set `CHROME_BIN` to an installed Chrome executable or run `npx playwright-core install chromium` first. The harness installs the tarball in a fresh consumer, builds Flower and the example modules, checks the generated contracts and starts a temporary local node. Browser pages import the installed ESM and exercise live updates, reconnection, cancellation, offline reloads, reassignment, access refusal and cross-tab account changes through a same-origin proxy. Playwright is a development dependency used only to drive the browser.

@@ -3,9 +3,10 @@ import { once } from "node:events";
 import { readFile } from "node:fs/promises";
 import { createServer, request } from "node:http";
 
-// Serve the built ESM on the API origin and forward requests to the real node.
+// Serve the installed tarball on the API origin and forward requests to the real node.
 // Closing a watch socket affects A alone: B's calls still reach Flower.
 export async function harness(t) {
+  const entry = new URL(process.env.FLOWER_TEST_ENTRY);
   const streams = new Set();
   let disconnected = false;
   let offline = false;
@@ -19,7 +20,8 @@ export async function harness(t) {
     }
     if (/^\/sdk\/[\w-]+\.js$/.test(req.url)) {
       try {
-        const js = await readFile(new URL(`../dist/${req.url.slice(5)}`, import.meta.url));
+        const source = req.url === "/sdk/index.js" ? entry : new URL(req.url.slice(5), entry);
+        const js = await readFile(source);
         res.writeHead(200, { "content-type": "text/javascript" }).end(js);
       } catch {
         res.writeHead(404).end();

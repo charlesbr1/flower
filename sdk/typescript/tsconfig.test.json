@@ -2,7 +2,10 @@
   "extends": "./tsconfig.json",
   "compilerOptions": {
     "rootDir": ".",
-    "noEmit": true
+    "noEmit": true,
+    "paths": {
+      "@flower-local/browser": ["./src/index.ts"]
+    }
   },
   "include": ["src/**/*.ts", "test/*.ts"]
 }

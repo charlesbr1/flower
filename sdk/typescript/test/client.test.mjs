@@ -33,8 +33,8 @@ test("query sends the v1 envelope with the current app credentials and signal", 
     { db: "db", module: "tasks", name: "count", args: { filter: null }, credentials: null },
     { db: "db", module: "tasks", name: "count", args: {}, credentials: { bearer: "user" } },
   ]);
-  assert.throws(() => app.query("count", undefined), /JSON value/);
-  assert.throws(() => app.query("count", [NaN]), /JSON value/);
+  await assert.rejects(app.query("count", undefined), /JSON value/);
+  await assert.rejects(app.query("count", [NaN]), /JSON value/);
 });
 
 test("prepared intent fixes key and bytes before sending, with explicit replay only", async () => {
@@ -55,7 +55,7 @@ test("prepared intent fixes key and bytes before sending, with explicit replay o
   assert.ok(intent.idempotencyKey);
   assert.equal(calls.length, 0);
   args.amount++;
-  identity.bearer = "other";
+
   const lost = await intent.send();
   assert.equal(lost.ok, false);
   assert.equal(lost.error.kind, "transport");
@@ -97,9 +97,102 @@ test("abort before dispatch and interruption while reading a response retain cer
   const aborted = await intent.send({ signal: AbortSignal.abort() });
   assert.equal(requests, 0);
   assert.equal(aborted.error.execution, "not_started");
+  assert.equal(aborted.error.retryable, false);
   const lost = await intent.send();
   assert.equal(requests, 1);
   assert.equal(lost.error.kind, "transport");
   assert.equal(lost.error.execution, "unknown");
   assert.equal(lost.error.status, 200);
+});
+
+test("a prepared write cannot reuse the previous account after logout or a credential change", async () => {
+  let count = 0;
+  let identity = { tenant: "one", bearer: "a" };
+  const app = createClient({
+    ...address,
+    credentials: () => identity,
+    fetch: async () => {
+      count++;
+      return success();
+    },
+  });
+  const a = app.prepareMutation("tip", { amount: 2 });
+  // Object field order does not change Flower credentials.
+  identity = { bearer: "a", tenant: "one" };
+  assert.equal((await a.send()).ok, true);
+  identity.bearer = "b";
+  const refused = await a.send();
+  assert.equal(refused.error.kind, "authorization");
+  assert.equal(refused.error.execution, "not_started");
+  assert.equal(refused.error.retryable, false);
+  assert.equal(refused.idempotencyKey, a.idempotencyKey);
+  const b = app.prepareMutation("tip", { amount: 2 });
+  app.invalidateIdentity();
+  assert.equal((await b.send()).error.code, "client_identity_changed");
+  assert.equal(count, 1);
+});
+
+test("one-off mutations snapshot the credentials once and capture local errors before dispatch", async () => {
+  let reads = 0;
+  const app = createClient({
+    ...address,
+    credentials: () => ({
+      get bearer() {
+        return String(++reads);
+      },
+    }),
+    fetch: async (_url, init) => {
+      assert.equal(JSON.parse(init.body).credentials.bearer, "1");
+      return success();
+    },
+  });
+  assert.equal((await app.mutate("tip", {})).ok, true);
+  assert.equal(reads, 1);
+  await assert.rejects(app.mutate("tip", {}, { idempotencyKey: null }), /nonempty string/);
+  const unavailable = createClient({
+    ...address,
+    credentials: () => {
+      throw new Error("signed out");
+    },
+  });
+  await assert.rejects(unavailable.query("count", {}), /signed out/);
+});
+
+test("HTTP(S) endpoint prefixes are preserved and ambiguous URLs are rejected before dispatch", async () => {
+  for (const endpoint of ["https://flower.test/proxy", new URL("https://flower.test/proxy/")]) {
+    const urls = [];
+    const app = createClient({
+      ...address,
+      endpoint,
+      fetch: async (url) => {
+        urls.push(url.pathname);
+        return success();
+      },
+    });
+    await app.query("list", {});
+    await app.mutate("tip", {});
+    assert.deepEqual(urls, ["/proxy/v1/query", "/proxy/v1/mutate"]);
+  }
+  for (const endpoint of [
+    "file:///tmp/node",
+    "https://user@flower.test",
+    "https://flower.test?db=a",
+    "https://flower.test/#secret",
+  ]) {
+    assert.throws(() => createClient({ ...address, endpoint }), /HTTP\(S\) endpoint/);
+  }
+});
+
+test("invalid UTF-8 cannot turn a damaged server reply into a successful write", async () => {
+  const encoder = new TextEncoder();
+  const bytes = Uint8Array.from([
+    ...encoder.encode('{"ok":true,"revision":3,"position":7,"value":"'),
+    0xff,
+    ...encoder.encode('"}'),
+  ]);
+  const app = createClient({ ...address, fetch: async () => new Response(bytes) });
+  const result = await app.mutate("write", {});
+  assert.equal(result.error.kind, "invalid-response");
+  assert.equal(result.error.execution, "unknown");
+  assert.equal(result.error.status, 200);
 });

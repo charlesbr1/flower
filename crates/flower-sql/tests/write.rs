@@ -248,7 +248,7 @@ fn pattern_constraints_cover_literals_and_nested_parameters() {
 }
 
 #[test]
-fn signed_zero_cannot_make_a_write_skip_an_equal_key_or_index_component() {
+fn numeric_write_access_covers_historical_keys_and_index_values() {
     const INT: flower_sdk::schema::Schema = v::int().build();
     const NUM: flower_sdk::schema::Schema = v::number().build();
     const POS: flower_sdk::schema::Schema = v::number().min(1.0).build();
@@ -279,18 +279,15 @@ fn signed_zero_cannot_make_a_write_skip_an_equal_key_or_index_component() {
     for pred in [
         "_key = -0",
         "_key = 0",
+        "_key = -1",
+        "_key = :pos",
         "rank = :n",
         "_key = :n",
         "rank = -0.0",
     ] {
         assert!(bind(pred).is_err(), "{pred}");
     }
-    for pred in [
-        "_key = -1",
-        "_key = :pos",
-        "rank = :n AND rank = 2",
-        "_key = NULL",
-    ] {
+    for pred in ["rank = :n AND rank = 2", "_key = NULL", "rank = :pos"] {
         assert!(bind(pred).is_ok(), "{pred}");
     }
     let p = bind("_key = 0 AND project = 'p'").unwrap();
@@ -341,20 +338,38 @@ fn signed_zero_cannot_make_a_write_skip_an_equal_key_or_index_component() {
         )
         .is_err()
     );
-    assert!(bind("rank = :pos").is_ok());
-    // A nonzero bound on the stored value is enough for a scalar parameter.
-    assert!(
+    // Redeploying from a signed to a positive field keeps old +/-0 entries.
+    // Only the input domain can prove that a secondary lookup excludes zero.
+    const POSITIVE_TASK: flower_sdk::schema::Schema =
+        v::object(&[v::field("rank", POS), v::field("project", String::SCHEMA)]);
+    let narrowed = |pred: &str| {
         WritePlan::bind(
-            "UPDATE tasks SET rank = 0 WHERE _key = :n",
+            &format!("DELETE FROM tasks WHERE {pred}"),
             v::int().min(1).build(),
-            TASK,
+            POSITIVE_TASK,
             ARGS,
             budget(),
             1,
-            &[]
+            &indexes,
         )
-        .is_ok()
+    };
+    for pred in [
+        "_key = :n",
+        "_key = 2",
+        "rank = :n",
+        "rank = 0",
+        "rank = -0",
+    ] {
+        assert!(narrowed(pred).is_err(), "{pred}");
+    }
+    let p = narrowed("rank = :n AND project = 'p'").unwrap();
+    assert_eq!(
+        p.explain().as_object().unwrap()["index"],
+        Value::from("by_project")
     );
+    assert!(narrowed("rank = :pos").is_ok());
+    assert!(narrowed("rank = -1").is_ok()); // Historical data may still match.
+    assert!(narrowed("_key = NULL").is_ok());
 }
 
 #[test]

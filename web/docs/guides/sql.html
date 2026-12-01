@@ -41,6 +41,7 @@ cargo flower call --db demo --module shop --name sql_explain --args-file query.j
 
 <h2 id="writes">Reassign or remove a project’s tasks</h2>
 <p>Register the write and its mutation alongside the collection. During deployment the host proves the WHERE clause can look up an exact primary key or a complete equality bucket of a local index. SET accepts distinct, stored top-level fields and compatible named parameters or literals.</p>
+<p>Text keys and complete text-index equalities work with historical rows. Numeric secondary-index lookups require a literal or parameter contract that excludes zero because signed zeros use different index bytes. Narrowing a collection schema leaves its old records in place. For a numeric primary key, including a numeric part of a tuple, use another eligible indexed equality: the legacy JSON codec can read a stored fractional key as an integer.</p>
 <pre><code class="language-rust" data-include="examples/snippets/src/collections.rs#reassign-project"></code></pre>
 <pre><code class="language-rust" data-include="examples/snippets/src/collections.rs#remove-project-tasks"></code></pre>
 <p>Each plan permits 256 physical candidates, including hidden and staged entries, 1 MiB of logical temporary data, 1,000,000 work units and 128 targets. At invocation it freezes the visible matching keys, applies the mutation’s write policies and preserves untargeted hidden fields on UPDATE. The returned count includes each directly matched row once, even when the owner was already correct. An empty group returns zero.</p>

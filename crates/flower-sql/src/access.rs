@@ -116,9 +116,8 @@ impl Plan {
         self.access = Path::Scan;
         if let Some(predicate) = &self.ast.predicate {
             if exact_bytes(self.key, true)
-                && (!WRITE || crate::write::stable_write_key(self.key))
                 && let Some(expr) = equality(predicate, "_key", &|rhs| {
-                    !WRITE || self.exact_write_selector(self.key, rhs)
+                    !WRITE || self.exact_write_selector(rhs, true)
                 })
             {
                 self.access = Path::Key(expr.clone());
@@ -137,7 +136,7 @@ impl Plan {
                             break;
                         }
                         let Some(expr) = equality(predicate, name, &|rhs| {
-                            !WRITE || self.exact_write_selector(field.schema, rhs)
+                            !WRITE || self.exact_write_selector(rhs, false)
                         }) else {
                             break;
                         };

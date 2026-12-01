@@ -154,6 +154,26 @@ mod tests {
     }
 
     #[test]
+    fn legacy_fractional_primary_key_can_decode_as_a_nonzero_integer() {
+        // op_set normalizes the caller's text, then validates the decoded
+        // physical key. With the production codec both keys fit an int schema.
+        let key = canonicalize_key(b"1.9999999999999996170").unwrap().unwrap();
+        let other = canonicalize_key(b"2").unwrap().unwrap();
+        assert_ne!(key, other);
+        let decoded = parse_value(&key).unwrap();
+        match key.as_slice() {
+            b"1.9999999999999998" => {
+                assert_eq!(decoded, parse_value(&other).unwrap());
+                assert!(flower_sdk::schema::v::int().build().is(&decoded));
+            }
+            // Workspace builds may unify serde_json's float_roundtrip feature
+            // through flower-bench. Keep the same deployment proof in both.
+            b"1.9999999999999996" => assert_eq!(decoded, Value::Number(1.9999999999999996)),
+            _ => panic!("unexpected physical key {key:?}"),
+        }
+    }
+
+    #[test]
     fn malformed_text_fails() {
         assert!(parse_value(b"").is_err());
         assert!(parse_value(b"{oops}").is_err());

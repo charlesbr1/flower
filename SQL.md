@@ -66,13 +66,15 @@ pub fn remove_tasks(ctx: &mut MutationCtx<'_, '_>, project: String) -> Result<u3
 
 The host binds a single local collection at deployment. WHERE must prove
 primary-key equality or equality on **every** component of a supported index.
-Legacy numeric keys/index components can encode signed zero in two ways. A
-numeric equality proves a single bucket for writes when its literal or the
-column/parameter contract excludes zero. Otherwise the planner needs another
-admissible equality. A primary key declared as a floating-point Number cannot
-supply this proof, because its legacy JSON codec can round fractional values
-during normalization. Integer primary keys use the ordinary safe-integer contract.
-These checks apply component by component to tuple keys. Decimal integer strings also lack an exact byte-equality proof.
+A numeric secondary-index component is eligible when its literal or the
+declared parameter type excludes zero. Flower stores signed zeros separately,
+and both can match SQL zero. Collection bounds alone cannot prove uniqueness:
+redeployment can narrow or change a field's type while retaining old rows.
+For primary keys, the legacy JSON codec can even read a stored fractional
+key as a nonzero integer. Numeric primary-key selectors (including numeric
+tuple components) therefore require another eligible equality. An equality
+to NULL still proves an empty selection. Decimal integer strings also lack
+an exact byte-equality proof.
 Additional predicates run on the policy-visible row. NULL comparison follows
 the read dialect. A partial composite prefix alone, a collection scan, joins
 and subqueries fail deployment. SET accepts a list of distinct stored,

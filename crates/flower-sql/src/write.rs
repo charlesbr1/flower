@@ -20,41 +20,29 @@ pub fn write_collection(statement: &str) -> Result<String> {
     Ok(parse::parse_write(statement)?.collection)
 }
 
-// Flower stores -0 and 0 as distinct keys and index component bytes. SQL
-// compares them equal, so a one-bucket write cannot select on numeric zero.
-// A proven nonzero domain on either side suffices, including inside tuple keys.
-fn may_match_both_zeros(target: Schema, parameter: Schema) -> bool {
-    match (crate::inner(target), crate::inner(parameter)) {
-        (
-            a @ (Schema::Int { .. } | Schema::Number { .. }),
-            b @ (Schema::Int { .. } | Schema::Number { .. }),
-        ) => a.is(&Value::Number(0.0)) && b.is(&Value::Number(0.0)),
-        (Schema::Tuple { elements: a }, Schema::Tuple { elements: b }) => {
-            a.iter().zip(b).any(|(&a, &b)| may_match_both_zeros(a, b))
-        }
-        _ => false,
-    }
-}
-
-// Legacy primary key bytes are rendered after a JSON decode. A subsequent
-// decode can round an unconstrained fractional f64 again on builds without
-// serde_json's float_roundtrip feature. Integer keys use exact safe integers.
-pub(super) fn stable_write_key(schema: Schema) -> bool {
+// A deployment can narrow collection schemas without rewriting historical
+// rows. Only the bound argument contract proves what a selector may contain.
+// Numeric secondary components are rendered from the decoded row, but signed
+// zeros have different bytes. Physical primary keys undergo another JSON
+// decode on read; even a nonzero integer may have a fractional key alias.
+fn exact_parameter(schema: Schema, primary: bool) -> bool {
     match crate::inner(schema) {
-        Schema::Number { .. } => false,
-        Schema::Tuple { elements } => elements.iter().all(|&part| stable_write_key(part)),
+        number @ (Schema::Int { .. } | Schema::Number { .. }) => {
+            !primary && !number.is(&Value::Number(0.0))
+        }
+        Schema::Tuple { elements } => elements.iter().all(|s| exact_parameter(*s, primary)),
         _ => true,
     }
 }
 
 impl Plan {
-    pub(super) fn exact_write_selector(&self, target: Schema, rhs: &Expr) -> bool {
+    pub(super) fn exact_write_selector(&self, rhs: &Expr, primary: bool) -> bool {
         match rhs {
-            Expr::Literal(Value::Number(n)) => *n != 0.0 || !target.is(&Value::Number(0.0)),
+            Expr::Literal(Value::Number(n)) => !primary && *n != 0.0,
             Expr::Literal(_) => true,
             Expr::Param(_) => self
                 .expr_schema(rhs)
-                .is_ok_and(|(parameter, _, _)| !may_match_both_zeros(target, parameter)),
+                .is_ok_and(|(parameter, _, _)| exact_parameter(parameter, primary)),
             Expr::Path(_) => false,
         }
     }

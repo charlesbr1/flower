@@ -32,22 +32,32 @@ try {
   for (const file of ["example.ts", "types.ts", "goblin-pizza.ts", "provider.ts"]) {
     copyFileSync(join(sdk, "test", file), join(consumer, file));
   }
-  run(process.execPath, [
-    join(sdk, "node_modules/typescript/bin/tsc"),
-    "--strict",
-    "--declaration",
-    "--exactOptionalPropertyTypes",
-    "--target",
-    "es2022",
-    "--module",
-    "nodenext",
-    "example.ts",
-    "types.ts",
-  ]);
+  // Check the published declarations with both the oldest supported compiler
+  // and the development compiler, using common ESM consumer resolutions.
+  for (const compiler of ["typescript-minimum", "typescript"]) {
+    for (const resolution of ["nodenext", "bundler"]) {
+      run(process.execPath, [
+        join(sdk, "node_modules", compiler, "bin/tsc"),
+        "--strict",
+        "--declaration",
+        "--exactOptionalPropertyTypes",
+        "--target",
+        "es2022",
+        "--module",
+        resolution === "bundler" ? "esnext" : "nodenext",
+        "--moduleResolution",
+        resolution,
+        "--outDir",
+        resolution,
+        "example.ts",
+        "types.ts",
+      ]);
+    }
+  }
   run(process.execPath, [
     "--input-type=module",
     "-e",
-    'import {kitchen} from "./example.js"; import {createClient} from "@flower-local/browser"; if (typeof kitchen("http://localhost", () => "user").query !== "function" || typeof createClient !== "function") throw new Error("Missing package export");',
+    'import {kitchen} from "./nodenext/example.js"; import {createClient} from "@flower-local/browser"; if (typeof kitchen("http://localhost", () => "user").query !== "function" || typeof createClient !== "function") throw new Error("Missing package export");',
   ]);
   console.log("Packed ESM import, example and strict consumer types passed.");
 } finally {

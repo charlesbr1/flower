@@ -3,6 +3,7 @@
 
 use super::*;
 use flower_sdk::schema::Schema;
+use flower_sql::WriteOperation;
 
 struct Target {
     key: Vec<u8>,
@@ -67,13 +68,14 @@ impl Host<'_> {
         self.session.push_savepoint();
         let outcome = (|| {
             let assignments = plan.assignments(params)?;
-            let preserve_wire = match def.value_schema {
-                Schema::Object { fields } => fields.iter().any(|field| {
-                    can_contain_number(field.schema)
-                        && !assignments.iter().any(|(name, _)| *name == field.name)
-                }),
-                _ => false,
-            };
+            let preserve_wire = plan.operation() == WriteOperation::Update
+                && match def.value_schema {
+                    Schema::Object { fields } => fields.iter().any(|field| {
+                        can_contain_number(field.schema)
+                            && !assignments.iter().any(|(name, _)| *name == field.name)
+                    }),
+                    _ => false,
+                };
             let mut targets = Vec::new();
             // The input is ordered by canonical primary key. Finish testing
             // every WHERE on the same overlay, before admission or staging.
@@ -106,36 +108,62 @@ impl Host<'_> {
                 self.session.spend(FUEL_OP)?;
                 selector.limit_work(self.session.fuel_left());
                 let previous = parse_value(&target.stored)?;
-                selector.charge_update(&previous, &assignments)?;
-                let next = assigned_value(previous.clone(), &assignments)?;
-                if let Some(policy) = guard.as_deref() {
-                    self.admit_assignments(
-                        &module,
-                        name,
-                        policy,
-                        &target.parsed_key,
-                        &previous,
-                        &next,
-                        &assignments,
-                    )?;
-                }
-                let json = if preserve_wire {
-                    Self::validate_record(def, &next)?;
-                    patch_wire_fields(&target.stored, &assignments)?
-                } else {
-                    Self::validated_record(def, &next)?
+                let json = match plan.operation() {
+                    WriteOperation::Update => {
+                        selector.charge_update(&previous, &assignments)?;
+                        let next = assigned_value(previous.clone(), &assignments)?;
+                        if let Some(policy) = guard.as_deref() {
+                            self.admit_assignments(
+                                &module,
+                                name,
+                                policy,
+                                &target.parsed_key,
+                                &previous,
+                                &next,
+                                &assignments,
+                            )?;
+                        }
+                        let json = if preserve_wire {
+                            Self::validate_record(def, &next)?;
+                            patch_wire_fields(&target.stored, &assignments)?
+                        } else {
+                            Self::validated_record(def, &next)?
+                        };
+                        Some(json)
+                    }
+                    WriteOperation::Delete => {
+                        selector.charge_delete(&previous)?;
+                        if let Some(policy) = guard.as_deref()
+                            && !self.admit_delete(
+                                &module,
+                                name,
+                                policy,
+                                &target.parsed_key,
+                                Some(&previous),
+                            )?
+                        {
+                            // This row was visible to the frozen selection. A
+                            // subsequent admission failure must abort the batch.
+                            return Err(fail(
+                                codes::ACCESS_DENIED,
+                                "access policy denies this delete",
+                            )
+                            .into());
+                        }
+                        None
+                    }
                 };
                 if !def.indexes.is_empty() {
                     // Index the stored representation just as a unitary set
                     // does. The storage decoder and the ABI need not round an
                     // arbitrary binary floating-point value in the same way.
-                    let indexed = parse_value(&json)?;
+                    let indexed = json.as_deref().map(parse_value).transpose()?;
                     self.maintain_indexes_from(
                         &module,
                         def,
                         &target.key,
                         Some(&previous),
-                        Some(&indexed),
+                        indexed.as_ref(),
                         |image, fields| {
                             // Even one secondary index can repeat a large component.
                             selector.charge_index_bytes(target.key.len().saturating_add(128))?;
@@ -145,9 +173,20 @@ impl Host<'_> {
                         },
                     )?;
                 }
-                self.session
-                    .staged
-                    .stage_record(collection, target.key, Some(json));
+                match json {
+                    Some(value) => {
+                        self.session
+                            .staged
+                            .stage_record(collection, target.key, Some(value))
+                    }
+                    None => self.stage_deletion_from(
+                        collection,
+                        target.key,
+                        Some(target.stored),
+                        false,
+                        true,
+                    ),
+                }
             }
             Ok(Value::Number(count as f64))
         })();

@@ -36,7 +36,8 @@ mod app {
                     .or(Operand::row(&["visible"]).eq(Operand::literal(true))),
             )
             .insert(Rule::allow())
-            .update(admin.clone().or(unlocked))
+            .update(admin.clone().or(unlocked.clone()))
+            .delete(admin.clone().or(unlocked))
             .field(
                 "secret",
                 FieldAccess::new().read(admin.clone()).write(admin.clone()),
@@ -83,6 +84,25 @@ mod app {
     pub static HIDDEN: SqlWrite<()> = SqlWrite::new(
         "hidden_filter",
         "UPDATE tasks SET owner = 'hidden' WHERE secret = 'kept'",
+        BUDGET,
+        4,
+    );
+
+    pub static REMOVE: SqlWrite<Group> = SqlWrite::new(
+        "remove",
+        "DELETE FROM tasks WHERE project = :project",
+        BUDGET,
+        2,
+    );
+    pub static REMOVE_ONE: SqlWrite<Id> = SqlWrite::new(
+        "remove_one",
+        "DELETE FROM tasks WHERE _key = :id",
+        BUDGET,
+        1,
+    );
+    pub static REMOVE_SECRET: SqlWrite<()> = SqlWrite::new(
+        "remove_secret",
+        "DELETE FROM tasks WHERE secret = 'kept'",
         BUDGET,
         4,
     );
@@ -158,8 +178,21 @@ mod app {
     }
     #[mutation]
     pub fn caught(ctx: &mut MutationCtx<'_, '_>, guard: String) -> Result<String> {
+        catch_group(ctx, guard, &GROUP)
+    }
+
+    #[mutation]
+    pub fn caught_remove(ctx: &mut MutationCtx<'_, '_>, guard: String) -> Result<String> {
+        catch_group(ctx, guard, &REMOVE)
+    }
+
+    fn catch_group(
+        ctx: &mut MutationCtx<'_, '_>,
+        guard: String,
+        plan: &SqlWrite<Group>,
+    ) -> Result<String> {
         Markers::set(ctx, &"before".into(), &guard)?;
-        let result = GROUP.run(
+        let result = plan.run(
             ctx,
             &Group {
                 project: Some("p".into()),
@@ -207,6 +240,10 @@ mod app {
         &PRIOR,
         &CAUGHT,
         &REPEAT_FAILURES,
+        &REMOVE,
+        &REMOVE_ONE,
+        &REMOVE_SECRET,
+        &CAUGHT_REMOVE,
     ]);
 }
 
@@ -681,4 +718,94 @@ fn updating_another_field_preserves_an_unreadable_numeric_field_byte_for_byte() 
     assert_eq!(read(&f), wire);
     assert_eq!(f.field("a", "score"), before);
     assert_eq!(f.field("a", "owner"), Value::from("new"));
+}
+
+#[test]
+fn delete_admits_visible_rows_once_and_discards_the_whole_denied_statement() {
+    let mut f = Fixture::new("delete-rights");
+    f.put("a", "p", true, false);
+    f.put("h", "p", false, true);
+    f.put("z", "p", true, true);
+    f.put("other", "q", true, false);
+    assert_eq!(
+        f.exec("remove_one", id("absent")).unwrap(),
+        Value::Number(0.0)
+    );
+    assert_eq!(f.exec("remove_one", id("h")).unwrap(), Value::Number(0.0));
+    assert_eq!(f.exec("remove", group(None)).unwrap(), Value::Number(0.0));
+    assert_eq!(
+        f.exec("remove_secret", Value::Null).unwrap(),
+        Value::Number(0.0)
+    );
+    let args = app::CaughtRemoveArgs {
+        guard: "outside".into(),
+    }
+    .encode()
+    .unwrap();
+    assert_eq!(
+        f.mutate("writer", "caught_remove", args).unwrap(),
+        Value::from(codes::ACCESS_DENIED)
+    );
+    for name in ["before", "after"] {
+        assert_eq!(f.read("marker", id(name)), Value::from("outside"));
+    }
+    for key in ["a", "h", "z"] {
+        assert_eq!(f.field(key, "project"), Value::from("p"));
+    }
+    f.put("z", "p", true, false);
+    f.put("third", "p", true, false);
+    assert_eq!(
+        f.exec("remove", group(Some("p"))).unwrap_err().code,
+        flower_sql::SQL_BUDGET
+    );
+    assert_eq!(f.field("a", "project"), Value::from("p"));
+    assert_eq!(
+        f.exec("remove_one", id("third")).unwrap(),
+        Value::Number(1.0)
+    );
+    assert_eq!(
+        f.exec("remove", group(Some("p"))).unwrap(),
+        Value::Number(2.0)
+    );
+    assert_eq!(
+        f.exec("remove", group(Some("p"))).unwrap(),
+        Value::Number(0.0)
+    );
+    for key in ["a", "z", "third"] {
+        assert_eq!(f.read("inspect", id(key)), Value::Null);
+    }
+    assert_eq!(f.field("h", "project"), Value::from("p"));
+    assert_eq!(f.field("other", "project"), Value::from("q"));
+}
+
+#[test]
+fn delete_reprepares_when_a_record_enters_or_leaves_its_index_group() {
+    use flower_engine::storage::SnapshotTable;
+    let mut f = Fixture::new("delete-conflicts");
+    let run = || {
+        app::ExecArgs {
+            plan: "remove".into(),
+            params: group(Some("p")),
+        }
+        .encode()
+        .unwrap()
+    };
+    f.put("a", "q", true, false);
+    f.reprepare_after(
+        "exec",
+        run(),
+        task("a", "p", true, false),
+        Value::Number(0.0),
+        Value::Number(1.0),
+        SnapshotTable::IndexEntries,
+    );
+    f.put("a", "p", true, false);
+    f.reprepare_after(
+        "exec",
+        run(),
+        task("a", "q", true, false),
+        Value::Number(1.0),
+        Value::Number(0.0),
+        SnapshotTable::IndexEntries,
+    );
 }

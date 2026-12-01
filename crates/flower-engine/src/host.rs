@@ -1498,18 +1498,31 @@ impl<'a> Host<'a> {
         key: Vec<u8>,
         permanent: bool,
     ) -> OpResult<()> {
-        if let Some(value) = self.read_record(collection, &key)? {
-            self.session
-                .staged
-                .record_deletion(crate::session::Deletion {
+        let previous = self.read_record(collection, &key)?;
+        self.stage_deletion_from(collection, key, previous, permanent, false);
+        Ok(())
+    }
+
+    pub(crate) fn stage_deletion_from(
+        &mut self,
+        collection: u32,
+        key: Vec<u8>,
+        previous: Option<Vec<u8>>,
+        permanent: bool,
+        bounded: bool,
+    ) {
+        if let Some(value) = previous {
+            self.session.staged.record_deletion_origin(
+                crate::session::Deletion {
                     collection,
                     key: key.clone(),
                     value,
                     permanent,
-                });
+                },
+                bounded,
+            );
         }
         self.session.staged.stage_record(collection, key, None);
-        Ok(())
     }
 
     /// Stage index maintenance for a record write: drop entries derived
@@ -1531,7 +1544,7 @@ impl<'a> Host<'a> {
         })
     }
 
-    fn maintain_indexes_from<T: Copy>(
+    pub(crate) fn maintain_indexes_from<T: Copy>(
         &mut self,
         module: &str,
         def: &CollectionDef,
@@ -2494,7 +2507,7 @@ pub(crate) fn index_components(
     index_parts(&parse_value(json)?, fields, fields.len(), |_| Ok(()))
 }
 
-fn index_parts<E: From<Error>>(
+pub(crate) fn index_parts<E: From<Error>>(
     value: &Value,
     fields: &[String],
     capacity: usize,

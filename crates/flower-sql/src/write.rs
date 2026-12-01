@@ -10,7 +10,7 @@ use crate::{
     Access, Evaluator, Index, Parameters, Plan, Truth,
     access::Path,
     exhausted, invalid,
-    parse::{self, Ast, Expr},
+    parse::{self, Ast, Expr, WriteAction},
     payload_size, validate_budget,
 };
 
@@ -60,12 +60,21 @@ impl Plan {
     }
 }
 
+/// Operation fixed by the named statement at deployment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteOperation {
+    /// Assign stored top-level fields on the selected rows.
+    Update,
+    /// Delete selected rows under the collection's ordinary deletion rules.
+    Delete,
+}
+
 /// A closed, deployment-bound write plan. Its internal read plan shares the
 /// predicate binder, logical comparisons and proof of indexed access with SELECT.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WritePlan {
     filter: Plan,
-    assignments: Vec<(String, Expr)>,
+    action: WriteAction,
     targets: u32,
     patterns: patterns::Patterns,
 }
@@ -95,10 +104,14 @@ impl WritePlan {
             ));
         }
         let write = parse::parse_write(statement)?;
-        let Schema::Object { fields } = value else {
-            return Err(invalid(
-                "UPDATE requires a collection with stored object fields",
-            ));
+        let fields = match value {
+            Schema::Object { fields } => fields,
+            _ if matches!(write.action, WriteAction::Delete) => &[],
+            _ => {
+                return Err(invalid(
+                    "UPDATE requires a collection with stored object fields",
+                ));
+            }
         };
         if fields.iter().any(|f| f.name == "_key") {
             return Err(invalid("SQL reserves `_key` for the collection key"));
@@ -127,7 +140,7 @@ impl WritePlan {
         let filter = filter.with_write_indexes(indexes)?;
         let mut patterns = patterns::Patterns::default();
         patterns.compile(params)?;
-        for (name, rhs) in &write.assignments {
+        for (name, rhs) in write.action.assignments() {
             let field = fields
                 .iter()
                 .find(|f| f.name == name)
@@ -148,10 +161,18 @@ impl WritePlan {
         }
         Ok(Self {
             filter,
-            assignments: write.assignments,
+            action: write.action,
             targets,
             patterns,
         })
+    }
+
+    /// The host dispatches by the bound operation, never by caller-supplied SQL.
+    pub fn operation(&self) -> WriteOperation {
+        match self.action {
+            WriteAction::Update(_) => WriteOperation::Update,
+            WriteAction::Delete => WriteOperation::Delete,
+        }
     }
 
     /// The local target collection.
@@ -198,7 +219,8 @@ impl WritePlan {
 
     /// Values for the SET clause, borrowed from the plan or the validated arguments.
     pub fn assignments<'a>(&'a self, params: &'a Value) -> Result<Vec<(&'a str, &'a Value)>> {
-        self.assignments
+        self.action
+            .assignments()
             .iter()
             .map(|(name, rhs)| {
                 let value = crate::access::value(rhs, params)?;
@@ -212,7 +234,11 @@ impl WritePlan {
         let Value::Object(mut info) = self.filter.explain() else {
             unreachable!("EXPLAIN is an object")
         };
-        info.insert("operation".into(), Value::from("update"));
+        let operation = match self.operation() {
+            WriteOperation::Update => "update",
+            WriteOperation::Delete => "delete",
+        };
+        info.insert("operation".into(), Value::from(operation));
         info.insert("max_targets".into(), Value::Number(self.targets.into()));
         info.insert("sort".into(), Value::from("canonical_key_bytes"));
         Value::Object(info)
@@ -290,6 +316,12 @@ impl WriteSelector<'_> {
                         .saturating_add(payload_size(v))
                 });
         self.reserve(bytes)
+    }
+
+    /// Reserve the directly deleted image for the transaction's deletion
+    /// journal before it is staged. Retention and cascades run during settle.
+    pub fn charge_delete(&mut self, row: &Value) -> Result<()> {
+        self.reserve(payload_size(row).saturating_add(128))
     }
 
     /// Reserve logical bytes for staged index keys and each encoded component.

@@ -8,7 +8,7 @@ available. Parser diagnostics carry zero-based UTF-8 `start_byte` and exclusive
 `end_byte` offsets; an end-of-input error has an empty span. Evaluator budget
 errors include the exhausted budget dimension in `details.budget`.
 
-**Single-collection reads and indexed UPDATE are implemented.** Named typed plans,
+**Single-collection reads, indexed UPDATE and indexed DELETE are implemented.** Named typed plans,
 request-time SQL through scoped SDK endpoints,
 deployment binding, bounded scans, primary-key lookups, complete index equality
 buckets, logical value ordering and `EXPLAIN` are implemented. Stored value-ordered
@@ -24,7 +24,8 @@ write runs inside the declaring module’s mutation.
 
 Register a separate typed plan and its wrapping mutation in the module's `App`.
 The [compiled tasks example](web/docs/examples/snippets/src/collections.rs)
-uses the existing `by_project` index and maintains `by_owner_due` on reassignment.
+uses the existing `by_project` index to reassign or remove a project’s tasks.
+Both mutations maintain the `by_owner_due` index.
 
 ```rust
 use flower_sdk::{FlowerType, MutationCtx, Result, SqlBudget, SqlWrite, mutation};
@@ -46,6 +47,23 @@ pub fn reassign_tasks(ctx: &mut MutationCtx<'_, '_>, project: String, new_owner:
 }
 ```
 
+Declare the removal separately, and register both handles and both mutations in the app.
+
+```rust
+#[derive(FlowerType)]
+pub struct ProjectFilter { pub project: String }
+
+pub static REMOVE: SqlWrite<ProjectFilter> = SqlWrite::new(
+    "tasks.remove", "DELETE FROM tasks WHERE project = :project",
+    SqlBudget::new(256, 1_048_576, 1_000_000), 128,
+);
+
+#[mutation(http)]
+pub fn remove_tasks(ctx: &mut MutationCtx<'_, '_>, project: String) -> Result<u32> {
+    REMOVE.run(ctx, &ProjectFilter { project })
+}
+```
+
 The host binds a single local collection at deployment. WHERE must prove
 primary-key equality or equality on **every** component of a supported index.
 Legacy numeric keys/index components can encode signed zero in two ways. A
@@ -53,8 +71,8 @@ numeric equality proves a single bucket for writes when its literal or the
 column/parameter contract excludes zero. Otherwise the planner needs another
 admissible equality. A primary key declared as a floating-point Number cannot
 supply this proof, because its legacy JSON codec can round fractional values
-during normalization. Integer primary keys use the ordinary safe-integer contract. These checks apply component by component to tuple
-keys. Decimal integer strings also lack an exact byte-equality proof.
+during normalization. Integer primary keys use the ordinary safe-integer contract.
+These checks apply component by component to tuple keys. Decimal integer strings also lack an exact byte-equality proof.
 Additional predicates run on the policy-visible row. NULL comparison follows
 the read dialect. A partial composite prefix alone, a collection scan, joins
 and subqueries fail deployment. SET accepts a list of distinct stored,
@@ -67,7 +85,16 @@ patterns fail deployment.
 
 `run` returns the number of distinct visible rows directly matched and admitted
 by the successful statement. An empty selection returns zero and an unchanged
-assignment counts once. Indirect writes from triggers do not add to the count.
+assignment counts once. Cascaded deletes, set-null updates, retention hooks
+and triggers do not add to the count. DELETE uses ordinary deletion and runs
+the collection’s retention hooks during settlement. Incoming references apply
+their declared restrict, cascade or set-null policy. A deferred restrict failure
+rejects the mutation even if the statement already returned to its Rust caller.
+The direct target ceiling counts the matched parents. When resolving a SQL
+deletion, probes of referencing children and the bytes retained for those
+probes use the remaining invocation fuel. Cascaded deletes carry this accounting
+through later settlement rounds. Watches observe the committed result. A keyed
+retry replays the original count.
 The host freezes targets in canonical key-byte order before staging the first
 change. Selection sees earlier writes in the same mutation. A missing key or
 empty index bucket registers a read dependency for conflict detection.
@@ -405,8 +432,9 @@ executes reads; the engine manifest loader rebinds at deployment.
 ## Compatibility and deployment
 
 Host operations 35/36, named plans, scoped SDK endpoints and decimal schemas
-were introduced in **state_machine 10**; indexed UPDATE uses **state_machine 0x5701**
-and **raft_wire 7**, including durable partition plans and transaction footprints
+were introduced in **state_machine 10**. Indexed UPDATE introduced contract
+**0x5701**. The build supporting UPDATE and DELETE uses **0x5702** and
+**raft_wire 7**. It keeps durable partition plans and transaction footprints
 with certified derived sources and precise receipt, timer and queue conflicts.
 Peer handshakes reject older members; deployments must not run in mixed
 groups. Storage-contract checks reject files claimed by earlier state machines.

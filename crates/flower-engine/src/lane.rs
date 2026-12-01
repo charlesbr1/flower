@@ -24,6 +24,7 @@
 //! element-wise). Missing and null fields skip the check; cascade and
 //! set_null stage follow-up writes that re-enter the commit loop.
 
+mod bounded_fk;
 use std::collections::{BTreeMap, HashSet};
 
 use flower_sdk::error::codes;
@@ -1207,6 +1208,17 @@ pub(crate) fn settle(host: &mut Host) -> OpResult<()> {
     Ok(())
 }
 
+/// A guest may catch the ABI error inside a successful trigger or retention
+/// callback. Poison still aborts before another callback or publication.
+fn finish_commit_callback(host: &mut Host) -> OpResult<()> {
+    let poison = host.session.take_poison();
+    host.session.pop_savepoint(poison.is_some());
+    match poison {
+        Some(poison) => Err(OpError::fatal(poison)),
+        None => Ok(()),
+    }
+}
+
 /// Fire each trigger registered on a changed collection exactly once per
 /// `(collection, key, after-image)`. Trigger bodies run as same- or
 /// cross-module mutations under their own savepoint: a failing trigger
@@ -1278,7 +1290,7 @@ fn fire_triggers(host: &mut Host, records: &[RecordChange]) -> OpResult<()> {
             let outcome = host.invoke_nested(CallKind::Mutation, &target_module, &trigger, &args);
             host.session.exit_definer();
             match outcome {
-                Ok(Ok(_)) => host.session.pop_savepoint(false),
+                Ok(Ok(_)) => finish_commit_callback(host)?,
                 Ok(Err(failure)) => {
                     host.session.pop_savepoint(true);
                     if failure.recovered {
@@ -1342,7 +1354,7 @@ fn run_deletion_hooks(host: &mut Host) -> OpResult<()> {
             let outcome = host.invoke_nested(CallKind::Mutation, &module, &hook, &args);
             host.session.exit_definer();
             match outcome {
-                Ok(Ok(_)) => host.session.pop_savepoint(false),
+                Ok(Ok(_)) => finish_commit_callback(host)?,
                 Ok(Err(failure)) => {
                     host.session.pop_savepoint(true);
                     if failure.recovered {
@@ -1378,13 +1390,14 @@ fn change_args(collection: &str, key: Value, before: Value, after: Value) -> Val
 /// rows must reference existing targets; deleted rows must release,
 /// cascade or null their referencing rows.
 fn enforce_fk(host: &mut Host, fresh: &[RecordChange]) -> OpResult<()> {
+    let mut origins = bounded_fk::Origins::default();
     for (collection, key, _) in fresh {
         let Some((target_module, def)) = fk_collection(host, *collection)? else {
             continue;
         };
         match host.read_record(*collection, key)? {
             Some(json) => check_outgoing(host, &target_module, &def, key, &json)?,
-            None => check_incoming(host, &target_module, &def, key)?,
+            None => check_incoming(host, &target_module, &def, *collection, key, &mut origins)?,
         }
     }
     Ok(())
@@ -1562,7 +1575,12 @@ fn prefix_candidates(key: &Value) -> Vec<Value> {
 /// Live source keys a deleted target key structurally prefixes, read
 /// through a bounded key-prefix scan: canonical array text starts with
 /// the rendered leading elements, so only candidate rows are visited.
-fn prefixed_keys(host: &Host, source: u32, deleted: &[u8]) -> OpResult<Vec<Vec<u8>>> {
+fn prefixed_keys(
+    host: &Host,
+    source: u32,
+    deleted: &[u8],
+    work: Option<&mut bounded_fk::Work>,
+) -> OpResult<Vec<Vec<u8>>> {
     let target = parse_value(deleted)?;
     let element = |value: &Value| {
         render(value).map_err(|_| OpError::from(Error::corrupt("key prefix does not render")))
@@ -1582,20 +1600,25 @@ fn prefixed_keys(host: &Host, source: u32, deleted: &[u8]) -> OpResult<Vec<Vec<u
         }
         scalar => text.extend_from_slice(&element(scalar)?),
     }
-    let db = host.session.db.as_slice();
-    let mut live: BTreeMap<Vec<u8>, bool> = BTreeMap::new();
-    for (key, _) in host
-        .read
-        .scan_records_with_key_prefix(db, source, &text, None, usize::MAX)?
-    {
-        live.insert(key, true);
-    }
-    if host.read.get_record(db, source, deleted)?.is_some() {
-        live.insert(deleted.to_vec(), true);
-    }
-    for (key, value) in host.session.staged.staged_records_for(source) {
-        live.insert(key, value.is_some());
-    }
+    let live = if let Some(work) = work {
+        bounded_fk::key_prefix(host, work, source, &text, deleted)?
+    } else {
+        let db = host.session.db.as_slice();
+        let mut live: BTreeMap<Vec<u8>, bool> = BTreeMap::new();
+        for (key, _) in
+            host.read
+                .scan_records_with_key_prefix(db, source, &text, None, usize::MAX)?
+        {
+            live.insert(key, true);
+        }
+        if host.read.get_record(db, source, deleted)?.is_some() {
+            live.insert(deleted.to_vec(), true);
+        }
+        for (key, value) in host.session.staged.staged_records_for(source) {
+            live.insert(key, value.is_some());
+        }
+        live
+    };
     let mut found = Vec::new();
     for (key, present) in live {
         if present && match_prefix(&target, &parse_value(&key)?) {
@@ -1619,7 +1642,14 @@ fn match_prefix(candidate: &Value, key: &Value) -> bool {
 
 /// Check one deleted row's incoming references: every referencing row
 /// restricts, cascades or nulls.
-fn check_incoming(host: &mut Host, module: &str, def: &CollectionDef, key: &[u8]) -> OpResult<()> {
+fn check_incoming(
+    host: &mut Host,
+    module: &str,
+    def: &CollectionDef,
+    target_id: u32,
+    key: &[u8],
+    origins: &mut bounded_fk::Origins,
+) -> OpResult<()> {
     let collections: Vec<CollectionDef> = host
         .descriptors
         .get(module)
@@ -1630,7 +1660,14 @@ fn check_incoming(host: &mut Host, module: &str, def: &CollectionDef, key: &[u8]
             if !reference.targets.contains(&def.name) {
                 continue;
             }
-            let referencing = find_referencing(host, module, source, reference, &def.name, key)?;
+            let bounded = origins.contains(host, target_id, key)?;
+            let referencing = if bounded {
+                bounded_fk::metered(host, |host, work| {
+                    find_referencing(host, module, source, reference, &def.name, key, Some(work))
+                })
+            } else {
+                find_referencing(host, module, source, reference, &def.name, key, None)
+            }?;
             for (source_id, source_key) in referencing {
                 match reference.on_delete {
                     OnDelete::Restrict => {
@@ -1643,14 +1680,35 @@ fn check_incoming(host: &mut Host, module: &str, def: &CollectionDef, key: &[u8]
                         )));
                     }
                     OnDelete::Cascade => {
-                        host.maintain_indexes(module, source, source_id, &source_key, None)?;
-                        // A permanent delete cascades permanently.
-                        let target = host.collection_id(module, &def.name)?;
-                        let permanent = host.session.staged.deleted_permanently(target, key);
-                        host.stage_deletion(source_id, source_key, permanent)?;
+                        if bounded {
+                            let old = bounded_fk::metered(host, |host, work| {
+                                bounded_fk::row(host, work, source_id, &source_key)
+                            })?;
+                            bounded_fk::stage_indexes(
+                                host,
+                                module,
+                                source,
+                                &source_key,
+                                old.as_deref(),
+                                None,
+                            )?;
+                            host.stage_deletion_from(source_id, source_key, old, false, true);
+                        } else {
+                            host.maintain_indexes(module, source, source_id, &source_key, None)?;
+                            let permanent = host.session.staged.deleted_permanently(target_id, key);
+                            host.stage_deletion(source_id, source_key, permanent)?;
+                        }
                     }
                     OnDelete::SetNull => {
-                        set_null(host, module, source, reference, source_id, &source_key)?;
+                        set_null(
+                            host,
+                            module,
+                            source,
+                            reference,
+                            source_id,
+                            &source_key,
+                            bounded,
+                        )?;
                     }
                 }
             }
@@ -1668,6 +1726,7 @@ fn find_referencing(
     reference: &crate::descriptors::ReferenceDescriptor,
     target: &str,
     key: &[u8],
+    mut work: Option<&mut bounded_fk::Work>,
 ) -> OpResult<Vec<(u32, Vec<u8>)>> {
     let source_id = host.collection_id(module, &source.name)?;
     match &reference.place {
@@ -1690,23 +1749,37 @@ fn find_referencing(
                 return Ok(Vec::new());
             };
             let mut found = Vec::new();
-            for (components, primary) in
-                merged_index_entries(host, index_id, index.fields.len(), &prefix)?
-            {
+            let entries = match work.as_deref_mut() {
+                Some(work) => {
+                    bounded_fk::index_entries(host, work, index_id, index.fields.len(), &prefix)?
+                }
+                None => merged_index_entries(host, index_id, index.fields.len(), &prefix)?,
+            };
+            for (components, primary) in entries {
                 if components.len() < prefix.len() || components[..prefix.len()] != prefix[..] {
                     continue;
                 }
-                if poly_matches(host, source_id, &primary, reference, target)? {
+                if poly_matches(
+                    host,
+                    source_id,
+                    &primary,
+                    reference,
+                    target,
+                    work.as_deref_mut(),
+                )? {
                     found.push((source_id, primary));
                 }
             }
             Ok(found)
         }
-        PlaceDescriptor::Key => match host.read_record(source_id, key)? {
+        PlaceDescriptor::Key => match match work {
+            Some(work) => bounded_fk::row(host, work, source_id, key)?,
+            None => host.read_record(source_id, key)?,
+        } {
             Some(_) => Ok(vec![(source_id, key.to_vec())]),
             None => Ok(Vec::new()),
         },
-        PlaceDescriptor::KeyPrefix => Ok(prefixed_keys(host, source_id, key)?
+        PlaceDescriptor::KeyPrefix => Ok(prefixed_keys(host, source_id, key, work)?
             .into_iter()
             .map(|candidate| (source_id, candidate))
             .collect()),
@@ -1802,11 +1875,15 @@ fn poly_matches(
     key: &[u8],
     reference: &crate::descriptors::ReferenceDescriptor,
     target: &str,
+    work: Option<&mut bounded_fk::Work>,
 ) -> OpResult<bool> {
     let Some(discriminator) = reference.discriminator.as_ref() else {
         return Ok(true);
     };
-    let row = host.read_record(source, key)?;
+    let row = match work {
+        Some(work) => bounded_fk::row(host, work, source, key)?,
+        None => host.read_record(source, key)?,
+    };
     let Some(json) = row else {
         return Ok(false);
     };
@@ -1854,6 +1931,7 @@ fn set_null(
     reference: &crate::descriptors::ReferenceDescriptor,
     source_id: u32,
     source_key: &[u8],
+    bounded: bool,
 ) -> OpResult<()> {
     let fields = match &reference.place {
         PlaceDescriptor::Fields(fields) => fields,
@@ -1864,9 +1942,14 @@ fn set_null(
             )));
         }
     };
-    let old = host
-        .read_record(source_id, source_key)?
-        .ok_or_else(|| Error::corrupt("referencing row vanished"))?;
+    let old = (if bounded {
+        bounded_fk::metered(host, |host, work| {
+            bounded_fk::row(host, work, source_id, source_key)
+        })
+    } else {
+        host.read_record(source_id, source_key)
+    })?
+    .ok_or_else(|| Error::corrupt("referencing row vanished"))?;
     let mut map = match parse_value(&old)? {
         Value::Object(map) => map,
         _ => return Err(Error::corrupt("referencing row is not an object").into()),
@@ -1888,7 +1971,11 @@ fn set_null(
         )));
     }
     let json = render(&nulled).map_err(|_| Error::corrupt("nulled row does not render"))?;
-    host.maintain_indexes(module, source, source_id, source_key, Some(&json))?;
+    if bounded {
+        bounded_fk::stage_indexes(host, module, source, source_key, Some(&old), Some(&json))?;
+    } else {
+        host.maintain_indexes(module, source, source_id, source_key, Some(&json))?;
+    }
     host.session
         .staged
         .stage_record(source_id, source_key.to_vec(), Some(json));

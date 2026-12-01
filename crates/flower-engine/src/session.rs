@@ -89,6 +89,18 @@ pub struct Deletion {
     pub permanent: bool,
 }
 
+/// Keep the public deletion event and the historical journal footprint stable.
+#[derive(Clone, Debug)]
+struct StagedDeletion {
+    collection: u32,
+    key: Vec<u8>,
+    value: Vec<u8>,
+    permanent: bool,
+    bounded: bool,
+    has_bounded_prefix: bool,
+}
+const _: () = assert!(size_of::<StagedDeletion>() == size_of::<Deletion>());
+
 /// One fired trigger change: collection, key and the after-image that fired.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct FiredChange {
@@ -161,7 +173,7 @@ pub struct Staged {
     receipts: Vec<(Vec<u8>, Vec<u8>)>,
     fired: Vec<FiredChange>,
     settled: usize,
-    deletions: Vec<Deletion>,
+    deletions: Vec<StagedDeletion>,
     retained: usize,
 }
 
@@ -267,6 +279,28 @@ impl Staged {
             .collect()
     }
 
+    pub(crate) fn index_entries_with_prefix<'a>(
+        &'a self,
+        index: u32,
+        prefix: &'a [Vec<u8>],
+    ) -> impl Iterator<Item = (&'a Vec<Vec<u8>>, &'a Vec<u8>, bool)> + 'a {
+        self.index
+            .range((index, prefix.to_vec(), Vec::new())..)
+            .take_while(move |((id, parts, _), _)| *id == index && parts.starts_with(prefix))
+            .map(|((_, parts, key), present)| (parts, key, *present))
+    }
+
+    pub(crate) fn record_keys_with_prefix<'a>(
+        &'a self,
+        collection: u32,
+        prefix: &'a [u8],
+    ) -> impl Iterator<Item = (&'a Vec<u8>, bool)> + 'a {
+        self.records
+            .range((collection, prefix.to_vec())..)
+            .take_while(move |((id, key), _)| *id == collection && key.starts_with(prefix))
+            .map(|((_, key), value)| (key, value.is_some()))
+    }
+
     /// Complete index equality bucket, bounded before cloning primary keys.
     pub(crate) fn bounded_index_keys(
         &self,
@@ -340,7 +374,25 @@ impl Staged {
 
     /// Record one successful deletion for its retention hooks.
     pub fn record_deletion(&mut self, deletion: Deletion) {
-        self.deletions.push(deletion);
+        self.record_deletion_origin(deletion, false);
+    }
+
+    pub(crate) fn record_deletion_origin(&mut self, deletion: Deletion, bounded: bool) {
+        let Deletion {
+            collection,
+            key,
+            value,
+            permanent,
+        } = deletion;
+        let has_bounded_prefix = bounded || self.has_bounded_deletion();
+        self.deletions.push(StagedDeletion {
+            collection,
+            key,
+            value,
+            permanent,
+            bounded,
+            has_bounded_prefix,
+        });
     }
 
     /// Whether a staged deletion of this row was permanent.
@@ -348,14 +400,36 @@ impl Staged {
         self.deletions
             .iter()
             .rev()
-            .find(|deletion| deletion.collection == collection && deletion.key == key)
-            .is_some_and(|deletion| deletion.permanent)
+            .find(|row| row.collection == collection && row.key == key)
+            .is_some_and(|row| row.permanent)
+    }
+
+    pub(crate) fn has_bounded_deletion(&self) -> bool {
+        self.deletions
+            .last()
+            .is_some_and(|row| row.has_bounded_prefix)
+    }
+
+    /// Events after a round-local cursor. Savepoint truncation precedes the
+    /// commit rounds: the replicated outcome sees only surviving removals.
+    pub(crate) fn deletion_flags(&self, from: usize) -> impl Iterator<Item = (u32, &[u8], bool)> {
+        self.deletions[from..]
+            .iter()
+            .map(|row| (row.collection, row.key.as_slice(), row.bounded))
     }
 
     /// Deletions not yet handed to their retention hooks, marking them
     /// handed.
     pub fn take_deletions(&mut self) -> Vec<Deletion> {
-        let fresh = self.deletions[self.retained..].to_vec();
+        let fresh = self.deletions[self.retained..]
+            .iter()
+            .map(|row| Deletion {
+                collection: row.collection,
+                key: row.key.clone(),
+                value: row.value.clone(),
+                permanent: row.permanent,
+            })
+            .collect();
         self.retained = self.deletions.len();
         fresh
     }

@@ -211,7 +211,8 @@ pub fn compatibility() -> &'static Compatibility {
         // 0x5701: module-local indexed UPDATE plans. This branch uses a
         // distinct contract for its SQL-write ABI (0x57); independently
         // developed SQL extensions must negotiate a combined contract.
-        state_machine: 0x5701,
+        // 0x5702: indexed DELETE plans use the same local write ABI.
+        state_machine: 0x5702,
         snapshot_format: SYNC_SNAPSHOT_VERSION,
         // 2: `$queue` rows split into ready (scope, priority, turn,
         // due), waiting, claimed, dead and completed classes under a
@@ -241,14 +242,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn read_only_sql_members_cannot_join_a_write_capable_group() {
+    fn members_must_support_every_write_plan_the_group_can_deploy() {
         let current = compatibility();
-        let read_only = Compatibility {
-            state_machine: 12,
-            ..current.clone()
-        };
-        assert!(!current.compatible_with(&read_only));
-        assert_ne!(current.stored(), read_only.stored());
+        for previous in [12, 0x5701] {
+            let other = Compatibility {
+                state_machine: previous,
+                ..current.clone()
+            };
+            assert!(!current.compatible_with(&other));
+            assert_ne!(current.stored(), other.stored());
+        }
     }
 
     #[test]

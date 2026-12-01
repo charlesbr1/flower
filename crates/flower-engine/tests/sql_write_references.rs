@@ -1,0 +1,407 @@
+//! Ordinary foreign-key actions, triggers and deletion retention for a
+//! successful SQL DELETE, and rollback when the final state is restricted.
+extern crate alloc;
+
+mod fixtures;
+
+use fixtures::{n, obj, s};
+use flower_engine::{
+    engine::{Engine, MutationOptions},
+    host::{qualify_collection, qualify_index},
+    json::{parse_value, render},
+    runtime::NativeRuntime,
+    storage::{GroupStore, ScanRange},
+};
+use flower_sdk::Value;
+
+mod app {
+    use flower_sdk::{
+        CollectionRef, Ctx, DeletedRow, ReadCtx, Retention, SqlBudget, SqlWrite, Value,
+        features::TypedTrigger, prelude::*,
+    };
+
+    #[derive(FlowerType)]
+    pub struct Parent {
+        group: String,
+    }
+    #[derive(FlowerType)]
+    pub struct Child {
+        parent: String,
+    }
+    #[derive(FlowerType)]
+    pub struct Link {
+        parent: Option<String>,
+    }
+
+    #[collection(name = "parents", key = String, value = Parent, index(name = "by_group", fields(group)))]
+    pub struct Parents;
+    #[collection(name = "children", key = String, value = Child, index(name = "by_parent", fields(parent), types(String)),
+        reference(target = Parents, fields(parent), on_delete = cascade))]
+    pub struct Children;
+    #[collection(name = "links", key = String, value = Link, index(name = "by_parent", fields(parent)),
+        reference(target = Parents, fields(parent), on_delete = set_null))]
+    pub struct Links;
+    #[collection(name = "blockers", key = String, value = Child, index(name = "by_parent", fields(parent)),
+        reference(target = Parents, fields(parent), on_delete = restrict))]
+    pub struct Blockers;
+    #[collection(name = "audit", key = String, value = Value)]
+    pub struct Audit;
+
+    // As in the SDK retention fixture, the hook archives the exact removed
+    // image. Two registrations let us distinguish direct and cascaded deletes.
+    fn keep(ctx: &mut Ctx<'_, '_>, deletion: &DeletedRow) -> Result<()> {
+        let id = String::decode(deletion.key.clone())?;
+        let key = Value::from(format!("archive/{}/{id}", deletion.collection));
+        ctx.set(CollectionRef::local("audit"), &key, deletion.value.clone())
+    }
+    static KEEP_PARENTS: Retention = Retention {
+        name: "keep_parents",
+        source: "parents",
+        retain: keep,
+    };
+    static KEEP_CHILDREN: Retention = Retention {
+        name: "keep_children",
+        source: "children",
+        retain: keep,
+    };
+
+    struct Detach;
+    impl TypedTrigger for Detach {
+        type Source = Links;
+        const NAME: &'static str = "track_detach";
+        fn run(
+            ctx: &mut MutationCtx<'_, '_>,
+            key: String,
+            before: Option<Link>,
+            after: Option<Link>,
+        ) -> Result<()> {
+            if let Some(parent) = before.and_then(|link| link.parent)
+                && matches!(after, Some(Link { parent: None }))
+            {
+                Audit::set(ctx, &format!("detached/{key}"), &Value::from(parent))?;
+            }
+            Ok(())
+        }
+    }
+
+    #[derive(FlowerType)]
+    struct Group {
+        group: String,
+    }
+    static DELETE: SqlWrite<Group> = SqlWrite::new(
+        "remove_group",
+        "DELETE FROM parents WHERE group = :group",
+        SqlBudget::new(2, 1_000_000, 1_000_000),
+        2,
+    );
+
+    #[mutation]
+    pub fn seed(ctx: &mut MutationCtx<'_, '_>) -> Result<()> {
+        for (parent, group) in [("a", "watched"), ("b", "watched"), ("c", "outside")] {
+            Parents::set(
+                ctx,
+                &parent.into(),
+                &Parent {
+                    group: group.into(),
+                },
+            )?;
+            let child = Child {
+                parent: parent.into(),
+            };
+            for i in 0..3 {
+                Children::set(ctx, &format!("{parent}-{i}"), &child)?;
+            }
+            Links::set(
+                ctx,
+                &parent.into(),
+                &Link {
+                    parent: Some(parent.into()),
+                },
+            )?;
+        }
+        Blockers::set(ctx, &"block".into(), &Child { parent: "b".into() })
+    }
+
+    #[derived]
+    pub fn child_count(ctx: &mut DerivedCtx<'_, '_>, parent: String) -> Result<u32> {
+        Ok(Children::BY_PARENT
+            .prefix((parent,))
+            .page(ctx, 10)?
+            .rows
+            .len() as u32)
+    }
+
+    #[query]
+    pub fn visible_count(ctx: &mut QueryCtx<'_, '_>, parent: String) -> Result<u32> {
+        let args = ChildCountArgs { parent }.encode()?;
+        u32::decode(ctx.get_derived("", CHILD_COUNT.name, &args)?)
+    }
+
+    #[mutation]
+    pub fn clear(ctx: &mut MutationCtx<'_, '_>, release_blocker: bool) -> Result<u32> {
+        let direct = DELETE.run(
+            ctx,
+            &Group {
+                group: "watched".into(),
+            },
+        )?;
+        // A restriction is checked at final commit: the guest gets the count
+        // and can still release the reference after staging the set deletion.
+        Audit::set(ctx, &"after_statement".into(), &direct.encode()?)?;
+        if release_blocker {
+            Blockers::delete(ctx, &"block".into())?;
+        }
+        Ok(direct)
+    }
+    pub static APP: App = App::new(&[
+        &Parents,
+        &Children,
+        &Links,
+        &Blockers,
+        &Audit,
+        &DELETE,
+        &SEED,
+        &CLEAR,
+        &CHILD_COUNT,
+        &VISIBLE_COUNT,
+        &KEEP_PARENTS,
+        &KEEP_CHILDREN,
+        &Detach::TRIGGER,
+    ]);
+}
+
+fn row(engine: &Engine, collection: &str, key: &str) -> Option<Value> {
+    let read = engine.store().begin_read().unwrap();
+    let id = read
+        .intern_id(b"db", qualify_collection("app", collection).as_bytes())
+        .unwrap()
+        .unwrap();
+    read.get_record(b"db", id, &render(&s(key)).unwrap())
+        .unwrap()
+        .map(|bytes| parse_value(&bytes).unwrap())
+}
+
+// Inspect physical secondary keys as well as records. A dangling entry could
+// otherwise disappear from the result of a normal query's record lookup.
+fn indexed(engine: &Engine, collection: &str, index: &str, value: &str) -> Vec<String> {
+    let read = engine.store().begin_read().unwrap();
+    let id = read
+        .intern_id(b"db", qualify_index("app", collection, index).as_bytes())
+        .unwrap()
+        .unwrap();
+    let value = render(&s(value)).unwrap();
+    read.scan_index(b"db", id, 1, &[&value], ScanRange::default())
+        .unwrap()
+        .into_iter()
+        .map(|(_, key)| parse_value(&key).unwrap().as_str().unwrap().to_string())
+        .collect()
+}
+
+fn seeded() -> (tempfile::TempDir, Engine) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = Engine::new(GroupStore::create(dir.path().join("store")).unwrap());
+    let runtime = NativeRuntime::new(&app::APP);
+    let manifest = runtime.manifest().unwrap();
+    engine
+        .deploy(b"db", "app", [61; 32], b"", &manifest, Box::new(runtime))
+        .unwrap();
+    let options = MutationOptions::default();
+    engine
+        .invoke_mutation(b"db", "app", "seed", &obj(vec![]), &options)
+        .unwrap();
+    (dir, engine)
+}
+
+#[test]
+fn restrict_is_deferred_and_committed_cascades_and_hooks_do_not_inflate_the_count() {
+    let (_dir, mut engine) = seeded();
+    let options = MutationOptions::default();
+    let clear = |engine: &mut Engine, release| {
+        engine.invoke_mutation(
+            b"db",
+            "app",
+            "clear",
+            &obj(vec![("release_blocker", Value::Bool(release))]),
+            &options,
+        )
+    };
+
+    let view = |engine: &Engine, parent: &str| {
+        engine
+            .invoke_query(
+                b"db",
+                "app",
+                "visible_count",
+                &obj(vec![("parent", s(parent))]),
+                &Default::default(),
+            )
+            .unwrap()
+    };
+    assert_eq!(view(&engine, "a"), n(3.0));
+    assert_eq!(view(&engine, "c"), n(3.0));
+    assert_eq!(
+        clear(&mut engine, false).unwrap_err().code,
+        "foreign_key_violation"
+    );
+    assert_eq!(
+        indexed(&engine, "parents", "by_group", "watched"),
+        ["a", "b"]
+    );
+    assert_eq!(indexed(&engine, "blockers", "by_parent", "b"), ["block"]);
+    assert_eq!(row(&engine, "audit", "after_statement"), None);
+    for id in ["a", "b"] {
+        assert_eq!(
+            row(&engine, "parents", id),
+            Some(obj(vec![("group", s("watched"))]))
+        );
+        assert_eq!(indexed(&engine, "links", "by_parent", id), [id]);
+        assert_eq!(indexed(&engine, "children", "by_parent", id).len(), 3);
+        assert_eq!(
+            row(&engine, "audit", &format!("archive/parents/{id}")),
+            None
+        );
+        assert_eq!(row(&engine, "audit", &format!("detached/{id}")), None);
+    }
+
+    assert_eq!(view(&engine, "a"), n(3.0));
+    assert_eq!(clear(&mut engine, true).unwrap(), n(2.0));
+    assert_eq!(view(&engine, "a"), n(0.0));
+    assert_eq!(view(&engine, "c"), n(3.0));
+    assert_eq!(row(&engine, "audit", "after_statement"), Some(n(2.0)));
+    assert!(indexed(&engine, "parents", "by_group", "watched").is_empty());
+    assert!(indexed(&engine, "blockers", "by_parent", "b").is_empty());
+    for id in ["a", "b"] {
+        assert_eq!(row(&engine, "parents", id), None);
+        assert_eq!(
+            row(&engine, "audit", &format!("archive/parents/{id}")),
+            Some(obj(vec![("group", s("watched"))]))
+        );
+        assert_eq!(
+            row(&engine, "links", id),
+            Some(obj(vec![("parent", Value::Null)]))
+        );
+        assert!(indexed(&engine, "links", "by_parent", id).is_empty());
+        assert_eq!(
+            row(&engine, "audit", &format!("detached/{id}")),
+            Some(s(id))
+        );
+        assert!(indexed(&engine, "children", "by_parent", id).is_empty());
+        for i in 0..3 {
+            let child = format!("{id}-{i}");
+            assert_eq!(row(&engine, "children", &child), None);
+            assert_eq!(
+                row(&engine, "audit", &format!("archive/children/{child}")),
+                Some(obj(vec![("parent", s(id))]))
+            );
+        }
+    }
+    assert_eq!(indexed(&engine, "parents", "by_group", "outside"), ["c"]);
+    assert_eq!(
+        indexed(&engine, "children", "by_parent", "c"),
+        ["c-0", "c-1", "c-2"]
+    );
+    assert_eq!(indexed(&engine, "links", "by_parent", "c"), ["c"]);
+    assert_eq!(row(&engine, "audit", "detached/c"), None);
+    assert_eq!(clear(&mut engine, false).unwrap(), n(0.0));
+}
+
+#[test]
+fn replicated_effect_limit_includes_indirect_deletes_index_changes_and_archives() {
+    use flower_engine::{
+        engine::{CallOptions, PrepareOutcome},
+        patch,
+    };
+
+    // The limit is process-wide. Set it in an isolated copy of this test.
+    const CHILD: &str = "FLOWER_TEST_SQL_DELETE_EFFECT_LIMIT";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "replicated_effect_limit_includes_indirect_deletes_index_changes_and_archives",
+            ])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    let (_dir, mut engine) = seeded();
+    let args = obj(vec![("release_blocker", Value::Bool(true))]);
+    let opts = MutationOptions {
+        call: CallOptions {
+            timestamp_ms: Some(5_000),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let prepare =
+        |engine: &mut Engine| engine.prepare_mutation(b"db", "app", "clear", &args, &opts);
+    let PrepareOutcome::Patch(first) = prepare(&mut engine).unwrap() else {
+        panic!("expected prepared DELETE")
+    };
+    assert_eq!(first.outcome.unwrap(), n(2.0));
+    let decoded = patch::decode_patch(&first.patch).unwrap();
+    let read = engine.store().begin_read().unwrap();
+    let id = |collection: &str| {
+        read.intern_id(b"db", qualify_collection("app", collection).as_bytes())
+            .unwrap()
+            .unwrap()
+    };
+    let archives = id("audit");
+    let children = id("children");
+    let child_index = read
+        .intern_id(
+            b"db",
+            qualify_index("app", "children", "by_parent").as_bytes(),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        decoded
+            .records
+            .iter()
+            .filter(|r| r.collection == children && r.value.is_none())
+            .count(),
+        6
+    );
+    assert_eq!(
+        decoded
+            .indexes
+            .iter()
+            .filter(|i| i.index == child_index && !i.present)
+            .count(),
+        6
+    );
+    assert!(decoded.records.iter().any(|r| r.collection == archives
+        && r.key == br#""archive/children/a-0""#
+        && r.value.is_some()));
+    drop(read);
+    let encoded_bytes = first.patch.len();
+    patch::set_max_transaction_bytes(encoded_bytes);
+    let PrepareOutcome::Patch(exact) = prepare(&mut engine).unwrap() else {
+        panic!("exact bound rejected")
+    };
+    assert_eq!(exact.patch, first.patch);
+    patch::set_max_transaction_bytes(encoded_bytes - 1);
+    assert_eq!(
+        prepare(&mut engine).unwrap_err().code,
+        patch::TRANSACTION_TOO_LARGE
+    );
+    assert_eq!(
+        indexed(&engine, "parents", "by_group", "watched"),
+        ["a", "b"]
+    );
+    assert_eq!(
+        indexed(&engine, "children", "by_parent", "a"),
+        ["a-0", "a-1", "a-2"]
+    );
+    assert_eq!(
+        row(&engine, "children", "a-0"),
+        Some(obj(vec![("parent", s("a"))]))
+    );
+    assert_eq!(row(&engine, "audit", "archive/children/a-0"), None);
+    assert_eq!(row(&engine, "audit", "archive/parents/a"), None);
+    assert_eq!(row(&engine, "audit", "detached/a"), None);
+}

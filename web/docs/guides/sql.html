@@ -39,16 +39,19 @@ cargo flower call --db demo --module shop --name sql_explain --args-file query.j
 <p>The CLI command explains a named plan offline. For a request-time statement, call the module's <code>sql_explain</code> query.</p>
 <p><code>SQL_INVALID</code> covers syntax, binding and unsupported access paths. Parser diagnostics include zero-based UTF-8 <code>start_byte</code> and exclusive <code>end_byte</code>; end-of-input failures have an empty span. <code>SQL_BUDGET</code> reports exhaustion; evaluator failures identify the dimension in <code>details.budget</code>. Parameter contract errors use <code>INVALID_ARGUMENT</code>. An endpoint scope refusal uses <code>ACCESS_DENIED</code>.</p>
 
-<h2 id="writes">Reassign a project’s tasks</h2>
+<h2 id="writes">Reassign or remove a project’s tasks</h2>
 <p>Register the write and its mutation alongside the collection. During deployment the host proves the WHERE clause can look up an exact primary key or a complete equality bucket of a local index. SET accepts distinct, stored top-level fields and compatible named parameters or literals.</p>
 <pre><code class="language-rust" data-include="examples/snippets/src/collections.rs#reassign-project"></code></pre>
-<p>This plan permits 256 physical candidates, including hidden and staged entries, 1 MiB of logical temporary data, 1,000,000 work units and 128 targets. At invocation it freezes the visible matching keys, applies each update under the mutation's write policies and preserves untargeted hidden fields. The returned count includes each directly matched row once, even when the owner was already correct. An empty group returns zero.</p>
+<pre><code class="language-rust" data-include="examples/snippets/src/collections.rs#remove-project-tasks"></code></pre>
+<p>Each plan permits 256 physical candidates, including hidden and staged entries, 1 MiB of logical temporary data, 1,000,000 work units and 128 targets. At invocation it freezes the visible matching keys, applies the mutation’s write policies and preserves untargeted hidden fields on UPDATE. The returned count includes each directly matched row once, even when the owner was already correct. An empty group returns zero.</p>
 <p>A refused row or an exceeded statement ceiling rolls the entire statement back. A mutation can catch a recoverable error and keep its other writes. Fuel exhaustion is fatal. All rows and their secondary indexes publish together after transaction checks. A query may call <code>explain</code> to inspect the plan. Request-time SQL remains read-only.</p>
 
-<p>Build and deploy the task example, then use its <code>put_project</code> and <code>put_task</code> mutations to populate a project. With existing tasks in project <code>p</code>, reassign them in one call.</p>
+<p>DELETE runs the ordinary retention hooks. During settlement, incoming references may restrict the deletion, cascade it or set referencing fields to null. The count includes only directly matched tasks. A deferred constraint failure aborts the whole mutation. Watches receive the committed result.</p>
+<p>Build and deploy the task example, then use its <code>put_project</code> and <code>put_task</code> mutations to populate a project. With existing tasks in project <code>p</code>, the first call reassigns the tasks and the second removes them.</p>
 <pre><code class="language-bash">cargo flower build --manifest-path web/docs/examples/Cargo.toml --package doc-snippets
 cargo flower deploy --db demo --module tasks --wasm .flower/doc-snippets.wasm
-cargo flower call --db demo --module tasks --name reassign_tasks --mutation --args '{"project":"p","new_owner":"ada"}'</code></pre>
+cargo flower call --db demo --module tasks --name reassign_tasks --mutation --args '{"project":"p","new_owner":"ada"}'
+cargo flower call --db demo --module tasks --name remove_tasks --mutation --args '{"project":"p"}'</code></pre>
 
 <h2 id="compatibility">Compatibility</h2>
-<p>SQL host operations and decimal schemas require state-machine compatibility version 10. Indexed writes require state-machine contract 0x5701. The stored value format remains 4. Existing store-contract checks require backup/restore into a fresh directory across a contract change; see <a href="../reference/cli.html#serve">the upgrade procedure</a>. Value-ordered indexes, snapshot-retaining pagination and cross-group recovery changes remain future work.</p>
+<p>SQL host operations and decimal schemas require state-machine compatibility version 10. Indexed UPDATE introduced state-machine contract 0x5701. DELETE requires 0x5702. The stored value format remains 4. Existing store-contract checks require backup/restore into a fresh directory across a contract change; see <a href="../reference/cli.html#serve">the upgrade procedure</a>. Value-ordered indexes, snapshot-retaining pagination and cross-group recovery changes remain future work.</p>

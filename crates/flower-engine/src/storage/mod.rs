@@ -886,6 +886,41 @@ impl ReadTxn {
         })
     }
 
+    /// Stream just keys for metered foreign-key actions. The callback decides
+    /// when to stop and charges each key before decoding or retaining it.
+    pub(crate) fn visit_fk_keys(
+        &self,
+        which: SnapshotTable,
+        lower: &[u8],
+        upper: Option<&[u8]>,
+        overlay_limit: usize,
+        mut visit: impl FnMut(&[u8]) -> Result<bool>,
+    ) -> Result<()> {
+        // Hidden overlay tombstones cost a walk too. A provisional refusal
+        // forces re-preparation on the materialized state.
+        if let Source::Overlay(_, overlay) = &self.source
+            && self.reads.is_some()
+        {
+            let entries = overlay.table(which);
+            let upper = upper.map_or(Bound::Unbounded, Bound::Excluded);
+            if entries.len() > overlay_limit
+                && entries
+                    .range::<[u8], _>((Bound::Included(lower), upper))
+                    .nth(overlay_limit)
+                    .is_some()
+            {
+                self.record_untracked();
+                return Err(Error::Budget);
+            }
+        }
+        with_table!(self, which, |table| table.walk(
+            lower,
+            upper,
+            false,
+            &mut |key, _| visit(key)
+        ))
+    }
+
     /// Read primary keys in a complete index equality bucket, bounding candidate
     /// entries and bytes before cloning. No policy or output limit is applied.
     pub(crate) fn index_keys_bounded(

@@ -335,3 +335,92 @@ fn signed_zero_cannot_make_a_write_skip_an_equal_key_or_index_component() {
         .is_ok()
     );
 }
+
+#[test]
+fn delete_requires_a_proven_exact_where_and_never_binds_as_a_read() {
+    for sql in [
+        "DELETE tasks WHERE _key = 'x'",
+        "DELETE FROM tasks",
+        "DELETE FROM tasks WHERE project = :project",
+        "DELETE FROM tasks WHERE project = :project OR status = 'open'",
+        "DELETE FROM tasks WHERE _key = 42",
+        "DELETE FROM tasks WHERE _key = :unknown",
+        "DELETE FROM mod.tasks WHERE _key = 'x'",
+        "DELETE FROM tasks t WHERE t._key = 'x'",
+        "DELETE FROM tasks USING projects WHERE project = projects._key",
+        "DELETE FROM tasks JOIN projects ON project = _key WHERE _key = 'x'",
+        "DELETE FROM tasks WHERE _key = (SELECT owner FROM tasks LIMIT 1)",
+        "DELETE FROM tasks WHERE _key = 'x' LIMIT 1",
+        "DELETE FROM tasks WHERE _key = 'x' RETURNING _key",
+        "DELETE FROM tasks WHERE _key = 'a'; DELETE FROM tasks WHERE _key = 'b'",
+    ] {
+        assert_eq!(bind(sql).unwrap_err().code, SQL_INVALID, "{sql}");
+    }
+    let sql = "delete from tasks where status = 'open' and :project = project;";
+    let plan = bind(sql).unwrap();
+    let p = params(Some("work"));
+    assert_eq!(write_collection(sql).unwrap(), "tasks");
+    assert_eq!(plan.operation(), flower_sql::WriteOperation::Delete);
+    assert!(plan.assignments(&p).unwrap().is_empty());
+    assert_eq!(
+        plan.explain().as_object().unwrap()["operation"],
+        Value::from("delete")
+    );
+    assert_eq!(
+        plan.explain().as_object().unwrap()["index"],
+        Value::from("by_project_status")
+    );
+    assert_eq!(
+        plan.access(&p).unwrap(),
+        Access::IndexEquality {
+            index: "by_project_status",
+            components: vec![&Value::from("work"), &Value::from("open")]
+        }
+    );
+    assert_eq!(plan.access(&params(None)).unwrap(), Access::Empty);
+    assert!(plan.access(&Value::Null).is_err());
+    assert!(flower_sql::collection(sql).is_err());
+    assert!(Plan::bind_dynamic(sql, String::SCHEMA, Task::SCHEMA, &p, budget(), false).is_err());
+}
+
+#[test]
+fn deletes_on_keys_admit_scalar_values_and_bound_the_retained_image() {
+    let point = |sql| {
+        WritePlan::bind(
+            sql,
+            String::SCHEMA,
+            String::SCHEMA,
+            <()>::SCHEMA,
+            budget(),
+            1,
+            &[],
+        )
+    };
+    let plan = point("DELETE FROM markers WHERE _key = 'a'").unwrap();
+    assert_eq!(
+        plan.access(&Value::Null).unwrap(),
+        Access::PrimaryKey(&Value::from("a"))
+    );
+    assert_eq!(
+        point("DELETE FROM markers WHERE _key = NULL")
+            .unwrap()
+            .access(&Value::Null)
+            .unwrap(),
+        Access::Empty
+    );
+    assert!(point("DELETE FROM markers WHERE field = 'x'").is_err());
+    assert!(point("UPDATE markers SET content = 'x' WHERE _key = 'a'").is_err());
+    let mut selector = plan.selector(&Value::Null, 0).unwrap();
+    let value = Value::from("marker");
+    assert!(selector.matches(&Value::from("a"), &value).unwrap());
+    assert!(!selector.matches(&Value::from("b"), &value).unwrap());
+    let before = selector.work();
+    assert_eq!(
+        selector
+            .charge_delete(&Value::from("x".repeat(4096)))
+            .unwrap_err()
+            .code,
+        SQL_BUDGET
+    );
+    assert!(selector.work() > before);
+}

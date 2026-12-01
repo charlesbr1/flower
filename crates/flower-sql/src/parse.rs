@@ -377,31 +377,63 @@ pub(crate) fn parse(sql: &str) -> Result<Ast> {
     })
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum WriteAction {
+    Update(Vec<(String, Expr)>),
+    Delete,
+}
+
+impl WriteAction {
+    pub fn assignments(&self) -> &[(String, Expr)] {
+        match self {
+            Self::Update(assignments) => assignments,
+            Self::Delete => &[],
+        }
+    }
+}
+
 pub(crate) struct WriteAst {
     pub collection: String,
     pub predicate: Predicate,
-    pub assignments: Vec<(String, Expr)>,
+    pub action: WriteAction,
 }
 
 pub(crate) fn parse_write(sql: &str) -> Result<WriteAst> {
     statement(sql, |p| {
-        p.need("UPDATE")?;
-        let collection = p.ident()?;
-        p.need("SET")?;
+        let (collection, action) = if p.word("UPDATE") {
+            let collection = p.ident()?;
+            p.need("SET")?;
+            (collection, WriteAction::Update(p.assignments()?))
+        } else {
+            p.need("DELETE")?;
+            p.need("FROM")?;
+            (p.ident()?, WriteAction::Delete)
+        };
+        p.need("WHERE")?;
+        Ok(WriteAst {
+            collection,
+            predicate: p.predicate(0, 0)?,
+            action,
+        })
+    })
+}
+
+impl Parser {
+    fn assignments(&mut self) -> Result<Vec<(String, Expr)>> {
         let mut assignments = Vec::new();
         let mut names = BTreeSet::new();
         loop {
-            let name = p.ident()?;
+            let name = self.ident()?;
             if name == "_key" || !names.insert(name.clone()) {
                 return Err(invalid(
                     "cannot assign the primary key or assign a field twice",
                 ));
             }
-            if p.tokens.get(p.at) != Some(&Token::Op(Compare::Eq)) {
+            if self.tokens.get(self.at) != Some(&Token::Op(Compare::Eq)) {
                 return Err(invalid("expected = after a top-level stored field"));
             }
-            p.at += 1;
-            let rhs = p.expr()?;
+            self.at += 1;
+            let rhs = self.expr()?;
             if !matches!(rhs, Expr::Param(_) | Expr::Literal(_)) {
                 return Err(invalid("SET requires a named parameter or a literal"));
             }
@@ -409,15 +441,10 @@ pub(crate) fn parse_write(sql: &str) -> Result<WriteAst> {
             if assignments.len() > 64 {
                 return Err(invalid("at most 64 SET assignments"));
             }
-            if !p.symbol(',') {
+            if !self.symbol(',') {
                 break;
             }
         }
-        p.need("WHERE")?;
-        Ok(WriteAst {
-            collection,
-            predicate: p.predicate(0, 0)?,
-            assignments,
-        })
-    })
+        Ok(assignments)
+    }
 }

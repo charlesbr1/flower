@@ -10,7 +10,7 @@ mod dynamic;
 mod parse;
 mod write;
 pub use access::{Access, Index};
-pub use write::{WritePlan, WriteSelector, write_collection};
+pub use write::{WriteOperation, WritePlan, WriteSelector, write_collection};
 
 use alloc::{
     collections::BTreeMap,

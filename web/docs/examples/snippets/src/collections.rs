@@ -132,6 +132,25 @@ pub fn reassign_tasks(
 }
 // ANCHOR_END: reassign-project
 
+// ANCHOR: remove-project-tasks
+#[derive(FlowerType)]
+pub struct ProjectFilter {
+    pub project: String,
+}
+
+pub static REMOVE: flower_sdk::SqlWrite<ProjectFilter> = flower_sdk::SqlWrite::new(
+    "tasks.remove",
+    "DELETE FROM tasks WHERE project = :project",
+    flower_sdk::SqlBudget::new(256, 1_048_576, 1_000_000),
+    128,
+);
+
+#[mutation(http)]
+pub fn remove_tasks(ctx: &mut MutationCtx<'_, '_>, project: String) -> Result<u32> {
+    REMOVE.run(ctx, &ProjectFilter { project })
+}
+// ANCHOR_END: remove-project-tasks
+
 #[mutation(http)]
 pub fn put_project(ctx: &mut MutationCtx<'_, '_>, id: String, project: Project) -> Result<()> {
     Projects::set(ctx, &id, &project)
@@ -158,4 +177,6 @@ pub static APP: flower_sdk::App = flower_sdk::App::new(&[
     &REASSIGN,
     &REASSIGN_TASKS,
     &EXPLAIN_REASSIGN,
+    &REMOVE,
+    &REMOVE_TASKS,
 ]);

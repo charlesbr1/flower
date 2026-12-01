@@ -4,6 +4,8 @@
 //! JSON Patch deltas against the value they hold.
 
 mod fixtures;
+#[path = "../../../examples/sql-queries/test-support.rs"]
+mod sql_example;
 
 use fixtures::{field, hc, obj, s};
 
@@ -183,6 +185,23 @@ struct Served {
 /// Serve an initialized single node with the test module deployed and
 /// `hub` built from it as the watch hub.
 async fn serve_node(hub: impl FnOnce(Hub) -> Hub) -> (tempfile::TempDir, Served) {
+    serve_bundle(
+        hub,
+        Arc::new(TestFactory {
+            handler: handler(Arc::new(AtomicBool::new(false))),
+        }),
+        "e30=".to_owned(),
+        manifest(),
+    )
+    .await
+}
+
+async fn serve_bundle(
+    hub: impl FnOnce(Hub) -> Hub,
+    factory: Arc<dyn RuntimeFactory>,
+    wasm_b64: String,
+    manifest: serde_json::Value,
+) -> (tempfile::TempDir, Served) {
     let dir = tempfile::tempdir().unwrap();
     let registry = Registry::new();
     let node = Node::open(
@@ -190,9 +209,7 @@ async fn serve_node(hub: impl FnOnce(Hub) -> Hub) -> (tempfile::TempDir, Served)
         &dir.path().join("n1"),
         Arc::new(openraft::Config::default()),
         InProcessFactory::new(registry.clone()),
-        Arc::new(TestFactory {
-            handler: handler(Arc::new(AtomicBool::new(false))),
-        }),
+        factory,
     )
     .await
     .unwrap();
@@ -224,8 +241,8 @@ async fn serve_node(hub: impl FnOnce(Hub) -> Hub) -> (tempfile::TempDir, Served)
         .json(&serde_json::json!({
             "db": "db",
             "module": "app",
-            "wasm_b64": "e30=",
-            "manifest": manifest(),
+            "wasm_b64": wasm_b64,
+            "manifest": manifest,
         }))
         .send()
         .await
@@ -554,4 +571,93 @@ async fn sse_streams_carry_identities_and_patches_when_asked() {
         assert!(second.contains(event), "{text}");
     }
     assert!(patched_text.contains("\"base\":"), "{patched_text}");
+}
+
+/// A real Rust/Wasm module, two externally authorized SSE subscribers and
+/// consensus-backed mutations. A relevant snapshot serves as a commit barrier
+/// before checking the hub's evaluation counter for the preceding unrelated write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn foreign_key_joins_follow_parents_and_rights() {
+    use base64::Engine as _;
+    use flower_cluster::wasm::WasmFactory;
+    use flower_engine::runtime::wasm::WasmBackend;
+    use serde_json::{Value as Json, json};
+
+    let wasm = sql_example::wasm();
+    let mut guest = WasmBackend::new().unwrap();
+    guest.register("app", &wasm).unwrap();
+    let manifest = flower_engine::json::render(&guest.manifest("app").unwrap()).unwrap();
+    drop(guest);
+    let (_dir, served) = serve_bundle(
+        |hub| hub,
+        Arc::new(WasmFactory::default()),
+        base64::engine::general_purpose::STANDARD.encode(wasm),
+        serde_json::from_slice(&manifest).unwrap(),
+    )
+    .await;
+
+    let write = |name, args| {
+        let request = served
+            .http
+            .post(format!("{}/v1/mutate", served.base))
+            .json(&json!({"db":"db","module":"app","name":name,"args":args}));
+        async move {
+            let response = request.send().await.unwrap();
+            let status = response.status();
+            assert!(
+                status.is_success(),
+                "{status}: {}",
+                response.text().await.unwrap()
+            );
+        }
+    };
+    let project = |id, name, shared: bool| json!({"id":id, "project":{"owner":"ada", "shared":shared, "show_name":true, "name":name}});
+    let task = |project: Option<&str>| json!({"id":"t", "task":{"title":"Draft","owner":"ada","project":project}});
+    let open = |name: &str, owner: bool| {
+        let mut call =
+            json!({"db":"db","module":"app","name":name,"args":{"owner":"ada","limit":10}});
+        if owner {
+            call["principal"] = json!({"subject":"ada"});
+        }
+        served
+            .http
+            .post(format!("{}/v1/watch", served.base))
+            .bearer_auth("secret")
+            .json(&call)
+            .send()
+    };
+    async fn rows(stream: &mut reqwest::Response) -> Json {
+        assert!(stream.status().is_success(), "{}", stream.status());
+        let frame = fixtures::read_dispatch(stream).await;
+        assert!(frame.contains("event: snapshot"), "{frame}");
+        let data = frame
+            .lines()
+            .find_map(|line| line.strip_prefix("data: "))
+            .unwrap();
+        serde_json::from_str::<Json>(data).unwrap()["value"].clone()
+    }
+    let named = |name: &str| json!([{"task_title":"Draft", "project_name":name}]);
+    write("put_project", project("p", "Original", true)).await;
+    write("put_task", task(None)).await;
+    let mut anon = open("project_tasks", false).await.unwrap();
+    let mut owner = open("project_tasks", true).await.unwrap();
+    assert_eq!(rows(&mut anon).await, json!([]));
+    assert_eq!(rows(&mut owner).await, json!([]));
+    write("put_task", task(Some("p"))).await;
+    assert_eq!(rows(&mut anon).await, named("Original"));
+    assert_eq!(rows(&mut owner).await, named("Original"));
+
+    let before = served.hub.evaluations();
+    write("put_project", project("unread", "Other", true)).await;
+    write("put_project", project("p", "Renamed", true)).await;
+    assert_eq!(rows(&mut anon).await, named("Renamed"));
+    assert_eq!(rows(&mut owner).await, named("Renamed"));
+    assert_eq!(served.hub.evaluations() - before, 2);
+
+    write("put_project", project("p", "Private", false)).await;
+    assert_eq!(rows(&mut anon).await, json!([]));
+    assert_eq!(rows(&mut owner).await, named("Private"));
+    write("put_project", project("p", "Restored", true)).await;
+    assert_eq!(rows(&mut anon).await, named("Restored"));
+    assert_eq!(rows(&mut owner).await, named("Restored"));
 }

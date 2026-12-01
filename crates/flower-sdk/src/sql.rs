@@ -115,7 +115,7 @@ impl<P: FlowerType, R: FlowerType> SqlQuery<P, R> {
     pub fn explain_typed(&self, ctx: &mut impl ReadCtx) -> Result<SqlExplain> {
         self.explain(ctx)?.try_into()
     }
-    /// Declare a plan. Its collection must be local to this application.
+    /// Declare a plan. Every source must be local to this application.
     pub const fn new(name: &'static str, statement: &'static str, budget: SqlBudget) -> Self {
         Self {
             definition: SqlDef {
@@ -131,7 +131,8 @@ impl<P: FlowerType, R: FlowerType> SqlQuery<P, R> {
     }
 
     /// Reject deployment unless a primary-key lookup or a complete index
-    /// equality bucket can be proven. Candidate/byte/work ceilings still apply.
+    /// equality bucket can be proven for the driving collection. A joined
+    /// parent lookup does not satisfy this requirement. All budgets still apply.
     pub const fn require_index(mut self) -> Self {
         self.definition.allow_scan = false;
         self

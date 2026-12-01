@@ -208,7 +208,9 @@ pub fn compatibility() -> &'static Compatibility {
         // read footprints; managed X25519 shared handles scoped to each invocation.
         // 12: participant footprints certify cached derived sources;
         // receipt and snapshot-backed queue/timer conflicts are precise.
-        state_machine: 12,
+        // 13: deploy-time binding and execution of named INNER JOIN plans.
+        // Entries deploying these plans are invalid under state machine 12.
+        state_machine: 13,
         snapshot_format: SYNC_SNAPSHOT_VERSION,
         // 2: `$queue` rows split into ready (scope, priority, turn,
         // due), waiting, claimed, dead and completed classes under a
@@ -269,6 +271,18 @@ mod tests {
         ] {
             assert!(!current.compatible_with(&changed), "{changed:?}");
         }
+    }
+
+    #[test]
+    fn join_manifests_require_homogeneous_members_and_a_fresh_store() {
+        let current = compatibility();
+        let single_source = Compatibility {
+            state_machine: 12,
+            ..current.clone()
+        };
+        assert!(!current.compatible_with(&single_source));
+        assert_ne!(current.stored(), single_source.stored());
+        assert_eq!((current.raft_wire, current.value_format), (7, 4));
     }
 
     #[test]

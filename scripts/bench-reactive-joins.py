@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""Alternate two pinned reactive_join_bench release executables on one host.
+
+Build each checkout with the same Rust toolchain, locked dependencies and this
+benchmark source. For upstream BASE, copy only the benchmark into its tests.
+    cargo test --release --locked -p flower-server --test reactive_join_bench --no-run
+    python3 scripts/bench-reactive-joins.py --a /path/base --b /path/inner \
+        --method-b joined --output comparison.jsonl
+The JSONL contains individual request timings, configuration, per-process CPU
+and high-water RSS (including setup), and pre-run machine load. Outputs are
+created exclusively so a failed run and its diagnostic can be inspected.
+"""
+import argparse
+import datetime
+import hashlib
+import json
+import os
+import pathlib
+import platform
+import re
+import subprocess
+import sys
+import tempfile
+import time
+
+
+def digest(binary):
+    with open(binary, "rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def run(output, case, width, pair, arm, binary, method, config):
+    env = dict(os.environ, FLOWER_JOIN_METHOD=method, FLOWER_JOIN_N=str(config.n),
+               FLOWER_JOIN_TICKS=str(config.ticks), FLOWER_JOIN_WIDTH=str(width),
+               FLOWER_JOIN_PERIOD_US=str(config.period_us))
+    env["RUST_LOG"] = "warn"
+    load = os.getloadavg()
+    processes = subprocess.check_output(["ps", "-A", "-o", "pcpu=,comm="], text=True)
+    top = sorted(((float(cpu), pathlib.Path(command).name) for cpu, command in
+                  (line.strip().split(None, 1) for line in processes.splitlines() if line.strip())),
+                 reverse=True)[:5]
+    start = time.monotonic()
+    # wait4 supplies this child's own maximum RSS and CPU, including the
+    # fixture. No polling, sampler thread or subprocess runs during the trial.
+    with tempfile.TemporaryFile() as log:
+        command = [binary, "--ignored", "--exact", case, "--nocapture", "--test-threads", "1"]
+        if sys.platform == "darwin":
+            command = ["/usr/bin/time", "-lp", *command]
+        proc = subprocess.Popen(command, env=env, stdout=log, stderr=subprocess.STDOUT)
+        _, status, usage = os.wait4(proc.pid, 0)
+        proc.returncode = os.waitstatus_to_exitcode(status)
+        log.seek(0)
+        lines = log.read().decode().splitlines()
+    elapsed = time.monotonic() - start
+    if proc.returncode:
+        print("\n".join(lines), file=sys.stderr)
+        raise SystemExit(f"{binary} {case} exited with {proc.returncode}")
+    info = {"pair": pair, "arm": arm, "binary": binary.name, "method": method,
+            "load": load, "other_process_cpu_before": top, "utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "process_wall_s": elapsed, "process_user_s": usage.ru_utime,
+            "process_system_s": usage.ru_stime, "process_maxrss_bytes":
+            usage.ru_maxrss * (1 if sys.platform == "darwin" else 1024)}
+    for line in lines:
+        counter = re.fullmatch(r"\s*(\d+)\s+(instructions retired|cycles elapsed|peak memory footprint)", line)
+        if counter:
+            info["process_" + counter[2].replace(" ", "_")] = int(counter[1])
+    measurements = []
+    for line in lines:
+        if "FLOWER_SAMPLE " in line:
+            measurements.append(json.loads(line.split("FLOWER_SAMPLE ", 1)[1]))
+    if not measurements:
+        raise ValueError(f"{case} produced no timings")
+    for record in measurements:
+        output.write(json.dumps({**record, **info}, separators=(",", ":")) + "\n")
+    output.flush()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--a", type=pathlib.Path, required=True)
+    parser.add_argument("--b", type=pathlib.Path, required=True)
+    parser.add_argument("--method-a", default="manual", choices=["manual", "joined"])
+    parser.add_argument("--method-b", default="manual", choices=["manual", "joined"])
+    parser.add_argument("--output", type=pathlib.Path, required=True)
+    parser.add_argument("--pairs", type=int, default=7)
+    parser.add_argument("--n", type=int, default=128)
+    parser.add_argument("--ticks", type=int, default=48)
+    parser.add_argument("--period-us", type=int, default=10000)
+    parser.add_argument("--widths", type=int, nargs="+", default=[0, 1, 4, 16])
+    parser.add_argument("--cases", nargs="+", choices=["historical", "indexed_parents", "subscriptions"],
+                        default=["historical", "indexed_parents", "subscriptions"])
+    config = parser.parse_args()
+    binaries = {"A": (config.a.resolve(), config.method_a), "B": (config.b.resolve(), config.method_b)}
+    print(json.dumps({"platform": platform.platform(), "python": sys.version, "args": vars(config),
+                      "binaries_sha256": {arm: digest(binary) for arm, (binary, _) in binaries.items()}},
+                     default=str), flush=True)
+    with config.output.open("x", encoding="utf-8") as output:
+        for i in range(config.pairs):
+            order = ["A", "B"] if i % 2 == 0 else ["B", "A"]
+            for case in config.cases:
+                for width in config.widths if case == "subscriptions" else [0]:
+                    for arm in order:
+                        binary, method = binaries[arm]
+                        run(output, case, width, i, arm, binary, method, config)
+            print(f"completed pair {i + 1}/{config.pairs}", flush=True)
+
+
+if __name__ == "__main__":
+    main()

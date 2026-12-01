@@ -417,8 +417,7 @@ impl CollectionPolicy {
     }
 
     /// Whether some field's read rule can hide it.
-    #[cfg(test)]
-    fn redacts(&self) -> bool {
+    pub(crate) fn redacts(&self) -> bool {
         self.fields.iter().any(|field| {
             field
                 .read
@@ -947,6 +946,23 @@ impl Folded {
         Ok(true)
     }
 
+    /// Apply both read rules against the supplied snapshot and record any
+    /// clock dependency, including on an error path.
+    pub(crate) fn shown(
+        &self,
+        key: &Value,
+        row: Value,
+        fields: &[String],
+        rows: &mut dyn Rows,
+        timed: &mut bool,
+    ) -> OpResult<Option<Value>> {
+        if self.visible(key, &row, fields, rows, timed)? {
+            self.redact(key, row, rows, timed).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
     /// The row without the fields the caller can't read.
     fn redact(
         &self,
@@ -1230,10 +1246,7 @@ impl<'a> Host<'a> {
         fields: &[String],
     ) -> OpResult<Option<Value>> {
         self.checking(module, |rows, timed| {
-            if !policy.visible(key, &row, fields, rows, timed)? {
-                return Ok(None);
-            }
-            policy.redact(key, row, rows, timed).map(Some)
+            policy.shown(key, row, fields, rows, timed)
         })
     }
 

@@ -1,8 +1,31 @@
 use super::*;
+use crate::access::{Folded, Rows};
 
 struct SqlInput {
     rows: BTreeMap<Vec<u8>, Vec<u8>>,
     bytes: usize,
+}
+
+/// A stored/readable lookup in a JOIN policy shares the SQL budget and
+/// observes exactly the same committed and staged data as the parent probe.
+struct JoinPolicyRows<'s, 'h, 'p> {
+    host: &'s mut Host<'h>,
+    module: &'s str,
+    evaluator: &'s mut flower_sql::JoinEvaluator<'p>,
+}
+
+impl Rows for JoinPolicyRows<'_, '_, '_> {
+    fn row(&mut self, collection: &str, key: &Value) -> OpResult<Option<Value>> {
+        // The ordinary policy reader treats malformed composite lookup keys
+        // as absent. Keep that rule while metering every actual read.
+        let Ok(key) = render(key) else {
+            return Ok(None);
+        };
+        let Ok(collection) = self.host.collection_id(self.module, collection) else {
+            return Ok(None);
+        };
+        self.host.sql_join_point(collection, &key, self.evaluator)
+    }
 }
 
 fn scan_failure() -> OpError {
@@ -21,7 +44,6 @@ impl Host<'_> {
             .descriptors
             .get(&self.session.module)
             .and_then(|module| module.sql.get(name))
-            .cloned()
             .ok_or_else(|| {
                 OpError::from(fail(
                     flower_sql::SQL_INVALID,
@@ -40,7 +62,7 @@ impl Host<'_> {
         if explain {
             return Ok(plan.explain());
         }
-        self.execute_sql(&plan, &args[1])
+        self.execute_sql(plan, &args[1])
     }
 
     pub(super) fn op_sql_dynamic(&mut self, args: Value) -> OpResult<Value> {
@@ -161,15 +183,24 @@ impl Host<'_> {
         let input = match input {
             Ok(input) => input,
             Err(error) => {
-                // A failed scan may already have decoded a prefix of its input.
-                // Charge its work ceiling so catching the failure cannot evade
-                // the invocation's shared fuel through repeated partial scans.
+                // A failed scan may already have decoded part of its input.
+                // Keep the historical charge for single-source plans. A JOIN
+                // reserves the bounded left input here; its expression work
+                // and parent probes have not started.
                 if error.failure.code == flower_sql::SQL_BUDGET {
-                    self.session.spend(budget.work.into())?;
+                    let charge = if plan.join().is_some() {
+                        (bytes as u64).min(self.session.fuel_left())
+                    } else {
+                        budget.work.into()
+                    };
+                    self.session.spend(charge)?;
                 }
                 return Err(error);
             }
         };
+        if let Some(join) = plan.join() {
+            return self.execute_sql_join(plan, join, params, &module, input);
+        }
         let mut evaluator = plan.evaluator(params, input.bytes)?;
         let guard = self.guard(&module, name);
         let outcome = (|| {
@@ -197,6 +228,121 @@ impl Host<'_> {
         Ok(Value::Array(outcome?))
     }
 
+    fn execute_sql_join(
+        &mut self,
+        plan: &flower_sql::Plan,
+        join: &flower_sql::JoinSource,
+        params: &Value,
+        module: &str,
+        input: SqlInput,
+    ) -> OpResult<Value> {
+        self.check_read(module, &join.collection, false)?;
+        let target = self.collection_id(module, &join.collection)?;
+        let right_guard = self.guard(module, &join.collection);
+        let left_guard = self.guard(module, plan.collection());
+        let mut evaluator = plan.join_evaluator(params, input.bytes)?;
+        // This cache belongs to one evaluation under one principal. A miss or
+        // a denied parent occupies one entry too. At most one entry per left
+        // candidate can be retained; each probe charges its key, data and
+        // per-entry overhead to the same budget as the intermediate results.
+        let mut parents = HashMap::new();
+        let outcome = (|| {
+            for (key, row) in input.rows {
+                let key = parse_value(&key)?;
+                let row = parse_value(&row)?;
+                let Some(row) =
+                    self.sql_join_shown(module, left_guard.as_deref(), &key, row, &mut evaluator)?
+                else {
+                    continue;
+                };
+                let Some(foreign @ Value::String(id)) = row
+                    .as_object()
+                    .and_then(|fields| fields.get(&join.foreign_key))
+                else {
+                    // A missing, redacted, or NULL reference cannot match.
+                    continue;
+                };
+                let parent = cached_parent(&mut parents, id, || {
+                    let Some(row) =
+                        self.sql_join_point(target, &render(foreign)?, &mut evaluator)?
+                    else {
+                        return Ok(None);
+                    };
+                    self.sql_join_shown(
+                        module,
+                        right_guard.as_deref(),
+                        foreign,
+                        row,
+                        &mut evaluator,
+                    )
+                })?;
+                if let Some(parent) = parent {
+                    evaluator.limit_work(self.session.fuel_left());
+                    evaluator.push_joined(key, &row, foreign, parent)?;
+                }
+            }
+            evaluator.limit_work(self.session.fuel_left());
+            evaluator.finish().map_err(OpError::from)
+        })();
+        self.session.spend(evaluator.work().into())?;
+        Ok(Value::Array(outcome?))
+    }
+
+    fn sql_join_shown(
+        &mut self,
+        module: &str,
+        policy: Option<&Folded>,
+        key: &Value,
+        row: Value,
+        evaluator: &mut flower_sql::JoinEvaluator<'_>,
+    ) -> OpResult<Option<Value>> {
+        let Some(policy) = policy else {
+            return Ok(Some(row));
+        };
+        self.session.spend(FUEL_ROW)?;
+        let mut timed = false;
+        let result = policy.shown(
+            key,
+            row,
+            &[],
+            &mut JoinPolicyRows {
+                host: self,
+                module,
+                evaluator,
+            },
+            &mut timed,
+        );
+        if timed {
+            self.session.poll_time();
+        }
+        result
+    }
+
+    fn sql_join_point(
+        &mut self,
+        collection: u32,
+        key: &[u8],
+        evaluator: &mut flower_sql::JoinEvaluator<'_>,
+    ) -> OpResult<Option<Value>> {
+        // The point seek itself consumes one unit of invocation fuel. A
+        // bounded lookup that overflows reports no size; reserve its input
+        // allowance, not the unrelated ceiling for projection and sorting.
+        evaluator.limit_work(self.session.fuel_left().saturating_sub(1));
+        let available = evaluator.remaining_input_bytes();
+        let (row, size) = match self.sql_point(collection, key, available) {
+            Err(error) if error.failure.code == flower_sql::SQL_BUDGET => {
+                evaluator.charge_input(available)?;
+                return Err(error);
+            }
+            outcome => outcome?,
+        };
+        evaluator.charge_input(size)?;
+        row.as_deref()
+            .map(parse_value)
+            .transpose()
+            .map_err(OpError::from)
+    }
+
     fn sql_record(&self, collection: u32, key: &[u8], bytes: usize) -> OpResult<Option<Vec<u8>>> {
         if let Some(value) = self.session.staged.staged_record_view(collection, key) {
             if value.as_ref().is_some_and(|v| v.len() > bytes) {
@@ -209,17 +355,26 @@ impl Host<'_> {
             .ok_or_else(scan_failure)
     }
 
-    fn sql_key(&mut self, collection: u32, key: &Value, bytes: usize) -> OpResult<SqlInput> {
+    fn sql_point(
+        &mut self,
+        collection: u32,
+        key: &[u8],
+        bytes: usize,
+    ) -> OpResult<(Option<Vec<u8>>, usize)> {
         self.session.spend(1)?;
         let bytes = bytes.min(self.session.fuel_left().min(usize::MAX as u64) as usize);
-        let key = render(key)?;
-        self.session
-            .record_dep(encode_record_dep(collection, &key)?);
+        self.session.record_dep(encode_record_dep(collection, key)?);
         let base = key.len().saturating_add(128);
         let available = bytes.checked_sub(base).ok_or_else(scan_failure)?;
-        let value = self.sql_record(collection, &key, available)?;
-        let mut rows = BTreeMap::new();
+        let value = self.sql_record(collection, key, available)?;
         let size = base + value.as_ref().map_or(0, Vec::len);
+        Ok((value, size))
+    }
+
+    fn sql_key(&mut self, collection: u32, key: &Value, bytes: usize) -> OpResult<SqlInput> {
+        let key = render(key)?;
+        let (value, size) = self.sql_point(collection, &key, bytes)?;
+        let mut rows = BTreeMap::new();
         if let Some(value) = value {
             rows.insert(key, value);
         }
@@ -337,5 +492,45 @@ impl Host<'_> {
             }
         }
         Ok(SqlInput { rows, bytes: used })
+    }
+}
+
+/// Reuse both visible rows and misses. A failed probe is never cached as a
+/// miss. The borrowed lookup avoids copying a shared parent's ID on hits.
+fn cached_parent<'a>(
+    parents: &'a mut HashMap<String, Option<Value>>,
+    id: &str,
+    probe: impl FnOnce() -> OpResult<Option<Value>>,
+) -> OpResult<Option<&'a Value>> {
+    if !parents.contains_key(id) {
+        let visible = probe()?;
+        parents.insert(id.to_owned(), visible);
+    }
+    Ok(parents.get(id).and_then(Option::as_ref))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_probe_per_distinct_key_even_for_repeated_misses() {
+        for distinct in [1, 10, 100] {
+            for visible in [true, false] {
+                let mut parents = HashMap::new();
+                let mut probes = 0;
+                for child in 0..100 {
+                    let id = (child % distinct).to_string();
+                    let parent = cached_parent(&mut parents, &id, || {
+                        probes += 1;
+                        Ok(visible.then(|| Value::from(id.as_str())))
+                    })
+                    .unwrap();
+                    assert_eq!(parent.is_some(), visible);
+                }
+                assert_eq!(probes, distinct);
+                assert_eq!(parents.len(), distinct);
+            }
+        }
     }
 }

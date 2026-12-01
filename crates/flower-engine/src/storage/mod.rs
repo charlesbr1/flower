@@ -921,6 +921,60 @@ impl ReadTxn {
         ))
     }
 
+    /// Find the next occupied physical length class for a bounded FK walk.
+    /// Only the length prefix matters, including for conflict detection. An
+    /// unrelated primary key in that class can be much larger than the fuel.
+    pub(crate) fn next_fk_record_length(
+        &self,
+        scope_len: usize,
+        lower: &[u8],
+        upper: Option<&[u8]>,
+        overlay_limit: usize,
+    ) -> Result<Option<usize>> {
+        let which = SnapshotTable::Records;
+        if let Source::Overlay(_, overlay) = &self.source
+            && self.reads.is_some()
+        {
+            // The first live overlay row, or an earlier base row, ends this
+            // probe. Counting the whole remaining collection on each length
+            // seek could revisit an unrelated live tail quadratically.
+            let end = upper.map_or(Bound::Unbounded, Bound::Excluded);
+            let mut hidden = overlay
+                .table(which)
+                .range::<[u8], _>((Bound::Included(lower), end))
+                .take_while(|(_, value)| value.is_none());
+            if hidden.nth(overlay_limit.min(16)).is_some() {
+                self.record_untracked();
+                return Err(Error::Budget);
+            }
+        }
+        let mut length = None;
+        let mut class_end = None;
+        let walked = with_table!(unrecorded self, which, |table| table.walk(
+            lower, upper, false, &mut |key, _| {
+                let mut reader = Reader::new(key);
+                reader.skip(scope_len)?;
+                length = Some(reader.u32()? as usize);
+                class_end = prefix_end(&key[..scope_len + 4]);
+                Ok(false)
+            }
+        ));
+        if let Some((set, table)) = self.recording(which) {
+            let end = if walked.is_ok() {
+                class_end.as_deref().or(upper)
+            } else {
+                upper
+            };
+            set.lock().unwrap_or_else(PoisonError::into_inner).range(
+                table,
+                lower.to_vec(),
+                end.map(<[u8]>::to_vec),
+            );
+        }
+        walked?;
+        Ok(length)
+    }
+
     /// Read primary keys in a complete index equality bucket, bounding candidate
     /// entries and bytes before cloning. No policy or output limit is applied.
     pub(crate) fn index_keys_bounded(
@@ -955,20 +1009,22 @@ impl ReadTxn {
         with_table!(self, SnapshotTable::IndexEntries, |table| {
             let mut keys = Vec::new();
             let mut used = 0usize;
-            let mut exhausted = false;
-            table.walk(&scope, end.as_deref(), false, &mut |full, _| {
-                if !full.starts_with(&scope) {
-                    return Ok(false);
-                }
+            let walk = table.walk(&scope, end.as_deref(), false, &mut |full, _| {
                 used = used.saturating_add(full.len()).saturating_add(128);
                 if keys.len() >= limit || used > bytes {
-                    exhausted = true;
-                    return Ok(false);
+                    // A normal early stop records the entire stopping key.
+                    // Refuse via the error path so the certificate covers the
+                    // small bucket range without copying the oversized key.
+                    return Err(Error::Budget);
                 }
                 keys.push(decode_record_suffix(full, scope.len())?);
                 Ok(true)
-            })?;
-            Ok(if exhausted { None } else { Some(keys) })
+            });
+            match walk {
+                Ok(()) => Ok(Some(keys)),
+                Err(Error::Budget) => Ok(None),
+                Err(error) => Err(error),
+            }
         })
     }
 
@@ -2215,6 +2271,75 @@ mod tests {
             None
         );
         assert!(reads.lock().unwrap().overflowed());
+    }
+
+    #[test]
+    fn rejected_index_key_does_not_expand_the_read_certificate() {
+        let db = redb::Database::builder()
+            .create_with_backend(redb::backends::InMemoryBackend::new())
+            .unwrap();
+        let store = GroupStore::from_database(db, None).unwrap();
+        let write = store.begin_write().unwrap();
+        let huge = vec![b'k'; 256 * 1024];
+        write.put_index_entry(b"db", 1, &[b"group"], &huge).unwrap();
+        write.commit().unwrap();
+        let reads = Arc::new(Mutex::new(ReadSet::default()));
+        let read = store
+            .begin_read()
+            .unwrap()
+            .recording_into(Some(reads.clone()));
+        assert!(
+            read.index_keys_bounded(b"db", 1, &[b"group"], 10, 1024)
+                .unwrap()
+                .is_none()
+        );
+        let set = reads.lock().unwrap();
+        assert!(serde_json::to_vec(&*set).unwrap().len() < 1024);
+        for primary in [b"new".as_slice(), huge.as_slice()] {
+            let full = encode_index_key(b"db", 1, &[b"group"], primary).unwrap();
+            assert!(set.touched_by(SnapshotTable::IndexEntries, &full));
+        }
+        let other = encode_index_key(b"db", 1, &[b"other"], b"new").unwrap();
+        assert!(!set.touched_by(SnapshotTable::IndexEntries, &other));
+    }
+
+    #[test]
+    fn fk_length_probe_tracks_the_class_without_cloning_the_key_or_scanning_later_rows() {
+        let db = redb::Database::builder()
+            .create_with_backend(redb::backends::InMemoryBackend::new())
+            .unwrap();
+        let store = GroupStore::from_database(db, None).unwrap();
+        let huge = vec![b'x'; 256 * 1024];
+        let full = encode_record_key(b"db", 1, &huge).unwrap();
+        let scope = record_prefix(b"db", 1).unwrap();
+        let end = prefix_end(&scope);
+        let mut overlay = Overlay::default();
+        for n in 0..32 {
+            overlay.set(
+                SnapshotTable::Records,
+                encode_record_key(b"db", 1, &[n]).unwrap(),
+                Some(vec![]),
+            );
+        }
+        overlay.set(SnapshotTable::Records, full.clone(), Some(vec![]));
+        let reads = Arc::new(Mutex::new(ReadSet::default()));
+        let read = store
+            .begin_overlay(Arc::new(overlay), Some(reads.clone()))
+            .unwrap();
+        for (start, expected) in [(0, 1), (2, huge.len())] {
+            let lower = record_key_class(b"db", 1, start, b"").unwrap();
+            assert_eq!(
+                read.next_fk_record_length(scope.len(), &lower, end.as_deref(), 0)
+                    .unwrap(),
+                Some(expected)
+            );
+        }
+        let set = reads.lock().unwrap();
+        assert!(!set.overflowed());
+        assert!(serde_json::to_vec(&*set).unwrap().len() < 1024);
+        assert!(set.touched_by(SnapshotTable::Records, &full));
+        let later = record_key_class(b"db", 1, huge.len() + 1, b"x").unwrap();
+        assert!(!set.touched_by(SnapshotTable::Records, &later));
     }
 
     /// An in-memory file counting its syncs.

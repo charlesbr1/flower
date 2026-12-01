@@ -71,6 +71,28 @@ pub enum StagedOp {
 /// A staged index entry's identity: index ID, components, primary key.
 pub type IndexKey = (u32, Vec<Vec<u8>>, Vec<u8>);
 
+/// Previous overlay entries, in journal order, for a bounded SQL statement.
+/// An initially empty map needs no undo buffer: truncating its tail just
+/// removes each affected key, even when the statement wrote one key twice.
+pub(crate) struct WriteUndo {
+    records: Option<Vec<Option<Option<Vec<u8>>>>>,
+    indexes: Option<Vec<Option<bool>>>,
+}
+
+impl WriteUndo {
+    pub(crate) fn record(&mut self, previous: Option<Option<Vec<u8>>>) {
+        if let Some(entries) = &mut self.records {
+            entries.push(previous);
+        }
+    }
+
+    pub(crate) fn index(&mut self, previous: Option<bool>) {
+        if let Some(entries) = &mut self.indexes {
+            entries.push(previous);
+        }
+    }
+}
+
 /// A drained staged derived outcome: full `derived` key, encoded
 /// outcome and observed edges (`None` keeps the committed edges).
 pub type StagedOutcome = (Vec<u8>, Vec<u8>, Option<Vec<Vec<u8>>>);
@@ -186,12 +208,22 @@ impl Staged {
 
     /// Stage a record write; `None` deletes.
     pub fn stage_record(&mut self, collection: u32, key: Vec<u8>, value: Option<Vec<u8>>) {
+        self.replace_record(collection, key, value);
+    }
+
+    /// Return the displaced staged entry by move for statement-local rollback.
+    pub(crate) fn replace_record(
+        &mut self,
+        collection: u32,
+        key: Vec<u8>,
+        value: Option<Vec<u8>>,
+    ) -> Option<Option<Vec<u8>>> {
         self.journal.push(StagedOp::Record {
             collection,
             key: key.clone(),
             value: value.clone(),
         });
-        self.records.insert((collection, key), value);
+        self.records.insert((collection, key), value)
     }
 
     /// Look up a staged record write.
@@ -250,13 +282,23 @@ impl Staged {
         primary: Vec<u8>,
         present: bool,
     ) {
+        self.replace_index(index, components, primary, present);
+    }
+
+    pub(crate) fn replace_index(
+        &mut self,
+        index: u32,
+        components: Vec<Vec<u8>>,
+        primary: Vec<u8>,
+        present: bool,
+    ) -> Option<bool> {
         self.journal.push(StagedOp::Index {
             index,
             components: components.clone(),
             primary: primary.clone(),
             present,
         });
-        self.index.insert((index, components, primary), present);
+        self.index.insert((index, components, primary), present)
     }
 
     /// Iterate staged index entries of one index below a component prefix.
@@ -602,7 +644,6 @@ impl Staged {
 
     fn truncate(&mut self, point: &Savepoint) {
         self.journal.truncate(point.journal);
-        self.settled = self.settled.min(point.journal);
         self.records.clear();
         self.index.clear();
         for op in &self.journal {
@@ -626,6 +667,63 @@ impl Staged {
                 }
             }
         }
+        self.truncate_metadata(point);
+    }
+
+    pub(crate) fn write_undo(&self) -> WriteUndo {
+        WriteUndo {
+            records: (!self.records.is_empty()).then(Vec::new),
+            indexes: (!self.index.is_empty()).then(Vec::new),
+        }
+    }
+
+    // The statement staged only records, index entries and deletion events.
+    // Reuse its journal keys to restore just those overlay entries. Replaying a
+    // potentially much larger prefix of unrelated guest writes is unbounded.
+    fn truncate_statement(&mut self, point: &Savepoint, mut undo: WriteUndo) {
+        for op in self.journal.drain(point.journal..).rev() {
+            match op {
+                StagedOp::Record {
+                    collection, key, ..
+                } => {
+                    let slot = (collection, key);
+                    if let Some(previous) = undo
+                        .records
+                        .as_mut()
+                        .and_then(|entries| entries.pop().expect("SQL record undo"))
+                    {
+                        self.records.insert(slot, previous);
+                    } else {
+                        self.records.remove(&slot);
+                    }
+                }
+                StagedOp::Index {
+                    index,
+                    components,
+                    primary,
+                    ..
+                } => {
+                    let slot = (index, components, primary);
+                    if let Some(previous) = undo
+                        .indexes
+                        .as_mut()
+                        .and_then(|entries| entries.pop().expect("SQL index undo"))
+                    {
+                        self.index.insert(slot, previous);
+                    } else {
+                        self.index.remove(&slot);
+                    }
+                }
+            }
+        }
+        debug_assert!(
+            undo.records.is_none_or(|v| v.is_empty()) && undo.indexes.is_none_or(|v| v.is_empty())
+        );
+        self.truncate_metadata(point);
+    }
+
+    fn truncate_metadata(&mut self, point: &Savepoint) {
+        self.settled = self.settled.min(point.journal);
         // Undo newest first, so every derived key ends in the state it
         // had when the savepoint opened.
         while self.derived_undo.len() > point.derived_undo {
@@ -919,6 +1017,17 @@ impl Invocation {
         }
     }
 
+    /// Close a bounded statement's savepoint without replaying the enclosing
+    /// mutation's entire journal. Fuel and read dependencies remain consumed.
+    pub(crate) fn finish_write_statement(&mut self, rollback: bool, undo: WriteUndo) {
+        let point = self.savepoints.pop().expect("SQL statement savepoint");
+        if rollback {
+            self.staged.truncate_statement(&point, undo);
+        } else {
+            self.staged.release();
+        }
+    }
+
     /// Enter one nested call level, refusing past `max` levels: every
     /// level holds a guest instance and native stack, so depth is capped
     /// long before fuel would stop it.
@@ -1119,6 +1228,43 @@ mod tests {
         let (mut deps, _) = session.pop_scope();
         deps.sort();
         assert_eq!(deps, vec![b"dep-a".to_vec(), b"dep-b".to_vec()]);
+    }
+
+    #[test]
+    fn statement_rollback_restores_overwritten_entries_in_place() {
+        let mut session = invocation();
+        for n in 0u8..32 {
+            session.staged.stage_record(8, vec![n], Some(vec![n; 8192]));
+        }
+        let locations = |staged: &Staged| {
+            (0u8..32)
+                .map(|n| staged.records[&(8, vec![n])].as_ref().unwrap().as_ptr())
+                .collect::<Vec<_>>()
+        };
+        let before = locations(&session.staged);
+        session.staged.stage_record(1, vec![1], None);
+        let parts = vec![vec![2]];
+        session.staged.stage_index(2, parts.clone(), vec![1], false);
+        let original_len = session.staged.journal.len();
+        session.push_savepoint();
+        let mut undo = session.staged.write_undo();
+        for key in [1, 2, 1] {
+            undo.record(session.staged.replace_record(1, vec![key], Some(vec![9])));
+            undo.index(
+                session
+                    .staged
+                    .replace_index(2, parts.clone(), vec![key], true),
+            );
+        }
+        session.finish_write_statement(true, undo);
+        assert_eq!(locations(&session.staged), before);
+        assert_eq!(session.staged.journal.len(), original_len);
+        assert_eq!(session.staged.staged_record(1, &[1]), Some(None));
+        assert_eq!(session.staged.staged_record(1, &[2]), None);
+        assert_eq!(
+            session.staged.staged_index_prefix(2, &parts),
+            [(parts, vec![1], false)]
+        );
     }
 
     #[test]

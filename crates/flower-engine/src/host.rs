@@ -1434,9 +1434,7 @@ impl<'a> Host<'a> {
         let def = self.collection_def(&module, &name)?.clone();
         let key = self.canon_key(&key_text)?;
         let parsed_key = parse_value(&key)?;
-        if !def.key_schema.is(&parsed_key) {
-            return Err(OpError::from(schema_failure("key", &name)));
-        }
+        Self::validate_record_key(&def, &parsed_key)?;
         // Policy admission first: it may carry hidden fields over from the
         // stored row, and the schema then checks the value as stored.
         let value = match self.guard(&module, &name) {
@@ -1465,6 +1463,14 @@ impl<'a> Host<'a> {
             .staged
             .stage_record(collection, key, Some(json));
         Ok(())
+    }
+
+    fn validate_record_key(def: &CollectionDef, key: &Value) -> OpResult<()> {
+        if def.key_schema.is(key) {
+            Ok(())
+        } else {
+            Err(schema_failure("key", &def.name).into())
+        }
     }
 
     fn validate_record(def: &CollectionDef, value: &Value) -> OpResult<()> {
@@ -1510,7 +1516,7 @@ impl<'a> Host<'a> {
         previous: Option<Vec<u8>>,
         permanent: bool,
         bounded: bool,
-    ) {
+    ) -> Option<Option<Vec<u8>>> {
         if let Some(value) = previous {
             self.session.staged.record_deletion_origin(
                 crate::session::Deletion {
@@ -1522,7 +1528,7 @@ impl<'a> Host<'a> {
                 bounded,
             );
         }
-        self.session.staged.stage_record(collection, key, None);
+        self.session.staged.replace_record(collection, key, None)
     }
 
     /// Stage index maintenance for a record write: drop entries derived
@@ -1539,11 +1545,18 @@ impl<'a> Host<'a> {
         let old = self.read_record(collection, key)?;
         // Decode one frame at a time: an ordinary set need not retain both
         // full records just to extract their index components.
-        self.maintain_indexes_from(module, def, key, old.as_deref(), new, |json, fields| {
-            Ok(index_components(json, fields)?)
-        })
+        self.maintain_indexes_from(
+            module,
+            def,
+            key,
+            old.as_deref(),
+            new,
+            |json, fields| Ok(index_components(json, fields)?),
+            |_| {},
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn maintain_indexes_from<T: Copy>(
         &mut self,
         module: &str,
@@ -1552,6 +1565,7 @@ impl<'a> Host<'a> {
         old: Option<T>,
         new: Option<T>,
         mut components: impl FnMut(T, &[String]) -> OpResult<Option<Vec<Vec<u8>>>>,
+        mut displaced: impl FnMut(Option<bool>),
     ) -> OpResult<()> {
         for index in &def.indexes {
             let qualified = qualify_index(module, &def.name, &index.name);
@@ -1565,9 +1579,11 @@ impl<'a> Host<'a> {
                 if let Some(image) = image
                     && let Some(parts) = components(image, &index.fields)?
                 {
-                    self.session
-                        .staged
-                        .stage_index(id, parts, key.to_vec(), present);
+                    displaced(
+                        self.session
+                            .staged
+                            .replace_index(id, parts, key.to_vec(), present),
+                    );
                 }
             }
         }

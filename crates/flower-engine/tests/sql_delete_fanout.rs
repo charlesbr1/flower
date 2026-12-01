@@ -58,8 +58,8 @@ mod app {
         Roots::delete(ctx, &"r".into())
     }
     #[mutation]
-    pub fn seed_hook(ctx: &mut MutationCtx<'_, '_>) -> Result<()> {
-        Roots::set(ctx, &"r".into(), &"poison".into())
+    pub fn seed_hook(ctx: &mut MutationCtx<'_, '_>, mode: String) -> Result<()> {
+        Roots::set(ctx, &"r".into(), &mode)
     }
     pub struct CatchInHook;
     impl flower_sdk::features::TypedTrigger for CatchInHook {
@@ -72,13 +72,16 @@ mod app {
             after: Option<String>,
         ) -> Result<()> {
             use flower_sdk::ReadCtx;
-            if before.as_deref() == Some("poison") && after.is_none() {
+            if matches!(before.as_deref(), Some("poison" | "replace_failure")) && after.is_none() {
                 // A failed operation in the final commit callback is fatal
                 // even if the guest discards its returned error.
                 let _ = ctx.host_op(
                     flower_sdk::HostOp::SqlWrite,
                     flower_sdk::Value::from("x".repeat(400_000)),
                 );
+                if before.as_deref() == Some("replace_failure") {
+                    return Err(flower_sdk::fail("hook_failed", "another failure"));
+                }
             }
             Ok(())
         }
@@ -171,17 +174,19 @@ fn caught_fatal_in_the_last_deletion_trigger_aborts_publication() {
         .unwrap();
     let empty = Value::Object(Default::default());
     let opts = MutationOptions::default();
-    engine
-        .invoke_mutation(b"db", "app", "seed_hook", &empty, &opts)
-        .unwrap();
-    let error = engine
-        .invoke_mutation(b"db", "app", "bounded", &empty, &opts)
-        .unwrap_err();
-    assert_eq!(error.code, "budget_exhausted");
-    let read = engine.snapshot().unwrap();
-    let id = read.intern_id(b"db", b"app\0roots").unwrap().unwrap();
-    assert!(read.get_record(b"db", id, br#""r""#).unwrap().is_some());
-    drop(read);
+    for mode in ["poison", "replace_failure"] {
+        let args = Value::Object([("mode".into(), Value::from(mode))].into());
+        engine
+            .invoke_mutation(b"db", "app", "seed_hook", &args, &opts)
+            .unwrap();
+        let error = engine
+            .invoke_mutation(b"db", "app", "bounded", &empty, &opts)
+            .unwrap_err();
+        assert_eq!(error.code, "budget_exhausted");
+        let read = engine.snapshot().unwrap();
+        let id = read.intern_id(b"db", b"app\0roots").unwrap().unwrap();
+        assert!(read.get_record(b"db", id, br#""r""#).unwrap().is_some());
+    }
     drop(engine);
     std::fs::remove_file(path).unwrap();
 }

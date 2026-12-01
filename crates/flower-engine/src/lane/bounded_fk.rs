@@ -94,6 +94,7 @@ pub(super) fn stage_indexes(
                 Ok(work.charge(bytes)?)
             })
         },
+        |_| {},
     );
     host.session.spend(work.spent)?;
     outcome
@@ -150,6 +151,11 @@ pub(super) fn index_entries(
     arity: usize,
     prefix: &[Vec<u8>],
 ) -> OpResult<Vec<IndexEntry>> {
+    work.charge(
+        prefix
+            .iter()
+            .fold(1usize, |n, part| n.saturating_add(part.len())),
+    )?;
     let refs: Vec<_> = prefix.iter().map(Vec::as_slice).collect();
     let db = &host.session.db;
     let scope = index_prefix(db, index, &refs)?;
@@ -215,21 +221,13 @@ pub(super) fn key_prefix(
             break;
         };
         let next = record_key_class(db, collection, next, b"")?;
-        let mut length = None;
-        host.read.visit_fk_keys(
-            SnapshotTable::Records,
-            &next,
-            end.as_deref(),
-            work.limit(),
-            |key| {
-                work.charge(1)?;
-                let mut reader = Reader::new(key);
-                reader.skip(base.len())?;
-                length = Some(reader.u32()? as usize);
-                Ok(false)
-            },
-        )?;
-        let Some(next) = length else { break };
+        work.charge(1)?;
+        let Some(next) =
+            host.read
+                .next_fk_record_length(base.len(), &next, end.as_deref(), work.limit())?
+        else {
+            break;
+        };
         len = next;
     }
     let exact = encode_record_key(db, collection, deleted)?;

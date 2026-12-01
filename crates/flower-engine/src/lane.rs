@@ -665,6 +665,9 @@ fn drive_planned(host: &mut Host, module: &str, calls: &[PlannedCall]) -> Result
             }
             Ok(Err(failure)) => {
                 host.session.pop_savepoint(true);
+                if let Some(poison) = host.session.take_poison() {
+                    return Err(poison);
+                }
                 if failure.recovered && call.savepoint {
                     results.push(failure_value(&failure.failure));
                     continue;
@@ -1210,13 +1213,19 @@ pub(crate) fn settle(host: &mut Host) -> OpResult<()> {
 
 /// A guest may catch the ABI error inside a successful trigger or retention
 /// callback. Poison still aborts before another callback or publication.
-fn finish_commit_callback(host: &mut Host) -> OpResult<()> {
-    let poison = host.session.take_poison();
-    host.session.pop_savepoint(poison.is_some());
-    match poison {
-        Some(poison) => Err(OpError::fatal(poison)),
-        None => Ok(()),
-    }
+fn finish_commit_callback(
+    host: &mut Host,
+    outcome: OpResult<Result<Value, CallFailure>>,
+) -> OpResult<()> {
+    let outcome = match (host.session.take_poison(), outcome) {
+        (Some(poison), _) => Err(OpError::fatal(poison)),
+        (None, Ok(Ok(_))) => Ok(()),
+        (None, Ok(Err(failure))) if failure.recovered => Err(failure.failure.into()),
+        (None, Ok(Err(failure))) => Err(OpError::fatal(failure.failure)),
+        (None, Err(error)) => Err(error),
+    };
+    host.session.pop_savepoint(outcome.is_err());
+    outcome
 }
 
 /// Fire each trigger registered on a changed collection exactly once per
@@ -1289,20 +1298,7 @@ fn fire_triggers(host: &mut Host, records: &[RecordChange]) -> OpResult<()> {
             host.session.enter_definer();
             let outcome = host.invoke_nested(CallKind::Mutation, &target_module, &trigger, &args);
             host.session.exit_definer();
-            match outcome {
-                Ok(Ok(_)) => finish_commit_callback(host)?,
-                Ok(Err(failure)) => {
-                    host.session.pop_savepoint(true);
-                    if failure.recovered {
-                        return Err(OpError::from(failure.failure));
-                    }
-                    return Err(OpError::fatal(failure.failure));
-                }
-                Err(error) => {
-                    host.session.pop_savepoint(true);
-                    return Err(error);
-                }
-            }
+            finish_commit_callback(host, outcome)?;
         }
     }
     Ok(())
@@ -1353,20 +1349,7 @@ fn run_deletion_hooks(host: &mut Host) -> OpResult<()> {
             host.session.enter_definer();
             let outcome = host.invoke_nested(CallKind::Mutation, &module, &hook, &args);
             host.session.exit_definer();
-            match outcome {
-                Ok(Ok(_)) => finish_commit_callback(host)?,
-                Ok(Err(failure)) => {
-                    host.session.pop_savepoint(true);
-                    if failure.recovered {
-                        return Err(OpError::from(failure.failure));
-                    }
-                    return Err(OpError::fatal(failure.failure));
-                }
-                Err(error) => {
-                    host.session.pop_savepoint(true);
-                    return Err(error);
-                }
-            }
+            finish_commit_callback(host, outcome)?;
         }
     }
     Ok(())

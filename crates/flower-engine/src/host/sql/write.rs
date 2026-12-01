@@ -65,6 +65,7 @@ impl Host<'_> {
         };
         let guard = self.guard(&module, name);
         let def = self.collection_def(&module, name)?;
+        let mut undo = self.session.staged.write_undo();
         self.session.push_savepoint();
         let outcome = (|| {
             let assignments = plan.assignments(params)?;
@@ -110,6 +111,23 @@ impl Host<'_> {
                 let previous = parse_value(&target.stored)?;
                 let json = match plan.operation() {
                     WriteOperation::Update => {
+                        // An index can still contain keys admitted by a former
+                        // module version. A unitary set checks today's schema.
+                        // A decoded string already proves the unconstrained
+                        // string contract without allocating a validation path.
+                        if !matches!(
+                            (&def.key_schema, &target.parsed_key),
+                            (
+                                Schema::String {
+                                    min_length: None,
+                                    max_length: None,
+                                    pattern: None
+                                },
+                                Value::String(_)
+                            )
+                        ) {
+                            Self::validate_record_key(def, &target.parsed_key)?;
+                        }
                         selector.charge_update(&previous, &assignments)?;
                         let next = assigned_value(previous.clone(), &assignments)?;
                         if let Some(policy) = guard.as_deref() {
@@ -171,13 +189,14 @@ impl Host<'_> {
                                 Ok(selector.charge_index_bytes(bytes)?)
                             })
                         },
+                        |old| undo.index(old),
                     )?;
                 }
-                match json {
+                let displaced = match json {
                     Some(value) => {
                         self.session
                             .staged
-                            .stage_record(collection, target.key, Some(value))
+                            .replace_record(collection, target.key, Some(value))
                     }
                     None => self.stage_deletion_from(
                         collection,
@@ -186,7 +205,8 @@ impl Host<'_> {
                         false,
                         true,
                     ),
-                }
+                };
+                undo.record(displaced);
             }
             Ok(Value::Number(count as f64))
         })();
@@ -197,7 +217,7 @@ impl Host<'_> {
             .spend(selector.work().into())
             .map_err(OpError::from)
             .and(outcome);
-        self.session.pop_savepoint(outcome.is_err());
+        self.session.finish_write_statement(outcome.is_err(), undo);
         outcome
     }
 }

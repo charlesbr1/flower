@@ -414,6 +414,66 @@ fn denial_after_the_first_target_rolls_back_only_the_statement() {
 }
 
 #[test]
+fn indexed_update_revalidates_visible_legacy_keys_under_the_active_schema() {
+    let mut f = Fixture::new("legacy-key");
+    f.put("a", "p", true, false);
+    f.put("z-long", "p", true, false);
+    f.put("hidden-long", "private", false, false);
+    let rt = NativeRuntime::new(&app::APP);
+    let mut manifest = rt.manifest().unwrap();
+    let Value::Object(root) = &mut manifest else {
+        unreachable!()
+    };
+    let Some(Value::Array(collections)) = root.get_mut("collections") else {
+        unreachable!()
+    };
+    let Some(Value::Object(tasks)) = collections
+        .iter_mut()
+        .find(|c| c.as_object().unwrap()["name"] == Value::from("tasks"))
+    else {
+        unreachable!()
+    };
+    tasks.insert(
+        "key".into(),
+        flower_sdk::schema::v::string()
+            .max(1)
+            .build()
+            .to_value()
+            .unwrap(),
+    );
+    f.engine
+        .deploy(b"db", "tasks", [95; 32], b"", &manifest, Box::new(rt))
+        .unwrap();
+    assert_eq!(
+        f.exec("move", group(Some("private"))).unwrap(),
+        Value::Number(0.0)
+    );
+    let ordinary = f
+        .mutate("writer", "put", task("z-long", "p", true, false))
+        .unwrap_err();
+    assert_eq!(ordinary.code, codes::SCHEMA_MISMATCH);
+    let args = app::CaughtArgs {
+        guard: "survives".into(),
+    }
+    .encode()
+    .unwrap();
+    assert_eq!(
+        f.mutate("writer", "caught", args).unwrap(),
+        Value::from(codes::SCHEMA_MISMATCH)
+    );
+    for name in ["a", "z-long"] {
+        assert_eq!(f.field(name, "project"), Value::from("p"));
+    }
+    for name in ["before", "after"] {
+        assert_eq!(f.read("marker", id(name)), Value::from("survives"));
+    }
+    assert_eq!(
+        f.exec("remove", group(Some("p"))).unwrap(),
+        Value::Number(2.0)
+    );
+}
+
+#[test]
 fn pending_rows_and_each_inclusive_ceiling_apply_before_publication() {
     let mut f = Fixture::new("budgets");
     f.put("a", "p", true, false);

@@ -539,17 +539,35 @@ test(
       assert.equal(cached.revision, confirmed.revision, mount);
     }
 
-    // Logging out through the equivalent /a/ spelling must erase only /a.
+    // Start /b's offline read and log out of /a/ in the same JS turn. The
+    // pending /b admission must still restore its own parcel on this page.
     const control = await pageAt(context, proxy.url);
-    await control.evaluate(async (scope) => {
-      const { createClient } = await import("/sdk/index.js");
-      const app = createClient({
-        endpoint: new URL("/a/", location.origin),
-        db: "sdk",
-        module: "routes",
-      });
-      await app.invalidateOfflineScope(scope);
-    }, alice);
+    await control.evaluate(
+      async ({ scope, token }) => {
+        const { createClient } = await import("/sdk/index.js");
+        const config = { db: "sdk", module: "routes", credentials: () => token };
+        const a = createClient({ ...config, endpoint: new URL("/a/", location.origin) });
+        const b = createClient({ ...config, endpoint: new URL("/b", location.origin) });
+        window.displays = [];
+        window.subscription = b.watchOffline(
+          "my_route",
+          {},
+          {
+            scope,
+            version: "1",
+            onState: (state) => window.displays.push([state.kind, state.snapshot?.value ?? null]),
+          },
+        );
+        await a.invalidateOfflineScope(scope);
+      },
+      { scope: alice, token: tokens.mounts },
+    );
+    await control.waitForFunction(() => window.subscription.latest?.kind === "cached");
+    const states = await control.evaluate(() => window.displays);
+    assert.deepEqual(
+      states.filter(([kind]) => kind !== "empty"),
+      [["cached", [routes.get("/b")]]],
+    );
     context = await profile.reopen();
     await observe("/a", "empty");
     assert.equal((await observe("/b", "cached")).confirmedAt, confirmations.get("/b").confirmedAt);

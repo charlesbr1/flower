@@ -1,4 +1,11 @@
 import {
+  canAdmit,
+  captureAdmission,
+  recordErasure,
+  stillCoordinated,
+  withScopeLock,
+} from "./offline-admission.js";
+import {
   announce,
   clearLocalScope,
   listen,
@@ -30,13 +37,16 @@ export interface OfflineSubscription<T> {
 
 export async function invalidateOfflineScope(scope: string): Promise<void> {
   markRevocation();
-  const removal = offlineStore.invalidateScope(scope);
+  const removal = withScopeLock(scope, "exclusive", async (locked) => {
+    try {
+      await offlineStore.invalidateScope(scope);
+    } finally {
+      announce({ scope });
+      if (locked) await recordErasure(scope);
+    }
+  });
   clearLocalScope(scope);
-  try {
-    await removal;
-  } finally {
-    announce({ scope });
-  }
+  await removal;
 }
 
 export function startOfflineWatch<T, E>(
@@ -62,6 +72,7 @@ export function startOfflineWatch<T, E>(
   let starting: Promise<void> | undefined;
   let unlisten: (() => void) | undefined;
   const stamp = revocationStamp();
+  const admission = captureAdmission();
 
   function cancel() {
     active = false;
@@ -206,7 +217,7 @@ export function startOfflineWatch<T, E>(
     }
   }
 
-  async function eraseRefused(wholeScope: boolean) {
+  async function eraseRefused(wholeScope: boolean, locked: boolean) {
     const notice = wholeScope ? { scope } : { scope, key };
     // Component teardown after displaying the refusal cannot undo the erase.
     const currentStamp = () => !identity.aborted && stamp === revocationStamp();
@@ -216,22 +227,20 @@ export function startOfflineWatch<T, E>(
           ? await store.invalidateScope(scope, lease)
           : await store.invalidateView(lease)
         : await store.invalidateUnleased(scope, notice.key, currentStamp);
-      if (removed) {
-        markRevocation();
-        announce(notice);
-      }
+      if (!removed) return;
     } catch (cause) {
-      markRevocation();
-      announce(notice);
       storageError(cause);
     }
+    markRevocation();
+    announce(notice);
+    if (locked) await recordErasure(scope, notice.key);
   }
 
   function beginRefusal(wholeScope: boolean) {
     if (!erasing) {
       refused = true;
       pending = undefined;
-      erasing = eraseRefused(wholeScope);
+      erasing = withScopeLock(scope, "exclusive", (locked) => eraseRefused(wholeScope, locked));
       publish({ kind: "empty" });
     }
     return erasing;
@@ -285,13 +294,24 @@ export function startOfflineWatch<T, E>(
   };
 
   async function start() {
-    try {
-      lease = await store.claim(scope, key);
-    } catch (error) {
-      storageError(error);
-    }
+    await withScopeLock(scope, "shared", async (locked) => {
+      if (!active) return;
+      if (locked && admission) {
+        if (!(await canAdmit(admission, scope, key))) return clear();
+        if (!active) return;
+      } else if (stamp !== revocationStamp()) return clear();
+      try {
+        lease = await store.claim(scope, key);
+      } catch (error) {
+        storageError(error);
+      }
+      // A coordinated erase of this scope cannot overtake the claim. An
+      // uncoordinated erase may have created a new generation in the meantime.
+      if (locked && admission && lease) {
+        if (!stillCoordinated(admission)) clear();
+      } else if (stamp !== revocationStamp()) clear();
+    });
     if (!active) return;
-    if (stamp !== revocationStamp()) return clear();
     // Acquire the session generation before the first request. The snapshot
     // and the (possibly much slower) payload read can then race independently.
     watch = subscribe(observer, () => {

@@ -22,14 +22,14 @@ function newStamp() {
   return crypto.getRandomValues(new Uint32Array(4)).join("-");
 }
 
-export function revocationStamp(): string | undefined {
+export function revocationStamp(key = stampKey): string | undefined {
   try {
     const storage = globalThis.window?.localStorage;
     if (!storage) return undefined;
-    let stamp = storage.getItem(stampKey);
+    let stamp = storage.getItem(key);
     if (stamp === null) {
       stamp = newStamp();
-      storage.setItem(stampKey, stamp);
+      storage.setItem(key, stamp);
     }
     return stamp;
   } catch {
@@ -37,13 +37,13 @@ export function revocationStamp(): string | undefined {
   }
 }
 
-export function markRevocation() {
+export function markRevocation(key = stampKey) {
   try {
-    globalThis.window?.localStorage?.setItem(stampKey, newStamp());
+    globalThis.window?.localStorage?.setItem(key, newStamp());
   } catch {
     // At quota, removing the old stamp also invalidates holders of that stamp.
     try {
-      globalThis.window?.localStorage?.removeItem(stampKey);
+      globalThis.window?.localStorage?.removeItem(key);
     } catch {
       /* Storage is disabled. */
     }

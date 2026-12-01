@@ -2,8 +2,10 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { setImmediate as settled } from "node:timers/promises";
 import { createClient } from "@flower-local/browser";
+import { recordErasure, withScopeLock } from "../dist/offline-admission.js";
+import { markRevocation } from "../dist/offline-invalidation.js";
 import { offlineStore, StaleView } from "../dist/offline-store.js";
-import { startOfflineWatch } from "../dist/offline-watch.js";
+import { invalidateOfflineScope, startOfflineWatch } from "../dist/offline-watch.js";
 
 const snapshot = (value, revision = 1n, incarnation = "1") => ({
   value,
@@ -51,8 +53,9 @@ function memoryStore(initial) {
   };
 }
 
-async function observe(t, store, signal, key = "routes", render = () => {}) {
+function openWatch(t, store, signal, key = "routes", render = () => {}) {
   const states = [];
+  const firstState = Promise.withResolvers();
   const errors = [];
   const storageErrors = [];
   let events;
@@ -73,6 +76,7 @@ async function observe(t, store, signal, key = "routes", render = () => {}) {
       signal,
       onState: (state) => {
         states.push(state);
+        firstState.resolve();
         render(state);
       },
       onError: (error, reconnecting) => errors.push({ error, reconnecting }),
@@ -81,10 +85,243 @@ async function observe(t, store, signal, key = "routes", render = () => {}) {
     store,
   );
   t.after(() => subscription.cancel());
-  await settled();
-  assert.ok(events, "The online watch has started");
-  return { events, accessRefused, states, errors, storageErrors, identity, subscription };
+  return {
+    get events() {
+      return events;
+    },
+    get accessRefused() {
+      return accessRefused;
+    },
+    firstState: firstState.promise,
+    states,
+    errors,
+    storageErrors,
+    identity,
+    subscription,
+  };
 }
+
+async function observe(t, ...args) {
+  const view = openWatch(t, ...args);
+  await settled();
+  assert.ok(view.events, "The online watch has started");
+  return view;
+}
+
+function browserLocks(t) {
+  const values = new Map();
+  const storage = {
+    getItem: (key) => values.get(key) ?? null,
+    setItem: (key, value) => values.set(key, value),
+    removeItem: (key) => values.delete(key),
+  };
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: { localStorage: storage },
+  });
+  t.after(() => {
+    delete globalThis.window;
+  });
+  // These schedules have at most one reader per lock. Serialize each named
+  // queue independently and allow one tab to lose access to the LockManager.
+  let enabled = true;
+  const queues = new Map();
+  const manager = {
+    request(name, _options, work) {
+      const current = (queues.get(name) ?? Promise.resolve()).then(work);
+      queues.set(
+        name,
+        current.catch(() => {}),
+      );
+      return current;
+    },
+  };
+  Object.defineProperty(navigator, "locks", {
+    configurable: true,
+    get: () => (enabled ? manager : undefined),
+  });
+  t.after(() => {
+    delete navigator.locks;
+  });
+  return () => {
+    enabled = false;
+  };
+}
+
+async function holdScopeLock(scope) {
+  const grant = Promise.withResolvers();
+  const gate = Promise.withResolvers();
+  const done = withScopeLock(scope, "exclusive", async () => {
+    grant.resolve();
+    await gate.promise;
+  });
+  await grant.promise;
+  return async () => {
+    gate.resolve();
+    await done;
+  };
+}
+
+function slowClaim(store) {
+  const original = store.claim.bind(store);
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  store.claim = async (...args) => {
+    started.resolve();
+    await release.promise;
+    return original(...args);
+  };
+  return { started: started.promise, release: release.resolve };
+}
+
+test(
+  "another deployment can log out in the same turn before the watch gets its lock",
+  { timeout: 5000 },
+  async (t) => {
+    browserLocks(t);
+    t.mock.method(offlineStore, "invalidateScope", async () => true);
+    const view = openWatch(t, memoryStore());
+    await invalidateOfflineScope("another-deployment");
+    await view.firstState;
+    assert.ok(view.events);
+    view.events.onSnapshot(snapshot("Alice"));
+    await settled();
+    assert.equal(view.states.at(-1)?.snapshot.value, "Alice");
+  },
+);
+
+test(
+  "a same-scope logout overtaking the lock request fences the old admission",
+  { timeout: 5000 },
+  async (t) => {
+    browserLocks(t);
+    const release = await holdScopeLock("local-alice");
+    const store = memoryStore();
+    const view = openWatch(t, store);
+    // The erasing tab holds the exclusive lock; its notification is delayed.
+    markRevocation();
+    await recordErasure("local-alice");
+    await store.invalidateScope("local-alice");
+    await release();
+    await view.firstState;
+    assert.equal(view.events, undefined);
+    assert.deepEqual(view.states, [{ kind: "empty" }]);
+  },
+);
+
+test(
+  "unrelated scopes that once collided keep their own admissions",
+  { timeout: 5000 },
+  async (t) => {
+    browserLocks(t);
+    const release = await holdScopeLock("local-alice");
+    const view = openWatch(t, memoryStore());
+    // Both of these names mapped to bucket 1 in the 64-bucket implementation.
+    t.mock.method(offlineStore, "invalidateScope", async () => true);
+    await invalidateOfflineScope("tenant-64");
+    await release();
+    await view.firstState;
+    assert.ok(view.events);
+  },
+);
+
+test(
+  "an admission predating the retained erasure history stops, and a new one can watch",
+  { timeout: 5000 },
+  async (t) => {
+    browserLocks(t);
+    const release = await holdScopeLock("local-alice");
+    const store = memoryStore();
+    const old = openWatch(t, store);
+    for (let i = 0; i < 65; i++) {
+      markRevocation();
+      await recordErasure(`another-account-${i}`);
+    }
+    await release();
+    await old.firstState;
+    assert.equal(old.events, undefined);
+    assert.deepEqual(old.states, [{ kind: "empty" }]);
+    const fresh = await observe(t, store);
+    fresh.events.onSnapshot(snapshot("current"));
+    await settled();
+    assert.equal(fresh.states.at(-1)?.snapshot.value, "current");
+  },
+);
+
+test("a healthy admission survives another account's logout", { timeout: 5000 }, async (t) => {
+  browserLocks(t);
+  const store = memoryStore();
+  const gate = slowClaim(store);
+  const view = openWatch(t, store);
+  await gate.started;
+  markRevocation(); // Other tab begins a coordinated logout.
+  await withScopeLock("local-karim", "exclusive", () => recordErasure("local-karim"));
+  gate.release();
+  await view.firstState;
+  assert.ok(view.events);
+  view.events.onSnapshot(snapshot("Alice"));
+  await settled();
+  assert.equal(view.states.at(-1)?.snapshot.value, "Alice");
+});
+
+test(
+  "refusing another view of the same account preserves a concurrent admission",
+  { timeout: 5000 },
+  async (t) => {
+    browserLocks(t);
+    const deniedStore = memoryStore({ snapshot: snapshot("private"), confirmedAt: 1 });
+    const denied = await observe(t, deniedStore, undefined, "profile");
+    const routeStore = memoryStore();
+    const gate = slowClaim(routeStore);
+    const route = openWatch(t, routeStore);
+    await gate.started;
+    denied.accessRefused();
+    assert.equal(denied.states.at(-1)?.kind, "empty");
+    gate.release();
+    await route.firstState;
+    await settled();
+    assert.ok(route.events);
+    assert.equal(deniedStore.entry, undefined);
+    route.events.onSnapshot(snapshot("route"));
+    await settled();
+    assert.equal(route.states.at(-1)?.snapshot.value, "route");
+  },
+);
+
+test(
+  "a sibling view can open while a confirmed denial holds the scope lock",
+  { timeout: 5000 },
+  async (t) => {
+    browserLocks(t);
+    const denied = await observe(t, memoryStore(), undefined, "profile");
+    denied.accessRefused();
+    const route = openWatch(t, memoryStore());
+    await route.firstState;
+    assert.ok(route.events);
+    assert.equal(denied.states.at(-1)?.kind, "empty");
+  },
+);
+
+test(
+  "an uncoordinated logout fences a delayed admission even if it acquires a new generation",
+  { timeout: 5000 },
+  async (t) => {
+    const disableLocks = browserLocks(t);
+    const store = memoryStore();
+    const gate = slowClaim(store);
+    const view = openWatch(t, store);
+    await gate.started;
+    // Simulate another tab without Web Locks and delay its notification.
+    disableLocks();
+    markRevocation();
+    await withScopeLock("local-alice", "exclusive", () => store.invalidateScope("local-alice"));
+    gate.release();
+    await view.firstState;
+    assert.equal(view.events, undefined);
+    assert.deepEqual(view.states, [{ kind: "empty" }]);
+    assert.equal(store.entry, undefined);
+  },
+);
 
 test("a server response wins even while the old IndexedDB read is still pending", async (t) => {
   const old = { snapshot: snapshot(["former stop"]), confirmedAt: 12 };

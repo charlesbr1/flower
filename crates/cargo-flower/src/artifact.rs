@@ -23,6 +23,7 @@ use sha2::Digest;
 pub struct Metadata {
     pub packages: Vec<Package>,
     pub workspace_members: Vec<String>,
+    pub target_directory: PathBuf,
 }
 
 /// A package in the metadata.
@@ -172,6 +173,24 @@ impl Build {
         let metadata: Metadata = serde_json::from_slice(&output.stdout)
             .map_err(|error| format!("decoding cargo metadata: {error}"))?;
         let package = select_package(&metadata, self.package.as_deref())?;
+        // Cargo releases its build lock before we inspect and copy the Wasm.
+        // Another flower build of this package may replace even a fresh
+        // artifact (and different feature sets share the same filename).
+        let lock_path = metadata
+            .target_directory
+            .join(format!(".flower-build-{}.lock", package.name));
+        std::fs::create_dir_all(&metadata.target_directory).map_err(|error| error.to_string())?;
+        let lock = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .and_then(|file| {
+                file.lock()?;
+                Ok(file)
+            })
+            .map_err(|error| format!("locking {}: {error}", lock_path.display()))?;
         let mut command = cargo();
         command.args([
             "build",
@@ -210,7 +229,9 @@ impl Build {
         if !status.success() {
             return Err(format!("cargo build failed ({status})"));
         }
-        emit(&artifact?, out_dir, &package.name)
+        let result = emit(&artifact?, out_dir, &package.name);
+        drop(lock);
+        result
     }
 }
 

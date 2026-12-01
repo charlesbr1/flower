@@ -327,11 +327,12 @@ fn indexed_parents() {
     let method = plan();
     let n = numeric("FLOWER_JOIN_N", 64);
     for parents in [1, 10, 100] {
-        let (_dir, mut engine) = fixture(method == "joined");
-        projects(&mut engine, 0, parents);
-        mutate(&mut engine, "seed_tasks", args(json!({"parents":parents})));
         for unrelated in [0, 2_000] {
-            projects(&mut engine, parents, unrelated);
+            // Complete the fixture before the first certified read anchors its
+            // revision. Direct Engine mutations bypass the replicated journal.
+            let (_dir, mut engine) = fixture(method == "joined");
+            projects(&mut engine, 0, parents + unrelated);
+            mutate(&mut engine, "seed_tasks", args(json!({"parents":parents})));
             let reader = engine.reader();
             let p = args(json!({"owner":"ada","view":0}));
             let call = |method| {
@@ -353,6 +354,8 @@ fn indexed_parents() {
             assert_eq!(answer, reference);
             for cache in [0, 8 << 20] {
                 reader.set_query_cache_bytes(cache);
+                // Install the first entry before collecting timed-hit counters.
+                assert_eq!(call(&method), reference);
                 let before = reader.query_cache_stats();
                 let samples = measure(
                     || {
@@ -361,11 +364,18 @@ fn indexed_parents() {
                     n,
                 );
                 let after = reader.query_cache_stats();
+                let hits = after.hits - before.hits;
+                let misses = after.misses - before.misses;
+                let calls = (n + 8) as u64;
+                assert_eq!(
+                    (hits, misses),
+                    if cache == 0 { (0, calls) } else { (calls, 0) }
+                );
                 raw(
                     "parents",
                     &samples,
                     json!({"method":method, "parents":parents, "unrelated":unrelated,
-                    "cache":cache, "rows":100, "manual_probes":parents, "dependencies":certificate.dependencies(), "broad":certificate.is_broad(), "hits":after.hits-before.hits, "misses":after.misses-before.misses}),
+                    "cache":cache, "rows":100, "manual_probes":parents, "dependencies":certificate.dependencies(), "broad":certificate.is_broad(), "certificate_bytes":certificate.allocation_cost(), "hits":hits, "misses":misses}),
                 );
             }
         }

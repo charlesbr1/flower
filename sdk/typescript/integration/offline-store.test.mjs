@@ -359,3 +359,159 @@ test(
     assert.equal(await fresh.evaluate(() => localStorage.length), 0);
   },
 );
+
+test(
+  "v2 discards ambiguous v1 origins and preserves known deployment prefixes",
+  { timeout: 45_000 },
+  async (t) => {
+    const proxy = await harness(t);
+    const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN });
+    t.after(() => browser.close());
+    const page = await browser.newPage();
+    await page.goto(proxy.url);
+    const observed = await page.evaluate(async () => {
+      const name = "flower.offline-views";
+      const journal = "flower.offline-pending-erasures.v1";
+      const identity = { account: "a", organization: "garden" };
+      const scope = (prefix) =>
+        JSON.stringify([location.origin + prefix, "db", "tasks", "a", "garden"]);
+      const lease = (prefix, key = "route") => ({
+        scope: scope(prefix),
+        key,
+        generation: `gen:${prefix}:${key}`,
+      });
+      const old = lease("");
+      const mount = lease("/a");
+      // The v1 SDK removed exactly one trailing slash. This is the "//" mount.
+      const double = lease("/");
+      const denied = lease("/a", "denied");
+      const saved = (value) => ({
+        confirmedAt: 12,
+        snapshot: { revision: 1n, reset: true, value },
+      });
+      function request(req) {
+        return new Promise((resolve, reject) => {
+          req.onsuccess = () => resolve(req.result);
+          req.onerror = () => reject(req.error);
+        });
+      }
+      const opening = indexedDB.open(name, 1);
+      opening.onupgradeneeded = () => {
+        opening.result.createObjectStore("leases");
+        opening.result.createObjectStore("views").createIndex("confirmations", "confirmedAt");
+      };
+      const previous = await request(opening);
+      await new Promise((resolve, reject) => {
+        const tx = previous.transaction(["leases", "views"], "readwrite");
+        for (const [seed, label] of [
+          [old, "ambiguous"],
+          [mount, "north"],
+          [double, "double-slash"],
+          [denied, "revoked"],
+        ]) {
+          const id = [seed.scope, seed.key];
+          tx.objectStore("leases").add({ generation: seed.generation }, id);
+          tx.objectStore("views").add(saved(label), id);
+        }
+        tx.oncomplete = resolve;
+        tx.onabort = () => reject(tx.error);
+      });
+      previous.close();
+      const prefixIntent = {
+        id: "keep",
+        scope: denied.scope,
+        key: denied.key,
+        guard: { key: denied.key, generation: denied.generation },
+      };
+      const stale = Array.from({ length: 63 }, (_, i) => ({
+        id: `purge-${i}`,
+        scope: old.scope,
+        key: i === 0 ? undefined : String(i),
+      }));
+      localStorage.setItem(journal, JSON.stringify([...stale, prefixIntent]));
+
+      const { scopeKey } = await import("/sdk/offline-key.js");
+      const { offlineStore, StaleView } = await import("/sdk/offline-store.js");
+      const currentScope = (path) =>
+        scopeKey(new URL(location.origin + path), "db", "tasks", identity);
+      const root = await offlineStore.claim(currentScope("/"), "route");
+      const empty = (await offlineStore.read(root)) === undefined;
+      const migrated = await request(indexedDB.open(name));
+      const tx = migrated.transaction(["leases", "views"]);
+      const lists = await Promise.all(
+        ["leases", "views"].map((s) => request(tx.objectStore(s).getAllKeys())),
+      );
+      const removed = lists.every((keys) => keys.every(([s]) => s !== old.scope));
+      const version = migrated.version;
+      migrated.close();
+      let fenced = false;
+      try {
+        await offlineStore.save(old, saved("old tab"));
+      } catch (error) {
+        fenced = error instanceof StaleView;
+      }
+      const retained = [];
+      for (const path of ["/a/", "//"]) {
+        const held = await offlineStore.claim(currentScope(path), "route");
+        retained.push([held.generation, (await offlineStore.read(held))?.snapshot.value]);
+      }
+      // With a full v1 journal, the next failed erase still has room. The
+      // pending denial for a valid prefix must survive exactly as originally recorded.
+      const unrelated = currentScope("/b/");
+      const original = IDBDatabase.prototype.transaction;
+      IDBDatabase.prototype.transaction = () => {
+        throw new Error("forced temporary outage");
+      };
+      let queued = false;
+      try {
+        await offlineStore.invalidateScope(unrelated);
+      } catch (error) {
+        queued = error.message === "forced temporary outage";
+      } finally {
+        IDBDatabase.prototype.transaction = original;
+      }
+      const remaining = JSON.parse(localStorage.getItem(journal));
+      const preservedIntent =
+        remaining.length === 2 &&
+        JSON.stringify(remaining[0]) === JSON.stringify(prefixIntent) &&
+        remaining[1].scope === unrelated;
+      // A disconnected v1 tab can queue an unconditional origin-wide intent late.
+      await offlineStore.save(root, saved("current root"));
+      localStorage.setItem(
+        journal,
+        JSON.stringify([...remaining, { id: "late-old", scope: old.scope }]),
+      );
+      const reopened = await offlineStore.claim(currentScope("/"), "route");
+      const safeRoot = (await offlineStore.read(reopened))?.snapshot.value;
+      const newDenied = await offlineStore.claim(denied.scope, denied.key);
+      const prefixErased =
+        newDenied.generation !== denied.generation &&
+        (await offlineStore.read(newDenied)) === undefined;
+      return {
+        empty,
+        removed,
+        version,
+        fenced,
+        retained,
+        queued,
+        preservedIntent,
+        safeRoot,
+        prefixErased,
+      };
+    });
+    assert.deepEqual(observed, {
+      empty: true,
+      removed: true,
+      version: 2,
+      fenced: true,
+      retained: [
+        ["gen:/a:route", "north"],
+        ["gen:/:route", "double-slash"],
+      ],
+      queued: true,
+      preservedIntent: true,
+      safeRoot: "current root",
+      prefixErased: true,
+    });
+  },
+);

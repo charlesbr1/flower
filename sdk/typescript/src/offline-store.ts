@@ -4,6 +4,7 @@ import {
   pendingErasures,
   rememberErasure,
 } from "./offline-erasure.js";
+import { isLegacyOriginScope } from "./offline-key.js";
 import { decimalCounter } from "./protocol.js";
 import type { WatchSnapshot } from "./watch.js";
 
@@ -33,11 +34,26 @@ const MAX_LEASES = 512;
 const TIMEOUT_MS = 5_000;
 
 let connection: Promise<IDBDatabase> | undefined;
+let openedV2 = false;
+
+function discardAmbiguousScopes(store: IDBObjectStore) {
+  // Examine only primary keys. Full snapshots may be several megabytes each.
+  const scan = store.openKeyCursor();
+  scan.onsuccess = () => {
+    const cursor = scan.result;
+    if (!cursor) return;
+    const key = cursor.primaryKey;
+    if (Array.isArray(key) && typeof key[0] === "string" && isLegacyOriginScope(key[0])) {
+      store.delete(key);
+    }
+    cursor.continue();
+  };
+}
 
 function open(): Promise<IDBDatabase> {
   if (connection) return connection;
   const opening = new Promise<IDBDatabase>((resolve, reject) => {
-    const request = indexedDB.open(DB_NAME, 1);
+    const request = indexedDB.open(DB_NAME, 2);
     let abandoned = false;
     function fail(error: unknown) {
       abandoned = true;
@@ -50,15 +66,21 @@ function open(): Promise<IDBDatabase> {
     );
     request.onerror = () => fail(request.error);
     request.onblocked = () => fail(new Error("Opening offline storage is blocked"));
-    request.onupgradeneeded = () => {
+    request.onupgradeneeded = ({ oldVersion }) => {
       if (abandoned) {
         request.transaction?.abort();
         return;
       }
       const db = request.result;
-      // Both stores are keyed by [scope, view]. Only the views store holds payloads.
-      db.createObjectStore(LEASES);
-      db.createObjectStore(VIEWS).createIndex(CONFIRMATIONS, "confirmedAt");
+      if (oldVersion === 0) {
+        // Both stores are keyed by [scope, view]. Only the views store holds payloads.
+        db.createObjectStore(LEASES);
+        db.createObjectStore(VIEWS).createIndex(CONFIRMATIONS, "confirmedAt");
+      } else if (request.transaction) {
+        // Strip ambiguous origin-only entries and their write generations atomically.
+        discardAmbiguousScopes(request.transaction.objectStore(LEASES));
+        discardAmbiguousScopes(request.transaction.objectStore(VIEWS));
+      }
     };
     request.onsuccess = () => {
       clearTimeout(timer);
@@ -67,9 +89,13 @@ function open(): Promise<IDBDatabase> {
         db.close();
         return;
       }
+      openedV2 = true;
       function disconnect() {
         db.close();
-        if (connection === opening) connection = undefined;
+        if (connection === opening) {
+          connection = undefined;
+          openedV2 = false;
+        }
       }
       db.onversionchange = disconnect;
       db.onclose = disconnect;
@@ -203,7 +229,7 @@ async function invalidate(target: EraseTarget, stillCurrent = () => true): Promi
   const outcome = await operation.catch(async (error: unknown) => {
     if (!stillCurrent()) return { removed: false, pending: [] };
     try {
-      await rememberErasure(target, stillCurrent);
+      await rememberErasure(target, stillCurrent, openedV2);
     } catch (journalError) {
       throw new AggregateError(
         [error, journalError],

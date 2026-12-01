@@ -1,3 +1,4 @@
+import { normalizeEndpoint } from "./endpoint.js";
 import { type Json, sortJsonObject } from "./json.js";
 import { type OfflineScope, scopeKey, viewKey } from "./offline-key.js";
 import {
@@ -111,17 +112,7 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
   options: ClientOptions,
 ): FlowerClient<Q, M> {
   const { db, module, credentials } = options;
-  const endpoint = new URL(options.endpoint);
-  if (
-    !["http:", "https:"].includes(endpoint.protocol) ||
-    endpoint.username ||
-    endpoint.password ||
-    endpoint.search ||
-    endpoint.hash
-  ) {
-    throw new TypeError("Expected an HTTP(S) endpoint without user info, query or fragment");
-  }
-  if (!endpoint.pathname.endsWith("/")) endpoint.pathname += "/";
+  const endpoint = normalizeEndpoint(options.endpoint);
   const request = options.fetch ?? globalThis.fetch.bind(globalThis);
   let identity = new AbortController();
   let lastCredentials: string | undefined;

@@ -1,41 +1,49 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { scopeKey, viewKey } from "../dist/offline-key.js";
+import { normalizeEndpoint } from "../dist/endpoint.js";
+import { isLegacyOriginScope, scopeKey, viewKey } from "../dist/offline-key.js";
 
-const endpoint = new URL("https://flower.test");
+const endpoint = normalizeEndpoint("https://flower.test");
 const scope = { account: "alice", organization: "garden" };
 
 test("the deployment base, db, module and local scope isolate views", () => {
-  const expected = scopeKey(endpoint, "db", "tasks", scope);
-  const north = scopeKey(new URL("https://flower.test/north"), "db", "tasks", scope);
-  const withCredentials = new URL(
-    "https://user:password@FLOWER.test:443/north/?token=secret#other",
+  const key = (base, db = "db", module = "tasks", identity = scope) =>
+    scopeKey(normalizeEndpoint(base), db, module, identity);
+  const north = key("https://flower.test/north");
+  assert.equal(key("https://FLOWER.test:443/north/./"), north);
+  assert.equal(key("https://flower.test/north/?#"), north);
+  assert.equal(key("https://flower.test/équipe-a"), key("https://flower.test/%C3%A9quipe-a/"));
+  assert.equal(
+    north,
+    JSON.stringify(["https://flower.test/north", "db", "tasks", "alice", "garden"]),
+    "an existing entry with a known mount keeps its address",
   );
-  assert.equal(scopeKey(withCredentials, "db", "tasks", scope), north);
-  assert.equal(scopeKey(new URL("https://flower.test/north/./"), "db", "tasks", scope), north);
-  assert.doesNotMatch(north, /user|password|secret|other/);
 
   const keys = [
-    expected,
+    key(endpoint),
     north,
-    scopeKey(new URL("https://flower.test/south"), "db", "tasks", scope),
-    scopeKey(new URL("https://flower.test/north/inner"), "db", "tasks", scope),
-    scopeKey(new URL("https://flower.test/north//"), "db", "tasks", scope),
-    scopeKey(new URL("http://flower.test"), "db", "tasks", scope),
-    scopeKey(new URL("https://flower.test:444"), "db", "tasks", scope),
-    scopeKey(new URL("https://other.test"), "db", "tasks", scope),
-    scopeKey(endpoint, "db2", "tasks", scope),
-    scopeKey(endpoint, "db", "tasks2", scope),
-    scopeKey(endpoint, "db", "tasks", { ...scope, account: "karim" }),
-    scopeKey(endpoint, "db", "tasks", { ...scope, organization: "moon" }),
-    scopeKey(endpoint, "db", "tasks", { account: "alice" }),
-    scopeKey(endpoint, "db", "tasks", { account: "alice", organization: "null" }),
+    key("https://flower.test//"),
+    key("https://flower.test/north//"),
+    key("https://flower.test/south"),
+    key("https://flower.test/north/inner"),
+    key("http://flower.test"),
+    key("https://flower.test:444"),
+    key("https://other.test"),
+    key(endpoint, "db2"),
+    key(endpoint, "db", "tasks2"),
+    key(endpoint, "db", "tasks", { ...scope, account: "karim" }),
+    key(endpoint, "db", "tasks", { ...scope, organization: "moon" }),
+    key(endpoint, "db", "tasks", { account: "alice" }),
+    key(endpoint, "db", "tasks", { account: "alice", organization: "null" }),
   ];
   assert.equal(new Set(keys).size, keys.length);
+  const legacy = JSON.stringify([endpoint.origin, "db", "tasks", "alice", "garden"]);
+  assert.ok(isLegacyOriginScope(legacy));
+  assert.ok(keys.every((address) => address !== legacy && !isLegacyOriginScope(address)));
   assert.notEqual(
-    scopeKey(endpoint, "db", "tasks", { account: "a|b", organization: "c" }),
-    scopeKey(endpoint, "db", "tasks", { account: "a", organization: "b|c" }),
+    key(endpoint, "db", "tasks", { account: "a|b", organization: "c" }),
+    key(endpoint, "db", "tasks", { account: "a", organization: "b|c" }),
   );
 });
 
@@ -64,5 +72,12 @@ test("missing local identities and versions fail before persistence", () => {
     assert.throws(() => scopeKey(endpoint, "db", "tasks", invalid), TypeError);
   }
   assert.throws(() => viewKey("", "tasks.route", null), TypeError);
-  assert.throws(() => scopeKey(new URL("file:///tasks"), "db", "tasks", scope), TypeError);
+  for (const invalid of [
+    "file:///tasks",
+    "https://user:password@flower.test/a",
+    "https://flower.test/a?token=x",
+    "https://flower.test/a#fragment",
+  ]) {
+    assert.throws(() => normalizeEndpoint(invalid), TypeError);
+  }
 });

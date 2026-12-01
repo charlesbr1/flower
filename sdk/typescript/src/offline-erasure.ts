@@ -1,3 +1,5 @@
+import { isLegacyOriginScope } from "./offline-key.js";
+
 /** Durable fallback for a failed IndexedDB erase. Entries contain only local
  * view addresses and generation stamps; snapshot data stays in IndexedDB. */
 export interface EraseTarget {
@@ -39,22 +41,30 @@ export function pendingErasures(scope: string, key?: string): Intent[] {
 
 // localStorage has no compare-and-swap. Serialize changes to the single
 // bounded journal; normal IndexedDB operations never need a Web Lock.
-async function update(edit: (items: Intent[]) => Intent[]) {
+async function update(openedV2: boolean, edit: (items: Intent[]) => Intent[]) {
   const locks = globalThis.navigator?.locks;
   if (!locks || !globalThis.localStorage)
     throw new Error("Durable offline erasure retry is unavailable");
   await locks.request(JOURNAL, { signal: AbortSignal.timeout(5_000) }, () => {
     const storage = globalThis.localStorage;
     const items = read(storage);
-    const next = edit(items);
+    // A v1 tab can still enqueue an origin-only erase after its connection
+    // closes. Once v2 has removed those scopes, discard their obsolete intents
+    // under the same lock as admission to the bounded journal.
+    const live = openedV2 ? items.filter((item) => !isLegacyOriginScope(item.scope)) : items;
+    const next = edit(live.length === items.length ? items : live);
     if (next === items) return;
     if (next.length) storage.setItem(JOURNAL, JSON.stringify(next));
     else storage.removeItem(JOURNAL);
   });
 }
 
-export function rememberErasure(target: EraseTarget, stillCurrent: () => boolean) {
-  return update((items) => {
+export function rememberErasure(
+  target: EraseTarget,
+  stillCurrent: () => boolean,
+  openedV2: boolean,
+) {
+  return update(openedV2, (items) => {
     if (
       !stillCurrent() ||
       items.some(
@@ -73,5 +83,5 @@ export function rememberErasure(target: EraseTarget, stillCurrent: () => boolean
 
 export function finishErasures(done: Intent[]) {
   const ids = new Set(done.map((item) => item.id));
-  return update((items) => items.filter((item) => !ids.has(item.id)));
+  return update(true, (items) => items.filter((item) => !ids.has(item.id)));
 }

@@ -13,14 +13,25 @@ function nonempty(value: string, label: string): string {
   return value;
 }
 
-export function scopeKey(endpoint: URL, db: string, module: string, scope: OfflineScope): string {
-  if (endpoint.protocol !== "http:" && endpoint.protocol !== "https:") {
-    throw new TypeError("Offline views require an HTTP or HTTPS endpoint");
+/** Recognize the original address that could have come from any mount at this origin. */
+export function isLegacyOriginScope(scope: string): boolean {
+  try {
+    const parts: unknown = JSON.parse(scope);
+    if (!Array.isArray(parts) || parts.length !== 5 || typeof parts[0] !== "string") return false;
+    const url = new URL(parts[0]);
+    return (url.protocol === "https:" || url.protocol === "http:") && parts[0] === url.origin;
+  } catch {
+    return false;
   }
-  // The client treats its base path as a directory, appending one slash when absent.
-  const path = endpoint.pathname.replace(/\/$/, "");
+}
+
+export function scopeKey(base: URL, db: string, module: string, scope: OfflineScope): string {
+  // base is the same normalized directory used to resolve v1/watch. Keep the
+  // existing mount addresses (one directory separator omitted on disk). Give
+  // root an explicit address distinct from both legacy origins and the // mount.
+  const deployment = base.pathname === "/" ? [base.href] : base.href.slice(0, -1);
   return JSON.stringify([
-    endpoint.origin + path,
+    deployment,
     db,
     module,
     nonempty(scope.account, "account ID"),

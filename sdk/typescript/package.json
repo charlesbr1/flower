@@ -1,6 +1,6 @@
 {
   "name": "@flower-local/browser",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "description": "Typed browser client for Flower queries and mutations",
   "type": "module",

@@ -319,13 +319,7 @@ export function decodeFailure<E>(body: WireObject, response: HttpResponse): Call
     }
   }
 
-  if (
-    parsed.origin === "authorization" ||
-    response.status === 401 ||
-    response.status === 403 ||
-    parsed.code === "ACCESS_DENIED" ||
-    parsed.code === "unauthorized"
-  ) {
+  if (parsed.origin === "authorization" || response.status === 401 || response.status === 403) {
     return { ...info, kind: "authorization" };
   }
   if (parsed.origin === "application") {

@@ -345,3 +345,26 @@ test("rounding cannot turn a fractional token version or problem status into a s
     '{"ok":false,"code":"E","message":"m","problem":{"status":422.000000000000000001,"code":"E","message":"m","origin":"application","execution":"decided","retryable":false}}';
   assert.equal(decodeCall(text, http(422), false).error.kind, "invalid-response");
 });
+
+test("a decided business code can also be the name of an authorization refusal", () => {
+  for (const code of ["ACCESS_DENIED", "unauthorized"]) {
+    const message = "Business rule declined the write";
+    const receipt = { ok: false, revision: 2, position: 4, duplicate: true, code, message };
+    const problem = {
+      status: 422,
+      origin: "application",
+      execution: "decided",
+      retryable: false,
+      code,
+      message,
+    };
+    for (const body of [receipt, { ...receipt, problem }]) {
+      const result = decodeCall(JSON.stringify(body), http(422), true);
+      assert.equal(result.error.kind, "business");
+      assert.deepEqual(result.error.declared(code), { code, message });
+      assert.equal(result.error.duplicate, true);
+    }
+    const denied = decodeCall(JSON.stringify({ ok: false, code, message }), http(403), true);
+    assert.equal(denied.error.kind, "authorization");
+  }
+});

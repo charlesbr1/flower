@@ -19,6 +19,7 @@ target=$(cargo metadata --format-version 1 --no-deps | node -pe 'JSON.parse(requ
 cli="$target/debug/cargo-flower"
 "$cli" build --locked --package goblin-pizza --features auth --out-dir "$temp"
 "$cli" build --locked --package typed-modules-provider --out-dir "$temp"
+"$cli" build --locked --package sdk-test-routes --out-dir "$temp"
 check_contract() {
   "$cli" contract typescript --manifest "$temp/$1.manifest.json" --out "$temp/contract.ts"
   diff -u "sdk/typescript/test/$2.ts" "$temp/contract.ts"
@@ -49,7 +50,10 @@ fi
 export FLOWER_ENDPOINT="http://$address"
 FLOWER_ADMIN_TOKEN="$admin" "$cli" deploy --db sdk --module pizza --wasm "$temp/goblin-pizza.wasm"
 FLOWER_ADMIN_TOKEN="$admin" "$cli" deploy --db sdk --module provider --wasm "$temp/typed-modules-provider.wasm"
+FLOWER_ADMIN_TOKEN="$admin" "$cli" deploy --db sdk --module routes --wasm "$temp/sdk-test-routes.wasm"
 cd sdk/typescript
 export FLOWER_TEST_BEARER
 FLOWER_TEST_BEARER=$(FLOWER_ADMIN_TOKEN="$admin" node integration/provision.mjs)
-node --test --test-concurrency=1 integration/calls.test.mjs integration/browser.test.mjs
+export FLOWER_ROUTE_TOKENS
+FLOWER_ROUTE_TOKENS=$(FLOWER_ADMIN_TOKEN="$admin" node integration/provision-routes.mjs)
+node --test --test-concurrency=1 integration/*.test.mjs

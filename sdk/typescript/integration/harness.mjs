@@ -1,0 +1,95 @@
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import { readFile } from "node:fs/promises";
+import { createServer, request } from "node:http";
+
+// Serve the built ESM on the API origin and forward requests to the real node.
+// Closing a watch socket affects A alone: B's calls still reach Flower.
+export async function harness(t) {
+  const streams = new Set();
+  let disconnected = false;
+  let offline = false;
+  let attempts = 0;
+  const server = createServer(async (req, res) => {
+    if (req.url === "/") {
+      res
+        .writeHead(200, { "content-type": "text/html" })
+        .end("<!doctype html><title>SDK test</title>");
+      return;
+    }
+    if (/^\/sdk\/[\w-]+\.js$/.test(req.url)) {
+      try {
+        const js = await readFile(new URL(`../dist/${req.url.slice(5)}`, import.meta.url));
+        res.writeHead(200, { "content-type": "text/javascript" }).end(js);
+      } catch {
+        res.writeHead(404).end();
+      }
+      return;
+    }
+    if (!["/v1/query", "/v1/mutate", "/v1/watch"].includes(req.url)) {
+      res.writeHead(404).end();
+      return;
+    }
+    if (offline) {
+      res.destroy();
+      return;
+    }
+    const watch = req.url === "/v1/watch";
+    if (watch) {
+      attempts++;
+      if (disconnected) {
+        res.destroy();
+        return;
+      }
+    }
+    const upstream = request(
+      new URL(req.url, process.env.FLOWER_ENDPOINT),
+      {
+        method: req.method,
+        headers: { "content-type": "application/json", accept: req.headers.accept ?? "*/*" },
+      },
+      (reply) => {
+        res.writeHead(reply.statusCode, reply.headers);
+        if (watch && reply.statusCode === 200) streams.add(res);
+        reply.on("error", () => res.destroy());
+        reply.pipe(res);
+      },
+    );
+    upstream.on("error", () => res.destroy());
+    res.on("close", () => {
+      streams.delete(res);
+      upstream.destroy();
+    });
+    req.pipe(upstream);
+  });
+  const closed = once(server, "close");
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+    return closed;
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  return {
+    url: `http://127.0.0.1:${server.address().port}`,
+    offline(value) {
+      offline = value;
+      if (offline) for (const stream of streams) stream.destroy();
+    },
+    disconnect() {
+      assert.equal(streams.size, 1);
+      disconnected = true;
+      for (const stream of streams) stream.destroy();
+    },
+    reconnect() {
+      disconnected = false;
+    },
+    closed() {
+      assert.equal(streams.size, 1);
+      return once([...streams][0], "close", { signal: AbortSignal.timeout(10_000) });
+    },
+    get attempts() {
+      return attempts;
+    },
+  };
+}

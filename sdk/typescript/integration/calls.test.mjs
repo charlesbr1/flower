@@ -74,6 +74,17 @@ test(
     assert.equal(replay.ok, true);
     assert.equal(replay.value, before + 7);
     assert.equal(replay.duplicate, true);
+    // Compare the installed SDK with the actual receipt even on a node where
+    // the database has no read token yet.
+    const wire = receipts[1];
+    if (wire.read_token) {
+      assert.equal(replay.readToken.database, config.db);
+      assert.equal(replay.readToken.revision, replay.revision.toString());
+      assert.equal(replay.readToken.position, "0");
+      assert.deepEqual(replay.readToken, wire.read_token);
+    } else {
+      assert.equal(replay.readToken, wire.read_token);
+    }
     assert.equal(deliveries.length, 2);
     assert.equal(deliveries[0], deliveries[1]);
     assert.equal(JSON.parse(deliveries[0]).idempotency_key, intent.idempotencyKey);

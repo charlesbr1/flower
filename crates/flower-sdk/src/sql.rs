@@ -215,8 +215,10 @@ impl<P: FlowerType> SqlWrite<P> {
         }
     }
 
-    /// Count directly targeted rows, including unchanged assignments. A caught
-    /// statement error rolls back its writes. The surrounding mutation commits.
+    /// Return the number of directly targeted rows, including unchanged assignments.
+    /// The count excludes cascades and hooks. A recoverable statement error
+    /// rolls back the batch and lets the caller continue its mutation. Fatal
+    /// failures and commit-time constraints can still abort the whole mutation.
     pub fn run(&self, ctx: &mut MutationCtx<'_, '_>, params: &P) -> Result<u32> {
         u32::decode(ctx.host_op(
             HostOp::SqlWrite,

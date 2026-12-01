@@ -208,13 +208,26 @@ async function targetsCurrent(tx: IDBTransaction, target: EraseTarget) {
   );
 }
 
-async function checkedRecord(tx: IDBTransaction, lease: ViewLease) {
+async function journalAllows(tx: IDBTransaction, lease: ViewLease, effect?: () => void) {
+  let pending = pendingErasures(lease.scope, lease.key);
+  while (pending.length) {
+    for (const target of pending) {
+      if (await targetsCurrent(tx, target)) return false;
+    }
+    // A tab unable to open IndexedDB can queue a logout while we await a
+    // stale guard. Keep checking until every remaining intent was examined.
+    const current = pendingErasures(lease.scope, lease.key);
+    if (current.every((item) => pending.some((seen) => seen.id === item.id))) break;
+    pending = current;
+  }
+  effect?.();
+  return true;
+}
+
+async function checkedRecord(tx: IDBTransaction, lease: ViewLease, effect?: () => void) {
   const record = await leaseRecord(tx, lease);
   if (!record || record.retired || record.generation !== lease.generation) return undefined;
-  for (const target of pendingErasures(lease.scope, lease.key)) {
-    if (await targetsCurrent(tx, target)) return undefined;
-  }
-  return record;
+  return (await journalAllows(tx, lease, effect)) ? record : undefined;
 }
 
 async function matches(tx: IDBTransaction, lease: ViewLease) {
@@ -438,9 +451,7 @@ export const offlineStore = {
   // lock. A revocation in another tab cannot commit between check and callback.
   ifCurrent(lease: ViewLease, effect: () => void): Promise<boolean> {
     return transaction([LEASES], "readonly", async (tx) => {
-      if (!(await matches(tx, lease))) return false;
-      effect();
-      return true;
+      return (await checkedRecord(tx, lease, effect)) !== undefined;
     });
   },
 
@@ -450,6 +461,7 @@ export const offlineStore = {
       const record: StoredView<T> | undefined = await result(
         tx.objectStore(VIEWS).get(address(lease)),
       );
+      if (!(await journalAllows(tx, lease))) throw new StaleView();
       return storedView(record);
     });
   },
@@ -487,6 +499,9 @@ export const offlineStore = {
         if (remove === undefined) throw new Error("Missing offline eviction candidate");
         await result(views.delete(remove));
       }
+      // A fallback erase does not take this database lock. Abort the pending
+      // payload and ordering updates together if it arrived during the write.
+      if (!(await journalAllows(tx, lease))) throw new StaleView();
       return true;
     });
   },

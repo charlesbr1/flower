@@ -417,6 +417,78 @@ test(
   },
 );
 
+test(
+  "a fallback logout arriving inside a storage operation fences delivery, reads and writes",
+  { timeout: 15_000 },
+  async (t) => {
+    const proxy = await harness(t);
+    const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN });
+    t.after(() => browser.close());
+    const page = await browser.newPage();
+    await page.goto(proxy.url);
+    const result = await page.evaluate(async () => {
+      const { offlineStore: store, StaleView } = await import("/sdk/offline-store.js");
+      const lease = await store.claim("a", "route");
+      const entry = (value) => ({
+        snapshot: { value, revision: 1n, reset: true },
+        confirmedAt: 12,
+      });
+      await store.save(lease, entry("previous"));
+      const journal = "flower.offline-pending-erasures.v1";
+      const results = [];
+      for (const operation of ["delivery", "read", "write"]) {
+        // A stale conditional intent requires an asynchronous generation lookup.
+        if (operation === "delivery")
+          localStorage.setItem(
+            journal,
+            JSON.stringify([
+              { scope: "a", id: "stale", guard: { key: "old", generation: "retired" } },
+            ]),
+          );
+        const method = operation === "write" ? "put" : "get";
+        const original = IDBObjectStore.prototype[method];
+        let queued = false;
+        IDBObjectStore.prototype[method] = function (...args) {
+          const boundary =
+            operation === "delivery"
+              ? this.name === "leases" && args[0][1] === "old"
+              : this.name === "views";
+          if (!queued && boundary) {
+            // A disconnected v2 tab can finish journaling without this v3 IDB lock.
+            localStorage.setItem(journal, JSON.stringify([{ scope: "a", id: "logout" }]));
+            queued = true;
+          }
+          return original.apply(this, args);
+        };
+        try {
+          if (operation === "delivery") {
+            results.push(
+              await store.ifCurrent(lease, () => {
+                throw new Error("stale callback");
+              }),
+            );
+          } else {
+            try {
+              if (operation === "read") await store.read(lease);
+              else await store.save(lease, entry("late"));
+              results.push("accepted");
+            } catch (error) {
+              if (!(error instanceof StaleView)) throw error;
+              results.push("stale");
+            }
+          }
+          if (!queued) throw new Error("Missing journal interleaving");
+        } finally {
+          IDBObjectStore.prototype[method] = original;
+          localStorage.removeItem(journal);
+        }
+      }
+      return { results, value: (await store.read(lease)).snapshot.value };
+    });
+    assert.deepEqual(result, { results: [false, "stale", "stale"], value: "previous" });
+  },
+);
+
 test("a failed logout can replace a full journal of narrower denials", async (t) => {
   const proxy = await harness(t);
   const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN });

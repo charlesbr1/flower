@@ -7,7 +7,7 @@ Use the public HTTP aliases and wire types from your deployed Rust module in a b
 From this directory, run `npm ci && npm pack`. In your TypeScript application, install the resulting archive and generate the types from the manifest used for deployment:
 
 ```sh
-npm install /path/to/flower-local-browser-0.1.1.tgz
+npm install /path/to/flower-local-browser-0.1.2.tgz
 cargo flower contract typescript --manifest goblin-pizza.manifest.json --out goblin-pizza.ts
 ```
 
@@ -30,11 +30,11 @@ const receipt = await tip.send();
 if (receipt.ok) console.log(receipt.value, receipt.revision, receipt.duplicate);
 ```
 
-`userToken()` comes from your application's sign-in flow. The provider returns the module's JSON credentials on each query and when preparing a mutation. Omit the provider for public methods. Use an absolute HTTP(S) endpoint. A reverse proxy mounted at `https://example.test/flower` receives requests at `/flower/v1/…`. Supply user credentials through the provider. `query`, `mutate` and `send` accept an optional `{ signal }`.
+`userToken()` comes from your application's sign-in flow. The provider returns the module's JSON credentials on each query and when preparing a mutation. Omit the provider for public methods. Use an absolute HTTP(S) endpoint on the application's origin. Flower does not send CORS headers. A reverse proxy mounted at `https://example.test/flower` receives requests at `/flower/v1/…`. Supply user credentials through the provider. `query`, `mutate` and `send` accept an optional `{ signal }`.
 
 ## Mutation outcomes and recovery
 
-For a single delivery, `await app.mutate("pizza.tip", { shop, amount: 3 })` includes the generated `idempotencyKey` in its result. To retain the intent before making a request, call `prepareMutation` as above. Pass `{ idempotencyKey: savedKey }` to use your own key. Each send rechecks the credential context before sending the captured arguments, credentials and key. Call `app.invalidateIdentity()` at sign-out or account switch. Retrying an old handle then returns `client_identity_changed` with `execution: "not_started"` without sending it. If credentials rotate for the same account, prepare the original arguments with the original key after confirming that identity. Every delivery is explicit.
+For a single delivery, `await app.mutate("pizza.tip", { shop, amount: 3 })` includes the generated `idempotencyKey` in its result. To retain the intent before making a request, call `prepareMutation` as above. Pass `{ idempotencyKey: savedKey }` to use your own key. Each send rechecks the credential context before sending the captured arguments, credentials and key. Call `app.invalidateIdentity()` at sign-out or account switch. This cancels pending requests and discards late responses from the previous identity. A write interrupted after dispatch returns its key with `execution: "unknown"`. Reconcile that write under its original account. Retrying an old handle then returns `client_identity_changed` with `execution: "not_started"` without sending it. If credentials rotate for the same account, prepare the original arguments with the original key after confirming that identity. Every delivery is explicit.
 
 After an interrupted write, `!receipt.ok && receipt.error.execution === "unknown"` means the application can show **Confirmation pending**. Certainty describes each attempt. A later authorization refusal or an abort before dispatch leaves the first outcome pending until a receipt or reconciliation establishes what happened. Retain the prepared intent. Within the database's retry window, call `await tip.send()` to retrieve its recorded outcome. For recovery across reloads, retain the original key, module, database and arguments under the same signed-in identity. Flower can replay the outcome, including a recorded business failure, with `duplicate: true`.
 
@@ -52,4 +52,4 @@ Numeric protocol counters (including revision and position) are `bigint`. Decima
 
 The SDK development checks run on Node.js 24 in CI.
 
-Run `npm ci`, `npm test`, `npm run check` and `npm run test:pack`. The latter installs the archive in an empty consumer, compiles the repository example in `sdk/typescript/test/example.ts` and checks its ESM import. Run `npm run test:integration` with the workspace Rust build tools and the `wasm32-unknown-unknown` target. It installs the tarball in a fresh consumer, builds Flower and the example modules, checks the generated contracts and starts a temporary local node.
+Run `npm ci`, `npm test`, `npm run check` and `npm run test:pack`. The latter installs the archive in an empty consumer, compiles the repository example in `sdk/typescript/test/example.ts` with both the minimum and development TypeScript versions under NodeNext and Bundler resolution, and checks its ESM import. Run `npm run test:integration` with the workspace Rust build tools and the `wasm32-unknown-unknown` target. It installs the tarball in a fresh consumer, builds Flower and the example modules, checks the generated contracts and starts a temporary local node.

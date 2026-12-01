@@ -1,6 +1,6 @@
 {
   "name": "@flower-local/browser",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "private": true,
   "description": "Typed browser client for Flower queries and mutations",
   "type": "module",
@@ -19,8 +19,8 @@
   ],
   "scripts": {
     "prebuild": "node -e \"require('node:fs').rmSync('dist', {recursive:true, force:true})\"",
-    "build": "tsc -p tsconfig.json",
-    "check": "biome check . && tsc -p tsconfig.test.json",
+    "build": "node node_modules/typescript/bin/tsc -p tsconfig.json",
+    "check": "biome check . && node node_modules/typescript/bin/tsc -p tsconfig.test.json",
     "test": "npm run build && node --test test/*.test.mjs",
     "test:pack": "node test/pack.mjs",
     "test:integration": "bash integration/run.sh",
@@ -28,6 +28,7 @@
   },
   "devDependencies": {
     "@biomejs/biome": "2.3.8",
-    "typescript": "5.9.3"
+    "typescript": "5.9.3",
+    "typescript-minimum": "npm:typescript@5.4.2"
   }
 }

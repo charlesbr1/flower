@@ -76,6 +76,14 @@ in dependency order. After the crates succeed, it publishes the image to
 The image includes provenance and an SBOM. The initial image platform is
 `linux/amd64`.
 
+The image CI job also builds the tasks example for Wasm, packages its source
+and browser UI, and tests the extracted tarball with Compose and two Chromium
+pages. Download the `tasks-demo` Actions artifact to inspect a PR candidate.
+After the release image is available, a fresh runner tests that same tarball
+using its public image reference and attaches it to the tag's GitHub Release:
+`https://github.com/ipsomachina/flower/releases/download/<tag>/flower-tasks-demo.tar.gz`.
+The image must be publicly pullable for this last check.
+
 To resume a failed release, rerun its failed jobs or dispatch Release against
 the same tag. The publisher queries crates.io and skips existing, non-yanked
 versions. It stops on registry errors and on yanked versions; it does not

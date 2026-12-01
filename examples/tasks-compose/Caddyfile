@@ -1,0 +1,22 @@
+{
+	admin off
+	auto_https off
+}
+
+:8080 {
+	@tasks {
+		method POST
+		path /v1/mutate /v1/watch
+		header Content-Type application/json
+		host localhost 127.0.0.1
+	}
+	handle @tasks {
+		reverse_proxy flower:8080 {
+			flush_interval -1
+		}
+	}
+	handle {
+		root * /srv
+		file_server
+	}
+}

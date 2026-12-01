@@ -108,3 +108,41 @@ jobs:
           sbom: true
           cache-from: type=gha,scope=flower-image
           cache-to: type=gha,mode=max,scope=flower-image
+
+  tasks-demo:
+    name: Verify the public image and attach the tested tasks demo
+    needs: image
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Fetch the bundle that passed CI
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run download "$GITHUB_RUN_ID" --name tasks-demo --dir "$RUNNER_TEMP" --repo "$GITHUB_REPOSITORY"
+      - name: Run the bundled Compose file against the public image
+        run: |
+          npm ci --prefix examples/tasks-compose/test
+          CHROME_BIN="$(command -v google-chrome)" node examples/tasks-compose/test/demo.mjs "$RUNNER_TEMP/flower-tasks-demo.tar.gz"
+      - name: Attach the demo to this tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          bundle="$RUNNER_TEMP/flower-tasks-demo.tar.gz"
+          tag="$GITHUB_REF_NAME"
+          if assets=$(gh release view "$tag" --json assets --jq '.assets[].name'); then
+            if grep -Fxq 'flower-tasks-demo.tar.gz' <<<"$assets"; then
+              gh release download "$tag" -p flower-tasks-demo.tar.gz -D "$RUNNER_TEMP/existing"
+              cmp "$bundle" "$RUNNER_TEMP/existing/flower-tasks-demo.tar.gz"
+            else
+              gh release upload "$tag" "$bundle"
+            fi
+          else
+            flags=(--verify-tag --generate-notes)
+            if [[ "$tag" == *-* ]]; then flags+=(--prerelease); fi
+            gh release create "$tag" "$bundle" "${flags[@]}"
+          fi

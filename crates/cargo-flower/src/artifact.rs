@@ -548,6 +548,7 @@ mod tests {
     fn workspace_discovery_requires_one_cdylib() {
         let metadata: Metadata = serde_json::from_value(json!({
             "workspace_members": ["a", "b", "native"],
+            "target_directory": "/custom target",
             "packages": [
                 {"id": "a", "name": "first-guest", "targets": [{"name": "different_name", "crate_types": ["cdylib", "rlib"]}]},
                 {"id": "b", "name": "other", "targets": [{"name": "other", "crate_types": ["cdylib"]}]},

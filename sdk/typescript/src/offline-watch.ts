@@ -167,18 +167,24 @@ export function startOfflineWatch<T, E>(
     if (active) notify(() => options.onStorageError?.(error));
   }
 
-  async function recheck(matchingErasure = false) {
+  async function recheck(matchingErasure = false, resumed = false) {
     // When Web Storage is blocked, the targeted notice is the only evidence
     // of a later erase while a denial body is still in flight.
     if (refused && matchingErasure && revocationStamp() === undefined) return clear();
     await starting; // An earlier notice can arrive while a new generation is being acquired.
     if (!active || refused) return;
-    if (!lease) return clear();
+    // A pageshow alone reports no erasure. In a storage outage, the same
+    // unchanged stamp that permits live delivery also permits this resume.
+    const unchangedOnResume = () => resumed && stamp !== undefined && stamp === revocationStamp();
+    if (!lease) {
+      if (!unchangedOnResume()) clear();
+      return;
+    }
     try {
       if (!(await store.current(lease))) clear();
     } catch (error) {
       storageError(error);
-      clear();
+      if (!unchangedOnResume()) clear();
     }
   }
 

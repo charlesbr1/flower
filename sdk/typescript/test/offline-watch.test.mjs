@@ -350,6 +350,35 @@ test(
   },
 );
 
+test("resuming with unchanged Web Storage keeps an online watch during IndexedDB failures", async (t) => {
+  browserLocks(t);
+  const listeners = new Map();
+  window.addEventListener = (name, handler) => listeners.set(name, handler);
+  window.removeEventListener = (name) => listeners.delete(name);
+  for (const failure of ["claim", "current"]) {
+    const store = memoryStore();
+    store[failure] = async () => {
+      throw new Error("IndexedDB unavailable");
+    };
+    const view = await observe(t, store);
+    view.events.onSnapshot(snapshot("live"));
+    await settled();
+    listeners.get("pageshow")({ persisted: true });
+    await settled();
+    assert.equal(view.subscription.latest?.snapshot?.value, "live", failure);
+    view.events.onSnapshot(snapshot("after resume", 2n));
+    await settled();
+    assert.equal(view.subscription.latest?.snapshot?.value, "after resume", failure);
+
+    // Clearing Web Storage loses the witness that admitted this watch.
+    window.localStorage.removeItem("flower.offline-revocation.v1");
+    listeners.get("pageshow")({ persisted: true });
+    await settled();
+    assert.deepEqual(view.subscription.latest, { kind: "empty" }, failure);
+    view.subscription.cancel();
+  }
+});
+
 test("a server response wins even while the old IndexedDB read is still pending", async (t) => {
   const old = { snapshot: snapshot(["former stop"]), confirmedAt: 12 };
   const gate = Promise.withResolvers();

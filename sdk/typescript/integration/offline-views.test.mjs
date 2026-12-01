@@ -580,6 +580,53 @@ test(
 );
 
 test(
+  "a live-only view resumes from the back/forward cache and clears on logout",
+  { timeout: 45_000 },
+  async (t) => {
+    const proxy = await harness(t);
+    const profile = await browserProfile(t, {
+      ignoreDefaultArgs: ["--disable-back-forward-cache"],
+    });
+    const context = await profile.reopen();
+    const page = await pageAt(context, proxy.url);
+    const token = randomUUID();
+    const driver = "resume-driver";
+    const dispatch = dispatcher();
+    await dispatch("grant", { digest: hash("sha256", token), driver });
+    await page.evaluate(async () => {
+      Object.defineProperty(window, "indexedDB", {
+        get() {
+          throw new DOMException("IndexedDB unavailable", "SecurityError");
+        },
+      });
+      window.BroadcastChannel = undefined;
+      window.addEventListener("pageshow", (event) => {
+        window.restoredFromCache = event.persisted;
+      });
+    });
+    await start(page, token, alice);
+    await displayed(page, "confirmed", []);
+    assert.ok(await page.evaluate(() => window.storageErrors.length > 0));
+    // Let Chrome freeze the page while the live watch has no open HTTP stream.
+    proxy.offline(true);
+    await displayed(page, "cached", []);
+    await page.goto("about:blank");
+    await dispatch("assign", { parcel: "parcel-after-resume", driver });
+    await page.goBack({ waitUntil: "commit" });
+    await page.waitForFunction(() => window.restoredFromCache === true);
+    proxy.offline(false);
+    await displayed(page, "confirmed", ["parcel-after-resume"]);
+    const control = await pageAt(context, proxy.url);
+    await control.evaluate(async (scope) => {
+      const { createClient } = await import("/sdk/index.js");
+      const client = createClient({ endpoint: location.origin, db: "sdk", module: "routes" });
+      await client.invalidateOfflineScope(scope);
+    }, alice);
+    await displayed(page, "empty");
+  },
+);
+
+test(
   "an idle tab and a restored page clear revoked data without BroadcastChannel",
   { timeout: 45_000 },
   async (t) => {

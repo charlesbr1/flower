@@ -8,7 +8,7 @@ interface Notice {
 
 interface Listener extends Notice {
   clear(): void;
-  recheck(matchingErasure?: boolean): void;
+  recheck(matchingErasure?: boolean, resume?: boolean): void;
 }
 
 const listeners = new Set<Listener>();
@@ -101,7 +101,9 @@ function onStorage(event: StorageEvent) {
 
 function onPageShow(event: PageTransitionEvent) {
   // Frozen pages may resume without receiving messages sent while they were away.
-  if (event.persisted) recheckAll();
+  if (event.persisted) {
+    for (const listener of listeners) listener.recheck(false, true);
+  }
 }
 
 export function listen(listener: Listener) {

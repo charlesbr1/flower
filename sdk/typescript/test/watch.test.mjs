@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { setImmediate as settled } from "node:timers/promises";
 import { createClient } from "@flower-local/browser";
+import { readEvents } from "../dist/sse.js";
 import { startWatch } from "../dist/watch.js";
 
 const encoder = new TextEncoder();
@@ -45,6 +46,19 @@ function observe(open, signal = new AbortController().signal) {
 function jsonError(status, code) {
   return Response.json({ ok: false, code, message: code }, { status });
 }
+
+test("cancelling after one frame stops decoding the rest of the same chunk", async () => {
+  const source = stream();
+  const controller = new AbortController();
+  source.send(Uint8Array.of(...encoder.encode(`${snapshot(1, "first")}data: `), 0xff, 10, 10));
+  const frames = [];
+  for await (const frame of readEvents(source.response.body, controller.signal)) {
+    frames.push(frame.type);
+    controller.abort();
+  }
+  assert.deepEqual(frames, ["snapshot"]);
+  assert.equal(source.canceled, true);
+});
 
 test("decodes fragmented UTF-8, multiple data lines, comments, BOM, and SSE line endings", async () => {
   const source = stream();
@@ -273,30 +287,43 @@ test("a declared error can share the watch scope-change code", async () => {
   assert.equal(sub.latest, undefined);
 });
 
-test("respects the retry advice on a v1 terminal forward", async () => {
-  const source = stream();
-  const { errors } = observe(async () => source.response);
-  source.send(snapshot(19, "last"));
-  // v1's HubMessage::from_error calls status_of("forward"), which returns
-  // 500 even for NodeError::Forward. A payload-free guest failure can have
-  // the same wire shape. Only the server can distinguish its source.
-  const problem = {
-    status: 500,
-    code: "forward",
-    message: "leadership moved; leader is None",
-    origin: "host",
-    execution: "unknown",
-    retryable: false,
-  };
-  source.send(
-    `event: error\ndata: ${JSON.stringify({ ok: false, code: problem.code, message: problem.message, problem })}\n\n`,
-  );
-  await settled();
-  assert.equal(errors[0]?.error.status, 500);
-  assert.equal(errors[0]?.error.retryable, false);
-  assert.equal(errors[0]?.reconnecting, false);
-  assert.equal(source.canceled, true);
-});
+for (const status of [500, 503]) {
+  test(`honors the server's watch forward advice (status ${status})`, async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const first = stream();
+    const next = stream();
+    let attempts = 0;
+    const { sub, errors, values } = observe(async () => (++attempts === 1 ? first : next).response);
+    first.send(snapshot(19, "last"));
+    // Older hubs can emit 500 for either a leader transition or a guest
+    // failure. Corrected hubs mark the native NodeError::Forward as retryable.
+    const problem = {
+      status,
+      code: "forward",
+      message: "leadership moved; leader is None",
+      origin: "host",
+      execution: "unknown",
+      retryable: status === 503,
+    };
+    first.send(
+      `event: error\ndata: ${JSON.stringify({ ok: false, code: problem.code, message: problem.message, problem })}\n\n`,
+    );
+    await settled();
+    assert.equal(errors[0]?.error.status, status);
+    assert.equal(errors[0]?.reconnecting, problem.retryable);
+    assert.equal(first.canceled, true);
+    t.mock.timers.tick(250);
+    await settled();
+    assert.equal(attempts, status === 503 ? 2 : 1);
+    if (status === 503) {
+      next.send(snapshot(21, "current"));
+      await settled();
+      assert.equal(values.at(-1).value, "current");
+      assert.equal(values.at(-1).reset, true);
+    }
+    sub.cancel();
+  });
+}
 
 test("identity invalidation and cancellation interrupt a pending read or open", async (t) => {
   const source = stream();
@@ -355,6 +382,7 @@ test("recovers from a stalled connection, counting heartbeat comments as activit
   source.send(": watching\n\n");
   await settled();
   t.mock.timers.tick(44_999);
+  source.send(new Uint8Array()); // An empty transport read is not a heartbeat.
   await settled();
   assert.deepEqual(errors, []);
   t.mock.timers.tick(1);
@@ -495,13 +523,15 @@ test("explicit identity invalidation clears every active watch and drops queued 
 test("times out a watch that never receives response headers and reopens it", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const source = stream();
+  const late = stream();
   let firstSignal;
+  let releaseFirst;
   let attempts = 0;
-  const { sub, errors } = observe(async (signal) => {
+  const { sub, values, errors } = observe(async (signal) => {
     if (++attempts > 1) return source.response;
     firstSignal = signal;
-    return new Promise((_resolve, reject) => {
-      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+    return new Promise((resolve) => {
+      releaseFirst = resolve;
     });
   });
   try {
@@ -515,6 +545,14 @@ test("times out a watch that never receives response headers and reopens it", as
     source.send(snapshot(9, "recovered"));
     await settled();
     assert.equal(sub.latest.value, "recovered");
+    late.send(snapshot(2, "stale"));
+    releaseFirst(late.response);
+    await settled();
+    assert.equal(late.canceled, true);
+    assert.deepEqual(
+      values.map(({ value }) => value),
+      ["recovered"],
+    );
     t.mock.timers.tick(20_000);
     await settled();
     assert.equal(source.canceled, false);
@@ -634,6 +672,55 @@ test("invalid UTF-8 in an HTTP refusal cannot become a declared error", async ()
   assert.equal(errors[0]?.reconnecting, false);
 });
 
+test("a missing injected fetch response is a terminal decoding error", async () => {
+  const { errors } = observe(async () => null);
+  await settled();
+  assert.equal(errors[0]?.error.kind, "invalid-response");
+  assert.equal(errors[0]?.reconnecting, false);
+});
+
+test("exposes a fragmented HTTP refusal without giving its observer control over the retry delay", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const refusal = stream();
+  const live = stream();
+  let attempts = 0;
+  let message;
+  const sub = startWatch(
+    async () =>
+      ++attempts === 1 ? new Response(refusal.response.body, { status: 503 }) : live.response,
+    new AbortController().signal,
+    {
+      onSnapshot() {},
+      onError(error) {
+        message = error.message;
+        delete error.retryAfterMs;
+      },
+    },
+  );
+  try {
+    const bytes = encoder.encode(
+      JSON.stringify({
+        ok: false,
+        code: "overloaded",
+        message: "réessayer 🪴",
+        retry_after_ms: 2200,
+      }),
+    );
+    for (const byte of bytes) refusal.send(Uint8Array.of(byte));
+    refusal.close();
+    await settled();
+    assert.equal(message, "réessayer 🪴");
+    t.mock.timers.tick(2199);
+    await settled();
+    assert.equal(attempts, 1);
+    t.mock.timers.tick(1);
+    await settled();
+    assert.equal(attempts, 2);
+  } finally {
+    sub.cancel();
+  }
+});
+
 test("pre-aborted watches skip credentials, and argument getters cannot revive a retired watch", async () => {
   let reads = 0;
   let opens = 0;
@@ -679,4 +766,85 @@ test("pre-aborted watches skip credentials, and argument getters cannot revive a
   assert.equal(opens, 0);
   assert.equal(stale.latest, undefined);
   stale.cancel();
+});
+
+test("a credential provider failure on reconnect retires active watches and reports once", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const first = stream();
+  const sibling = stream();
+  let requests = 0;
+  let peerSnapshot = "callback pending";
+  let unavailable = false;
+  const app = createClient({
+    endpoint: "https://flower.test",
+    db: "sdk",
+    module: "test",
+    credentials() {
+      if (unavailable) throw new Error("private provider details");
+      return { bearer: "user" };
+    },
+    fetch: async () => (++requests === 1 ? first.response : sibling.response),
+  });
+
+  function trackedWatch() {
+    const errors = [];
+    const sub = app.watch(
+      "private",
+      {},
+      {
+        onSnapshot() {},
+        onError(error, reconnecting) {
+          if (error.code === "client_credentials_unavailable" && sub === a.sub) {
+            peerSnapshot = b.sub.latest;
+          }
+          errors.push({ error, reconnecting, latest: sub.latest?.value });
+        },
+      },
+    );
+    return { sub, errors };
+  }
+
+  const a = trackedWatch();
+  const b = trackedWatch();
+  const left = trackedWatch();
+  left.sub.cancel();
+  const navigation = new AbortController();
+  app.watch(
+    "private",
+    {},
+    { signal: navigation.signal, onSnapshot: assert.fail, onError: assert.fail },
+  );
+  navigation.abort();
+
+  first.send(snapshot(10, "A"));
+  sibling.send(snapshot(10, "B"));
+  first.close();
+  await settled();
+  assert.equal(a.errors[0]?.reconnecting, true);
+  assert.equal(a.sub.latest.value, "A");
+  assert.equal(b.sub.latest.value, "B");
+
+  unavailable = true;
+  t.mock.timers.tick(250);
+  await settled();
+  t.mock.timers.tick(45_000);
+  await settled();
+  assert.equal(requests, 2);
+  assert.equal(a.errors.length, 2);
+  assert.equal(b.errors.length, 1);
+  assert.equal(peerSnapshot, undefined);
+  assert.deepEqual(left.errors, []);
+  for (const { sub, errors } of [a, b]) {
+    const { error, reconnecting, latest } = errors.at(-1);
+    assert.equal(error.kind, "authorization");
+    assert.equal(error.code, "client_credentials_unavailable");
+    assert.equal(error.message, "Application credentials are unavailable");
+    assert.equal(error.execution, "not_started");
+    assert.equal(error.status, undefined);
+    assert.equal(error.cause, undefined);
+    assert.equal(reconnecting, false);
+    assert.equal(latest, undefined);
+    assert.equal(sub.latest, undefined);
+  }
+  assert.equal(sibling.canceled, true);
 });

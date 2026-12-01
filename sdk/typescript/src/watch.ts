@@ -10,6 +10,8 @@ import {
 } from "./protocol.js";
 import { InvalidEventStream, readErrorText, readEvents } from "./sse.js";
 
+export const credentialsUnavailable = Symbol("credentialsUnavailable");
+
 export interface WatchSnapshot<T> {
   readonly value: T;
   readonly revision: bigint;
@@ -97,6 +99,9 @@ async function consume<T, E>(
   deliver: (update: WatchSnapshot<T>) => void,
 ): Promise<CallError<E>> {
   try {
+    if (typeof response?.status !== "number" || typeof response.headers?.get !== "function") {
+      return invalidResponse("Watch fetch did not return an HTTP response");
+    }
     const version = response.headers.get("x-flower-protocol-version");
     if (version !== null && version !== "1") {
       void response.body?.cancel().catch(() => {});
@@ -176,6 +181,40 @@ function pause(ms: number, signal: AbortSignal): Promise<void> {
 const INITIAL_DELAY = 250;
 const MAX_DELAY = 10_000;
 
+/** End the attempt at its deadline even when an injected fetch settles late.
+ * A late successful response still owns a body that must be closed. */
+function waitForHeaders(pending: Promise<Response>, request: AbortController) {
+  const { signal } = request;
+  return new Promise<Response>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      request.abort(new Error("No watch response headers within 20 seconds"));
+    }, 20_000);
+    function aborted() {
+      clearTimeout(timer);
+      reject(signal.reason);
+    }
+    if (signal.aborted) aborted();
+    else signal.addEventListener("abort", aborted, { once: true });
+
+    async function receive() {
+      try {
+        const reply = await pending;
+        if (signal.aborted) {
+          void reply?.body?.cancel().catch(() => {});
+        } else {
+          resolve(reply);
+        }
+      } catch (cause) {
+        reject(cause);
+      } finally {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", aborted);
+      }
+    }
+    void receive();
+  });
+}
+
 export function startWatch<T, E>(
   open: (signal: AbortSignal) => Promise<Response>,
   identity: AbortSignal,
@@ -192,7 +231,7 @@ export function startWatch<T, E>(
     latest = undefined;
     observer = undefined;
     connect = undefined;
-    identity.removeEventListener("abort", cancel);
+    identity.removeEventListener("abort", retire);
     external?.removeEventListener("abort", cancel);
     controller.abort();
   }
@@ -210,6 +249,25 @@ export function startWatch<T, E>(
     }
   }
 
+  function retire() {
+    if (identity.reason === credentialsUnavailable && !signal.aborted && !external?.aborted) {
+      latest = undefined;
+      notify((listener) =>
+        listener.onError?.(
+          {
+            kind: "authorization",
+            code: "client_credentials_unavailable",
+            message: "Application credentials are unavailable",
+            execution: "not_started",
+            retryable: false,
+          },
+          false,
+        ),
+      );
+    }
+    cancel();
+  }
+
   async function run() {
     let delay = INITIAL_DELAY;
     while (!signal.aborted && connect) {
@@ -217,22 +275,15 @@ export function startWatch<T, E>(
       // Fetch can hang before a response body exists. Flower's native client
       // bounds this part of each attempt separately from the stream heartbeat.
       const request = new AbortController();
-      const timeout = setTimeout(() => {
-        request.abort(new Error("No watch response headers within 20 seconds"));
-      }, 20_000);
-      const abort = () => {
-        clearTimeout(timeout);
-        request.abort(signal.reason);
-      };
+      const abort = () => request.abort(signal.reason);
       signal.addEventListener("abort", abort, { once: true });
       try {
-        const response = await connect(request.signal);
-        clearTimeout(timeout);
+        const response = await waitForHeaders(connect(request.signal), request);
         if (request.signal.aborted) {
-          void response.body?.cancel().catch(() => {});
+          void response?.body?.cancel().catch(() => {});
           throw request.signal.reason;
         }
-        if (response.status === 401 || response.status === 403) latest = undefined;
+        if (response?.status === 401 || response?.status === 403) latest = undefined;
         error = await consume<T, E>(response, request.signal, (update) => {
           if (signal.aborted) return;
           latest = update;
@@ -242,7 +293,6 @@ export function startWatch<T, E>(
       } catch (cause) {
         error = transportError(cause);
       } finally {
-        clearTimeout(timeout);
         signal.removeEventListener("abort", abort);
         request.abort();
       }
@@ -259,10 +309,10 @@ export function startWatch<T, E>(
         !error.headers?.has("x-flower-protocol-version") &&
         [429, 502, 503, 504].includes(error.status ?? 0);
       const retry = !revoked && (error.retryable || gatewayFailure);
+      const hint = error.retryAfterMs ?? 0n;
       if (revoked) latest = undefined;
       notify((listener) => listener.onError?.(error, retry));
       if (!retry || signal.aborted) return;
-      const hint = error.retryAfterMs ?? 0n;
       let remaining = hint > BigInt(delay) ? hint : BigInt(delay);
       // setTimeout accepts at most a signed 32-bit delay. Keep a longer server
       // hint exact; cancellation remains immediate between and during timers.
@@ -275,7 +325,7 @@ export function startWatch<T, E>(
     }
   }
 
-  identity.addEventListener("abort", cancel, { once: true });
+  identity.addEventListener("abort", retire, { once: true });
   external?.addEventListener("abort", cancel, { once: true });
   if (identity.aborted || external?.aborted) cancel();
   else
@@ -284,7 +334,8 @@ export function startWatch<T, E>(
     });
   return {
     get latest() {
-      return latest;
+      // Another listener on this identity or signal may run first.
+      return identity.aborted || external?.aborted ? undefined : latest;
     },
     cancel,
   };

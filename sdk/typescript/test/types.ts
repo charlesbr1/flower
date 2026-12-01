@@ -1,5 +1,5 @@
 import { createClient } from "@flower-local/browser";
-import type { Mutations, Queries } from "./goblin-pizza.js";
+import type { Json, Mutations, Queries } from "./goblin-pizza.js";
 import type { Mutations as TaskMutations, Queries as TaskQueries } from "./provider.js";
 
 export async function checkTypes(endpoint: string) {
@@ -74,4 +74,57 @@ export async function checkTypes(endpoint: string) {
     // @ts-expect-error This code is not declared by the Rust method.
     outcome.error.declared("SOME_OTHER_CODE");
   }
+}
+
+type MethodWithArgs<A> = { args: A; result: null; errors: Json };
+// cargo flower emits {} for a Rust method with no argument fields, for example
+// crypto-ticket's crypto.randomQuery. Record<never, never> is the same TS shape.
+type Empty = Record<never, never>;
+interface Shapes {
+  empty: MethodWithArgs<Empty>;
+  left: MethodWithArgs<{ common?: { tag?: string; left?: boolean }; left?: string }>;
+  right: MethodWithArgs<{ common?: { tag?: string; right?: number }; right?: number }>;
+  nested: MethodWithArgs<{ entries: Array<Empty | null>; any?: Json }>;
+  unavailable: MethodWithArgs<never>;
+}
+
+export function checkClosedArguments(endpoint: string, anyValue: Json) {
+  const options = { endpoint, db: "test", module: "shop" };
+  const pizza = createClient<Queries, Mutations>(options);
+  const write = Math.random() > 0.5 ? "pizza.tip" : "pizza.order";
+  // @ts-expect-error Each Rust operation rejects the other one's required fields.
+  pizza.prepareMutation(write, { shop: ["a", "b"], amount: 1, id: "one", quantity: 1 });
+  const read = Math.random() > 0.5 ? "pizza.shop" : "pizza.shop.local";
+  pizza.query(read, ["a", "b"]);
+
+  const app = createClient<Shapes, Shapes>(options);
+  app.query("empty", {});
+  // @ts-expect-error An empty JSON object cannot be a number.
+  app.query("empty", 1);
+  // @ts-expect-error An empty JSON object has no fields.
+  app.mutate("empty", { typo: true });
+  const choice = Math.random() > 0.5 ? "left" : "right";
+  app.prepareMutation(choice, {});
+  app.mutate(choice, { common: { tag: "x" } });
+  // @ts-expect-error Both candidate schemas must accept a nested object member.
+  app.query(choice, { common: { tag: "x", left: true } });
+  // @ts-expect-error Only the right method accepts this argument.
+  app.prepareMutation(choice, { right: 3 });
+  app.mutate("nested", { entries: [{}, null], any: anyValue });
+  // @ts-expect-error An empty object nested in an array still cannot be a number.
+  app.query("nested", { entries: [42] });
+  // @ts-expect-error An empty Rust enum emitted as never is uncallable.
+  app.query("unavailable", null);
+  app.watch(choice, { common: {} }, { onSnapshot() {} });
+  // @ts-expect-error Arrays are not empty JSON objects.
+  app.watch("empty", [], { onSnapshot() {} });
+  // @ts-expect-error The selected watch might reject the left-only nested key.
+  app.watch(choice, { common: { left: true } }, { onSnapshot() {} });
+}
+
+// A library can re-export an uninstantiated client factory using its own contracts.
+export function readOnlyClient<
+  C extends { [P in keyof C]: { args: unknown; result: unknown; errors: unknown } },
+>(endpoint: string) {
+  return createClient<C, Empty>({ endpoint, db: "test", module: "shop" });
 }

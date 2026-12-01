@@ -454,7 +454,7 @@ test(
               ? this.name === "leases" && args[0][1] === "old"
               : this.name === "views";
           if (!queued && boundary) {
-            // A disconnected v2 tab can finish journaling without this v3 IDB lock.
+            // A disconnected v2 tab can finish journaling without this IndexedDB lock.
             localStorage.setItem(journal, JSON.stringify([{ scope: "a", id: "logout" }]));
             queued = true;
           }
@@ -486,6 +486,173 @@ test(
       return { results, value: (await store.read(lease)).snapshot.value };
     });
     assert.deepEqual(result, { results: [false, "stale", "stale"], value: "previous" });
+  },
+);
+
+test(
+  "unleased denials erase only generations born by their observed fence",
+  { timeout: 30_000 },
+  async (t) => {
+    const proxy = await harness(t);
+    const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN });
+    t.after(() => browser.close());
+    const page = await browser.newPage();
+    await page.goto(proxy.url);
+    const result = await page.evaluate(async () => {
+      const {
+        offlineStore: store,
+        readErasureFence,
+        StaleView,
+      } = await import("/sdk/offline-store.js");
+      const { invalidateOfflineScope } = await import("/sdk/offline-watch.js");
+      async function invisibleLogout(scope) {
+        const storage = Object.getOwnPropertyDescriptor(window, "localStorage");
+        Object.defineProperty(window, "localStorage", {
+          configurable: true,
+          get() {
+            throw new DOMException("denied", "SecurityError");
+          },
+        });
+        try {
+          await invalidateOfflineScope(scope);
+        } finally {
+          Object.defineProperty(window, "localStorage", storage);
+        }
+        try {
+          await store.claim("control", "witness");
+        } catch (e) {
+          if (!(e instanceof StaleView)) throw e;
+        }
+      }
+      async function save(scope, key, revision) {
+        const lease = await store.claim(scope, key);
+        await store.save(lease, {
+          snapshot: {
+            value: key,
+            revision,
+            reset: true,
+            history: { group: "r", incarnation: "1" },
+          },
+          confirmedAt: 12,
+        });
+        return lease;
+      }
+      async function queue(scope, key, fence) {
+        const real = IDBDatabase.prototype.transaction;
+        IDBDatabase.prototype.transaction = () => {
+          throw new Error("IDB unavailable");
+        };
+        try {
+          await store.invalidateUnleased(scope, key, () => true, undefined, { fence });
+          throw new Error("Missing failed erase");
+        } catch (error) {
+          if (error.message !== "IDB unavailable") throw error;
+        } finally {
+          IDBDatabase.prototype.transaction = real;
+        }
+      }
+
+      await invisibleLogout("first");
+      const first = await save("x", "old", 1n);
+      const mixed = await save("mixed", "old", 1n);
+      await invisibleLogout("second");
+      const cutoff = readErasureFence();
+      await queue("x", "old", cutoff);
+      await invisibleLogout("unrelated");
+      const blocked = !(await store.current(first));
+      const replay = await store.claim("x", "old");
+      const erased = replay.generation !== first.generation && !(await store.read(replay));
+      // A broad denial can cover pre-existing and newly created keys in one scope.
+      const newSibling = await save("mixed", "new", 2n);
+      await store.invalidateUnleased("mixed", undefined, () => true, undefined, { fence: cutoff });
+      const mixedOldGone = !(await store.current(mixed));
+      const mixedNewKept = (await store.read(newSibling))?.snapshot.value;
+
+      await invisibleLogout("x");
+      const authorized = await save("x", "old", 7n);
+      await save("x", "old", 8n); // Updating ordering metadata must preserve the generation's birth.
+      await queue("x", "old", cutoff);
+      const next = await store.claim("x", "old");
+      return {
+        blocked,
+        erased,
+        mixedOldGone,
+        mixedNewKept,
+        same: next.generation === authorized.generation,
+        revision: (await store.read(next))?.snapshot.revision,
+      };
+    });
+    assert.deepEqual(result, {
+      blocked: true,
+      erased: true,
+      mixedOldGone: true,
+      mixedNewKept: "new",
+      same: true,
+      revision: 8n,
+    });
+  },
+);
+
+test(
+  "a caller without Web Storage cannot erase a readmitted generation after a published logout",
+  { timeout: 30_000 },
+  async (t) => {
+    const proxy = await harness(t);
+    const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN });
+    t.after(() => browser.close());
+    const context = await browser.newContext();
+    const ordinary = await context.newPage();
+    const restricted = await context.newPage();
+    for (const page of [ordinary, restricted]) await page.goto(proxy.url);
+    await ordinary.evaluate(async () => {
+      const { offlineStore } = await import("/sdk/offline-store.js");
+      window.store = offlineStore;
+      await store.claim("x", "route");
+    });
+    const observed = await restricted.evaluate(async () => {
+      window.BroadcastChannel = undefined;
+      window.addEventListener("storage", (e) => e.stopImmediatePropagation(), true);
+      Object.defineProperty(window, "localStorage", {
+        get() {
+          throw new DOMException("denied", "SecurityError");
+        },
+      });
+      const { offlineStore } = await import("/sdk/offline-store.js");
+      window.store = offlineStore;
+      try {
+        await store.claim("x", "route", {
+          fence: undefined,
+          observeOrder(order) {
+            window.authorizationOrder = order;
+          },
+        });
+      } catch (e) {
+        if (e.name !== "SecurityError") throw e;
+      }
+      return window.authorizationOrder;
+    });
+    const fresh = await ordinary.evaluate(async () => {
+      const { invalidateOfflineScope } = await import("/sdk/offline-watch.js");
+      await invalidateOfflineScope("x");
+      const lease = await store.claim("x", "route");
+      await store.save(lease, {
+        snapshot: { value: "new session", revision: 2n, reset: true },
+        confirmedAt: 12,
+      });
+      return lease;
+    });
+    const removed = await restricted.evaluate(() =>
+      store.invalidateUnleased("x", "route", () => true, undefined, {
+        fence: undefined,
+        order: window.authorizationOrder,
+      }),
+    );
+    assert.equal(removed, false);
+    assert.equal(observed, null);
+    assert.equal(
+      await ordinary.evaluate(async (lease) => (await store.read(lease))?.snapshot.value, fresh),
+      "new session",
+    );
   },
 );
 
@@ -720,7 +887,7 @@ test(
     assert.deepEqual(observed, {
       empty: true,
       removed: true,
-      version: 3,
+      version: 4,
       fenced: true,
       retained: [
         ["gen:/a:route", "north"],
@@ -731,6 +898,81 @@ test(
       safeRoot: "current root",
       prefixErased: true,
       oldBaselineProtected: true,
+    });
+  },
+);
+
+test(
+  "a v3 view remains readable offline and its original generation can still revoke it",
+  { timeout: 30_000 },
+  async (t) => {
+    const proxy = await harness(t);
+    const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN });
+    t.after(() => browser.close());
+    const page = await browser.newPage();
+    await page.goto(proxy.url);
+    const result = await page.evaluate(async () => {
+      const name = "flower.offline-views";
+      const scope = JSON.stringify([[`${location.origin}/`], "db", "routes", "alice", null]);
+      const key = '["1","route",{}]';
+      const old = indexedDB.open(name, 3);
+      old.onupgradeneeded = () => {
+        const db = old.result;
+        db.createObjectStore("leases").put({ generation: "v3-issuer" }, [scope, key]);
+        const views = db.createObjectStore("views");
+        views.createIndex("confirmations", "confirmedAt");
+        views.put(
+          {
+            snapshot: { value: "previously confirmed", revision: 9n, reset: true },
+            confirmedAt: 12,
+          },
+          [scope, key],
+        );
+        db.createObjectStore("migratedGuards");
+      };
+      await new Promise((resolve, reject) => {
+        old.onsuccess = () => {
+          old.result.close();
+          resolve();
+        };
+        old.onerror = () => reject(old.error);
+      });
+      const { createClient } = await import("/sdk/index.js");
+      const client = createClient({
+        endpoint: location.origin,
+        db: "db",
+        module: "routes",
+        fetch: async () => {
+          throw new Error("offline");
+        },
+      });
+      const rendered = Promise.withResolvers();
+      const watch = client.watchOffline(
+        "route",
+        {},
+        { scope: { account: "alice" }, version: "1", onState: rendered.resolve },
+      );
+      const cached = await rendered.promise;
+      watch.cancel();
+      // A v3 renderer refused after versionchange queues its original guard.
+      localStorage.setItem(
+        "flower.offline-pending-erasures.v1",
+        JSON.stringify([{ id: "late-v3", scope, key, guard: { key, generation: "v3-issuer" } }]),
+      );
+      const { offlineStore } = await import("/sdk/offline-store.js");
+      const fresh = await offlineStore.claim(scope, key);
+      return {
+        cached,
+        erased: fresh.generation !== "v3-issuer" && (await offlineStore.read(fresh)) === undefined,
+      };
+    });
+    assert.deepEqual(result, {
+      cached: {
+        kind: "cached",
+        snapshot: { value: "previously confirmed", revision: 9n, reset: true },
+        confirmedAt: 12,
+      },
+      erased: true,
     });
   },
 );

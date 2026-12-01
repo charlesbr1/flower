@@ -1,8 +1,10 @@
 import {
   type EraseTarget,
   finishErasures,
+  parseErasureFence,
   pendingErasures,
   rememberErasure,
+  seenErasureKey,
 } from "./offline-erasure.js";
 import { isLegacyNumericView, isLegacyOriginScope } from "./offline-key.js";
 import { decimalCounter } from "./protocol.js";
@@ -27,7 +29,12 @@ export class StaleView extends Error {
 
 const DB_NAME = "flower.offline-views";
 const LEASES = "leases";
-const MIGRATED_GUARDS = "migratedGuards";
+// This store holds compact revocation proofs. Migrated leases use compound
+// [scope, generation] keys. String keys track the latest erase and the last
+// erase whose writer could not publish a stamp in Web Storage.
+const GUARDS = "migratedGuards";
+const UNPUBLISHED_ERASURE = "unpublished";
+const LATEST_ERASURE = "latest";
 const VIEWS = "views";
 const CONFIRMATIONS = "confirmations";
 const MAX_VIEWS = 64;
@@ -36,6 +43,30 @@ const TIMEOUT_MS = 5_000;
 
 let connection: Promise<IDBDatabase> | undefined;
 let openedCurrentSchema = false;
+
+// A pending caller captures its last observed durable fence before it waits
+// for a lock. A new caller may acknowledge a previously unseen erase and
+// reopen. Callers already waiting retain their original fence.
+let localAcknowledgment: { fence: string | undefined } | undefined;
+export function readErasureFence(): string | undefined {
+  if (localAcknowledgment) return localAcknowledgment.fence;
+  try {
+    return globalThis.window?.localStorage?.getItem(seenErasureKey) ?? undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function acknowledgeErasure(fence: string | undefined) {
+  try {
+    if (fence === undefined) window.localStorage.removeItem(seenErasureKey);
+    else window.localStorage.setItem(seenErasureKey, fence);
+    localAcknowledgment = undefined;
+  } catch {
+    // When storage is restricted, a fresh watch in this document can still reopen.
+    localAcknowledgment = { fence };
+  }
+}
 
 function discardAmbiguousViews(store: IDBObjectStore, witnesses: IDBObjectStore) {
   // Examine only primary keys. Full snapshots may be several megabytes each.
@@ -70,7 +101,7 @@ function discardAmbiguousViews(store: IDBObjectStore, witnesses: IDBObjectStore)
 function open(): Promise<IDBDatabase> {
   if (connection) return connection;
   const opening = new Promise<IDBDatabase>((resolve, reject) => {
-    const request = indexedDB.open(DB_NAME, 3);
+    const request = indexedDB.open(DB_NAME, 4);
     let abandoned = false;
     function fail(error: unknown) {
       abandoned = true;
@@ -88,8 +119,11 @@ function open(): Promise<IDBDatabase> {
         request.transaction?.abort();
         return;
       }
+      // v3 already has the required stores. A version boundary keeps old
+      // writers from stripping the birth order when updating lease metadata.
+      if (oldVersion === 3) return;
       const db = request.result;
-      const witnesses = db.createObjectStore(MIGRATED_GUARDS);
+      const witnesses = db.createObjectStore(GUARDS);
       if (oldVersion === 0) {
         // Both stores are keyed by [scope, view]. Only the views store holds payloads.
         db.createObjectStore(LEASES);
@@ -142,8 +176,8 @@ async function transaction<T>(
   work: (tx: IDBTransaction) => Promise<T>,
 ): Promise<T> {
   const db = await open();
-  // A deferred scope denial can be guarded by a pre-upgrade numeric lease.
-  const tx = db.transaction([...stores, MIGRATED_GUARDS], mode);
+  // Every transaction can check durable erasure guards, including migrated leases.
+  const tx = db.transaction([...stores, GUARDS], mode);
   let timer: ReturnType<typeof setTimeout> | undefined;
   const done = new Promise<void>((resolve, reject) => {
     tx.oncomplete = () => resolve();
@@ -182,6 +216,8 @@ function address({ scope, key }: Address) {
 
 interface LeaseRecord {
   generation: string;
+  // Pre-v4 generations, and leases created before the first private erase, start at zero.
+  born?: { latest: bigint; unpublished: bigint };
   // A denied view with an unreadable journal keeps only a witness for an
   // already-queued, conditional scope erase. It cannot authorize reads/writes.
   retired?: true;
@@ -202,17 +238,53 @@ async function targetsCurrent(tx: IDBTransaction, target: EraseTarget) {
   if (record?.generation === target.guard.generation) return true;
   if (target.key !== undefined || !isLegacyNumericView(target.guard.key)) return false;
   return (
-    (await result(
-      tx.objectStore(MIGRATED_GUARDS).getKey([target.scope, target.guard.generation]),
-    )) !== undefined
+    (await result(tx.objectStore(GUARDS).getKey([target.scope, target.guard.generation]))) !==
+    undefined
   );
 }
 
-async function journalAllows(tx: IDBTransaction, lease: ViewLease, effect?: () => void) {
+// A scope can contain views from different admission epochs. A refusal
+// learned without a lease covers only generations that already existed.
+interface Erasures {
+  latest: string | undefined;
+  unpublished: string | undefined;
+}
+type Coverage = "all" | { clock: keyof Erasures; order: bigint } | undefined;
+
+function coverage(target: EraseTarget, current: Erasures): Coverage {
+  const clock = target.order === undefined ? "unpublished" : "latest";
+  const cutoff = target.order === undefined ? target.fence : target.order;
+  if (cutoff === undefined || cutoff === (current[clock] ?? null)) return "all";
+  if (cutoff === null) return { clock, order: 0n };
+  const now = current[clock];
+  if (now === undefined) return undefined;
+  const observed = parseErasureFence(cutoff);
+  const latest = parseErasureFence(now);
+  return observed.database === latest.database && observed.order <= latest.order
+    ? { clock, order: observed.order }
+    : undefined;
+}
+
+function coversGeneration(through: Coverage, record: LeaseRecord | undefined) {
+  if (through === undefined || through === "all") return through === "all";
+  const born = record?.born?.[through.clock];
+  return typeof born !== "bigint" || born <= through.order;
+}
+
+async function journalAllows(
+  tx: IDBTransaction,
+  lease: ViewLease,
+  record: LeaseRecord,
+  effect?: () => void,
+) {
   let pending = pendingErasures(lease.scope, lease.key);
   while (pending.length) {
     for (const target of pending) {
-      if (await targetsCurrent(tx, target)) return false;
+      const through =
+        target.fence === undefined && target.order === undefined
+          ? "all"
+          : coverage(target, await erasures(tx));
+      if (coversGeneration(through, record) && (await targetsCurrent(tx, target))) return false;
     }
     // A tab unable to open IndexedDB can queue a logout while we await a
     // stale guard. Keep checking until every remaining intent was examined.
@@ -227,7 +299,7 @@ async function journalAllows(tx: IDBTransaction, lease: ViewLease, effect?: () =
 async function checkedRecord(tx: IDBTransaction, lease: ViewLease, effect?: () => void) {
   const record = await leaseRecord(tx, lease);
   if (!record || record.retired || record.generation !== lease.generation) return undefined;
-  return (await journalAllows(tx, lease, effect)) ? record : undefined;
+  return (await journalAllows(tx, lease, record, effect)) ? record : undefined;
 }
 
 async function matches(tx: IDBTransaction, lease: ViewLease) {
@@ -240,39 +312,119 @@ async function requireCurrent(tx: IDBTransaction, lease: ViewLease) {
   return record;
 }
 
-function erase(tx: IDBTransaction, { scope, key }: EraseTarget) {
-  // All string view keys sort below the empty array at the upper bound.
-  const range =
-    key === undefined ? IDBKeyRange.bound([scope], [scope, []], false, true) : [scope, key];
-  tx.objectStore(LEASES).delete(range);
-  tx.objectStore(VIEWS).delete(range);
-  if (key === undefined) tx.objectStore(MIGRATED_GUARDS).delete(range);
+function scopeRange(scope: string) {
+  return IDBKeyRange.bound([scope], [scope, []], false, true);
 }
 
-async function replay(tx: IDBTransaction, pending: EraseTarget[]) {
-  // Check all conditional generations before deleting any of them. A queued
-  // view erase must not hide an earlier scope erase authorized by that view.
-  const allowed = await Promise.all(pending.map((target) => targetsCurrent(tx, target)));
+function erase(tx: IDBTransaction, { scope, key }: EraseTarget, selected?: IDBValidKey[]) {
+  // All string view keys sort below the empty array at the upper bound.
+  const range = key === undefined ? scopeRange(scope) : [scope, key];
+  for (const address of selected ?? [range]) {
+    tx.objectStore(LEASES).delete(address);
+    tx.objectStore(VIEWS).delete(address);
+  }
+  // All migrated numeric witnesses predate v4 and every restricted erase.
+  if (key === undefined) tx.objectStore(GUARDS).delete(range);
+}
+
+// undefined skips the erase. "all" retains the fast indexed range deletion.
+// Only a delayed unleased refusal needs to inspect compact lease metadata.
+type Selection = "all" | IDBValidKey[] | undefined;
+async function select(
+  tx: IDBTransaction,
+  target: EraseTarget,
+  current: Erasures,
+): Promise<Selection> {
+  const through = coverage(target, current);
+  if (through === undefined || through === "all") return through;
+  const range = target.key === undefined ? scopeRange(target.scope) : [target.scope, target.key];
+  const leases = tx.objectStore(LEASES);
+  const [keys, records, views] = await Promise.all([
+    result(leases.getAllKeys(range)),
+    result(leases.getAll(range)),
+    result(tx.objectStore(VIEWS).getAllKeys(range)),
+  ]);
+  const selected = keys.filter((_, i) => coversGeneration(through, records[i]));
+  // A payload without a generation cannot belong to a newer authorized view.
+  selected.push(...views.filter((view) => !keys.some((key) => indexedDB.cmp(view, key) === 0)));
+  if (
+    selected.length ||
+    (target.key === undefined && (await result(tx.objectStore(GUARDS).getKey(range))) !== undefined)
+  )
+    return selected;
+  return undefined;
+}
+
+async function replay(tx: IDBTransaction, pending: EraseTarget[], current: Erasures) {
+  // Evaluate every guard before deleting any issuing generations.
+  const selections = await Promise.all(
+    pending.map(async (target) =>
+      (await targetsCurrent(tx, target)) ? select(tx, target, current) : undefined,
+    ),
+  );
+  if (selections.some((selection) => selection !== undefined)) advanceErasure(tx, current);
   pending.forEach((target, i) => {
-    if (allowed[i]) erase(tx, target);
+    const chosen = selections[i];
+    if (chosen !== undefined) erase(tx, target, chosen === "all" ? undefined : chosen);
   });
 }
 
-type BeforeErase = (inTransaction: boolean) => void;
+function durableFence(tx: IDBTransaction): Promise<string | undefined> {
+  return result(tx.objectStore(GUARDS).get(UNPUBLISHED_ERASURE));
+}
+
+function latestErasure(tx: IDBTransaction): Promise<string | undefined> {
+  return result(tx.objectStore(GUARDS).get(LATEST_ERASURE));
+}
+
+async function erasures(tx: IDBTransaction): Promise<Erasures> {
+  const [unpublished, latest] = await Promise.all([durableFence(tx), latestErasure(tx)]);
+  return { unpublished, latest };
+}
+
+function advanceErasure(tx: IDBTransaction, current: Erasures) {
+  const previous = current.latest === undefined ? undefined : parseErasureFence(current.latest);
+  const database = previous?.database ?? crypto.getRandomValues(new Uint32Array(4)).join("-");
+  current.latest = `${database}:${(previous?.order ?? 0n) + 1n}`;
+  tx.objectStore(GUARDS).put(current.latest, LATEST_ERASURE);
+  return current.latest;
+}
+
+export interface Admission {
+  fence: string | undefined;
+  order?: string | null;
+  observeOrder?: (order: string | null) => void;
+}
+
+type BeforeErase = (
+  inTransaction: boolean,
+  recordUnpublished?: () => string,
+  latest?: string,
+) => void;
 
 async function invalidate(
   target: EraseTarget,
   stillCurrent = () => true,
   beforeErase?: BeforeErase,
 ): Promise<boolean> {
-  function notify(inTransaction: boolean) {
-    beforeErase?.(inTransaction);
+  function notify(tx?: IDBTransaction, latest?: string) {
+    beforeErase?.(
+      !!tx,
+      tx && latest
+        ? () => {
+            tx.objectStore(GUARDS).put(latest, UNPUBLISHED_ERASURE);
+            return latest;
+          }
+        : undefined,
+      latest,
+    );
     beforeErase = undefined;
   }
 
   const operation = transaction([LEASES, VIEWS], "readwrite", async (tx) => {
     // Wait until this transaction actually holds the lock before checking
     // an unleased caller's session (another tab may have invalidated it).
+    const current = await erasures(tx);
     const issuer = await leaseRecord(tx, {
       scope: target.scope,
       key: target.guard?.key ?? target.key ?? "",
@@ -286,18 +438,23 @@ async function invalidate(
     } catch {
       journalUnreadable = true;
     }
-    if (pending.length) await replay(tx, pending);
-    const removed = valid && stillCurrent();
+    if (pending.length) await replay(tx, pending, current);
+    const chosen = valid ? await select(tx, target, current) : undefined;
+    const removed = chosen !== undefined && stillCurrent();
     if (removed) {
-      notify(true);
-      erase(tx, target);
+      notify(tx, advanceErasure(tx, current));
+      erase(tx, target, chosen === "all" ? undefined : chosen);
       if (journalUnreadable && target.key !== undefined && issuer) {
         // The payload is gone. Preserve only the proof needed to replay a wider
         // outstanding erasure once Web Storage is accessible again.
-        tx.objectStore(LEASES).put({ generation: issuer.generation, retired: true }, [
-          target.scope,
-          target.key,
-        ]);
+        tx.objectStore(LEASES).put(
+          {
+            generation: issuer.generation,
+            ...(issuer.born === undefined ? {} : { born: issuer.born }),
+            retired: true,
+          },
+          [target.scope, target.key],
+        );
       }
     }
     return { removed, pending };
@@ -305,7 +462,7 @@ async function invalidate(
   const outcome = await operation.catch(async (error: unknown) => {
     if (!stillCurrent()) return { removed: false, pending: [] };
     try {
-      notify(false);
+      notify();
       await rememberErasure(target, stillCurrent, openedCurrentSchema);
     } catch (journalError) {
       throw new AggregateError(
@@ -408,9 +565,18 @@ export function superseded(
 }
 
 export const offlineStore = {
-  async claim(scope: string, key: string): Promise<ViewLease> {
+  async claim(
+    scope: string,
+    key: string,
+    admission: Admission = { fence: readErasureFence() },
+  ): Promise<ViewLease> {
     for (;;) {
       const outcome = await transaction([LEASES, VIEWS], "readwrite", async (tx) => {
+        const current = await erasures(tx);
+        const changed = current.unpublished !== admission.fence;
+        if (changed) acknowledgeErasure(current.unpublished);
+        admission.observeOrder?.(current.latest ?? null);
+        if (changed) throw new StaleView();
         const leases = tx.objectStore(LEASES);
         const existing = await leaseRecord(tx, { scope, key });
         // Read the journal under the IDB lock. A claimant cannot get a new
@@ -418,7 +584,7 @@ export const offlineStore = {
         // erasing tab crashes before cleanup, repeating it is safe.
         const pending = pendingErasures(scope, key);
         if (pending.length) {
-          await replay(tx, pending);
+          await replay(tx, pending, current);
           return { pending };
         }
         if (existing && !existing.retired) return { generation: existing.generation };
@@ -434,13 +600,34 @@ export const offlineStore = {
         // An orphaned payload (e.g. incompatible lease metadata) belongs to
         // a different generation even if the scope and view address match.
         tx.objectStore(VIEWS).delete(id);
-        await result(leases.put({ generation }, id));
+        const record: LeaseRecord = { generation };
+        if (current.latest !== undefined) {
+          record.born = {
+            latest: parseErasureFence(current.latest).order,
+            unpublished:
+              current.unpublished === undefined ? 0n : parseErasureFence(current.unpublished).order,
+          };
+        }
+        await result(leases.put(record, id));
         return { generation };
       });
       if (outcome.pending === undefined) return { scope, key, generation: outcome.generation };
       // Remove only the intents this transaction observed, after commit.
       await finishErasures(outcome.pending);
     }
+  },
+
+  ifErasureCurrent(
+    fence: string | undefined,
+    effect: () => void,
+    order?: string | null,
+  ): Promise<boolean> {
+    return transaction([], "readonly", async (tx) => {
+      if ((await durableFence(tx)) !== fence) return false;
+      if (order !== undefined && ((await latestErasure(tx)) ?? null) !== order) return false;
+      effect();
+      return true;
+    });
   },
 
   current(lease: ViewLease): Promise<boolean> {
@@ -457,11 +644,11 @@ export const offlineStore = {
 
   read<T>(lease: ViewLease): Promise<StoredView<T> | undefined> {
     return transaction([LEASES, VIEWS], "readonly", async (tx) => {
-      await requireCurrent(tx, lease);
+      const owner = await requireCurrent(tx, lease);
       const record: StoredView<T> | undefined = await result(
         tx.objectStore(VIEWS).get(address(lease)),
       );
-      if (!(await journalAllows(tx, lease))) throw new StaleView();
+      if (!(await journalAllows(tx, lease, owner))) throw new StaleView();
       return storedView(record);
     });
   },
@@ -487,6 +674,7 @@ export const offlineStore = {
       ) {
         const record: LeaseRecord = {
           generation: lease.generation,
+          ...(previous.born === undefined ? {} : { born: previous.born }),
           history,
           ...(history && { revision }),
         };
@@ -501,7 +689,7 @@ export const offlineStore = {
       }
       // A fallback erase does not take this database lock. Abort the pending
       // payload and ordering updates together if it arrived during the write.
-      if (!(await journalAllows(tx, lease))) throw new StaleView();
+      if (!(await journalAllows(tx, lease, previous))) throw new StaleView();
       return true;
     });
   },
@@ -528,7 +716,17 @@ export const offlineStore = {
     key: string | undefined,
     stillCurrent: () => boolean,
     beforeErase?: BeforeErase,
+    admission: Admission = { fence: readErasureFence() },
   ): Promise<boolean> {
-    return invalidate({ scope, ...(key === undefined ? {} : { key }) }, stillCurrent, beforeErase);
+    return invalidate(
+      {
+        scope,
+        ...(key === undefined ? {} : { key }),
+        fence: admission.fence ?? null,
+        ...(admission.order === undefined ? {} : { order: admission.order }),
+      },
+      stillCurrent,
+      beforeErase,
+    );
   },
 };

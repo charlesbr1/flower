@@ -6,14 +6,27 @@ export interface EraseTarget {
   scope: string;
   key?: string;
   guard?: { key: string; generation: string };
+  // An unleased refusal covers generations born by the last durable fence it observed.
+  fence?: string | null;
+  // Without a Web Storage stamp, use the order of every physical erase.
+  order?: string | null;
 }
 
 interface Intent extends EraseTarget {
   id: string;
 }
 
+export const seenErasureKey = "flower.offline-seen-erasure.v1";
 export const erasureJournalKey = "flower.offline-pending-erasures.v1";
 const LIMIT = 64;
+
+const fenceFormat = /^([0-9]+(?:-[0-9]+){3}):([1-9][0-9]*)$/;
+
+export function parseErasureFence(fence: string) {
+  const [, database, order] = fenceFormat.exec(fence) ?? [];
+  if (!database || !order) throw new Error("Invalid offline erasure fence");
+  return { database, order: BigInt(order) };
+}
 
 function nonempty(value: unknown): value is string {
   return typeof value === "string" && value.length > 0;
@@ -25,7 +38,13 @@ function record(value: unknown): value is Record<string, unknown> {
 
 function validIntent(item: unknown): item is Intent {
   if (!record(item) || !nonempty(item.id) || !nonempty(item.scope)) return false;
-  const { key, guard } = item;
+  const { key, guard, fence, order } = item;
+  if (
+    ![fence, order].every(
+      (value) => value == null || (typeof value === "string" && fenceFormat.test(value)),
+    )
+  )
+    return false;
   if (key !== undefined && !nonempty(key)) return false;
   return (
     guard === undefined ||
@@ -91,6 +110,8 @@ async function update(openedCurrentSchema: boolean, edit: (items: Intent[]) => I
 function covers(outer: EraseTarget, inner: EraseTarget): boolean {
   return (
     outer.scope === inner.scope &&
+    (outer.fence === undefined || outer.fence === inner.fence) &&
+    (outer.order === undefined || outer.order === inner.order) &&
     (outer.key === undefined || outer.key === inner.key) &&
     (!outer.guard ||
       (outer.guard.key === inner.guard?.key && outer.guard.generation === inner.guard.generation))

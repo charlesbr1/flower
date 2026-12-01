@@ -300,6 +300,60 @@ test("caller cancellation reaches a dispatched write while its response body is 
   assert.equal(result.idempotencyKey, "retry-this");
 });
 
+test("changing account in a request option cannot send an old action with the next credentials", async (t) => {
+  for (const [method, option] of [
+    ["query", "signal"],
+    ["watch", "signal"],
+    ["mutate", "signal"],
+    ["mutate", "idempotencyKey"],
+    ["prepareMutation", "idempotencyKey"],
+  ]) {
+    await t.test(`${method} reads ${option}`, async () => {
+      let account = "Alice";
+      const sent = [];
+      const app = createClient({
+        ...address,
+        credentials: () => account,
+        fetch: async (_url, init) => {
+          sent.push(JSON.parse(init.body));
+          return success();
+        },
+      });
+      const signal = new AbortController().signal;
+      const key = "alice-action";
+      const options = { signal, idempotencyKey: key, onSnapshot: assert.fail };
+      Object.defineProperty(options, option, {
+        get() {
+          if (account === "Alice") {
+            account = "Karim";
+            app.invalidateIdentity();
+          }
+          return option === "signal" ? signal : key;
+        },
+      });
+
+      const action = app[method]("route", { owner: "Alice" }, options);
+      let result;
+      if (method === "watch") {
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(action.latest, undefined);
+        action.cancel();
+      } else {
+        result = method === "prepareMutation" ? await action.send() : await action;
+      }
+      assert.deepEqual(sent, []);
+      if (result) {
+        assert.equal(result.error.kind, "authorization");
+        assert.equal(result.error.code, "client_identity_changed");
+        assert.equal(result.error.execution, "not_started");
+        if (method !== "query") assert.equal(result.idempotencyKey, key);
+      }
+      assert.equal((await app.query("current", {})).ok, true);
+      assert.equal(sent[0].credentials, "Karim");
+    });
+  }
+});
+
 test("identity changes inside JSON hooks cannot relabel a previous account's request", async () => {
   const app = createClient({
     ...address,

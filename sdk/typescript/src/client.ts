@@ -178,6 +178,7 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
   const { db, module, credentials } = options;
   const endpoint = normalizeEndpoint(options.endpoint);
   const request = options.fetch ?? globalThis.fetch.bind(globalThis);
+  // Public operations capture this signal before an option getter can switch accounts.
   let identity = new AbortController();
   let lastCredentials: string | undefined;
   // Handles can outlive sign-out. Keep their serialized arguments and credentials
@@ -265,17 +266,17 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
   function call<T, E>(
     path: "mutate",
     requestBody: ReturnType<typeof body>,
-    options: RequestOptions,
+    signal: AbortSignal | undefined,
   ): Promise<WriteResult<T, E>>;
   function call<T, E>(
     path: "query",
     requestBody: ReturnType<typeof body>,
-    options: RequestOptions,
+    signal: AbortSignal | undefined,
   ): Promise<CallResult<T, E>>;
   async function call<T, E>(
     path: "query" | "mutate",
     { owner, payload }: ReturnType<typeof body>,
-    { signal }: RequestOptions,
+    signal: AbortSignal | undefined,
   ): Promise<CallResult<T, E>> {
     if (owner.aborted) return { ok: false, error: identityChanged("not_started") };
     if (signal?.aborted) return { ok: false, error: cancelled(signal, "not_started") };
@@ -350,9 +351,9 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
   async function deliver<T, E>(
     idempotencyKey: string,
     requestBody: ReturnType<typeof body>,
-    options: RequestOptions,
+    signal: AbortSignal | undefined,
   ): Promise<MutationResult<T, E>> {
-    const outcome = await call<T, E>("mutate", requestBody, options);
+    const outcome = await call<T, E>("mutate", requestBody, signal);
     return { ...outcome, idempotencyKey };
   }
 
@@ -384,9 +385,15 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
       args: NoInfer<Args<Q, K>>,
       options: WatchOptions<Q[K]["result"], Q[K]["errors"]>,
     ) {
-      if (options.signal?.aborted) return { latest: undefined, cancel() {} };
+      const owner = identity.signal;
+      const signal = options.signal;
+      if (signal?.aborted || owner.aborted) return { latest: undefined, cancel() {} };
       const request = body(name, args, { deltas: false });
-      return watchPayload(request, options);
+      return watchPayload<Q[K]["result"], Q[K]["errors"]>(request, {
+        ...(signal && { signal }),
+        onSnapshot: (snapshot) => options.onSnapshot(snapshot),
+        onError: (error, reconnecting) => options.onError?.(error, reconnecting),
+      });
     },
     watchOffline<K extends Alias<Q>>(
       name: K,
@@ -418,27 +425,33 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
       args: NoInfer<Args<Q, K>>,
       options: RequestOptions = {},
     ): Promise<CallResult<Q[K]["result"], Q[K]["errors"]>> {
-      if (options.signal?.aborted)
-        return { ok: false, error: cancelled(options.signal, "not_started") };
-      return call<Q[K]["result"], Q[K]["errors"]>("query", body(name, args), options);
+      const owner = identity.signal;
+      const signal = options.signal;
+      if (signal?.aborted) return { ok: false, error: cancelled(signal, "not_started") };
+      if (owner.aborted) return { ok: false, error: identityChanged("not_started") };
+      return call<Q[K]["result"], Q[K]["errors"]>("query", body(name, args), signal);
     },
     prepareMutation<K extends Alias<M>>(
       name: K,
       args: NoInfer<Args<M, K>>,
       options: Pick<MutationOptions, "idempotencyKey"> = {},
     ): PreparedMutation<M[K]["result"], M[K]["errors"]> {
+      const owner = identity.signal;
       const idempotencyKey = mutationKey(options);
       const handle: PreparedMutation<M[K]["result"], M[K]["errors"]> = {
         idempotencyKey,
         async send(options: RequestOptions = {}) {
-          if (!options.signal?.aborted && preparedBodies.has(handle)) currentCredentials();
+          const signal = options.signal;
+          if (!signal?.aborted && preparedBodies.has(handle)) currentCredentials();
           const intent = preparedBodies.get(handle);
           if (!intent) return { ok: false, idempotencyKey, error: identityChanged("not_started") };
-          return deliver<M[K]["result"], M[K]["errors"]>(idempotencyKey, intent, options);
+          return deliver<M[K]["result"], M[K]["errors"]>(idempotencyKey, intent, signal);
         },
       };
-      const intent = body(name, args, { idempotency_key: idempotencyKey });
-      if (!intent.owner.aborted) preparedBodies.set(handle, intent);
+      if (!owner.aborted) {
+        const intent = body(name, args, { idempotency_key: idempotencyKey });
+        if (!intent.owner.aborted) preparedBodies.set(handle, intent);
+      }
       return Object.freeze(handle);
     },
     async mutate<K extends Alias<M>>(
@@ -446,12 +459,16 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
       args: NoInfer<Args<M, K>>,
       options: MutationOptions = {},
     ): Promise<MutationResult<M[K]["result"], M[K]["errors"]>> {
+      const owner = identity.signal;
       const idempotencyKey = mutationKey(options);
-      if (options.signal?.aborted) {
-        return { ok: false, idempotencyKey, error: cancelled(options.signal, "not_started") };
+      const signal = options.signal;
+      if (signal?.aborted) {
+        return { ok: false, idempotencyKey, error: cancelled(signal, "not_started") };
       }
+      if (owner.aborted)
+        return { ok: false, idempotencyKey, error: identityChanged("not_started") };
       const intent = body(name, args, { idempotency_key: idempotencyKey });
-      return deliver<M[K]["result"], M[K]["errors"]>(idempotencyKey, intent, options);
+      return deliver<M[K]["result"], M[K]["errors"]>(idempotencyKey, intent, signal);
     },
   };
 }

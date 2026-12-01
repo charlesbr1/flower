@@ -98,6 +98,7 @@ export function startOfflineWatch<T, E>(
   let pendingError: { error: CallError<E>; reconnecting: boolean; baseline: number } | undefined;
   let writing = false;
   let resetBaseline = false;
+  let missingPeerBaseline = false;
   let pending: StoredView<T> | undefined;
   let latest: OfflineView<T> | undefined;
   let watch: WatchSubscription<T> | undefined;
@@ -245,6 +246,7 @@ export function startOfflineWatch<T, E>(
     const cached = entry;
     await deliver("disk", () => {
       if (show()) {
+        missingPeerBaseline = false;
         rememberOrder(cached.snapshot);
         publish({ kind: "cached", ...cached });
       }
@@ -264,6 +266,7 @@ export function startOfflineWatch<T, E>(
         resetBaseline = false;
         try {
           if (lease && !(await store.save(lease, entry, reset))) {
+            missingPeerBaseline = true;
             if (active) await restore(() => !pending);
             continue;
           }
@@ -271,7 +274,12 @@ export function startOfflineWatch<T, E>(
           resetBaseline ||= reset;
           if (error instanceof StaleView) return clear();
           storageError(error);
+          // A peer already rejected this stream's ordinary frames and its
+          // authoritative replacement could not be read. A failed put cannot
+          // establish that the stream has caught up.
+          if (missingPeerBaseline && !reset) continue;
         }
+        missingPeerBaseline = false;
         await deliver("stream", () => {
           // Show progress within a live baseline, without reconfirming a result
           // from a superseded history or a connection that has since reset.

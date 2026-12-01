@@ -578,6 +578,48 @@ test("an evicted or unreadable cache cannot clear the last live result after a s
   }
 });
 
+test("an unreadable peer baseline cannot be bypassed by a subsequent failed put", async (t) => {
+  for (const missing of ["evicted", "unreadable"]) {
+    const store = memoryStore();
+    const { states, events, subscription } = await observe(t, store);
+    events.onSnapshot(snapshot("last displayed", 1n));
+    await settled();
+    // A peer established another history or a higher revision. It rejected
+    // this ordinary write before touching the payload.
+    const save = store.save.bind(store);
+    store.save = async () => false;
+    store.read = async () => {
+      if (missing === "unreadable") throw new Error("IndexedDB read failed");
+      return undefined;
+    };
+    events.onSnapshot({ ...snapshot("rejected", 2n), reset: false });
+    await settled();
+
+    const failed = async () => {
+      throw new Error("Unavailable during write");
+    };
+    store.save = failed;
+    events.onSnapshot({ ...snapshot("retired rows", 3n), reset: false });
+    await settled();
+    assert.equal(states.at(-1)?.snapshot?.value, "last displayed", missing);
+    if (missing === "evicted") {
+      // A reconnect reset establishes a new baseline even while the put fails.
+      events.onSnapshot(snapshot("reconnected", 1n, "2"));
+      events.onSnapshot({ ...snapshot("fresh", 2n, "2"), reset: false });
+    } else {
+      // The original stream may also catch up in the peer's history.
+      store.save = save;
+      events.onSnapshot({ ...snapshot("caught up", 20n), reset: false });
+      await settled();
+      store.save = failed;
+      events.onSnapshot({ ...snapshot("fresh", 21n), reset: false });
+    }
+    await settled();
+    assert.equal(states.at(-1)?.snapshot?.value, "fresh", missing);
+    subscription.cancel();
+  }
+});
+
 test("a failed put cannot display an older non-reset revision over a known server result", async (t) => {
   const store = memoryStore();
   const { states, events } = await observe(t, store);

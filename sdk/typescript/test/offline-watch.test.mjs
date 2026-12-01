@@ -6,6 +6,7 @@ import { prepareErasure, withScopeLock } from "../dist/offline-admission.js";
 import { markRevocation } from "../dist/offline-invalidation.js";
 import { offlineStore, StaleView } from "../dist/offline-store.js";
 import { invalidateOfflineScope, startOfflineWatch } from "../dist/offline-watch.js";
+import { credentialsUnavailable } from "../dist/watch.js";
 
 const snapshot = (value, revision = 1n, incarnation = "1") => ({
   value,
@@ -796,6 +797,103 @@ test("watch_scope_changed fences all watches in the old scope before a late call
   assert.ok(states.slice(mark).every(({ kind }) => kind === "empty"));
   assert.equal(states.at(-1)?.kind, "empty");
   assert.equal(store.entry, undefined);
+});
+
+test("a provider failure during offline admission clears the view without opening a stream", async (t) => {
+  const store = memoryStore({ snapshot: snapshot("private route"), confirmedAt: 123 });
+  const gate = slowClaim(store);
+  const view = openWatch(t, store);
+  await gate.started;
+  view.identity.abort(credentialsUnavailable);
+  gate.release();
+  await settled();
+  assert.equal(view.events, undefined);
+  assert.deepEqual(view.states, [{ kind: "empty" }]);
+  assert.deepEqual(view.subscription.latest, { kind: "empty" });
+  assert.equal(view.errors.length, 1);
+  assert.equal(view.errors[0].error.code, "client_credentials_unavailable");
+  assert.equal(store.entry.snapshot.value, "private route");
+});
+
+test("offline watches clear private data together and report only the local provider diagnostic", async (t) => {
+  const store = memoryStore();
+  for (const [name, method] of Object.entries(store)) {
+    if (typeof method === "function") t.mock.method(offlineStore, name, method.bind(store));
+  }
+  let unavailable = false;
+  const app = createClient({
+    endpoint: "https://flower.test",
+    db: "db",
+    module: "test",
+    credentials() {
+      if (unavailable) throw new Error("private provider exception");
+      return { bearer: "private token" };
+    },
+    fetch: async () =>
+      new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(
+              new TextEncoder().encode(
+                'event: snapshot\ndata: {"value":"private route","revision":1}\n\n',
+              ),
+            );
+          },
+        }),
+        { headers: { "content-type": "text/event-stream" } },
+      ),
+  });
+  const options = { scope: { account: "opaque-a" }, version: "v1", onState() {} };
+  const errors = [];
+  let peer;
+  let peerDuringAbort;
+  const first = app.watchOffline(
+    "routes",
+    {},
+    {
+      ...options,
+      onError(error, reconnecting) {
+        peerDuringAbort = peer.latest;
+        errors.push({ error, reconnecting, latest: first.latest });
+      },
+    },
+  );
+  peer = app.watchOffline(
+    "routes",
+    {},
+    {
+      ...options,
+      onError: (error, reconnecting) => errors.push({ error, reconnecting, latest: peer.latest }),
+    },
+  );
+  const cancelled = app.watchOffline("routes", {}, { ...options, onError: assert.fail });
+  cancelled.cancel();
+  t.after(() => {
+    first.cancel();
+    peer.cancel();
+  });
+  await settled();
+  assert.equal(first.latest.snapshot.value, "private route");
+  assert.equal(peer.latest.snapshot.value, "private route");
+  unavailable = true;
+  await assert.rejects(app.query("routes", {}), /private provider exception/);
+  await settled();
+  assert.equal(peerDuringAbort, undefined);
+  assert.equal(errors.length, 2);
+  for (const item of errors) {
+    assert.deepEqual(item, {
+      error: {
+        kind: "authorization",
+        code: "client_credentials_unavailable",
+        message: "Application credentials are unavailable",
+        execution: "not_started",
+        retryable: false,
+      },
+      reconnecting: false,
+      latest: { kind: "empty" },
+    });
+  }
+  assert.equal(store.entry.snapshot.value, "private route");
 });
 
 test("rotating a credential reuses the same local view and the exact serialized request arguments", async (t) => {

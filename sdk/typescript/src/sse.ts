@@ -19,39 +19,55 @@ function valueStart(block: Uint8Array, start: number, end: number, field: string
   return block[colon + 1] === 32 ? colon + 2 : colon + 1;
 }
 
+// Buffer bytes, not a string or an array entry per transport chunk. Both a
+// multiline event and an HTTP refusal can be split into one-byte reads.
+class ByteBuffer {
+  private storage = new Uint8Array(1024);
+  length = 0;
+
+  append(bytes: Uint8Array, newline = false) {
+    const end = this.length + bytes.length;
+    const needed = end + Number(newline);
+    if (needed > MAX_EVENT_BYTES) throw new InvalidEventStream("Watch data exceeds 16 MiB");
+    if (needed > this.storage.length) {
+      const larger = new Uint8Array(
+        Math.min(MAX_EVENT_BYTES, Math.max(needed, this.storage.length * 2)),
+      );
+      larger.set(this.storage.subarray(0, this.length));
+      this.storage = larger;
+    }
+    this.storage.set(bytes, this.length);
+    if (newline) this.storage[end] = 10;
+    this.length = needed;
+  }
+
+  /** The returned view is valid until the next append. */
+  take(): Uint8Array {
+    const block = this.storage.subarray(0, this.length);
+    // A small snapshot or heartbeat after a burst should not keep its peak
+    // allocation alive for the lifetime of the subscription.
+    if (this.storage.length > Math.max(64 * 1024, 4 * this.length)) {
+      this.storage = new Uint8Array(Math.max(1024, this.length));
+    }
+    this.length = 0;
+    return block;
+  }
+}
+
 /** Buffer just the current block. Recognize CR, LF and CRLF before decoding so
  * split UTF-8 characters and a CRLF spanning two reads both survive intact. */
 class EventParser {
-  private block = new Uint8Array(1024);
-  private length = 0;
+  private readonly buffer = new ByteBuffer();
   private lineStart = 0;
   private afterCR = false;
   private firstBlock = true;
   private readonly decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
-  private reserve(count: number) {
-    const needed = this.length + count;
-    if (needed > MAX_EVENT_BYTES) throw new InvalidEventStream("Watch event exceeds 16 MiB");
-    if (needed > this.block.length) {
-      const larger = new Uint8Array(
-        Math.min(MAX_EVENT_BYTES, Math.max(needed, this.block.length * 2)),
-      );
-      larger.set(this.block.subarray(0, this.length));
-      this.block = larger;
-    }
-  }
-
-  private append(bytes: Uint8Array) {
-    this.reserve(bytes.length);
-    this.block.set(bytes, this.length);
-    this.length += bytes.length;
-  }
-
   private dispatch(): EventFrame | undefined {
-    const block = this.block.subarray(0, this.length);
+    const block = this.buffer.take();
     const bom = this.firstBlock && block[0] === 0xef && block[1] === 0xbb && block[2] === 0xbf;
     this.firstBlock = false;
-    this.length = this.lineStart = 0;
+    this.lineStart = 0;
     let type = "message";
     let written = 0;
     let hasData = false;
@@ -90,19 +106,18 @@ class EventParser {
         }
       }
       if (byte !== 10 && byte !== 13) continue;
-      this.append(chunk.subarray(start, i));
+      const part = chunk.subarray(start, i);
       this.afterCR = byte === 13;
       start = i + 1;
-      if (this.length === this.lineStart) {
+      if (part.length === 0 && this.buffer.length === this.lineStart) {
         const frame = this.dispatch();
         if (frame) yield frame;
       } else {
-        this.reserve(1);
-        this.block[this.length++] = 10;
-        this.lineStart = this.length;
+        this.buffer.append(part, true);
+        this.lineStart = this.buffer.length;
       }
     }
-    this.append(chunk.subarray(start));
+    this.buffer.append(chunk.subarray(start));
   }
 }
 
@@ -121,10 +136,17 @@ async function* readChunks(body: ReadableStream<Uint8Array>, signal: AbortSignal
         stalled = true;
         cancel();
       }, 45_000);
-      const { value, done } = await reader.read().finally(() => clearTimeout(timer));
+      let chunk: ReadableStreamReadResult<Uint8Array>;
+      try {
+        do {
+          chunk = await reader.read();
+        } while (!chunk.done && !signal.aborted && chunk.value.length === 0);
+      } finally {
+        clearTimeout(timer);
+      }
       if (stalled) throw new Error("No watch data or heartbeat for 45 seconds");
-      if (done || signal.aborted) return;
-      yield value;
+      if (chunk.done || signal.aborted) return;
+      yield chunk.value;
     }
   } finally {
     signal.removeEventListener("abort", cancel);
@@ -136,29 +158,21 @@ async function* readChunks(body: ReadableStream<Uint8Array>, signal: AbortSignal
 export async function* readEvents(body: ReadableStream<Uint8Array>, signal: AbortSignal) {
   const parser = new EventParser();
   for await (const chunk of readChunks(body, signal)) {
+    if (signal.aborted) return;
     for (const frame of parser.push(chunk)) {
-      if (signal.aborted) return;
       yield frame;
+      if (signal.aborted) return;
     }
   }
 }
 
 export async function readErrorText(body: ReadableStream<Uint8Array> | null, signal: AbortSignal) {
   if (!body) return "";
-  const decoder = new TextDecoder("utf-8", { fatal: true });
-  function decode(chunk?: Uint8Array) {
-    try {
-      return decoder.decode(chunk, { stream: chunk !== undefined });
-    } catch {
-      throw new InvalidEventStream("Watch error contains invalid UTF-8");
-    }
+  const buffer = new ByteBuffer();
+  for await (const chunk of readChunks(body, signal)) buffer.append(chunk);
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(buffer.take());
+  } catch {
+    throw new InvalidEventStream("Watch error contains invalid UTF-8");
   }
-  let length = 0;
-  let text = "";
-  for await (const chunk of readChunks(body, signal)) {
-    length += chunk.byteLength;
-    if (length > MAX_EVENT_BYTES) throw new InvalidEventStream("Watch error exceeds 16 MiB");
-    text += decode(chunk);
-  }
-  return text + decode();
 }

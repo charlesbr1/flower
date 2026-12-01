@@ -61,8 +61,7 @@ export type WriteResult<T, E> = CallResult<T, E> &
 
 type WireObject = Record<string, unknown>;
 
-// Keep original numeric tokens out of application data. Engines with the JSON.parse
-// source-text extension can recover all 64 bits, even when the JS number was rounded.
+// Retain the original token only for decoded metadata that needs it.
 const numberSources = new WeakMap<object, Map<string, string>>();
 
 function object(value: unknown): WireObject {
@@ -72,40 +71,94 @@ function object(value: unknown): WireObject {
   return value as WireObject;
 }
 
-export function parseWireObject(text: string): WireObject {
-  const parsedSources = new WeakMap<object, Map<string, string>>();
-  const body = object(
-    JSON.parse(
-      text,
-      function (this: object, key: string, value: unknown, context?: { source?: string }) {
-        if (typeof value === "number" && !Number.isFinite(value)) {
-          throw new TypeError("JSON number exceeds the finite Flower number range");
-        }
-        if (
-          typeof value === "number" &&
-          Number.isInteger(value) &&
-          context?.source !== undefined &&
-          (!Number.isSafeInteger(value) || context.source !== String(value))
-        ) {
-          let sources = parsedSources.get(this);
-          if (!sources) {
-            sources = new Map();
-            parsedSources.set(this, sources);
+// JSON.parse has checked the grammar. Find the end of one quoted string, skipping
+// escaped quotes without interpreting or allocating its contents.
+function stringEnd(text: string, start: number): number {
+  let quote = text.indexOf('"', start + 1);
+  while (quote !== -1) {
+    let slash = quote;
+    while (text[slash - 1] === "\\") slash--;
+    if ((quote - slash) % 2 === 0) return quote + 1;
+    quote = text.indexOf('"', quote + 1);
+  }
+  throw new TypeError("Unterminated JSON string");
+}
+
+// Inspect only direct fields of a protocol object. A nested application value
+// stays under the normal JSON decoder, including its number and object semantics.
+function captureFields(text: string, body: WireObject, start: number, root = true) {
+  const boundary = /["[\]{},]/g;
+  const nested = /["[\]{}]/g;
+  const seen = new Set<string>();
+  let cursor = start + 1;
+  let depth = 0;
+  let key: string | undefined;
+  let valueStart = cursor;
+  while (cursor < text.length) {
+    const pattern = depth === 0 ? boundary : nested;
+    pattern.lastIndex = cursor;
+    const token = pattern.exec(text);
+    if (!token) break;
+    cursor = pattern.lastIndex;
+    const mark = token[0];
+    if (mark === '"') {
+      cursor = stringEnd(text, token.index);
+      if (depth === 0 && key === undefined) {
+        key = JSON.parse(text.slice(token.index, cursor)) as string;
+        if (seen.has(key)) throw new TypeError(`Duplicate protocol field ${key}`);
+        seen.add(key);
+        valueStart = text.indexOf(":", cursor) + 1;
+        while (text.charCodeAt(valueStart) <= 32) valueStart++;
+      }
+    } else if (mark === "{" || mark === "[") {
+      depth++;
+    } else if (depth > 0) {
+      depth--;
+    } else {
+      if (key !== undefined) {
+        const value = body[key];
+        if (typeof value === "number" && Number.isInteger(value)) {
+          const raw = text.slice(valueStart, token.index).trimEnd();
+          if (!Number.isSafeInteger(value) || raw !== String(value)) {
+            let sources = numberSources.get(body);
+            if (!sources) {
+              sources = new Map();
+              numberSources.set(body, sources);
+            }
+            sources.set(key, raw);
           }
-          sources.set(key, context.source);
+        } else if (
+          root &&
+          ["read_token", "problem", "revisions", "positions", "history"].includes(key) &&
+          text[valueStart] === "{"
+        ) {
+          captureFields(text, object(value), valueStart, false);
         }
-        return value;
-      },
-    ),
-  );
-  // Only protocol objects need their original integer tokens after parsing. In
-  // particular, retaining a module's result must not retain a second copy of its numbers.
-  for (const owner of [body, body.problem, body.read_token, body.revisions, body.positions]) {
-    if (owner && typeof owner === "object") {
-      const sources = parsedSources.get(owner);
-      if (sources) numberSources.set(owner, sources);
+        key = undefined;
+      }
+      if (mark === "}") return;
     }
   }
+}
+
+// Unicode-mode character classes match scalar pairs as one code point.
+export function hasUnpairedSurrogate(text: string): boolean {
+  return /[\uD800-\uDFFF]/u.test(text);
+}
+
+export function parseWireObject(text: string): WireObject {
+  const body = object(
+    JSON.parse(text, (key, value: unknown) => {
+      if (hasUnpairedSurrogate(key) || (typeof value === "string" && hasUnpairedSurrogate(value))) {
+        throw new TypeError("Flower strings must contain Unicode scalar values");
+      }
+      if (typeof value === "number" && !Number.isFinite(value)) {
+        throw new TypeError("JSON number exceeds the finite Flower number range");
+      }
+      return value;
+    }),
+  );
+  captureFields(text, body, text.indexOf("{"));
   return body;
 }
 
@@ -205,6 +258,20 @@ function ordering(body: WireObject, response: HttpResponse): CallMetadata {
     result.readToken = header;
   }
   return result;
+}
+
+function checkReceiptToken(meta: CallMetadata) {
+  const token = meta.readToken;
+  if (!token) return;
+  // post_mutate preserves the receipt revision. On a replay it can omit a
+  // positional fence (zero) because the receipt might predate a group move.
+  if (
+    meta.revision?.toString() !== token.revision ||
+    (meta.position?.toString() !== token.position &&
+      !(meta.duplicate === true && token.position === "0"))
+  ) {
+    throw new TypeError("Read token disagrees with mutation receipt");
+  }
 }
 
 function oneOf<T extends string>(value: unknown, choices: readonly T[]): value is T {
@@ -311,6 +378,9 @@ export function decodeFailure<E>(
   const parsed = problem
     ? nativeProblem(problem, response)
     : legacyProblem(code, message, response.status);
+  if (problem && (parsed.code !== code || ("message" in body && parsed.message !== message))) {
+    throw new TypeError("Contradictory failure code or message in Flower problem");
+  }
   const info: FailureInfo & { code: string } = {
     ...parsed,
     ...httpInfo(response),
@@ -358,10 +428,18 @@ export function transportError(
   execution: Execution = "unknown",
   response?: HttpResponse,
 ): CallError<never> {
+  // Fetch rejection and AbortSignal.reason can be any JavaScript value,
+  // including an object without a string representation.
+  let message: string;
+  try {
+    message = cause instanceof Error ? String(cause.message) : String(cause);
+  } catch {
+    message = "Transport interrupted";
+  }
   return {
     kind: "transport",
     cause,
-    message: cause instanceof Error ? cause.message : String(cause),
+    message,
     execution,
     retryable: true,
     ...httpInfo(response),
@@ -436,6 +514,7 @@ export function decodeCall<T, E>(
       ) {
         throw new TypeError("Mutation outcome has no revision or position");
       }
+      if (write && error.revision != null && error.position != null) checkReceiptToken(error);
       return { ok: false, error };
     }
     for (const key of ["code", "message"]) {
@@ -450,6 +529,7 @@ export function decodeCall<T, E>(
     if (write && (meta.revision == null || meta.position == null)) {
       throw new TypeError("Mutation outcome has no revision or position");
     }
+    if (write) checkReceiptToken(meta);
     return {
       ok: true,
       value: body.value as T,

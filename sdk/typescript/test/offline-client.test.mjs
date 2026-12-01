@@ -94,6 +94,74 @@ test("a credential change while acquiring an offline view prevents the first req
   assert.deepEqual(states, [{ kind: "empty" }]);
 });
 
+test("a credential provider unavailable on reconnect clears the screen and preserves the saved view", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const entry = { snapshot: { value: ["saved"], revision: 1n, reset: true }, confirmedAt: 123 };
+  let saved = entry;
+  t.mock.method(offlineStore, "claim", async (scope, key) => ({ scope, key, generation: "one" }));
+  t.mock.method(offlineStore, "read", async () => saved);
+  t.mock.method(offlineStore, "ifCurrent", async (_lease, effect) => {
+    effect();
+    return true;
+  });
+  for (const erase of ["invalidateView", "invalidateScope", "invalidateUnleased"]) {
+    t.mock.method(offlineStore, erase, async () => {
+      saved = undefined;
+      return true;
+    });
+  }
+  let available = true;
+  let stream;
+  const client = createClient({
+    ...address,
+    credentials() {
+      if (!available) throw new Error("private provider detail");
+      return { bearer: "user" };
+    },
+    fetch: async () =>
+      new Response(
+        new ReadableStream({
+          start(controller) {
+            stream = controller;
+          },
+        }),
+        { headers: { "content-type": "text/event-stream" } },
+      ),
+  });
+  const errors = [];
+  const states = [];
+  const open = () =>
+    client.watchOffline(
+      "route",
+      {},
+      {
+        ...view,
+        onState: (state) => states.push(state),
+        onError: (error, retry) => errors.push({ error, retry }),
+      },
+    );
+  const first = open();
+  t.after(() => first.cancel());
+  await settled();
+  assert.equal(first.latest.kind, "cached");
+  available = false;
+  stream.close();
+  await settled();
+  t.mock.timers.tick(250);
+  await settled();
+  assert.deepEqual(states.at(-1), { kind: "empty" });
+  const terminal = errors.filter(({ retry }) => !retry);
+  assert.equal(terminal.length, 1);
+  assert.equal(terminal[0].error.code, "client_credentials_unavailable");
+  assert.doesNotMatch(JSON.stringify(terminal), /private provider detail/);
+  assert.equal(saved, entry);
+  available = true;
+  const restored = open();
+  t.after(() => restored.cancel());
+  await settled();
+  assert.deepEqual(restored.latest, { kind: "cached", ...entry });
+});
+
 async function eraseView(_lease, beforeErase) {
   beforeErase(true);
   return true;

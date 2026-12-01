@@ -388,3 +388,144 @@ test("an error from a retired provider cannot cancel a healthy request in the ne
   await assert.rejects(app.query("list", {}), /old provider signed out/);
   assert.equal((await healthy).ok, true);
 });
+
+test("a non-stringifiable transport or abort reason still returns the mutation key", async () => {
+  const cause = Object.create(null);
+  const app = createClient({
+    ...address,
+    fetch: async () => {
+      throw cause;
+    },
+  });
+  const key = "retained-key";
+  const interrupted = await app.mutate("tip", {}, { idempotencyKey: key });
+  const cancelled = await app.mutate(
+    "tip",
+    {},
+    { idempotencyKey: key, signal: AbortSignal.abort(cause) },
+  );
+  for (const result of [interrupted, cancelled]) {
+    assert.equal(result.ok, false);
+    assert.equal(result.idempotencyKey, key);
+    assert.equal(result.error.kind, "transport");
+    assert.equal(result.error.cause, cause);
+    assert.equal(typeof result.error.message, "string");
+  }
+  assert.equal(interrupted.error.execution, "unknown");
+  assert.equal(cancelled.error.execution, "not_started");
+});
+
+test("prepared bodies belong to individual handles even across reuse of a key after sign-out", async () => {
+  let token = "old";
+  const sent = [];
+  const app = createClient({
+    ...address,
+    credentials: () => token,
+    fetch: async (_url, init) => {
+      sent.push(JSON.parse(init.body));
+      return success();
+    },
+  });
+  const { send: retired } = app.prepareMutation(
+    "tip",
+    { amount: 1 },
+    { idempotencyKey: "from-storage" },
+  );
+  token = "new";
+  const { send: active } = app.prepareMutation(
+    "tip",
+    { amount: 2 },
+    { idempotencyKey: "from-storage" },
+  );
+  assert.equal((await retired()).error.code, "client_identity_changed");
+  assert.equal((await active()).ok, true);
+  assert.deepEqual(
+    sent.map((r) => [r.args.amount, r.credentials]),
+    [[2, "new"]],
+  );
+});
+
+test("non-JSON containers cannot silently replace credentials or mutation arguments with an empty object", async () => {
+  const calls = [];
+  const config = {
+    ...address,
+    fetch: async (_url, init) => {
+      calls.push(JSON.parse(init.body));
+      return success();
+    },
+  };
+  const asynchronous = createClient({ ...config, credentials: async () => ({ bearer: "user" }) });
+  await assert.rejects(asynchronous.query("count", {}), /JSON value/);
+  const app = createClient(config);
+  for (const data of [new Map([["book", 2]]), new Set(["book"]), Promise.resolve("book")]) {
+    assert.throws(() => app.prepareMutation("save", { data }), /JSON value/);
+    await assert.rejects(app.mutate("save", { data }), /JSON value/);
+  }
+  assert.equal(calls.length, 0);
+  const label = Object.assign(Object.create(null), { form: "book", [Symbol.toStringTag]: "Label" });
+  await app.mutate("save", { label, date: new Date("2025-01-02T03:04:05.000Z") });
+  assert.deepEqual(calls[0].args, { label: { form: "book" }, date: "2025-01-02T03:04:05.000Z" });
+});
+
+test("local JSON validation preserves Unicode scalars and refuses isolated surrogates", async () => {
+  const calls = [];
+  const app = createClient({
+    ...address,
+    fetch: async (_url, init) => {
+      calls.push(JSON.parse(init.body));
+      return success();
+    },
+  });
+  const broken = String.fromCharCode(0xd800);
+  await assert.rejects(app.query("list", { [broken]: "value" }), /JSON value/);
+  assert.throws(() => app.prepareMutation("save", { text: broken }), /JSON value/);
+  assert.throws(
+    () => app.prepareMutation("save", { text: JSON.rawJSON(JSON.stringify(broken)) }),
+    /JSON value/,
+  );
+  await assert.rejects(app.query("list", { limit: JSON.rawJSON("1e400") }), /JSON value/);
+  await app.mutate("save", { "🌼": "🌱" });
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0].args, { "🌼": "🌱" });
+});
+
+test("an outcome carrying another database's read token cannot confirm a call", async () => {
+  const token = {
+    version: 1,
+    database: "another-db",
+    group: "default",
+    incarnation: "1",
+    revision: "1",
+    position: "4",
+  };
+  const app = createClient({
+    ...address,
+    fetch: async (url) => {
+      if (url.pathname.endsWith("query")) {
+        return Response.json(
+          { ok: true, value: "private" },
+          {
+            headers: {
+              "x-flower-read-token": Buffer.from(JSON.stringify(token)).toString("base64url"),
+            },
+          },
+        );
+      }
+      return Response.json({
+        ok: true,
+        value: "private",
+        revision: 1,
+        position: 4,
+        read_token: token,
+      });
+    },
+  });
+  const result = await app.mutate("tip", {}, { idempotencyKey: "pending" });
+  for (const outcome of [result, await app.query("list", {})]) {
+    assert.equal(outcome.ok, false);
+    assert.equal(outcome.error.kind, "invalid-response");
+    assert.equal(outcome.error.execution, "unknown");
+    assert.equal("value" in outcome, false);
+  }
+  assert.equal(result.idempotencyKey, "pending");
+});

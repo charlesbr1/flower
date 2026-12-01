@@ -16,7 +16,9 @@ import {
 } from "./offline-store.js";
 import type { CallError } from "./protocol.js";
 import {
+  credentialsUnavailable,
   isWatchScopeChanged,
+  unavailableCredentialsError,
   type WatchOptions,
   type WatchSnapshot,
   type WatchSubscription,
@@ -38,6 +40,28 @@ export interface OfflineWatchOptions<T, E> {
 export interface OfflineSubscription<T> {
   readonly latest: OfflineView<T> | undefined;
   cancel(): void;
+}
+
+// A retained, finished subscription should own only its terminal state. In
+// particular it must release the observer, credential provider and wired request.
+function subscriptionHandle<T>(source: OfflineSubscription<T> | undefined) {
+  let terminal: OfflineView<T> | undefined;
+  const subscription: OfflineSubscription<T> = {
+    get latest() {
+      return source ? source.latest : terminal;
+    },
+    cancel() {
+      source?.cancel();
+      terminal = undefined;
+    },
+  };
+  return {
+    subscription,
+    finish(state?: OfflineView<T>) {
+      source = undefined;
+      terminal = state;
+    },
+  };
 }
 
 export async function invalidateOfflineScope(scope: string): Promise<void> {
@@ -88,9 +112,10 @@ export function startOfflineWatch<T, E>(
     pendingError = undefined;
     if (!lease) pending = undefined;
     latest = undefined;
+    handle.finish();
     watch?.cancel();
     unlisten?.();
-    identity.removeEventListener("abort", clear);
+    identity.removeEventListener("abort", retire);
     external?.removeEventListener("abort", cancel);
   }
 
@@ -112,6 +137,7 @@ export function startOfflineWatch<T, E>(
 
   function publish(state: OfflineView<T>) {
     latest = state;
+    if (!active) handle.finish(state);
     notify(() => options.onState(state));
   }
 
@@ -120,6 +146,20 @@ export function startOfflineWatch<T, E>(
     pending = undefined;
     cancel();
     publish({ kind: "empty" });
+  }
+
+  function retire() {
+    if (!active) return;
+    if (external?.aborted) return cancel();
+    clear();
+    // This local failure is known even before the transport starts. It
+    // neither exposes the provider's exception nor proves a server refusal.
+    if (
+      identity.reason === credentialsUnavailable &&
+      handle.subscription.latest?.kind === "empty"
+    ) {
+      notify(() => options.onError?.(unavailableCredentialsError(), false));
+    }
   }
 
   function storageError(error: unknown) {
@@ -297,6 +337,7 @@ export function startOfflineWatch<T, E>(
       if (!active) return;
       cancel();
       latest = { kind: "empty" };
+      handle.finish(latest);
       if (allowed) notify(() => options.onError?.(error, false));
     });
   }
@@ -386,6 +427,15 @@ export function startOfflineWatch<T, E>(
     else if (!refused) void restore();
   }
 
+  const handle = subscriptionHandle<T>({
+    get latest() {
+      // Retiring one watch can call application code before sibling listeners run.
+      if (external?.aborted || (identity.aborted && latest?.kind !== "empty")) return undefined;
+      return latest;
+    },
+    cancel,
+  });
+
   if (identity.aborted || external?.aborted) cancel();
   else {
     unlisten = listen({
@@ -394,14 +444,9 @@ export function startOfflineWatch<T, E>(
       clear,
       recheck,
     });
-    identity.addEventListener("abort", clear, { once: true });
+    identity.addEventListener("abort", retire, { once: true });
     external?.addEventListener("abort", cancel, { once: true });
     starting = start();
   }
-  return {
-    get latest() {
-      return latest;
-    },
-    cancel,
-  };
+  return handle.subscription;
 }

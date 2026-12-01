@@ -207,7 +207,11 @@ test("503 forward may omit the message and carry a full-width leader identifier"
 });
 
 test("two read tokens for one response must agree in both scope and counters", () => {
-  const token = fixtures.find((f) => f.name === "full-width-token").payload;
+  const token = {
+    ...fixtures.find((f) => f.name === "full-width-token").payload,
+    revision: "1",
+    position: "2",
+  };
   const header = http(200, {
     "x-flower-read-token": Buffer.from(JSON.stringify(token)).toString("base64url"),
   });
@@ -399,4 +403,147 @@ test("a query or watch error can share a receipt code without losing the reporte
     assert.equal(error.reportedExecution, undefined);
     assert.equal(error.declared("outcome_unavailable").code, "outcome_unavailable");
   }
+});
+
+test("wire objects reject ambiguous members even with escaped field names", () => {
+  for (const body of [
+    '{"ok":false,"ok":true,"value":null,"revision":0,"position":1}',
+    String.raw`{"ok":true,"value":"first","val\u0075e":"second","revision":0,"position":1}`,
+    '{"ok":true,"value":null,"revision":0,"revision":1,"position":1}',
+    '{"ok":true,"value":null,"revision":0,"position":1,"positions":{"east":0,"east":1}}',
+    '{"ok":false,"code":"OUT","message":"m","problem":{"status":422,"code":"E","code":"OUT","message":"m","execution":"decided","origin":"application","retryable":false}}',
+  ]) {
+    const { error } = decodeCall(
+      body,
+      http(body.startsWith('{"ok":false,"code"') ? 422 : 200),
+      true,
+    );
+    assert.equal(error.kind, "invalid-response");
+    assert.equal(error.execution, "unknown");
+    assert.match(error.message, /Duplicate protocol field/);
+  }
+  // Strings, nested containers, nulls and duplicate names inside the opaque
+  // business value have JSON.parse's semantics.
+  const text =
+    '{"ok":true,"value":{"text":"quoted \\" and [,{]","items":[{"ok":false},{"ok":true}],"x":1,"x":2},"position":17,"revision":3}';
+  assert.deepEqual(decodeCall(text, http(), true).value, JSON.parse(text).value);
+});
+
+test("raw counters stay lossless without JSON.parse reviver source", (t) => {
+  const parse = JSON.parse;
+  t.mock.method(JSON, "parse", (text, reviver) =>
+    parse(text, reviver && ((key, value) => reviver(key, value))),
+  );
+  const result = decodeCall(
+    '{"ok":true,"value":1.25,"revision":18446744073709551615,"position":9007199254740993}',
+    http(),
+    true,
+  );
+  assert.equal(result.revision, 18446744073709551615n);
+  assert.equal(result.position, 9007199254740993n);
+  for (const raw of [
+    "1.000000000000000001",
+    "0e99",
+    "9007199254740991.25",
+    "18446744073709551616",
+  ]) {
+    assert.equal(
+      decodeCall(`{"ok":true,"value":null,"revision":${raw},"position":7}`, http(), true).error
+        .kind,
+      "invalid-response",
+    );
+  }
+});
+
+test("a conflicting problem never becomes a decided business failure", () => {
+  const problem = {
+    status: 422,
+    code: "OUT",
+    message: "sold out",
+    origin: "application",
+    execution: "decided",
+    retryable: false,
+  };
+  for (const extra of [{ code: "ANOTHER_FAILURE" }, { message: "different incident" }]) {
+    const body = JSON.stringify({
+      ok: false,
+      code: problem.code,
+      message: problem.message,
+      revision: 1,
+      position: 2,
+      problem: { ...problem, ...extra },
+    });
+    const { error } = decodeCall(body, http(422), true);
+    assert.equal(error.kind, "invalid-response");
+    assert.equal(error.execution, "unknown");
+  }
+  const redirect = {
+    status: 503,
+    code: "forward",
+    message: "peer's own explanation",
+    origin: "host",
+    execution: "unknown",
+    retryable: true,
+  };
+  const error = decodeCall(
+    JSON.stringify({ ok: false, code: "forward", leader: 2, problem: redirect }),
+    http(503),
+    true,
+  ).error;
+  assert.equal(error.kind, "server");
+  assert.equal(error.message, redirect.message);
+});
+
+test("a mutation token describes its receipt; a duplicate can omit the position fence", () => {
+  const token = {
+    ...fixtures.find((f) => f.name === "full-width-token").payload,
+    revision: "3",
+    position: "4",
+  };
+  for (const ok of [true, false]) {
+    const fields = ok ? { ok, value: null } : { ok, code: "REFUSED", message: "refused" };
+    for (const [duplicate, t, valid] of [
+      [false, token, true],
+      [true, { ...token, position: "0" }, true],
+      [false, { ...token, position: "0" }, false],
+      [true, { ...token, revision: "1", position: "0" }, false],
+      [false, { ...token, position: "5" }, false],
+    ]) {
+      const result = decodeCall(
+        JSON.stringify({ ...fields, revision: 3, position: 4, duplicate, read_token: t }),
+        http(ok ? 200 : 422),
+        true,
+      );
+      if (valid)
+        assert.equal(result.ok ? "success" : result.error.kind, ok ? "success" : "business");
+      else {
+        assert.equal(result.error.kind, "invalid-response");
+        assert.equal(result.error.execution, "unknown");
+      }
+    }
+  }
+});
+
+test("wire strings and property names must be Unicode scalar sequences", () => {
+  for (const data of [
+    String.raw`{"value":"\ud800"}`,
+    String.raw`{"nested":["\udfff"]}`,
+    String.raw`{"nested":{"\ud800":1}}`,
+    String.raw`{"bad":"a\ud800b"}`,
+  ]) {
+    const { error } = decodeCall(
+      `{"ok":true,"value":${data},"revision":1,"position":1}`,
+      http(),
+      true,
+    );
+    assert.equal(error.kind, "invalid-response");
+    assert.equal(error.execution, "unknown");
+    assert.match(error.message, /Unicode scalar/);
+  }
+  const good = decodeCall(
+    String.raw`{"ok":true,"value":{"\ud83c\udf3b":"\ud83c\udf3b"}}`,
+    http(),
+    false,
+  );
+  assert.deepEqual(good.value, { "🌻": "🌻" });
 });

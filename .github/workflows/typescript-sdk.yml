@@ -47,6 +47,10 @@ jobs:
           rustup toolchain install 1.99.1 --profile minimal --target wasm32-unknown-unknown
           rustup default 1.99.1
       - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+      - name: Verify Flower server and watch hub behavior
+        run: |
+          cargo test --locked -p flower-server --lib
+          cargo test --locked -p flower-server --test api a_watch_
       - name: Test against Flower in Node.js and Chrome
         env:
           CHROME_BIN: /usr/bin/google-chrome

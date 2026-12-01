@@ -7,6 +7,69 @@ import { offlineStore } from "../dist/offline-store.js";
 const address = { endpoint: "https://flower.test", db: "db", module: "routes" };
 const view = { scope: { account: "local-alice" }, version: "1" };
 
+test("sign-out while obtaining the old scope cannot open it with the next account", async (t) => {
+  const claim = t.mock.method(offlineStore, "claim", async () => ({ generation: "old" }));
+  const send = t.mock.fn();
+  let bearer = "Alice";
+  const client = createClient({ ...address, credentials: () => bearer, fetch: send });
+  const sub = client.watchOffline(
+    "route",
+    {},
+    {
+      get scope() {
+        client.invalidateIdentity();
+        bearer = "Karim";
+        return { account: "Alice" };
+      },
+      version: "1",
+      onState: assert.fail,
+    },
+  );
+  t.after(() => sub.cancel());
+  await settled();
+  assert.equal(sub.latest, undefined);
+  assert.equal(claim.mock.callCount(), 0);
+  assert.equal(send.mock.callCount(), 0);
+});
+
+test("raw numeric arguments select their exact wire view and credentials retain their precision", async (t) => {
+  const keys = [];
+  t.mock.method(offlineStore, "claim", async (_scope, key) => {
+    keys.push(key);
+    throw new Error("offline storage unavailable");
+  });
+  const requests = [];
+  let principal = "9007199254740992";
+  const client = createClient({
+    ...address,
+    credentials: () => ({ principal: JSON.rawJSON(principal) }),
+    fetch: async (url, init) => {
+      requests.push(init.body);
+      if (url.pathname.endsWith("/watch")) return new Promise(() => {});
+      return Response.json({ ok: true, value: null, revision: 1, position: 4 });
+    },
+  });
+  const previous = client.prepareMutation("write", {});
+  for (const id of ["9007199254740992", "9007199254740993"]) {
+    principal = id;
+    const sub = client.watchOffline("route", { id: JSON.rawJSON(id) }, { ...view, onState() {} });
+    await settled();
+    sub.cancel();
+    assert.equal(keys.at(-1), `numeric:["1","route",{"id":${id}}]`);
+    assert.ok(requests.at(-1)?.includes(`"args":{"id":${id}}`));
+    assert.ok(requests.at(-1)?.includes(`"credentials":{"principal":${id}}`));
+  }
+  assert.equal((await previous.send()).error.code, "client_identity_changed");
+  assert.equal(requests.length, 2);
+  const args = { id: JSON.rawJSON(principal) };
+  assert.equal((await client.query("route", args)).ok, true);
+  assert.equal((await client.mutate("write", args)).ok, true);
+  for (const body of requests.slice(2)) {
+    assert.ok(body.includes(`"args":{"id":${principal}}`));
+    assert.ok(body.includes(`"credentials":{"principal":${principal}}`));
+  }
+});
+
 test("a credential change while acquiring an offline view prevents the first request and restore", async (t) => {
   const opening = Promise.withResolvers();
   let bearer = "first";
@@ -31,6 +94,11 @@ test("a credential change while acquiring an offline view prevents the first req
   assert.deepEqual(states, [{ kind: "empty" }]);
 });
 
+async function eraseView(_lease, beforeErase) {
+  beforeErase(true);
+  return true;
+}
+
 test("HTTP denial fences a pending cache read before the error body arrives", async (t) => {
   const disk = Promise.withResolvers();
   const errors = [];
@@ -42,7 +110,7 @@ test("HTTP denial fences a pending cache read before the error body arrives", as
     effect();
     return true;
   });
-  const erase = t.mock.method(offlineStore, "invalidateView", async () => true);
+  const erase = t.mock.method(offlineStore, "invalidateView", eraseView);
   let body;
   const client = createClient({
     ...address,
@@ -68,7 +136,7 @@ test("HTTP denial fences a pending cache read before the error body arrives", as
   t.after(() => sub.cancel());
   await settled();
   assert.equal(erase.mock.callCount(), 1);
-  assert.deepEqual(erase.mock.calls[0].arguments, [lease]);
+  assert.equal(erase.mock.calls[0].arguments[0], lease);
   disk.resolve({ snapshot: { value: ["old"], revision: 1n, reset: true }, confirmedAt: 123 });
   await settled();
   assert.deepEqual(states, [{ kind: "empty" }]);
@@ -87,8 +155,8 @@ test("HTTP denial fences a pending cache read before the error body arrives", as
 });
 
 test("an authorization hook's error code cannot revoke sibling views", async (t) => {
-  const viewErase = t.mock.method(offlineStore, "invalidateView", async () => true);
-  const scopeErase = t.mock.method(offlineStore, "invalidateScope", async () => true);
+  const viewErase = t.mock.method(offlineStore, "invalidateView", eraseView);
+  const scopeErase = t.mock.method(offlineStore, "invalidateScope", assert.fail);
   t.mock.method(offlineStore, "claim", async (scope, key) => ({ scope, key, generation: "one" }));
   t.mock.method(offlineStore, "read", async () => undefined);
   const client = createClient({

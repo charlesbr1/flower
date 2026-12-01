@@ -1,3 +1,5 @@
+import { erasureJournalKey } from "./offline-erasure.js";
+
 /** Notifications clear idle screens. IndexedDB generations decide whether work may publish. */
 interface Notice {
   scope: string;
@@ -16,7 +18,7 @@ let channel: BroadcastChannel | undefined;
 
 // A single opaque stamp also fences online-only delivery while IndexedDB is
 // temporarily unreachable. It contains neither view keys nor account data.
-const stampKey = "flower.offline-revocation.v1";
+export const stampKey = "flower.offline-revocation.v1";
 
 function newStamp() {
   return crypto.getRandomValues(new Uint32Array(4)).join("-");
@@ -37,9 +39,12 @@ export function revocationStamp(key = stampKey): string | undefined {
   }
 }
 
-export function markRevocation(key = stampKey) {
+export function markRevocation(key = stampKey, value = newStamp()): string | undefined {
   try {
-    globalThis.window?.localStorage?.setItem(key, newStamp());
+    const storage = globalThis.window?.localStorage;
+    if (!storage) return;
+    storage.setItem(key, value);
+    return value;
   } catch {
     // At quota, removing the old stamp also invalidates holders of that stamp.
     try {
@@ -76,6 +81,17 @@ function recheckAll() {
 }
 
 function onStorage(event: StorageEvent) {
+  // The writer stamps the revocation while its IndexedDB write transaction
+  // holds the lock. A reader triggered here sees its final outcome, even if
+  // the writer closes before it can broadcast. A queued erase has a similar
+  // durable witness when its fallback journal is written.
+  if (
+    (event.key === stampKey && event.oldValue !== null) ||
+    (event.key === erasureJournalKey && event.newValue !== null)
+  ) {
+    recheckAll();
+    return;
+  }
   if (
     event.key === noticeKey &&
     (!channel || event.newValue === null || event.newValue.startsWith("storage:"))

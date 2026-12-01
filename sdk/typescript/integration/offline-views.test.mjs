@@ -264,26 +264,31 @@ async function delayNotices(page) {
   await page.evaluate(() => {
     const pending = [];
     let blocked = true;
+    function hold(target, type) {
+      target.addEventListener(
+        type,
+        (event) => {
+          if (!blocked) return;
+          event.stopImmediatePropagation();
+          pending.push([target, event]);
+        },
+        true,
+      );
+    }
+    // Only notification delivery is paused. The SDK still reads current
+    // localStorage values and checks committed IndexedDB generations.
+    hold(window, "storage");
     const NativeChannel = BroadcastChannel;
     window.BroadcastChannel = class extends NativeChannel {
       constructor(name) {
         super(name);
-        this.addEventListener(
-          "message",
-          (event) => {
-            if (!blocked) return;
-            event.stopImmediatePropagation();
-            pending.push([this, event.data]);
-          },
-          true,
-        );
+        hold(this, "message");
       }
     };
-    window.noticeCount = () => pending.length;
+    window.hasDeferredBroadcast = () => pending.some(([target]) => target !== window);
     window.releaseNotices = () => {
       blocked = false;
-      for (const [channel, data] of pending)
-        channel.dispatchEvent(new MessageEvent("message", { data }));
+      for (const [target, event] of pending.splice(0)) target.dispatchEvent(event);
     };
   });
 }
@@ -322,11 +327,11 @@ test(
       await start(active, tokens.tabKarim, karim);
       await displayed(active, "confirmed", [k]);
       await stored(active, a, false);
-      await late.waitForFunction(() => window.noticeCount() > 0);
+      await late.waitForFunction(() => window.hasDeferredBroadcast());
       assert.equal(await late.evaluate(() => window.lateSignal.aborted), false);
       await late.evaluate(() => window.releaseResponse());
       // The durable check must reject the old session before any UI callback,
-      // even while its broadcast is still held. Aborting proves the SDK has
+      // even while its notifications are still held. Aborting proves the SDK has
       // consumed the released response and made its decision.
       await late.waitForFunction(() => window.lateSignal.aborted);
       await stored(late, a, false);
@@ -472,7 +477,7 @@ test(
     // This idle tab receives no further snapshot. Its normal broadcast clears
     // the screen, while the other tab's copy of that same notice is still held.
     await displayed(active, "empty");
-    await late.waitForFunction(() => window.noticeCount() > 0);
+    await late.waitForFunction(() => window.hasDeferredBroadcast());
     assert.equal(await late.evaluate(() => window.lateSignal.aborted), false);
     await late.evaluate(() => window.releaseResponse());
     await late.waitForFunction(() => window.lateSignal.aborted);

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { setImmediate as settled } from "node:timers/promises";
 import { createClient } from "@flower-local/browser";
-import { recordErasure, withScopeLock } from "../dist/offline-admission.js";
+import { prepareErasure, withScopeLock } from "../dist/offline-admission.js";
 import { markRevocation } from "../dist/offline-invalidation.js";
 import { offlineStore, StaleView } from "../dist/offline-store.js";
 import { invalidateOfflineScope, startOfflineWatch } from "../dist/offline-watch.js";
@@ -38,14 +38,16 @@ function memoryStore(initial) {
       this.entry = entry;
       return true;
     },
-    async invalidateView(lease) {
+    async invalidateView(lease, beforeErase) {
       if (lease.generation !== generation) return false;
+      beforeErase?.(true);
       generation++;
       this.entry = undefined;
       return true;
     },
-    async invalidateScope(_scope, lease) {
+    async invalidateScope(_scope, lease, beforeErase) {
       if (lease && lease.generation !== generation) return false;
+      beforeErase?.(true);
       generation++;
       this.entry = undefined;
       return true;
@@ -56,6 +58,7 @@ function memoryStore(initial) {
 function openWatch(t, store, signal, key = "routes", render = () => {}) {
   const states = [];
   const firstState = Promise.withResolvers();
+  const firstError = Promise.withResolvers();
   const errors = [];
   const storageErrors = [];
   let events;
@@ -79,7 +82,10 @@ function openWatch(t, store, signal, key = "routes", render = () => {}) {
         firstState.resolve();
         render(state);
       },
-      onError: (error, reconnecting) => errors.push({ error, reconnecting }),
+      onError: (error, reconnecting) => {
+        errors.push({ error, reconnecting });
+        firstError.resolve();
+      },
       onStorageError: (error) => storageErrors.push(error),
     },
     store,
@@ -93,6 +99,7 @@ function openWatch(t, store, signal, key = "routes", render = () => {}) {
       return accessRefused;
     },
     firstState: firstState.promise,
+    firstError: firstError.promise,
     states,
     errors,
     storageErrors,
@@ -179,7 +186,10 @@ test(
   { timeout: 5000 },
   async (t) => {
     browserLocks(t);
-    t.mock.method(offlineStore, "invalidateScope", async () => true);
+    t.mock.method(offlineStore, "invalidateScope", async (_scope, _lease, beforeErase) => {
+      beforeErase(true);
+      return true;
+    });
     const view = openWatch(t, memoryStore());
     await invalidateOfflineScope("another-deployment");
     await view.firstState;
@@ -199,9 +209,11 @@ test(
     const store = memoryStore();
     const view = openWatch(t, store);
     // The erasing tab holds the exclusive lock; its notification is delayed.
-    markRevocation();
-    await recordErasure("local-alice");
-    await store.invalidateScope("local-alice");
+    await store.invalidateScope(
+      "local-alice",
+      undefined,
+      await prepareErasure("local-alice", undefined, true),
+    );
     await release();
     await view.firstState;
     assert.equal(view.events, undefined);
@@ -217,7 +229,10 @@ test(
     const release = await holdScopeLock("local-alice");
     const view = openWatch(t, memoryStore());
     // Both of these names mapped to bucket 1 in the 64-bucket implementation.
-    t.mock.method(offlineStore, "invalidateScope", async () => true);
+    t.mock.method(offlineStore, "invalidateScope", async (_scope, _lease, beforeErase) => {
+      beforeErase(true);
+      return true;
+    });
     await invalidateOfflineScope("tenant-64");
     await release();
     await view.firstState;
@@ -234,8 +249,8 @@ test(
     const store = memoryStore();
     const old = openWatch(t, store);
     for (let i = 0; i < 65; i++) {
-      markRevocation();
-      await recordErasure(`another-account-${i}`);
+      const mark = await prepareErasure(`another-account-${i}`, undefined, true);
+      mark(true);
     }
     await release();
     await old.firstState;
@@ -254,8 +269,10 @@ test("a healthy admission survives another account's logout", { timeout: 5000 },
   const gate = slowClaim(store);
   const view = openWatch(t, store);
   await gate.started;
-  markRevocation(); // Other tab begins a coordinated logout.
-  await withScopeLock("local-karim", "exclusive", () => recordErasure("local-karim"));
+  await withScopeLock("local-karim", "exclusive", async (locked) => {
+    const mark = await prepareErasure("local-karim", undefined, locked);
+    mark(true);
+  });
   gate.release();
   await view.firstState;
   assert.ok(view.events);
@@ -270,6 +287,13 @@ test(
   async (t) => {
     browserLocks(t);
     const deniedStore = memoryStore({ snapshot: snapshot("private"), confirmedAt: 1 });
+    const erased = Promise.withResolvers();
+    const invalidate = deniedStore.invalidateView.bind(deniedStore);
+    deniedStore.invalidateView = async (...args) => {
+      const removed = await invalidate(...args);
+      erased.resolve(removed);
+      return removed;
+    };
     const denied = await observe(t, deniedStore, undefined, "profile");
     const routeStore = memoryStore();
     const gate = slowClaim(routeStore);
@@ -279,7 +303,7 @@ test(
     assert.equal(denied.states.at(-1)?.kind, "empty");
     gate.release();
     await route.firstState;
-    await settled();
+    assert.equal(await erased.promise, true);
     assert.ok(route.events);
     assert.equal(deniedStore.entry, undefined);
     route.events.onSnapshot(snapshot("route"));
@@ -378,6 +402,70 @@ test("a disconnect preserves the dated view and a new history replaces the whole
   assert.deepEqual(store.entry.snapshot, empty);
 });
 
+test("a reconnect reset never reconfirms an in-flight value from the lost connection", async (t) => {
+  const store = memoryStore();
+  const gate = Promise.withResolvers();
+  const write = store.save.bind(store);
+  store.save = async (lease, entry) => {
+    await gate.promise;
+    return write(lease, entry);
+  };
+  const { states, events } = await observe(t, store);
+  events.onSnapshot(snapshot(["reassigned"], 99n));
+  events.onError({ kind: "transport", retryable: true }, true);
+  events.onSnapshot(snapshot([], 1n, "2"));
+  gate.resolve();
+  await settled();
+  assert.deepEqual(
+    states.filter((s) => s.kind === "confirmed").map((s) => s.snapshot.value),
+    [[]],
+  );
+  assert.deepEqual(store.entry.snapshot.value, []);
+});
+
+test("a fenced subscription drops server diagnostics even before its invalidation notice arrives", async (t) => {
+  for (const error of [
+    { kind: "business", status: 422, details: { stop: "private address" } },
+    { kind: "authorization", status: 403, details: { stop: "private address" } },
+  ]) {
+    const store = memoryStore();
+    const { errors, events, states } = await observe(t, store);
+    events.onSnapshot(snapshot(["Alice"]));
+    await settled();
+    await store.invalidateScope("local-alice"); // The notification to this tab is still delayed.
+    events.onError(error, false);
+    await settled();
+    assert.deepEqual(errors, [], error.kind);
+    assert.equal(states.at(-1)?.kind, "empty");
+  }
+});
+
+test("repeated disconnects share one pending generation check while both stores are unavailable", async (t) => {
+  const store = memoryStore();
+  const { states, errors, events } = await observe(t, store);
+  events.onSnapshot(snapshot("last confirmed"));
+  await settled();
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const healthy = store.ifCurrent.bind(store);
+  let attempts = 0;
+  store.ifCurrent = async () => {
+    attempts++;
+    throw new Error("Cannot check generation");
+  };
+  for (let i = 0; i < 10; i++) events.onError({ kind: "transport", message: String(i) }, true);
+  await settled();
+  assert.equal(attempts, 1);
+  assert.deepEqual(errors, []);
+  store.ifCurrent = healthy;
+  t.mock.timers.tick(100);
+  await settled();
+  assert.equal(states.at(-1)?.kind, "cached");
+  assert.deepEqual(
+    errors.map(({ error }) => error.message),
+    ["0", "9"],
+  );
+});
+
 test("the most recent confirmation survives a burst while the first write is blocked", async (t) => {
   const store = memoryStore();
   const write = store.save.bind(store);
@@ -394,7 +482,7 @@ test("the most recent confirmation survives a burst while the first write is blo
   events.onSnapshot(snapshot(1));
   await settled();
   assert.equal(calls, 1, "The leading write is in flight");
-  for (let id = 2; id <= 32; id++) events.onSnapshot(snapshot(id, BigInt(id)));
+  for (let id = 2; id <= 32; id++) events.onSnapshot({ ...snapshot(id, BigInt(id)), reset: false });
   gate.resolve();
   await settled();
   assert.equal(states.at(-1)?.snapshot?.value, 1, "The UI progresses while the next write waits");
@@ -466,6 +554,41 @@ test("a superseded same-history response cannot replace the newer view on screen
     states.some((s) => s.snapshot?.value === "older"),
     false,
   );
+});
+
+test("an evicted or unreadable cache cannot clear the last live result after a superseded write", async (t) => {
+  for (const unreadable of [false, true]) {
+    const store = memoryStore();
+    const { states, events, subscription } = await observe(t, store);
+    events.onSnapshot(snapshot(["last accepted"], 5n));
+    await settled();
+    const previous = states.at(-1);
+    store.save = async () => false; // Another tab is already ahead of this stream.
+    store.read = async () => {
+      if (unreadable) throw new Error("IndexedDB temporarily unavailable");
+      return undefined;
+    };
+    events.onSnapshot({ ...snapshot(["superseded"], 6n), reset: false });
+    await settled();
+    assert.deepEqual(states.at(-1), previous);
+    subscription.cancel();
+  }
+});
+
+test("a failed put cannot display an older non-reset revision over a known server result", async (t) => {
+  const store = memoryStore();
+  const { states, events } = await observe(t, store);
+  events.onSnapshot(snapshot("current", 10n));
+  await settled();
+  store.save = async () => {
+    throw new DOMException("Storage full", "QuotaExceededError");
+  };
+  events.onSnapshot({ ...snapshot("older", 9n), reset: false });
+  await settled();
+  assert.equal(states.at(-1)?.snapshot.value, "current");
+  events.onSnapshot(snapshot("new baseline", 1n));
+  await settled();
+  assert.equal(states.at(-1)?.snapshot.value, "new baseline");
 });
 
 test("an aborted read transaction cannot undo or repeat an already delivered state", async (t) => {
@@ -551,15 +674,42 @@ test("denial headers clear and erase immediately while the detailed error body i
   assert.deepEqual(errors, [{ error: details, reconnecting: false }]);
 });
 
+test(
+  "a denial body delayed past a logout is reported only for an unaffected scope",
+  { timeout: 5000 },
+  async (t) => {
+    browserLocks(t);
+    for (const affected of [false, true]) {
+      const view = await observe(t, memoryStore());
+      view.accessRefused();
+      await withScopeLock("local-alice", "shared", async () => {});
+      const changed = affected ? "local-alice" : "another-account";
+      await withScopeLock(changed, "exclusive", async (locked) => {
+        const mark = await prepareErasure(changed, undefined, locked);
+        mark(true);
+      });
+      const details = { kind: "authorization", status: 403, details: { stop: "private address" } };
+      view.events.onError(details, false);
+      if (!affected) await view.firstError;
+      // The observer's shared lock must finish checking the final error body.
+      await settled();
+      await withScopeLock("local-alice", "exclusive", async () => {});
+      assert.deepEqual(view.errors, affected ? [] : [{ error: details, reconnecting: false }]);
+      view.subscription.cancel();
+    }
+  },
+);
+
 test("unmounting on access denial cannot cancel a pending erase for an unleased view", async (t) => {
   const store = memoryStore({ snapshot: snapshot("private"), confirmedAt: 123 });
   const gate = Promise.withResolvers();
   store.claim = async () => {
     throw new Error("Cannot open IndexedDB yet");
   };
-  store.invalidateUnleased = async (_scope, _key, stillCurrent) => {
+  store.invalidateUnleased = async (_scope, _key, stillCurrent, beforeErase) => {
     await gate.promise;
     if (!stillCurrent()) return false;
+    beforeErase(true);
     store.entry = undefined;
     return true;
   };

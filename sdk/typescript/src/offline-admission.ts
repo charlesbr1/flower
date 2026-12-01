@@ -1,36 +1,45 @@
-import { markRevocation, revocationStamp } from "./offline-invalidation.js";
+import { markRevocation, revocationStamp, stampKey } from "./offline-invalidation.js";
 
 // While a tab is waiting for its scope lock, a revocation in another tab can
 // overtake it. Keep a bounded history of erasures, identified by opaque digests
 // of their addresses. A gap in that history requires a fresh subscription.
-const historyKey = "flower.offline-admissions.v1";
+const prefix = "flower2:";
 const limit = 64;
-const unlockedKey = "flower.offline-unlocked-revocation.v1";
+// Previous SDKs used this stamp to recognize a writer outside their admission protocol.
+const previousUnlockedKey = "flower.offline-unlocked-revocation.v1";
 type Erasure = [id: string, address: string];
-
-function validErasure(value: unknown): value is Erasure {
-  return (
-    Array.isArray(value) &&
-    value.length === 2 &&
-    typeof value[0] === "string" &&
-    /^[0-9a-f-]{36}$/.test(value[0]) &&
-    typeof value[1] === "string" &&
-    /^[0-9a-f]{64}$/.test(value[1])
-  );
+interface History {
+  epoch: string;
+  entries: Erasure[];
 }
 
-function history(): Erasure[] {
-  const raw = window.localStorage.getItem(historyKey);
-  if (raw === null) return [];
-  const entries: unknown = JSON.parse(raw);
+function history(stamp: string): History {
+  // A legacy or uncoordinated erase replaces the whole stamp with a random value.
+  // Keep that boundary even after subsequent coordinated erasures.
+  if (!stamp.startsWith(prefix)) {
+    if (!/^[0-9]+(?:-[0-9]+){3}$/.test(stamp)) throw new Error("Unknown offline revocation stamp");
+    return { epoch: stamp, entries: [] };
+  }
+  const state = JSON.parse(stamp.slice(prefix.length)) as History;
   if (
-    !Array.isArray(entries) ||
-    entries.length > limit ||
-    !entries.every(validErasure) ||
-    new Set(entries.map(([id]) => id)).size !== entries.length
+    !state ||
+    typeof state.epoch !== "string" ||
+    !/^[0-9]+(?:-[0-9]+){3}$/.test(state.epoch) ||
+    !Array.isArray(state.entries) ||
+    state.entries.length > limit ||
+    !state.entries.every(
+      (e) =>
+        Array.isArray(e) &&
+        e.length === 2 &&
+        typeof e[0] === "string" &&
+        /^[0-9a-f-]{36}$/.test(e[0]) &&
+        typeof e[1] === "string" &&
+        /^[0-9a-f]{64}$/.test(e[1]),
+    ) ||
+    new Set(state.entries.map(([id]) => id)).size !== state.entries.length
   )
     throw new Error("Invalid offline admission history");
-  return entries;
+  return state;
 }
 
 async function digest(scope: string, key?: string) {
@@ -39,29 +48,46 @@ async function digest(scope: string, key?: string) {
   return Array.from(hash, (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
-export async function recordErasure(scope: string, key?: string) {
-  try {
-    const address = await digest(scope, key);
-    // Different scope locks can be held concurrently. Serialize appends so one
-    // erasure can never hide another. Only digests and random IDs go to disk.
-    await navigator.locks.request(historyKey, { signal: AbortSignal.timeout(5_000) }, () => {
-      const entries = history();
-      if (entries.length === limit) entries.shift();
-      entries.push([crypto.randomUUID(), address]);
-      window.localStorage.setItem(historyKey, JSON.stringify(entries));
-    });
-  } catch {
-    markRevocation(unlockedKey);
+// Prepare Web Crypto before entering IndexedDB. At the point where a guarded
+// erase is accepted, publish its witness synchronously under the write lock.
+// A tab can close before any promise continuation following the commit.
+export async function prepareErasure(scope: string, key: string | undefined, locked: boolean) {
+  let address: string | undefined;
+  if (locked) {
+    try {
+      address = await digest(scope, key);
+    } catch {
+      // Unavailable Web Crypto falls back to invalidating all pending admissions.
+    }
   }
+  return (inTransaction: boolean) => {
+    markRevocation(previousUnlockedKey);
+    if (inTransaction && address !== undefined) {
+      try {
+        const previous = revocationStamp();
+        if (previous !== undefined) {
+          const state = history(previous);
+          if (state.entries.length === limit) state.entries.shift();
+          state.entries.push([crypto.randomUUID(), address]);
+          const stamp = markRevocation(stampKey, prefix + JSON.stringify(state));
+          if (stamp !== undefined) return stamp;
+          // A full history may exceed quota. A small epoch still fences every
+          // earlier admission and gives this refusal a usable receipt.
+        }
+      } catch {
+        // Start a new epoch when the preceding history is unreadable.
+      }
+    }
+    return markRevocation();
+  };
 }
 
-export function captureAdmission() {
-  const unlocked = revocationStamp(unlockedKey);
-  if (unlocked === undefined) return;
+export function captureAdmission(stamp = revocationStamp()) {
+  if (stamp === undefined) return;
   try {
-    return { last: history().at(-1)?.[0], unlocked };
+    const { epoch, entries } = history(stamp);
+    return { epoch, last: entries.at(-1)?.[0] };
   } catch {
-    // When the log cannot be read, use the origin-wide revocation stamp.
     return;
   }
 }
@@ -69,13 +95,15 @@ export function captureAdmission() {
 type Admission = NonNullable<ReturnType<typeof captureAdmission>>;
 
 export function stillCoordinated(admission: Admission): boolean {
-  return admission.unlocked === revocationStamp(unlockedKey);
+  return captureAdmission()?.epoch === admission.epoch;
 }
 
 export async function canAdmit(admission: Admission, scope: string, key: string): Promise<boolean> {
   try {
-    if (!stillCoordinated(admission)) return false;
-    const entries = history();
+    const stamp = revocationStamp();
+    if (stamp === undefined) return false;
+    const { epoch, entries } = history(stamp);
+    if (epoch !== admission.epoch) return false;
     if (admission.last === entries.at(-1)?.[0]) return true;
     const last = entries.findIndex(([id]) => id === admission.last);
     if (last < 0 && (admission.last !== undefined || entries.length === limit)) return false;
@@ -114,6 +142,5 @@ export async function withScopeLock<T>(
     // Once entered, a storage failure belongs to the operation, never rerun it.
     if (entered) throw error;
   }
-  if (mode === "exclusive") markRevocation(unlockedKey);
   return work(false);
 }

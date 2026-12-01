@@ -1285,22 +1285,8 @@ async fn a_transaction_across_groups_stays_whole_through_a_frozen_participant_an
     cluster.shutdown().await;
 }
 
-/// The peer-protocol test certificate (`flower-cluster`'s fixtures):
-/// `DNS:localhost` and `IP:127.0.0.1`, signed by its test root.
-fn fixtures() -> TlsFiles {
-    let dir = artifacts::workspace_root()
-        .unwrap()
-        .join("crates")
-        .join("flower-cluster")
-        .join("tests")
-        .join("fixtures")
-        .join("tls");
-    TlsFiles {
-        cert: dir.join("node.crt"),
-        key: dir.join("node.key"),
-        ca: dir.join("ca.crt"),
-    }
-}
+#[path = "../../flower-client/tests/fixtures/tls/mod.rs"]
+mod tls;
 
 /// Write task `key` through member `index` alone, which forwards it to
 /// the leader over the Raft port.
@@ -1396,7 +1382,13 @@ async fn raft_answer(addr: SocketAddr, ca: Option<&Path>, hello: &[u8]) -> Optio
 #[tokio::test(flavor = "multi_thread")]
 async fn members_speak_tls_on_both_ports_through_forwarding_and_a_leader_kill() {
     let _turn = TURN.lock().await;
-    let cluster = start_with("tls", Some(fixtures())).await;
+    let dir = tls::localhost();
+    let files = TlsFiles {
+        cert: dir.path().join("node.crt"),
+        key: dir.path().join("node.key"),
+        ca: dir.path().join("ca.crt"),
+    };
+    let cluster = start_with("tls", Some(files)).await;
     let leader = agreed_leader(&cluster, &ALL, None).await;
     let follower = ALL.into_iter().find(|&index| index != leader).unwrap();
     // A follower takes writes and forwards them over the Raft port; every

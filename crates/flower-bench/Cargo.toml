@@ -38,6 +38,7 @@ getrandom = "0.2"
 rustc-demangle = "0.1"
 
 [dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 reqwest = { version = "0.13", default-features = false }
 # The server's own JWT verifier checks the bench's tokens.
 flower-crypto = { path = "../flower-crypto" }

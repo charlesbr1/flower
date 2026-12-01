@@ -43,6 +43,7 @@ name = "client"
 required-features = ["replica"]
 
 [dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 flower-engine = { path = "../flower-engine" }
 tempfile = "3"
 flower-crypto = { path = "../flower-crypto" }

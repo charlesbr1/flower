@@ -1,0 +1,473 @@
+import assert from "node:assert/strict";
+import { hash } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { createClient } from "@flower-local/browser";
+import { chromium } from "playwright-core";
+import { harness } from "./harness.mjs";
+
+const tokens = JSON.parse(process.env.FLOWER_ROUTE_TOKENS);
+const alice = { account: "local-1", organization: "depot" };
+const karim = { account: "local-2", organization: "depot" };
+
+function dispatcher() {
+  const client = createClient({
+    endpoint: process.env.FLOWER_ENDPOINT,
+    db: "sdk",
+    module: "routes",
+    credentials: () => tokens.dispatcher,
+  });
+  return async (name, args) => {
+    const reply = await client.mutate(name, args, { signal: AbortSignal.timeout(10_000) });
+    assert.ok(reply.ok, `dispatch ${name} failed: ${reply.error?.code}`);
+  };
+}
+
+async function browserProfile(t) {
+  const directory = await mkdtemp(join(tmpdir(), "flower-offline-"));
+  let context;
+  t.after(async () => {
+    try {
+      await context?.close();
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+  return {
+    async reopen() {
+      await context?.close();
+      context = await chromium.launchPersistentContext(directory, {
+        executablePath: process.env.CHROME_BIN,
+      });
+      context.setDefaultTimeout(10_000);
+      return context;
+    },
+  };
+}
+
+async function pageAt(context, url) {
+  const page = await context.newPage();
+  await page.goto(url);
+  return page;
+}
+
+async function start(page, token, scope, { delay = false, version = "1" } = {}) {
+  await page.evaluate(
+    async ({ token, scope, delay, version }) => {
+      const { createClient } = await import("/sdk/index.js");
+      window.client = createClient({
+        endpoint: location.origin,
+        db: "sdk",
+        module: "routes",
+        credentials: () => token,
+        async fetch(url, options) {
+          const response = await fetch(url, options);
+          // Keep a real, authorized response with its SSE body intact while
+          // this tab misses the other tab's logout notification.
+          if (delay && new URL(url).pathname === "/v1/watch" && response.ok) {
+            window.lateSignal = options.signal;
+            await new Promise((resolve) => {
+              window.releaseResponse = resolve;
+            });
+          }
+          return response;
+        },
+      });
+      window.displays ??= [];
+      window.errors = [];
+      window.storageErrors = [];
+      const output =
+        document.querySelector("output") ??
+        document.body.appendChild(document.createElement("output"));
+      output.textContent = "";
+      window.subscription = window.client.watchOffline(
+        "my_route",
+        {},
+        {
+          scope,
+          version,
+          onState(state) {
+            // Record everything sent to the UI, including a transient stale render.
+            const entry = {
+              account: scope.account,
+              kind: state.kind,
+              value: state.snapshot?.value,
+              confirmedAt: state.confirmedAt,
+              revision: state.snapshot?.revision.toString(),
+            };
+            output.textContent = JSON.stringify(entry);
+            window.displays.push(entry);
+          },
+          onError: (error, reconnecting) =>
+            window.errors.push({ code: error.code, status: error.status, reconnecting }),
+          onStorageError: (error) => window.storageErrors.push(String(error)),
+        },
+      );
+    },
+    { token, scope, delay, version },
+  );
+}
+
+async function displayed(page, kind, value) {
+  try {
+    await page.waitForFunction(
+      ({ kind, value }) => {
+        const shown = JSON.parse(document.querySelector("output")?.textContent || "{}");
+        return shown.kind === kind && JSON.stringify(shown.value) === JSON.stringify(value);
+      },
+      { kind, value },
+    );
+  } catch (error) {
+    throw new Error(
+      `Waiting for ${kind} ${JSON.stringify(value)}: ${JSON.stringify(
+        await page.evaluate(() => ({
+          displays: window.displays,
+          errors: window.errors,
+          storageErrors: window.storageErrors,
+        })),
+      )}`,
+      { cause: error },
+    );
+  }
+  return page.locator("output").textContent().then(JSON.parse);
+}
+
+// Inspect the bytes represented by the actual object store keys and values,
+// independently of the SDK's cache-reading path. Never print their contents.
+async function inventory(page) {
+  return page.evaluate(async () => {
+    const all = [];
+    for (const { name } of await indexedDB.databases()) {
+      if (!name) continue;
+      const db = await new Promise((resolve, reject) => {
+        const open = indexedDB.open(name);
+        open.onsuccess = () => resolve(open.result);
+        open.onerror = () => reject(open.error);
+      });
+      try {
+        for (const store of db.objectStoreNames) {
+          const objectStore = db.transaction(store).objectStore(store);
+          for (const request of [objectStore.getAllKeys(), objectStore.getAll()]) {
+            all.push(
+              await new Promise((resolve, reject) => {
+                if (request.readyState === "done") return resolve(request.result);
+                request.onsuccess = () => resolve(request.result);
+                request.onerror = () => reject(request.error);
+              }),
+            );
+          }
+        }
+      } finally {
+        db.close();
+      }
+    }
+    return JSON.stringify(all, (_, v) => (typeof v === "bigint" ? v.toString() : v));
+  });
+}
+
+async function stored(page, marker, present) {
+  const until = Date.now() + 10_000;
+  do {
+    const records = await inventory(page);
+    assert.ok(
+      Object.values(tokens).every((token) => !records.includes(token)),
+      "credentials in IndexedDB",
+    );
+    if (records.includes(marker) === present) return;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  } while (Date.now() < until);
+  assert.fail(`Expected IndexedDB to ${present ? "contain" : "exclude"} ${marker}`);
+}
+
+test(
+  "a confirmed route survives browser restart, reassignment, and revocation",
+  { timeout: 90_000 },
+  async (t) => {
+    const proxy = await harness(t);
+    const profile = await browserProfile(t);
+    const dispatch = dispatcher();
+    const parcel = "morning-parcel";
+    await dispatch("assign", { parcel, driver: "Alice" });
+
+    proxy.offline(true);
+    let page = await pageAt(await profile.reopen(), proxy.url);
+    await start(page, tokens.alice, alice);
+    await displayed(page, "empty");
+    await page.waitForFunction(() => window.errors.some((e) => e.reconnecting));
+    proxy.offline(false);
+    const first = await displayed(page, "confirmed", [parcel]);
+    assert.ok(Number.isFinite(first.confirmedAt) && first.confirmedAt > 0);
+    await stored(page, parcel, true);
+
+    proxy.offline(true);
+    page = await pageAt(await profile.reopen(), proxy.url);
+    // A renewed token for the same stable account must find the same route.
+    await start(page, tokens.aliceRenewed, alice);
+    const cached = await displayed(page, "cached", [parcel]);
+    assert.equal(cached.confirmedAt, first.confirmedAt);
+    assert.equal(cached.revision, first.revision);
+    await dispatch("assign", { parcel, driver: "Karim" });
+    assert.equal((await displayed(page, "cached", [parcel])).confirmedAt, first.confirmedAt);
+
+    proxy.offline(false);
+    const emptyRoute = await displayed(page, "confirmed", []);
+    const fresh = await page.evaluate(async () => {
+      const reply = await window.client.query(
+        "my_route",
+        {},
+        { signal: AbortSignal.timeout(10_000) },
+      );
+      if (!reply.ok) throw new Error(reply.error.code);
+      return reply.value;
+    });
+    assert.deepEqual(emptyRoute.value, fresh);
+    await stored(page, parcel, false);
+
+    // Reopen while disconnected to prove a valid empty result was persisted.
+    proxy.offline(true);
+    page = await pageAt(await profile.reopen(), proxy.url);
+    await start(page, tokens.aliceRenewed, alice);
+    assert.equal((await displayed(page, "cached", [])).confirmedAt, emptyRoute.confirmedAt);
+    await dispatch("grant", { digest: hash("sha256", tokens.aliceRenewed), driver: null });
+    proxy.offline(false);
+    await page.waitForFunction(() =>
+      window.errors.some((e) => [401, 403].includes(e.status) && !e.reconnecting),
+    );
+    await displayed(page, "empty");
+
+    proxy.offline(true);
+    page = await pageAt(await profile.reopen(), proxy.url);
+    await start(page, tokens.aliceRenewed, alice);
+    await page.waitForFunction(() => window.errors.some((e) => e.reconnecting));
+    await displayed(page, "empty");
+    assert.ok(await page.evaluate(() => window.displays.every((state) => state.kind === "empty")));
+    await dispatch("assign", { parcel, driver: "finished" });
+  },
+);
+
+async function delayNotices(page) {
+  await page.evaluate(() => {
+    const pending = [];
+    let blocked = true;
+    const NativeChannel = BroadcastChannel;
+    window.BroadcastChannel = class extends NativeChannel {
+      constructor(name) {
+        super(name);
+        this.addEventListener(
+          "message",
+          (event) => {
+            if (!blocked) return;
+            event.stopImmediatePropagation();
+            pending.push([this, event.data]);
+          },
+          true,
+        );
+      }
+    };
+    window.noticeCount = () => pending.length;
+    window.releaseNotices = () => {
+      blocked = false;
+      for (const [channel, data] of pending)
+        channel.dispatchEvent(new MessageEvent("message", { data }));
+    };
+  });
+}
+
+test(
+  "an invalidated tab cannot render or restore a delayed driver response",
+  { timeout: 100_000 },
+  async (t) => {
+    const proxy = await harness(t);
+    const profile = await browserProfile(t);
+    const dispatch = dispatcher();
+    const a = "alice-private-parcel";
+    const k = "karim-private-parcel";
+    await dispatch("assign", { parcel: a, driver: "Alice" });
+    await dispatch("assign", { parcel: k, driver: "Karim" });
+    let context = await profile.reopen();
+    for (let attempt = 0; attempt < 2; attempt++) {
+      proxy.offline(false);
+      const active = await pageAt(context, proxy.url);
+      await start(active, tokens.alice, alice);
+      await displayed(active, "confirmed", [a]);
+      await stored(active, a, true);
+      const late = await pageAt(context, proxy.url);
+      await delayNotices(late);
+      await start(late, tokens.alice, alice, { delay: true });
+      await displayed(late, "cached", [a]);
+      await late.waitForFunction(() => !!window.releaseResponse);
+      const rendered = await late.evaluate(() => window.displays.length);
+
+      await active.evaluate(async (scope) => {
+        await window.client.invalidateOfflineScope(scope);
+        window.client.invalidateIdentity();
+      }, alice);
+      await displayed(active, "empty");
+      const switched = await active.evaluate(() => window.displays.length);
+      await start(active, tokens.karim, karim);
+      await displayed(active, "confirmed", [k]);
+      await stored(active, a, false);
+      await late.waitForFunction(() => window.noticeCount() > 0);
+      assert.equal(await late.evaluate(() => window.lateSignal.aborted), false);
+      await late.evaluate(() => window.releaseResponse());
+      // The durable check must reject the old session before any UI callback,
+      // even while its broadcast is still held. Aborting proves the SDK has
+      // consumed the released response and made its decision.
+      await late.waitForFunction(() => window.lateSignal.aborted);
+      await stored(late, a, false);
+      await displayed(late, "empty");
+      await late.evaluate(() => window.releaseNotices());
+      assert.ok(
+        await late.evaluate(
+          (from) => window.displays.slice(from).every((s) => s.kind === "empty"),
+          rendered,
+        ),
+      );
+      assert.ok(
+        await active.evaluate(
+          (from) =>
+            window.displays
+              .slice(from)
+              .every(
+                (s) =>
+                  s.account === "local-2" &&
+                  (s.value === undefined || !s.value.includes("alice-private-parcel")),
+              ),
+          switched,
+        ),
+      );
+
+      proxy.offline(true);
+      context = await profile.reopen();
+      const restartedAlice = await pageAt(context, proxy.url);
+      await start(restartedAlice, tokens.alice, alice);
+      await restartedAlice.waitForFunction(() => window.errors.some((e) => e.reconnecting));
+      await displayed(restartedAlice, "empty");
+      assert.ok(
+        await restartedAlice.evaluate(() => window.displays.every((s) => s.kind === "empty")),
+      );
+      const restartedKarim = await pageAt(context, proxy.url);
+      await start(restartedKarim, tokens.karim, karim);
+      await displayed(restartedKarim, "cached", [k]);
+      await stored(restartedKarim, a, false);
+      await restartedAlice.close();
+      await restartedKarim.close();
+    }
+  },
+);
+
+test(
+  "Flower changing a live principal clears the whole old scope",
+  { timeout: 45_000 },
+  async (t) => {
+    const proxy = await harness(t);
+    const profile = await browserProfile(t);
+    const dispatch = dispatcher();
+    const parcel = "principal-change-parcel";
+    const token = tokens.aliceRenewed;
+    await dispatch("grant", { digest: hash("sha256", token), driver: "first-driver" });
+    await dispatch("assign", { parcel, driver: "first-driver" });
+
+    const context = await profile.reopen();
+    const page = await pageAt(context, proxy.url);
+    // A second format version leaves a second cached view in the old scope.
+    await start(page, token, alice, { version: "older" });
+    await displayed(page, "confirmed", [parcel]);
+    await page.evaluate(() => window.subscription.cancel());
+    await start(page, token, alice);
+    await displayed(page, "confirmed", [parcel]);
+    await stored(page, parcel, true);
+    await dispatch("grant", { digest: hash("sha256", token), driver: "replacement-driver" });
+    await page.waitForFunction(() =>
+      window.errors.some((e) => e.code === "watch_scope_changed" && !e.reconnecting),
+    );
+    await displayed(page, "empty");
+    await stored(page, parcel, false);
+
+    await start(page, token, karim);
+    await displayed(page, "confirmed", []);
+    assert.ok(
+      await page.evaluate(() =>
+        window.displays
+          .filter((s) => s.account === "local-2")
+          .every((s) => !s.value?.includes("principal-change-parcel")),
+      ),
+    );
+  },
+);
+
+test(
+  "live delivery survives a storage outage and respects a logout before its broadcast",
+  { timeout: 45_000 },
+  async (t) => {
+    const proxy = await harness(t);
+    const profile = await browserProfile(t);
+    const dispatch = dispatcher();
+    const driver = "outage-driver";
+    const token = tokens.aliceRenewed;
+    const first = "offline-1";
+    const second = "offline-2";
+    await dispatch("grant", { digest: hash("sha256", token), driver });
+    await dispatch("assign", { parcel: first, driver });
+
+    // Keep reads functional so the browser can find an actual saved value.
+    // Fail only the write and the independent generation check before delivery.
+    async function failStorage(page) {
+      await page.evaluate(async () => {
+        const { offlineStore } = await import("/sdk/offline-store.js");
+        for (const name of ["save", "ifCurrent"]) {
+          offlineStore[name] = async () => {
+            throw new DOMException(`Unavailable: ${name}`, "InvalidStateError");
+          };
+        }
+      });
+    }
+
+    const context = await profile.reopen();
+    const active = await pageAt(context, proxy.url);
+    await start(active, token, alice);
+    await displayed(active, "confirmed", [first]);
+    await stored(active, first, true);
+    await failStorage(active);
+
+    const late = await pageAt(context, proxy.url);
+    await delayNotices(late);
+    await failStorage(late);
+    await start(late, token, alice, { delay: true });
+    await late.waitForFunction(() => !!window.releaseResponse);
+    await displayed(late, "empty");
+    assert.ok(await late.evaluate(() => window.storageErrors.some((e) => e.includes("ifCurrent"))));
+
+    await dispatch("assign", { parcel: second, driver });
+    await displayed(active, "confirmed", [first, second]);
+    assert.ok(
+      await active.evaluate(() =>
+        ["save", "ifCurrent"].every((name) => window.storageErrors.some((e) => e.includes(name))),
+      ),
+    );
+    await stored(active, second, false);
+
+    const control = await pageAt(context, proxy.url);
+    const stampBefore = await control.evaluate(() => JSON.stringify({ ...localStorage }));
+    assert.ok(![token, first, second, alice.account].some((value) => stampBefore.includes(value)));
+    await control.evaluate(async (scope) => {
+      const { createClient } = await import("/sdk/index.js");
+      const client = createClient({ endpoint: location.origin, db: "sdk", module: "routes" });
+      await client.invalidateOfflineScope(scope);
+    }, alice);
+    assert.notEqual(await late.evaluate(() => JSON.stringify({ ...localStorage })), stampBefore);
+    // This idle tab receives no further snapshot. Its normal broadcast clears
+    // the screen, while the other tab's copy of that same notice is still held.
+    await displayed(active, "empty");
+    await late.waitForFunction(() => window.noticeCount() > 0);
+    assert.equal(await late.evaluate(() => window.lateSignal.aborted), false);
+    await late.evaluate(() => window.releaseResponse());
+    await late.waitForFunction(() => window.lateSignal.aborted);
+    assert.ok(await late.evaluate(() => window.storageErrors.some((e) => e.includes("save"))));
+    assert.ok(await late.evaluate(() => window.displays.every((state) => state.kind === "empty")));
+    await stored(control, first, false);
+    await stored(control, second, false);
+  },
+);

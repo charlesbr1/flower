@@ -2,6 +2,7 @@ import {
   type CallError,
   type CallResult,
   decodeCall,
+  hasUnpairedSurrogate,
   invalidResponse,
   transportError,
   type WriteResult,
@@ -14,6 +15,7 @@ export interface ClientOptions {
   endpoint: string | URL;
   db: string;
   module: string;
+  /** Synchronously read the current JSON credentials. */
   credentials?: () => Json | undefined;
   fetch?: typeof globalThis.fetch;
 }
@@ -40,9 +42,39 @@ interface Method {
 }
 type Contract<C> = { [K in keyof C]: Method };
 type Alias<C> = Extract<keyof C, string>;
-// A dynamic alias can only be called with arguments accepted by every possible method.
+// A generated Json type includes an open string-keyed object. Leave it intact,
+// including its recursive arrays and objects.
+type OpenObject<T> = T extends object ? (string extends keyof T ? true : never) : never;
+type ClosedKeys<T> = T extends readonly unknown[]
+  ? never
+  : T extends object
+    ? string extends keyof T
+      ? never
+      : keyof T
+    : never;
+type Field<T, P extends PropertyKey> = T extends unknown
+  ? P extends keyof T
+    ? T[P]
+    : never
+  : never;
+
+// Flower checks each named object's member set. A dynamic alias cannot send
+// another candidate's extra keys, even when TypeScript's intersection would
+// otherwise accept them. Generated {} represents an empty JSON object.
+type WireArgs<T, Candidates> =
+  true extends OpenObject<T>
+    ? T
+    : T extends readonly unknown[]
+      ? { [P in keyof T]: WireArgs<T[P], Field<Candidates, P>> }
+      : T extends object
+        ? keyof T extends never
+          ? Record<string, never>
+          : { [P in keyof T]: WireArgs<T[P], Field<Candidates, P>> } & {
+              [P in Exclude<ClosedKeys<Candidates>, keyof T>]?: never;
+            }
+        : T;
 type Args<C extends Contract<C>, K extends Alias<C>> = {
-  [P in K]: (args: C[P]["args"]) => void;
+  [P in K]: (args: WireArgs<C[P]["args"], C[K]["args"]>) => void;
 }[K] extends (args: infer A) => void
   ? A
   : never;
@@ -67,15 +99,32 @@ export interface FlowerClient<Q extends Contract<Q>, M extends Contract<M>> {
   ): PreparedMutation<M[K]["result"], M[K]["errors"]>;
 }
 
+// Plain records can come from another window or customize Symbol.toStringTag.
+// Ordinary data classes and explicit toJSON methods can also supply wire values.
+function isJsonRecord(value: object): boolean {
+  const prototype = Object.getPrototypeOf(value);
+  return (
+    prototype === null ||
+    Object.getPrototypeOf(prototype) === null ||
+    Object.prototype.toString.call(value) === "[object Object]"
+  );
+}
+
 // Reject inputs that JSON.stringify would silently replace or drop.
 // Optional members can be omitted. An explicit JSON null travels unchanged.
 function serialize(value: unknown): string {
   return JSON.stringify(value, (key, member: unknown) => {
     if (
+      hasUnpairedSurrogate(key) ||
+      (typeof member === "string" && hasUnpairedSurrogate(member)) ||
       member === undefined ||
       typeof member === "function" ||
       typeof member === "symbol" ||
-      (typeof member === "number" && !Number.isFinite(member))
+      (typeof member === "number" && !Number.isFinite(member)) ||
+      (member !== null &&
+        typeof member === "object" &&
+        !Array.isArray(member) &&
+        !isJsonRecord(member))
     ) {
       throw new TypeError(`Expected a JSON value at ${key || "the root"}`);
     }
@@ -107,12 +156,16 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
   const request = options.fetch ?? globalThis.fetch.bind(globalThis);
   let identity = new AbortController();
   let lastCredentials: string | undefined;
+  // Handles can outlive sign-out. Keep their serialized arguments and credentials
+  // in the active identity only, and allow abandoned handles to be collected.
+  let preparedBodies = new WeakMap<object, ReturnType<typeof body>>();
 
   function replaceIdentity(encoded: string | undefined) {
     const previous = identity;
     const next = new AbortController();
     identity = next;
     lastCredentials = encoded;
+    preparedBodies = new WeakMap();
     previous.abort();
     return next.signal;
   }
@@ -242,7 +295,15 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
           error: invalidResponse("Call response is not valid UTF-8", reply),
         };
       }
-      return decodeCall<T, E>(raw, reply, path === "mutate");
+      const result = decodeCall<T, E>(raw, reply, path === "mutate");
+      const token = result.ok ? result.readToken : result.error.readToken;
+      if (token && token.database !== db) {
+        return {
+          ok: false as const,
+          error: invalidResponse("Read token belongs to a different database", reply),
+        };
+      }
+      return result;
     }
     try {
       const result = await Promise.race([receive(), interrupted]);
@@ -293,14 +354,18 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
       options: Pick<MutationOptions, "idempotencyKey"> = {},
     ): PreparedMutation<M[K]["result"], M[K]["errors"]> {
       const idempotencyKey = mutationKey(options);
-      const intent = body(name, args, { idempotency_key: idempotencyKey });
-      return Object.freeze({
+      const handle: PreparedMutation<M[K]["result"], M[K]["errors"]> = {
         idempotencyKey,
         async send(options: RequestOptions = {}) {
-          if (!intent.owner.aborted && !options.signal?.aborted) currentCredentials();
+          if (!options.signal?.aborted && preparedBodies.has(handle)) currentCredentials();
+          const intent = preparedBodies.get(handle);
+          if (!intent) return { ok: false, idempotencyKey, error: identityChanged("not_started") };
           return deliver<M[K]["result"], M[K]["errors"]>(idempotencyKey, intent, options);
         },
-      });
+      };
+      const intent = body(name, args, { idempotency_key: idempotencyKey });
+      if (!intent.owner.aborted) preparedBodies.set(handle, intent);
+      return Object.freeze(handle);
     },
     async mutate<K extends Alias<M>>(
       name: K,

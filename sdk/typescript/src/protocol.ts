@@ -11,7 +11,7 @@ export interface ReadToken {
   position: string;
 }
 
-interface Ordering {
+export interface CallMetadata {
   revision?: bigint | null;
   position?: bigint | null;
   duplicate?: boolean;
@@ -23,7 +23,7 @@ interface Ordering {
 type HttpResponse = Pick<Response, "status" | "headers">;
 type DeclaredCode<E> = E extends { code: infer Code extends string } ? Code : string;
 
-interface FailureInfo extends Ordering {
+interface FailureInfo extends CallMetadata {
   message: string;
   execution: Execution;
   retryable: boolean;
@@ -32,7 +32,12 @@ interface FailureInfo extends Ordering {
   status?: number;
   headers?: Headers;
   origin?: Origin;
+  /** Effective wait including any Retry-After floor. */
   retryAfterMs?: bigint | null;
+  /** Native advice when the HTTP header asks for a longer wait. */
+  reportedRetryAfterMs?: bigint | null;
+  /** Native certainty when a receipt refusal leaves the original delivery unresolved. */
+  reportedExecution?: Execution;
   leader?: bigint | null;
 }
 
@@ -48,8 +53,11 @@ export type CallError<E> =
   | (FailureInfo & { kind: "invalid-response" });
 
 export type CallResult<T, E> =
-  | ({ ok: true; value: T } & Ordering & HttpResponse)
+  | ({ ok: true; value: T } & CallMetadata & HttpResponse)
   | { ok: false; error: CallError<E> };
+
+export type WriteResult<T, E> = CallResult<T, E> &
+  ({ ok: false } | { revision: bigint; position: bigint });
 
 type WireObject = Record<string, unknown>;
 
@@ -69,6 +77,9 @@ export function parseWireObject(text: string): WireObject {
     JSON.parse(
       text,
       function (this: object, key: string, value: unknown, context?: { source?: string }) {
+        if (typeof value === "number" && !Number.isFinite(value)) {
+          throw new TypeError("JSON number exceeds the finite Flower number range");
+        }
         if (
           typeof value === "number" &&
           context?.source !== undefined &&
@@ -117,7 +128,7 @@ export function counter(body: WireObject, key: string): bigint {
 function readToken(value: unknown): ReadToken {
   const token = object(value);
   if (
-    token.version !== 1 ||
+    counter(token, "version") !== 1n ||
     typeof token.database !== "string" ||
     !token.database ||
     typeof token.group !== "string" ||
@@ -140,14 +151,16 @@ function headerToken(encoded: string): ReadToken {
   if (!encoded || encoded.length > 8192 || /[^A-Za-z0-9_-]/.test(encoded)) {
     throw new TypeError("Invalid encoded read token");
   }
-  const bytes = Uint8Array.from(atob(encoded.replace(/-/g, "+").replace(/_/g, "/")), (c) =>
-    c.charCodeAt(0),
-  );
+  const base64 = encoded.replace(/-/g, "+").replace(/_/g, "/");
+  const decoded = atob(base64);
+  // atob accepts nonzero unused bits; Flower's URL_SAFE_NO_PAD decoder rejects them.
+  if (btoa(decoded).replace(/=+$/, "") !== base64) throw new TypeError("Noncanonical read token");
+  const bytes = Uint8Array.from(decoded, (c) => c.charCodeAt(0));
   return readToken(parseWireObject(new TextDecoder("utf-8", { fatal: true }).decode(bytes)));
 }
 
-function ordering(body: WireObject, response: HttpResponse): Ordering {
-  const result: Ordering = {};
+function ordering(body: WireObject, response: HttpResponse): CallMetadata {
+  const result: CallMetadata = {};
   for (const key of ["revision", "position"] as const) {
     if (key in body) result[key] = body[key] === null ? null : counter(body, key);
   }
@@ -187,11 +200,36 @@ function oneOf<T extends string>(value: unknown, choices: readonly T[]): value i
   return choices.some((choice) => choice === value);
 }
 
-function nativeProblem(problem: WireObject, response: HttpResponse) {
-  const { status, code, message, origin, execution, retryable } = problem;
+function httpInfo(
+  response?: HttpResponse,
+): Pick<FailureInfo, "status" | "headers" | "retryAfterMs"> {
+  if (!response) return {};
+  const { status, headers } = response;
+  const text = headers.get("retry-after");
+  if (!text) return { status, headers };
+  if (/^[0-9]+$/.test(text)) {
+    const digits = text.replace(/^0+/, "") || "0";
+    // Match the native transport's saturating millisecond conversion.
+    const limit = BigInt(maxU64);
+    const ms = digits.length > maxU64.length ? limit : BigInt(digits) * 1000n;
+    return { status, headers, retryAfterMs: ms > limit ? limit : ms };
+  }
+  // HTTP dates in gateway responses can use GMT explicitly or the older asctime form.
   if (
-    typeof status !== "number" ||
-    !Number.isInteger(status) ||
+    (/^[A-Za-z]+, /.test(text) && text.endsWith(" GMT")) ||
+    /^[A-Z][a-z]{2} [A-Z][a-z]{2} [ 0-9][0-9] [0-9]{2}:[0-9]{2}:[0-9]{2} [0-9]{4}$/.test(text)
+  ) {
+    const time = Date.parse(text.endsWith(" GMT") ? text : `${text} GMT`);
+    if (Number.isFinite(time))
+      return { status, headers, retryAfterMs: BigInt(Math.max(0, time - Date.now())) };
+  }
+  return { status, headers };
+}
+
+function nativeProblem(problem: WireObject, response: HttpResponse) {
+  const { code, message, origin, execution, retryable } = problem;
+  const status = Number(counter(problem, "status"));
+  if (
     status < 100 ||
     status > 999 ||
     status !== response.status ||
@@ -242,7 +280,6 @@ function legacyProblem(code: string, message: string, status: number) {
     execution = "not_started";
     retryable = true;
   }
-  if (unresolvedReceipt.has(code)) execution = "unknown";
   return { code, message, origin, execution, retryable };
 }
 
@@ -261,21 +298,24 @@ export function decodeFailure<E>(body: WireObject, response: HttpResponse): Call
     : legacyProblem(code, message, response.status);
   const info: FailureInfo & { code: string } = {
     ...parsed,
-    status: response.status,
-    headers: response.headers,
+    ...httpInfo(response),
     ...ordering(body, response),
   };
+  if (unresolvedReceipt.has(parsed.code) && parsed.execution !== "unknown") {
+    if (problem) info.reportedExecution = parsed.execution;
+    info.execution = "unknown";
+  }
   if (forward && "leader" in body)
     info.leader = body.leader === null ? null : counter(body, "leader");
   if (problem && "details" in problem) info.details = problem.details;
   else if ("details" in body) info.details = body.details;
   const advice = problem && "retry_after_ms" in problem ? problem : body;
   if ("retry_after_ms" in advice) {
-    info.retryAfterMs = advice.retry_after_ms === null ? null : counter(advice, "retry_after_ms");
-  } else {
-    const seconds = response.headers.get("retry-after");
-    if (seconds && /^[0-9]+$/.test(seconds) && seconds.length <= 20) {
-      info.retryAfterMs = BigInt(seconds) * 1000n;
+    const reported = advice.retry_after_ms === null ? null : counter(advice, "retry_after_ms");
+    if (info.retryAfterMs != null && (reported === null || info.retryAfterMs > reported)) {
+      info.reportedRetryAfterMs = reported;
+    } else {
+      info.retryAfterMs = reported;
     }
   }
 
@@ -315,7 +355,7 @@ export function transportError(
     message: cause instanceof Error ? cause.message : String(cause),
     execution,
     retryable: true,
-    ...(response && { status: response.status, headers: response.headers }),
+    ...httpInfo(response),
   };
 }
 
@@ -325,10 +365,20 @@ export function invalidResponse(message: string, response?: HttpResponse): CallE
     message,
     execution: "unknown",
     retryable: false,
-    ...(response && { status: response.status, headers: response.headers }),
+    ...httpInfo(response),
   };
 }
 
+export function decodeCall<T, E>(
+  text: string,
+  response: HttpResponse,
+  write: true,
+): WriteResult<T, E>;
+export function decodeCall<T, E>(
+  text: string,
+  response: HttpResponse,
+  write: boolean,
+): CallResult<T, E>;
 export function decodeCall<T, E>(
   text: string,
   response: HttpResponse,
@@ -338,6 +388,31 @@ export function decodeCall<T, E>(
     const version = response.headers.get("x-flower-protocol-version");
     if (version !== null && version !== "1")
       throw new TypeError(`Unsupported protocol version ${version}`);
+    if (response.status >= 200 && response.status < 300 && response.status !== 200) {
+      throw new TypeError(`Unexpected HTTP ${response.status} for a Flower call outcome`);
+    }
+    // The group dispatcher can refuse a body before the v1 header is added.
+    // Other non-JSON responses cannot establish whether a mutation was executed.
+    const plainRefusal =
+      (response.status === 413 && text === "request body too large") ||
+      (response.status === 400 && text === "request body failed");
+    if (
+      plainRefusal &&
+      response.headers.get("content-type")?.split(";")[0]?.trim() === "text/plain"
+    ) {
+      return {
+        ok: false,
+        error: {
+          kind: "server",
+          code: `status ${response.status}`,
+          message: text,
+          origin: "protocol",
+          execution: "not_started",
+          retryable: false,
+          ...httpInfo(response),
+        },
+      };
+    }
     const body = parseWireObject(text);
     if (body.ok === false) {
       const error = decodeFailure<E>(body, response);
@@ -359,7 +434,7 @@ export function decodeCall<T, E>(
         throw new TypeError(`Invalid ${key} in call outcome`);
       }
     }
-    if (body.ok !== true || !("value" in body) || response.status < 200 || response.status >= 300) {
+    if (body.ok !== true || !("value" in body) || response.status !== 200) {
       throw new TypeError("Invalid call outcome or HTTP status");
     }
     const meta = ordering(body, response);

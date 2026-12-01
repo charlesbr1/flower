@@ -36,6 +36,14 @@ export async function checkTypes(endpoint: string) {
   app.watch("pizza.tip", { shop: ["a", "b"], amount: 1 }, { onSnapshot() {} });
   // @ts-expect-error The watched query requires its own argument shape.
   app.watch("pizza.shop", "a", { onSnapshot() {} });
+  const alias = Math.random() > 0.5 ? "pizza.world" : "pizza.shop";
+  // @ts-expect-error A possibly selected shop method cannot receive world arguments.
+  await app.query(alias, {});
+  const tips = await app.mutate("pizza.tip", { shop: ["a", "b"], amount: 1 });
+  if (tips.ok) {
+    const ordering: [bigint, bigint] = [tips.revision, tips.position];
+    void ordering;
+  }
 
   const tasks = createClient<TaskQueries, TaskMutations>({ endpoint, db: "test", module: "tasks" });
   const outcome = await tasks.mutate("put_task", {

@@ -6,14 +6,19 @@ import { fileURLToPath } from "node:url";
 
 const sdk = fileURLToPath(new URL("../", import.meta.url));
 const consumer = mkdtempSync(join(tmpdir(), "flower-sdk-consumer-"));
+function runNpm(args, cwd = consumer) {
+  const cli = process.env.npm_execpath;
+  if (cli) run(process.execPath, [cli, ...args], cwd);
+  else run("npm", args, cwd);
+}
 function run(cmd, args, cwd = consumer) {
   execFileSync(cmd, args, { cwd, stdio: "inherit" });
 }
 
 try {
-  run("npm", ["pack", "--pack-destination", consumer], sdk);
+  runNpm(["pack", "--pack-destination", consumer], sdk);
   writeFileSync(join(consumer, "package.json"), JSON.stringify({ private: true, type: "module" }));
-  run("npm", [
+  runNpm([
     "install",
     "--offline",
     "--ignore-scripts",
@@ -30,6 +35,7 @@ try {
   run(process.execPath, [
     join(sdk, "node_modules/typescript/bin/tsc"),
     "--strict",
+    "--declaration",
     "--exactOptionalPropertyTypes",
     "--target",
     "es2022",

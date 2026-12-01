@@ -1,4 +1,5 @@
 import {
+  type CallError,
   type CallResult,
   decodeCall,
   invalidResponse,
@@ -48,7 +49,7 @@ type Args<C extends Contract<C>, K extends Alias<C>> = {
   : never;
 
 export interface FlowerClient<Q extends Contract<Q>, M extends Contract<M>> {
-  /** Clear all watches and retire prepared intents when switching accounts. */
+  /** Cancel pending requests, clear watches and retire prepared intents when switching accounts. */
   invalidateIdentity(): void;
   watch<K extends Alias<Q>>(
     name: K,
@@ -113,14 +114,21 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
   let identity = new AbortController();
   let lastCredentials: string | undefined;
 
-  function invalidateIdentity() {
+  function replaceIdentity(encoded: string | undefined) {
     const previous = identity;
-    identity = new AbortController();
-    lastCredentials = undefined;
+    const next = new AbortController();
+    identity = next;
+    lastCredentials = encoded;
     previous.abort();
+    return next.signal;
   }
 
-  function currentCredentials(): Json | undefined {
+  function invalidateIdentity() {
+    replaceIdentity(undefined);
+  }
+
+  function currentCredentials() {
+    const before = identity.signal;
     try {
       const provided = credentials?.();
       // Compare and send the same JSON snapshot. Object key order has no
@@ -136,21 +144,20 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
                   .map((key) => [key, value[key]]),
               );
             });
+      // A provider or toJSON hook can sign out while producing its snapshot.
+      if (before.aborted) return { credential: snapshot, owner: before };
       const encoded = JSON.stringify(snapshot);
-      if (encoded !== lastCredentials) {
-        invalidateIdentity();
-        lastCredentials = encoded;
-      }
-      return snapshot;
+      const owner = encoded === lastCredentials ? before : replaceIdentity(encoded);
+      return { credential: snapshot, owner };
     } catch (cause) {
-      invalidateIdentity();
+      if (!before.aborted) invalidateIdentity();
       throw cause;
     }
   }
 
   function body(name: string, args: unknown, extra: Record<string, unknown> = {}) {
-    const credential = currentCredentials();
-    return serialize({
+    const { credential, owner } = currentCredentials();
+    const payload = serialize({
       db,
       module,
       name,
@@ -158,6 +165,7 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
       ...extra,
       ...(credential === undefined ? {} : { credentials: credential }),
     });
+    return { payload, owner };
   }
 
   function post(path: "query" | "mutate" | "watch", payload: string, signal?: AbortSignal) {
@@ -173,77 +181,107 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
     });
   }
 
+  function cancelled(
+    signal: AbortSignal,
+    execution: "not_started" | "unknown",
+    response?: Response,
+  ): CallError<never> {
+    return { ...transportError(signal.reason, execution, response), retryable: false };
+  }
+
+  function identityChanged(execution: "not_started" | "unknown"): CallError<never> {
+    return {
+      kind: "authorization",
+      code: "client_identity_changed",
+      message: "This request belongs to a previous credential context",
+      execution,
+      retryable: false,
+    };
+  }
+
   function call<T, E>(
     path: "mutate",
-    payload: string,
+    requestBody: ReturnType<typeof body>,
     options: RequestOptions,
   ): Promise<WriteResult<T, E>>;
   function call<T, E>(
     path: "query",
-    payload: string,
+    requestBody: ReturnType<typeof body>,
     options: RequestOptions,
   ): Promise<CallResult<T, E>>;
   async function call<T, E>(
     path: "query" | "mutate",
-    payload: string,
+    { owner, payload }: ReturnType<typeof body>,
     { signal }: RequestOptions,
   ): Promise<CallResult<T, E>> {
-    if (signal?.aborted)
-      return {
-        ok: false,
-        error: { ...transportError(signal.reason, "not_started"), retryable: false },
+    if (owner.aborted) return { ok: false, error: identityChanged("not_started") };
+    if (signal?.aborted) return { ok: false, error: cancelled(signal, "not_started") };
+
+    const controller = new AbortController();
+    let interrupt!: () => void;
+    const interrupted = new Promise<never>((_, reject) => {
+      interrupt = () => {
+        controller.abort(owner.aborted ? owner.reason : signal?.reason);
+        reject(controller.signal.reason);
       };
+      owner.addEventListener("abort", interrupt, { once: true });
+      signal?.addEventListener("abort", interrupt, { once: true });
+    });
     let response: Response | undefined;
-    let bytes: ArrayBuffer;
+    async function receive() {
+      const reply = await post(path, payload, controller.signal);
+      response = reply;
+      // An injected Fetch implementation may still return a response after abort.
+      if (controller.signal.aborted) {
+        void reply.body?.cancel().catch(() => {});
+        throw controller.signal.reason;
+      }
+      // Tie body consumption to the same signal even for injected response streams.
+      const bytes = reply.body
+        ? await new Response(
+            reply.body.pipeThrough(new TransformStream(), { signal: controller.signal }),
+          ).arrayBuffer()
+        : new ArrayBuffer(0);
+      let raw: string;
+      try {
+        raw = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+      } catch {
+        return {
+          ok: false as const,
+          error: invalidResponse("Call response is not valid UTF-8", reply),
+        };
+      }
+      return decodeCall<T, E>(raw, reply, path === "mutate");
+    }
     try {
-      response = await post(path, payload, signal);
-      bytes = await response.arrayBuffer();
+      const result = await Promise.race([receive(), interrupted]);
+      if (!controller.signal.aborted) return result;
     } catch (cause) {
-      return {
-        ok: false,
-        error: { ...transportError(cause, "unknown", response), retryable: !signal?.aborted },
-      };
+      if (!controller.signal.aborted)
+        return { ok: false, error: transportError(cause, "unknown", response) };
+    } finally {
+      owner.removeEventListener("abort", interrupt);
+      signal?.removeEventListener("abort", interrupt);
     }
-    let raw: string;
-    try {
-      raw = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-    } catch {
-      return { ok: false, error: invalidResponse("Call response is not valid UTF-8", response) };
-    }
-    return decodeCall<T, E>(raw, response, path === "mutate");
+    const error = owner.aborted
+      ? identityChanged("unknown")
+      : cancelled(controller.signal, "unknown", response);
+    return { ok: false, error };
   }
 
-  function mutation(
-    name: string,
-    args: unknown,
-    { idempotencyKey = newKey() }: Pick<MutationOptions, "idempotencyKey">,
-  ) {
+  function mutationKey({ idempotencyKey = newKey() }: Pick<MutationOptions, "idempotencyKey">) {
     if (typeof idempotencyKey !== "string" || !idempotencyKey) {
       throw new TypeError("A mutation needs a nonempty string idempotency key");
     }
-    const payload = body(name, args, { idempotency_key: idempotencyKey });
-    return { idempotencyKey, payload, owner: identity.signal };
+    return idempotencyKey;
   }
 
   async function deliver<T, E>(
-    intent: ReturnType<typeof mutation>,
+    idempotencyKey: string,
+    requestBody: ReturnType<typeof body>,
     options: RequestOptions,
   ): Promise<MutationResult<T, E>> {
-    const { idempotencyKey, payload, owner } = intent;
-    if (owner.aborted) {
-      return {
-        ok: false,
-        idempotencyKey,
-        error: {
-          kind: "authorization",
-          code: "client_identity_changed",
-          message: "This mutation belongs to a previous credential context",
-          execution: "not_started",
-          retryable: false,
-        },
-      };
-    }
-    const outcome = await call<T, E>("mutate", payload, options);
+    const outcome = await call<T, E>("mutate", requestBody, options);
     return { ...outcome, idempotencyKey };
   }
 
@@ -254,7 +292,8 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
       args: NoInfer<Args<Q, K>>,
       options: WatchOptions<Q[K]["result"], Q[K]["errors"]>,
     ) {
-      const payload = body(name, args, { deltas: false });
+      if (options.signal?.aborted) return { latest: undefined, cancel() {} };
+      const { payload, owner } = body(name, args, { deltas: false });
       let first = true;
       return startWatch(
         (signal) => {
@@ -265,7 +304,7 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
           signal.throwIfAborted();
           return post("watch", payload, signal);
         },
-        identity.signal,
+        owner,
         options,
       );
     },
@@ -274,6 +313,8 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
       args: NoInfer<Args<Q, K>>,
       options: RequestOptions = {},
     ): Promise<CallResult<Q[K]["result"], Q[K]["errors"]>> {
+      if (options.signal?.aborted)
+        return { ok: false, error: cancelled(options.signal, "not_started") };
       return call<Q[K]["result"], Q[K]["errors"]>("query", body(name, args), options);
     },
     prepareMutation<K extends Alias<M>>(
@@ -281,12 +322,13 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
       args: NoInfer<Args<M, K>>,
       options: Pick<MutationOptions, "idempotencyKey"> = {},
     ): PreparedMutation<M[K]["result"], M[K]["errors"]> {
-      const intent = mutation(name, args, options);
+      const idempotencyKey = mutationKey(options);
+      const intent = body(name, args, { idempotency_key: idempotencyKey });
       return Object.freeze({
-        idempotencyKey: intent.idempotencyKey,
+        idempotencyKey,
         async send(options: RequestOptions = {}) {
           if (!intent.owner.aborted && !options.signal?.aborted) currentCredentials();
-          return deliver<M[K]["result"], M[K]["errors"]>(intent, options);
+          return deliver<M[K]["result"], M[K]["errors"]>(idempotencyKey, intent, options);
         },
       });
     },
@@ -295,7 +337,12 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
       args: NoInfer<Args<M, K>>,
       options: MutationOptions = {},
     ): Promise<MutationResult<M[K]["result"], M[K]["errors"]>> {
-      return deliver<M[K]["result"], M[K]["errors"]>(mutation(name, args, options), options);
+      const idempotencyKey = mutationKey(options);
+      if (options.signal?.aborted) {
+        return { ok: false, idempotencyKey, error: cancelled(options.signal, "not_started") };
+      }
+      const intent = body(name, args, { idempotency_key: idempotencyKey });
+      return deliver<M[K]["result"], M[K]["errors"]>(idempotencyKey, intent, options);
     },
   };
 }

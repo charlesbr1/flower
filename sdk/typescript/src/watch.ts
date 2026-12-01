@@ -217,11 +217,14 @@ export function startWatch<T, E>(
       // Fetch can hang before a response body exists. Flower's native client
       // bounds this part of each attempt separately from the stream heartbeat.
       const request = new AbortController();
-      const abort = () => request.abort(signal.reason);
-      signal.addEventListener("abort", abort, { once: true });
       const timeout = setTimeout(() => {
         request.abort(new Error("No watch response headers within 20 seconds"));
       }, 20_000);
+      const abort = () => {
+        clearTimeout(timeout);
+        request.abort(signal.reason);
+      };
+      signal.addEventListener("abort", abort, { once: true });
       try {
         const response = await connect(request.signal);
         clearTimeout(timeout);
@@ -248,7 +251,8 @@ export function startWatch<T, E>(
         error.kind === "authorization" ||
         error.status === 401 ||
         error.status === 403 ||
-        error.code === "watch_scope_changed";
+        // HubMessage::scope_changed is a host 503. A query can declare the same code.
+        (error.status === 503 && error.origin === "host" && error.code === "watch_scope_changed");
       // An intermediary may send its own 502/503 page before Flower answers.
       const gatewayFailure =
         error.kind === "invalid-response" &&

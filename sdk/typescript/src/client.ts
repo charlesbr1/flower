@@ -1,3 +1,9 @@
+import { type OfflineScope, scopeKey, viewKey } from "./offline-key.js";
+import {
+  invalidateOfflineScope,
+  type OfflineWatchOptions,
+  startOfflineWatch,
+} from "./offline-watch.js";
 import { type CallResult, decodeCall, transportError } from "./protocol.js";
 import { startWatch, type WatchOptions } from "./watch.js";
 
@@ -143,6 +149,22 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(optio
     });
   }
 
+  function watchPayload<T, E>(payload: string, options: WatchOptions<T, E>) {
+    let first = true;
+    return startWatch(
+      (signal) => {
+        // The first request already captured its credentials. Never continue a
+        // subscription in a new identity, even after a disconnected interval.
+        if (!first) currentCredentials();
+        first = false;
+        signal.throwIfAborted();
+        return post("watch", payload, signal);
+      },
+      identity.signal,
+      options,
+    );
+  }
+
   return {
     /** Clear all active and reconnecting watches synchronously at an account switch. */
     invalidateIdentity,
@@ -152,19 +174,26 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(optio
       options: WatchOptions<Q[K]["result"], Q[K]["errors"]>,
     ) {
       const payload = body(name, args, { deltas: false });
-      let first = true;
-      return startWatch(
-        (signal) => {
-          // The first request already captured its credentials. Never continue a
-          // subscription in a new identity, even after a disconnected interval.
-          if (!first) currentCredentials();
-          first = false;
-          signal.throwIfAborted();
-          return post("watch", payload, signal);
-        },
+      return watchPayload(payload, options);
+    },
+    watchOffline<K extends Alias<Q>>(
+      name: K,
+      args: NoInfer<Q[K]["args"]>,
+      options: OfflineWatchOptions<Q[K]["result"], Q[K]["errors"]>,
+    ) {
+      const scope = scopeKey(endpoint, db, module, options.scope);
+      const payload = body(name, args, { deltas: false });
+      const key = viewKey(options.version, name, JSON.parse(payload).args);
+      return startOfflineWatch<Q[K]["result"], Q[K]["errors"]>(
+        scope,
+        key,
         identity.signal,
+        (observer) => watchPayload(payload, observer),
         options,
       );
+    },
+    invalidateOfflineScope(scope: OfflineScope) {
+      return invalidateOfflineScope(scopeKey(endpoint, db, module, scope));
     },
     query<K extends Alias<Q>>(name: K, args: NoInfer<Q[K]["args"]>, options: RequestOptions = {}) {
       return call<Q[K]["result"], Q[K]["errors"]>("query", body(name, args), options);

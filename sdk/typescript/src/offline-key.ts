@@ -25,11 +25,11 @@ export function scopeKey(endpoint: URL, db: string, module: string, scope: Offli
   ]);
 }
 
-export function viewKey(version: string, name: string, serializedArgs: string): string {
+export function viewKey(version: string, name: string, wireArgs: unknown): string {
   nonempty(version, "view version");
   // Work from the wire encoding. A getter or toJSON on the caller's arguments
   // must never run a second time and select a different view from the request.
-  const args = JSON.parse(serializedArgs, (_key, value: unknown) => {
+  return JSON.stringify([version, name, wireArgs], (_key, value: unknown) => {
     if (value === null || typeof value !== "object" || Array.isArray(value)) return value;
     const record = value as Record<string, unknown>;
     // fromEntries creates own data properties, including "__proto__".
@@ -39,5 +39,4 @@ export function viewKey(version: string, name: string, serializedArgs: string): 
         .map((key) => [key, record[key]]),
     );
   });
-  return JSON.stringify([version, name, args]);
 }

@@ -1,0 +1,358 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { setImmediate as settled } from "node:timers/promises";
+import { createClient } from "@flower-local/browser";
+import { offlineStore, StaleView } from "../dist/offline-store.js";
+import { startOfflineWatch } from "../dist/offline-watch.js";
+
+const snapshot = (value, revision = 1n, incarnation = "1") => ({
+  value,
+  revision,
+  history: { group: "routes", incarnation },
+  reset: true,
+  id: 18446744073709551615n,
+});
+
+function memoryStore(initial) {
+  let generation = 1;
+  return {
+    entry: initial,
+    async claim(scope, key) {
+      return { scope, key, generation };
+    },
+    async current(lease) {
+      return lease.generation === generation;
+    },
+    async ifCurrent(lease, effect) {
+      if (lease.generation !== generation) return false;
+      effect();
+      return true;
+    },
+    async read() {
+      return this.entry;
+    },
+    async save(lease, entry) {
+      if (lease.generation !== generation) throw new StaleView();
+      this.entry = entry;
+      return true;
+    },
+    async invalidateView(lease) {
+      if (lease.generation !== generation) return false;
+      generation++;
+      this.entry = undefined;
+      return true;
+    },
+    async invalidateScope(_scope, lease) {
+      if (lease && lease.generation !== generation) return false;
+      generation++;
+      this.entry = undefined;
+      return true;
+    },
+  };
+}
+
+async function observe(t, store, signal, key = "routes") {
+  const states = [];
+  const errors = [];
+  const storageErrors = [];
+  let events;
+  const identity = new AbortController();
+  const subscription = startOfflineWatch(
+    "local-alice",
+    key,
+    identity.signal,
+    (callbacks) => {
+      events = callbacks;
+      return { cancel() {}, latest: undefined };
+    },
+    {
+      scope: { account: "local-alice" },
+      version: "v1",
+      signal,
+      onState: (state) => states.push(state),
+      onError: (error, reconnecting) => errors.push({ error, reconnecting }),
+      onStorageError: (error) => storageErrors.push(error),
+    },
+    store,
+  );
+  t.after(() => subscription.cancel());
+  await settled();
+  assert.ok(events, "The online watch has started");
+  return { events, states, errors, storageErrors, identity, subscription };
+}
+
+test("a server response wins even while the old IndexedDB read is still pending", async (t) => {
+  const old = { snapshot: snapshot(["former stop"]), confirmedAt: 12 };
+  const gate = Promise.withResolvers();
+  const store = memoryStore(old);
+  store.read = () => gate.promise;
+  const { states, events } = await observe(t, store);
+  const fresh = snapshot([], 9_007_199_254_740_993n);
+  events.onSnapshot(fresh);
+  await settled();
+  assert.deepEqual(states.at(-1)?.snapshot, fresh);
+  assert.equal(states.at(-1)?.kind, "confirmed");
+  assert.ok(Number.isFinite(states.at(-1).confirmedAt));
+  gate.resolve(old);
+  await settled();
+  assert.equal(
+    states.some(({ kind }) => kind === "cached"),
+    false,
+  );
+  assert.deepEqual(store.entry, { snapshot: fresh, confirmedAt: states.at(-1).confirmedAt });
+});
+
+test("a disconnect preserves the dated view and a new history replaces the whole result", async (t) => {
+  const old = {
+    snapshot: snapshot([{ stop: "garden", privateNote: "old" }], 150n),
+    confirmedAt: 10,
+  };
+  const store = memoryStore(old);
+  const { states, events, errors } = await observe(t, store);
+  assert.equal(states.at(-1)?.kind, "cached");
+  assert.deepEqual(states.at(-1).snapshot, old.snapshot);
+  assert.equal(states.at(-1).confirmedAt, old.confirmedAt);
+  const offline = { kind: "transport", retryable: true };
+  events.onError(offline, true);
+  await settled();
+  assert.deepEqual(errors, [{ error: offline, reconnecting: true }]);
+  assert.deepEqual(store.entry, old);
+
+  const changed = snapshot([{ stop: "garden" }], 1n, "2");
+  events.onSnapshot(changed);
+  await settled();
+  assert.deepEqual(states.at(-1)?.snapshot, changed);
+  assert.deepEqual(store.entry.snapshot, changed);
+  const confirmedAt = states.at(-1).confirmedAt;
+  events.onError(offline, true);
+  await settled();
+  assert.equal(states.at(-1)?.kind, "cached");
+  assert.equal(states.at(-1).confirmedAt, confirmedAt);
+  assert.deepEqual(store.entry.snapshot, changed);
+  const empty = snapshot(null, 2n, "2");
+  events.onSnapshot(empty);
+  await settled();
+  assert.equal(states.at(-1)?.kind, "confirmed");
+  assert.deepEqual(store.entry.snapshot, empty);
+});
+
+test("the most recent confirmation survives a burst while the first write is blocked", async (t) => {
+  const store = memoryStore();
+  const write = store.save.bind(store);
+  const gate = Promise.withResolvers();
+  let calls = 0;
+  store.save = async (lease, entry) => {
+    calls++;
+    if (calls === 1) {
+      await gate.promise;
+    }
+    return write(lease, entry);
+  };
+  const { events, states } = await observe(t, store);
+  events.onSnapshot(snapshot(1));
+  await settled();
+  assert.equal(calls, 1, "The leading write is in flight");
+  for (let id = 2; id <= 32; id++) events.onSnapshot(snapshot(id, BigInt(id)));
+  gate.resolve();
+  await settled();
+  assert.equal(states.at(-1)?.snapshot.value, 32);
+  assert.equal(store.entry.snapshot.value, 32);
+  assert.ok(calls < 32, `Expected coalesced writes, saw ${calls}`);
+});
+
+test("coalescing keeps the reset baseline even when the final wire snapshot is not a reset", async (t) => {
+  const store = memoryStore();
+  const gate = Promise.withResolvers();
+  let started = false;
+  store.save = async (_lease, entry, resetBaseline) => {
+    if (!started) {
+      started = true;
+      await gate.promise;
+    }
+    if (store.entry && entry.snapshot.revision < store.entry.snapshot.revision && !resetBaseline) {
+      return false;
+    }
+    store.entry = entry;
+    return true;
+  };
+  const { events, states } = await observe(t, store);
+  events.onSnapshot(snapshot(["old"], 50n));
+  await settled();
+  events.onSnapshot(snapshot([], 1n));
+  events.onSnapshot({ ...snapshot(["new"], 2n), reset: false });
+  gate.resolve();
+  await settled();
+  assert.equal(states.at(-1)?.kind, "confirmed");
+  assert.deepEqual(store.entry.snapshot.value, ["new"]);
+  assert.equal(store.entry.snapshot.reset, false);
+});
+
+test("a superseded same-history response cannot replace the newer view on screen", async (t) => {
+  const current = { snapshot: snapshot("fresh", 5n), confirmedAt: 123 };
+  const store = memoryStore(current);
+  store.save = async () => false; // Another tab already saved the newer revision.
+  const { events, states } = await observe(t, store);
+  events.onSnapshot({ ...snapshot("older", 4n), reset: false });
+  await settled();
+  assert.equal(store.entry, current);
+  assert.deepEqual(states.at(-1)?.snapshot, current.snapshot);
+  assert.equal(
+    states.some((s) => s.snapshot?.value === "older"),
+    false,
+  );
+});
+
+test("both unopenable storage and a failed put are reported while watch stays online", async (t) => {
+  for (const [operation, name] of [
+    ["claim", "SecurityError"],
+    ["save", "QuotaExceededError"],
+  ]) {
+    const store = memoryStore();
+    store[operation] = async () => {
+      throw new DOMException("Storage unavailable", name);
+    };
+    const { states, storageErrors, events, subscription } = await observe(t, store);
+    events.onSnapshot(snapshot("live"));
+    await settled();
+    assert.equal(states.at(-1)?.kind, "confirmed", name);
+    assert.equal(states.at(-1).snapshot.value, "live");
+    assert.ok(storageErrors.length > 0, name);
+    assert.equal(store.entry, undefined);
+    subscription.cancel();
+  }
+});
+
+test("a confirmed denial clears the view and suppresses a late read and callback", async (t) => {
+  const old = { snapshot: snapshot(["private"]), confirmedAt: 123 };
+  const store = memoryStore(old);
+  const gate = Promise.withResolvers();
+  store.read = () => gate.promise;
+  const { states, events, errors } = await observe(t, store);
+  const denied = { kind: "authorization", status: 403, code: "forbidden" };
+  events.onError(denied, false);
+  events.onSnapshot(snapshot(["late"]));
+  gate.resolve(old);
+  await settled();
+  assert.equal(store.entry, undefined);
+  assert.deepEqual(errors, [{ error: denied, reconnecting: false }]);
+  assert.ok(states.length > 0);
+  assert.ok(states.every(({ kind }) => kind === "empty"));
+});
+
+test("a fenced lease suppresses a late source event before the invalidation notification", async (t) => {
+  const store = memoryStore();
+  const { events, states } = await observe(t, store);
+  await store.invalidateScope("local-alice");
+  events.onSnapshot(snapshot("previous session"));
+  await settled();
+  assert.equal(store.entry, undefined);
+  assert.ok(states.every(({ kind }) => kind === "empty"));
+});
+
+test("abort suppresses all late reads, callbacks and writes", async (t) => {
+  const user = new AbortController();
+  const gate = Promise.withResolvers();
+  const store = memoryStore();
+  store.read = () => gate.promise;
+  const { events, states } = await observe(t, store, user.signal);
+  user.abort();
+  events.onSnapshot(snapshot("aborted"));
+  gate.resolve({ snapshot: snapshot("old"), confirmedAt: 1 });
+  await settled();
+  assert.equal(
+    states.some(({ kind }) => kind !== "empty"),
+    false,
+  );
+  assert.equal(store.entry, undefined);
+});
+
+test("watch_scope_changed fences all watches in the old scope before a late callback", async (t) => {
+  const store = memoryStore();
+  const scopeInvalidation = t.mock.method(store, "invalidateScope");
+  const sibling = await observe(t, store, undefined, "another-query");
+  const { events, states } = await observe(t, store);
+  events.onSnapshot(snapshot("Alice"));
+  await settled();
+  events.onError({ kind: "server", status: 503, code: "watch_scope_changed" }, false);
+  await settled();
+  assert.equal(scopeInvalidation.mock.callCount(), 1);
+  assert.equal(store.entry, undefined);
+  const mark = states.length;
+  sibling.events.onSnapshot(snapshot("late result from another query"));
+  events.onSnapshot(snapshot("old scope"));
+  await settled();
+  assert.ok(sibling.states.every(({ kind }) => kind === "empty"));
+  assert.ok(states.slice(mark).every(({ kind }) => kind === "empty"));
+  assert.equal(states.at(-1)?.kind, "empty");
+  assert.equal(store.entry, undefined);
+});
+
+test("rotating a credential reuses the same local view and the exact serialized request arguments", async (t) => {
+  let bearer = "first-user-credential";
+  const store = memoryStore();
+  for (const [name, method] of Object.entries(store)) {
+    if (typeof method === "function") t.mock.method(offlineStore, name, method.bind(store));
+  }
+  const watched = [];
+  const client = createClient({
+    endpoint: "https://flower.test",
+    db: "db",
+    module: "tasks",
+    credentials: () => ({ bearer }),
+    fetch: async (_url, init) => {
+      const payload = JSON.parse(init.body);
+      watched.push(payload);
+      if (watched.length > 1) throw new TypeError("disconnected");
+      const data = new TextEncoder().encode(
+        'event: snapshot\ndata: {"value":["stop"],"revision":1}\n\n',
+      );
+      return new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(data);
+          },
+        }),
+        { headers: { "content-type": "text/event-stream" } },
+      );
+    },
+  });
+  const firstStates = [];
+  const options = { scope: { account: "opaque-a" }, version: "v1" };
+  let reads = 0;
+  const args = {
+    get take() {
+      return ++reads;
+    },
+  };
+  const first = client.watchOffline("routes", args, {
+    ...options,
+    onState: (state) => firstStates.push(state),
+    onStorageError: assert.fail,
+  });
+  t.after(() => first.cancel());
+  await settled();
+  assert.equal(reads, 1, "The network request and view key share the same wire arguments");
+  assert.deepEqual(watched[0].args, { take: 1 });
+  assert.equal(firstStates.at(-1)?.kind, "confirmed");
+  bearer = "second-user-credential";
+  const reopened = [];
+  const second = client.watchOffline(
+    "routes",
+    { take: 1 },
+    {
+      ...options,
+      onState: (state) => reopened.push(state),
+      onStorageError: assert.fail,
+    },
+  );
+  t.after(() => second.cancel());
+  await settled();
+  assert.deepEqual(watched[1].credentials, { bearer });
+  assert.equal(firstStates.at(-1)?.kind, "empty");
+  assert.deepEqual(reopened.at(-1)?.snapshot.value, ["stop"]);
+  assert.equal(reopened.at(-1)?.kind, "cached");
+  const claimCalls = offlineStore.claim.mock.calls;
+  assert.equal(claimCalls.length, 2);
+  assert.deepEqual(claimCalls[0].arguments, claimCalls[1].arguments);
+  assert.doesNotMatch(JSON.stringify(claimCalls[0].arguments), /credential/);
+});

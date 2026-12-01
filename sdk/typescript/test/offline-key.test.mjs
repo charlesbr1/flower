@@ -31,7 +31,7 @@ test("only the deployment origin enters the key, along with db, module and local
 });
 
 test("view keys normalize wire objects while preserving arrays, types and data properties", () => {
-  const key = (wire) => viewKey("contract-1", "tasks.route", wire);
+  const key = (wire) => viewKey("contract-1", "tasks.route", JSON.parse(wire));
   assert.equal(
     key('{"q":[{"z":0,"__proto__":null,"10":1,"2":3,"01":"a"}],"a":true}'),
     key('{ "a": true, "q": [{"01":"a","2":3,"10":1,"__proto__":null,"z":0}] }'),
@@ -46,14 +46,14 @@ test("view keys normalize wire objects while preserving arrays, types and data p
   ]) {
     assert.notEqual(key(left), key(right));
   }
-  assert.notEqual(key("[]"), viewKey("contract-2", "tasks.route", "[]"));
-  assert.notEqual(key("[]"), viewKey("contract-1", "tasks.other", "[]"));
+  assert.notEqual(key("[]"), viewKey("contract-2", "tasks.route", []));
+  assert.notEqual(key("[]"), viewKey("contract-1", "tasks.other", []));
 });
 
 test("missing local identities and versions fail before persistence", () => {
   for (const invalid of [{}, { account: "" }, { account: "alice", organization: "" }]) {
     assert.throws(() => scopeKey(endpoint, "db", "tasks", invalid), TypeError);
   }
-  assert.throws(() => viewKey("", "tasks.route", "null"), TypeError);
+  assert.throws(() => viewKey("", "tasks.route", null), TypeError);
   assert.throws(() => scopeKey(new URL("file:///tasks"), "db", "tasks", scope), TypeError);
 });

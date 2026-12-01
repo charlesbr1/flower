@@ -133,7 +133,9 @@ async function transaction<T>(
       try {
         tx.abort();
       } catch {
-        // The transaction may already have committed.
+        // A commit can win the timer race before its completion event runs.
+        // Only the ensuing complete/abort event can tell us its outcome.
+        return;
       }
       reject(new Error("Offline storage transaction timed out"));
     }, TIMEOUT_MS);
@@ -161,13 +163,17 @@ function address({ scope, key }: Address) {
 
 interface LeaseRecord {
   generation: string;
+  // A denied view with an unreadable journal keeps only a witness for an
+  // already-queued, conditional scope erase. It cannot authorize reads/writes.
+  retired?: true;
   // Only an identified history gives revisions a common ordering.
   history?: NonNullable<WatchSnapshot<unknown>["history"]>;
   revision?: bigint;
 }
 
 async function leaseRecord(tx: IDBTransaction, view: Address): Promise<LeaseRecord | undefined> {
-  return result(tx.objectStore(LEASES).get(address(view)));
+  const record: LeaseRecord | undefined = await result(tx.objectStore(LEASES).get(address(view)));
+  return typeof record?.generation === "string" && record.generation.length ? record : undefined;
 }
 
 async function targetsCurrent(tx: IDBTransaction, target: EraseTarget) {
@@ -178,7 +184,7 @@ async function targetsCurrent(tx: IDBTransaction, target: EraseTarget) {
 
 async function checkedRecord(tx: IDBTransaction, lease: ViewLease) {
   const record = await leaseRecord(tx, lease);
-  if (!record || record.generation !== lease.generation) return undefined;
+  if (!record || record.retired || record.generation !== lease.generation) return undefined;
   for (const target of pendingErasures(lease.scope, lease.key)) {
     if (await targetsCurrent(tx, target)) return undefined;
   }
@@ -216,14 +222,32 @@ async function invalidate(target: EraseTarget, stillCurrent = () => true): Promi
   const operation = transaction([LEASES, VIEWS], "readwrite", async (tx) => {
     // Wait until this transaction actually holds the lock before checking
     // an unleased caller's session (another tab may have invalidated it).
-    await result(
-      tx.objectStore(LEASES).getKey([target.scope, target.guard?.key ?? target.key ?? ""]),
-    );
-    const valid = await targetsCurrent(tx, target);
-    const pending = pendingErasures(target.scope, target.key);
+    const issuer = await leaseRecord(tx, {
+      scope: target.scope,
+      key: target.guard?.key ?? target.key ?? "",
+    });
+    const valid =
+      !target.guard || (!issuer?.retired && issuer?.generation === target.guard.generation);
+    let pending: ReturnType<typeof pendingErasures> = [];
+    let journalUnreadable = false;
+    try {
+      pending = pendingErasures(target.scope, target.key);
+    } catch {
+      journalUnreadable = true;
+    }
     if (pending.length) await replay(tx, pending);
     const removed = valid && stillCurrent();
-    if (removed) erase(tx, target);
+    if (removed) {
+      erase(tx, target);
+      if (journalUnreadable && target.key !== undefined && issuer) {
+        // The payload is gone. Preserve only the proof needed to replay a wider
+        // outstanding erasure once Web Storage is accessible again.
+        tx.objectStore(LEASES).put({ generation: issuer.generation, retired: true }, [
+          target.scope,
+          target.key,
+        ]);
+      }
+    }
     return { removed, pending };
   });
   const outcome = await operation.catch(async (error: unknown) => {
@@ -285,6 +309,27 @@ function storedView<T>(record: StoredView<T> | undefined): StoredView<T> | undef
   };
 }
 
+async function evictionKey(views: IDBObjectStore, savedKey: string[], count: number) {
+  const ordered = views.index(CONFIRMATIONS);
+  if ((await result(ordered.count())) < count) {
+    // An incompatible row with no indexable timestamp is not an eviction
+    // candidate in the date index. Find it by primary key without loading values.
+    const [all, dated] = await Promise.all([
+      result(views.getAllKeys()),
+      result(ordered.getAllKeys()),
+    ]);
+    return all.find(
+      (key) =>
+        indexedDB.cmp(key, savedKey) !== 0 &&
+        !dated.some((other) => indexedDB.cmp(key, other) === 0),
+    );
+  }
+  const [first, second] = await result(ordered.getAllKeys(undefined, 2));
+  // A clock adjustment or a timestamp tie can make this very write the
+  // oldest. Always keep it and evict the oldest other confirmed view.
+  return first !== undefined && indexedDB.cmp(first, savedKey) === 0 ? second : first;
+}
+
 export const offlineStore = {
   async claim(scope: string, key: string): Promise<ViewLease> {
     for (;;) {
@@ -299,12 +344,20 @@ export const offlineStore = {
           await replay(tx, pending);
           return { pending };
         }
-        if (existing) return { generation: existing.generation };
-        if ((await result(leases.count())) >= MAX_LEASES) {
+        if (existing && !existing.retired) return { generation: existing.generation };
+        const id = [scope, key];
+        if (
+          !existing &&
+          (await result(leases.count())) >= MAX_LEASES &&
+          (await result(leases.getKey(id))) === undefined
+        ) {
           throw new Error("Offline view limit reached. Invalidate unused scopes to release space.");
         }
         const generation = crypto.getRandomValues(new Uint32Array(4)).join("-");
-        await result(leases.add({ generation }, [scope, key]));
+        // An orphaned payload (e.g. incompatible lease metadata) belongs to
+        // a different generation even if the scope and view address match.
+        tx.objectStore(VIEWS).delete(id);
+        await result(leases.put({ generation }, id));
         return { generation };
       });
       if (outcome.pending === undefined) return { scope, key, generation: outcome.generation };
@@ -346,12 +399,16 @@ export const offlineStore = {
         previous.history &&
         history.group === previous.history.group &&
         history.incarnation === previous.history.incarnation;
+      // The transport marks the first frame and transitions to a new identified
+      // history as resets. An ordinary frame from another established history
+      // is a delayed writer. Explicit resets from different histories have no
+      // comparable order, so the last committed reset establishes the baseline.
       if (
         !resetBaseline &&
         !reset &&
-        sameHistory &&
-        previous.revision !== undefined &&
-        revision < previous.revision
+        history &&
+        previous.history &&
+        (!sameHistory || (previous.revision !== undefined && revision < previous.revision))
       ) {
         return false;
       }
@@ -367,13 +424,11 @@ export const offlineStore = {
       }
       const views = tx.objectStore(VIEWS);
       await result(views.put(view, key));
-      if ((await result(views.count())) > MAX_VIEWS) {
-        const [first, second] = await result(views.index(CONFIRMATIONS).getAllKeys(undefined, 2));
-        if (first === undefined || second === undefined)
-          throw new Error("Missing offline view confirmations");
-        // A clock adjustment or a timestamp tie can make this very write the
-        // oldest. Always keep it and evict the oldest other confirmed view.
-        await result(views.delete(indexedDB.cmp(first, key) === 0 ? second : first));
+      const count = await result(views.count());
+      if (count > MAX_VIEWS) {
+        const remove = await evictionKey(views, key, count);
+        if (remove === undefined) throw new Error("Missing offline eviction candidate");
+        await result(views.delete(remove));
       }
       return true;
     });

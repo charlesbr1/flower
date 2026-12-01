@@ -25,18 +25,14 @@ function read(storage: Storage): Intent[] {
 }
 
 export function pendingErasures(scope: string, key?: string): Intent[] {
-  let storage: Storage | undefined;
-  try {
-    storage = globalThis.localStorage;
-  } catch {
-    // Browsers without Web Storage can still use transactional IndexedDB.
-  }
-  return storage
-    ? read(storage).filter(
-        (item) =>
-          item.scope === scope && (key === undefined || item.key === undefined || item.key === key),
-      )
-    : [];
+  // The pending erase may have been recorded by another tab while IndexedDB
+  // was down. An unreadable journal provides no evidence that a lease is safe.
+  const storage = globalThis.localStorage;
+  if (!storage) throw new Error("Offline erasure journal is unavailable");
+  return read(storage).filter(
+    (item) =>
+      item.scope === scope && (key === undefined || item.key === undefined || item.key === key),
+  );
 }
 
 // localStorage has no compare-and-swap. Serialize changes to the single

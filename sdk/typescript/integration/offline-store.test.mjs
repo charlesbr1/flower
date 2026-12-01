@@ -164,7 +164,11 @@ test(
     assert.deepEqual(await save(a, high - 1n, "7", false), [false, high]);
     assert.deepEqual(await save(a, 3n, "7", false, true), [true, 3n]);
     assert.deepEqual(await save(a, 2n, "7", true), [true, 2n]);
-    assert.deepEqual(await save(b, 1n, "8", false), [true, 1n]);
+    assert.deepEqual(await save(b, 1n, "8", true), [true, 1n]);
+    // The old tab wakes after the other tab's reset. Even a numerically higher
+    // ordinary frame from the retired history cannot restore its rows.
+    assert.deepEqual(await save(a, high, "7", false), [false, 1n]);
+    assert.deepEqual(await save(b, 0n, "9", false, true), [true, 0n]);
 
     const validation = await b.evaluate(async (lease) => {
       const { offlineStore } = await import("/sdk/offline-store.js");
@@ -207,6 +211,39 @@ test(
           extra: "unexpected",
           snapshot: { ...good.snapshot, extra: "unexpected" },
         });
+        // A valid envelope with an absent/incompatible lease still belongs to
+        // its former generation. Re-admission must start without that payload.
+        for (const metadata of [undefined, { generation: "" }]) {
+          await new Promise((resolve, reject) => {
+            const tx = db.transaction(["views", "leases"], "readwrite");
+            const key = [lease.scope, lease.key];
+            const leases = tx.objectStore("leases");
+            if (metadata) leases.put(metadata, key);
+            else leases.delete(key);
+            tx.objectStore("views").put(good, key);
+            tx.oncomplete = resolve;
+            tx.onabort = () => reject(tx.error);
+          });
+          const fresh = await offlineStore.claim(lease.scope, lease.key);
+          if (!fresh.generation || (await offlineStore.read(fresh)) !== undefined) return false;
+        }
+        // A missing confirmation timestamp has no index entry. Even a cache
+        // full of these incompatible rows must admit and retain new snapshots.
+        await new Promise((resolve, reject) => {
+          const tx = db.transaction("views", "readwrite");
+          const views = tx.objectStore("views");
+          views.clear();
+          for (let i = 0; i < 64; i++)
+            views.put({ snapshot: good.snapshot }, ["broken", String(i)]);
+          tx.oncomplete = resolve;
+          tx.onabort = () => reject(tx.error);
+        });
+        for (const key of ["one", "two"]) {
+          const fresh = await offlineStore.claim("healthy", key);
+          await offlineStore.save(fresh, good);
+        }
+        const retained = await offlineStore.read(await offlineStore.claim("healthy", "one"));
+        if (!retained) return false;
         return (
           stripped?.snapshot.value === null &&
           !("extra" in stripped) &&
@@ -513,5 +550,158 @@ test(
       safeRoot: "current root",
       prefixErased: true,
     });
+  },
+);
+
+test(
+  "an inaccessible erasure journal cannot disclose a denied view or prevent physical logout",
+  { timeout: 45_000 },
+  async (t) => {
+    const proxy = await harness(t);
+    const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN });
+    t.after(() => browser.close());
+    const page = await browser.newPage();
+    await page.goto(proxy.url);
+    const result = await page.evaluate(async () => {
+      const { offlineStore: store } = await import("/sdk/offline-store.js");
+      const denied = await store.claim("a", "route");
+      const sibling = await store.claim("a", "list");
+      const other = await store.claim("b", "route");
+      const entry = {
+        confirmedAt: 12,
+        snapshot: { value: "previously authorized", revision: 1n, reset: true },
+      };
+      for (const lease of [denied, sibling, other]) await store.save(lease, entry);
+      const original = IDBDatabase.prototype.transaction;
+      IDBDatabase.prototype.transaction = () => {
+        throw new DOMException("IDB unavailable", "UnknownError");
+      };
+      try {
+        await store.invalidateScope("a", denied);
+        throw new Error("Missing failed erase");
+      } catch (error) {
+        if (error.name !== "UnknownError") throw error;
+      } finally {
+        IDBDatabase.prototype.transaction = original;
+      }
+
+      async function blocked(op) {
+        try {
+          await op();
+          return false;
+        } catch {
+          return true;
+        }
+      }
+      const storage = Object.getOwnPropertyDescriptor(window, "localStorage");
+      Object.defineProperty(window, "localStorage", {
+        configurable: true,
+        get() {
+          throw new DOMException("Web Storage denied", "SecurityError");
+        },
+      });
+      let noCache;
+      let narrow;
+      try {
+        noCache =
+          (await blocked(() => store.claim(sibling.scope, sibling.key))) &&
+          (await blocked(() => store.read(sibling))) &&
+          (await blocked(() => store.save(sibling, entry)));
+        // Also deny the issuing view while the earlier, broader intent is unreadable.
+        narrow = await store.invalidateView(denied);
+      } finally {
+        Object.defineProperty(window, "localStorage", storage);
+      }
+
+      // Some browsers expose the Storage object but reject individual operations.
+      const getItem = Storage.prototype.getItem;
+      Storage.prototype.getItem = () => {
+        throw new DOMException("Web Storage denied", "SecurityError");
+      };
+      let loggedOut;
+      try {
+        loggedOut = await store.invalidateScope("b");
+      } finally {
+        Storage.prototype.getItem = getItem;
+      }
+
+      const remaining = await new Promise((resolve, reject) => {
+        const open = indexedDB.open("flower.offline-views");
+        open.onerror = () => reject(open.error);
+        open.onsuccess = () => {
+          const db = open.result;
+          const tx = db.transaction("views");
+          const keys = tx.objectStore("views").getAllKeys();
+          tx.oncomplete = () => {
+            db.close();
+            resolve(keys.result);
+          };
+          tx.onabort = () => {
+            db.close();
+            reject(tx.error);
+          };
+        };
+      });
+      const newSibling = await store.claim(sibling.scope, sibling.key);
+      return {
+        noCache,
+        narrow,
+        loggedOut,
+        remaining,
+        earlierScopeErased:
+          newSibling.generation !== sibling.generation &&
+          (await store.read(newSibling)) === undefined,
+      };
+    });
+    assert.deepEqual(result, {
+      noCache: true,
+      narrow: true,
+      loggedOut: true,
+      remaining: [["a", "list"]],
+      earlierScopeErased: true,
+    });
+  },
+);
+
+test(
+  "a timeout racing committed deletion observes the IndexedDB outcome",
+  { timeout: 45_000 },
+  async (t) => {
+    const proxy = await harness(t);
+    const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN });
+    t.after(() => browser.close());
+    const page = await browser.newPage();
+    await page.goto(proxy.url);
+    const queued = await page.evaluate(async () => {
+      const { offlineStore: store } = await import("/sdk/offline-store.js");
+      await store.claim("a", "route");
+      const completed = Promise.withResolvers();
+      const descriptor = Object.getOwnPropertyDescriptor(IDBTransaction.prototype, "oncomplete");
+      Object.defineProperty(IDBTransaction.prototype, "oncomplete", {
+        ...descriptor,
+        set(callback) {
+          descriptor.set.call(this, (event) => completed.resolve(() => callback.call(this, event)));
+        },
+      });
+      const set = window.setTimeout;
+      let expire;
+      window.setTimeout = (fn, delay, ...args) => {
+        if (delay === 5000) expire = fn;
+        return set(fn, delay, ...args);
+      };
+      try {
+        const erase = store.invalidateScope("a");
+        // The database has committed, but the SDK's completion notification was delayed.
+        const notify = await completed.promise;
+        expire();
+        notify();
+        await erase;
+        return localStorage.getItem("flower.offline-pending-erasures.v1");
+      } finally {
+        window.setTimeout = set;
+        Object.defineProperty(IDBTransaction.prototype, "oncomplete", descriptor);
+      }
+    });
+    assert.equal(queued, null);
   },
 );

@@ -166,7 +166,10 @@ export function startOfflineWatch<T, E>(
     if (active) notify(() => options.onStorageError?.(error));
   }
 
-  async function recheck() {
+  async function recheck(matchingErasure = false) {
+    // When Web Storage is blocked, the targeted notice is the only evidence
+    // of a later erase while a denial body is still in flight.
+    if (refused && matchingErasure && revocationStamp() === undefined) return clear();
     await starting; // An earlier notice can arrive while a new generation is being acquired.
     if (!active || refused) return;
     if (!lease) return clear();
@@ -301,7 +304,7 @@ export function startOfflineWatch<T, E>(
     } catch (cause) {
       storageError(cause);
     }
-    announce(notice);
+    announce(notice, recheck);
     return receipt;
   }
 
@@ -348,6 +351,7 @@ export function startOfflineWatch<T, E>(
       while (active && !refused && pendingError) {
         const event = pendingError;
         pendingError = undefined;
+        if (!options.onError && (connected || latest?.kind !== "confirmed")) continue;
         // A server error can carry personal fields too. Check the same lease
         // before passing it on, even if a cross-tab notice has been delayed.
         await deliver("stream", () => {
@@ -398,13 +402,35 @@ export function startOfflineWatch<T, E>(
     },
   };
 
+  function admissionChanged() {
+    if (!active) return;
+    clear();
+    // An empty first visit normally keeps streaming. Tell the application
+    // when it must instead reopen explicitly under the current identity.
+    if (!identity.aborted && !external?.aborted && handle.subscription.latest?.kind === "empty") {
+      notify(() =>
+        options.onError?.(
+          {
+            kind: "authorization",
+            code: "client_offline_view_changed",
+            message:
+              "The offline view changed while opening. Reopen it under the current identity.",
+            execution: "not_started",
+            retryable: false,
+          },
+          false,
+        ),
+      );
+    }
+  }
+
   async function start() {
     await withScopeLock(scope, "shared", async (locked) => {
       if (!active) return;
       if (locked && admission) {
-        if (!(await canAdmit(admission, scope, key))) return clear();
+        if (!(await canAdmit(admission, scope, key))) return admissionChanged();
         if (!active) return;
-      } else if (stamp !== revocationStamp()) return clear();
+      } else if (stamp !== revocationStamp()) return admissionChanged();
       try {
         lease = await store.claim(scope, key);
       } catch (error) {
@@ -413,8 +439,8 @@ export function startOfflineWatch<T, E>(
       // A coordinated erase of this scope cannot overtake the claim. An
       // uncoordinated erase may have created a new generation in the meantime.
       if (locked && admission && lease) {
-        if (!stillCoordinated(admission)) clear();
-      } else if (stamp !== revocationStamp()) clear();
+        if (!stillCoordinated(admission)) admissionChanged();
+      } else if (stamp !== revocationStamp()) admissionChanged();
     });
     if (!active) return;
     // Acquire the session generation before the first request. The snapshot

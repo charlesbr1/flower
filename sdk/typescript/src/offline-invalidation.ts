@@ -8,7 +8,7 @@ interface Notice {
 
 interface Listener extends Notice {
   clear(): void;
-  recheck(): void;
+  recheck(matchingErasure?: boolean): void;
 }
 
 const listeners = new Set<Listener>();
@@ -116,7 +116,7 @@ export function listen(listener: Listener) {
           (data.key !== undefined && typeof data.key !== "string")
         )
           return;
-        for (const other of matching(data)) other.recheck();
+        for (const other of matching(data)) other.recheck(true);
       };
     }
   }
@@ -136,7 +136,7 @@ export function clearLocalScope(scope: string) {
   for (const listener of matching({ scope })) listener.clear();
 }
 
-export function announce(notice: Notice) {
+export function announce(notice: Notice, origin?: Listener["recheck"]) {
   const sender = channel ?? openChannel();
   let posted = false;
   try {
@@ -163,5 +163,7 @@ export function announce(notice: Notice) {
       /* Storage is disabled. */
     }
   }
-  for (const listener of matching(notice)) listener.recheck();
+  for (const listener of matching(notice)) {
+    if (listener.recheck !== origin) listener.recheck(true);
+  }
 }

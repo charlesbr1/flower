@@ -257,6 +257,10 @@ test(
     await old.firstState;
     assert.equal(old.events, undefined);
     assert.deepEqual(old.states, [{ kind: "empty" }]);
+    assert.deepEqual(
+      old.errors.map(({ error, reconnecting }) => [error.code, error.execution, reconnecting]),
+      [["client_offline_view_changed", "not_started", false]],
+    );
     const fresh = await observe(t, store);
     fresh.events.onSnapshot(snapshot("current"));
     await settled();
@@ -700,6 +704,86 @@ test(
     }
   },
 );
+
+test(
+  "a matching cross-tab logout suppresses a late 403 body when Web Storage is blocked",
+  { timeout: 5000 },
+  async (t) => {
+    browserLocks(t);
+    Object.defineProperty(window, "localStorage", {
+      get() {
+        throw new DOMException("Storage blocked", "SecurityError");
+      },
+    });
+    const original = globalThis.BroadcastChannel;
+    let channel;
+    globalThis.BroadcastChannel = class {
+      constructor() {
+        channel = this;
+      }
+      postMessage() {}
+      close() {}
+    };
+    t.after(() => {
+      globalThis.BroadcastChannel = original;
+    });
+    const details = { kind: "authorization", status: 403, details: { stop: "private address" } };
+    for (const [notice, allowed] of [
+      [undefined, true],
+      [{ scope: "local-karim" }, true],
+      [{ scope: "local-alice", key: "another-view" }, true],
+      [{ scope: "local-alice" }, false],
+    ]) {
+      const view = await observe(t, memoryStore());
+      view.accessRefused();
+      // The local erase has completed; its detailed HTTP body is still delayed.
+      await withScopeLock("local-alice", "shared", async () => {});
+      if (notice) channel.onmessage({ data: notice });
+      view.events.onError(details, false);
+      await settled();
+      await withScopeLock("local-alice", "exclusive", async () => {});
+      assert.deepEqual(view.errors, allowed ? [{ error: details, reconnecting: false }] : []);
+      view.subscription.cancel();
+    }
+  },
+);
+
+test("unobserved disconnects check storage only when they downgrade a confirmed view", async (t) => {
+  const store = memoryStore();
+  const checked = t.mock.method(store, "ifCurrent");
+  const states = [];
+  let events;
+  const subscription = startOfflineWatch(
+    "local-alice",
+    "routes",
+    new AbortController().signal,
+    (observer) => {
+      events = observer;
+      return { cancel() {}, latest: undefined };
+    },
+    {
+      scope: { account: "local-alice" },
+      version: "v1",
+      onState: (state) => states.push(state.kind),
+    },
+    store,
+  );
+  t.after(() => subscription.cancel());
+  await settled();
+  const disconnect = () => events.onError({ kind: "transport" }, true);
+  disconnect();
+  await settled();
+  assert.equal(checked.mock.callCount(), 0);
+  events.onSnapshot(snapshot("live"));
+  await settled();
+  const checksForLiveState = checked.mock.callCount();
+  for (let i = 0; i < 10; i++) disconnect();
+  await settled();
+  disconnect();
+  await settled();
+  assert.equal(checked.mock.callCount(), checksForLiveState + 1);
+  assert.deepEqual(states, ["empty", "confirmed", "cached"]);
+});
 
 test("unmounting on access denial cannot cancel a pending erase for an unleased view", async (t) => {
   const store = memoryStore({ snapshot: snapshot("private"), confirmedAt: 123 });

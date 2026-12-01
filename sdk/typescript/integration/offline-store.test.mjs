@@ -705,3 +705,61 @@ test(
     assert.equal(queued, null);
   },
 );
+
+test(
+  "an unknown erasure blocks cached data and still permits online views",
+  { timeout: 15_000 },
+  async (t) => {
+    const proxy = await harness(t);
+    const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN });
+    t.after(() => browser.close());
+    const page = await browser.newPage();
+    await page.goto(proxy.url);
+    const result = await page.evaluate(async () => {
+      const { offlineStore } = await import("/sdk/offline-store.js");
+      const { startOfflineWatch } = await import("/sdk/offline-watch.js");
+      const lease = await offlineStore.claim("Alice", "routes");
+      await offlineStore.save(lease, {
+        confirmedAt: 1,
+        snapshot: { value: "private cached route", revision: 1n, reset: true },
+      });
+      const journal = "flower.offline-pending-erasures.v1";
+      const unknown = JSON.stringify([{ scope: "Alice", id: "1", guard: { key: "routes" } }]);
+      localStorage.setItem(journal, unknown);
+      const initial = Promise.withResolvers();
+      const confirmed = Promise.withResolvers();
+      const states = [];
+      let stream;
+      const watch = startOfflineWatch(
+        "Alice",
+        "routes",
+        new AbortController().signal,
+        (callbacks) => {
+          stream = callbacks;
+          return { cancel() {} };
+        },
+        {
+          scope: { account: "Alice" },
+          version: "1",
+          onState(state) {
+            states.push([state.kind, state.snapshot?.value ?? null]);
+            initial.resolve();
+            if (state.kind === "confirmed") confirmed.resolve();
+          },
+        },
+      );
+      await initial.promise;
+      stream.onSnapshot({ value: "fresh online route", revision: 2n, reset: true });
+      await confirmed.promise;
+      watch.cancel();
+      return { states, preserved: localStorage.getItem(journal) === unknown };
+    });
+    assert.deepEqual(result, {
+      states: [
+        ["empty", null],
+        ["confirmed", "fresh online route"],
+      ],
+      preserved: true,
+    });
+  },
+);

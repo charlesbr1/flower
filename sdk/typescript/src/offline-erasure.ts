@@ -15,11 +15,37 @@ interface Intent extends EraseTarget {
 const JOURNAL = "flower.offline-pending-erasures.v1";
 const LIMIT = 64;
 
+function nonempty(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0;
+}
+
+function record(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function validIntent(item: unknown): item is Intent {
+  if (!record(item) || !nonempty(item.id) || !nonempty(item.scope)) return false;
+  const { key, guard } = item;
+  if (key !== undefined && !nonempty(key)) return false;
+  return (
+    guard === undefined ||
+    (record(guard) &&
+      nonempty(guard.key) &&
+      nonempty(guard.generation) &&
+      (key === undefined || guard.key === key))
+  );
+}
+
 function read(storage: Storage): Intent[] {
   const value = storage.getItem(JOURNAL);
-  if (!value) return [];
-  const intents = JSON.parse(value) as Intent[];
-  if (!Array.isArray(intents) || intents.length > LIMIT)
+  if (value === null) return [];
+  const intents: unknown = JSON.parse(value);
+  if (
+    !Array.isArray(intents) ||
+    intents.length > LIMIT ||
+    !intents.every(validIntent) ||
+    new Set(intents.map((item) => item.id)).size !== intents.length
+  )
     throw new Error("Invalid offline erasure journal");
   return intents;
 }

@@ -37,6 +37,33 @@ export async function checkTypes(endpoint: string) {
   // @ts-expect-error The watched query requires its own argument shape.
   app.watch("pizza.shop", "a", { onSnapshot() {} });
 
+  const offline = app.watchOffline("pizza.shop", ["tenant-1", "store-0"], {
+    scope: { account: "account-a", organization: "org-1" },
+    version: "shop-v1",
+    onState(state) {
+      if (state.kind === "empty") {
+        // @ts-expect-error An empty state has no snapshot.
+        state.snapshot;
+        return;
+      }
+      const result: Queries["pizza.shop"]["result"] = state.snapshot.value;
+      const counters: [bigint, bigint | undefined] = [state.snapshot.revision, state.snapshot.id];
+      const confirmedAt: number = state.confirmedAt;
+      void [result, counters, confirmedAt];
+    },
+  });
+  offline.cancel();
+  // @ts-expect-error Offline views require an explicit contract version.
+  app.watchOffline("pizza.world", {}, { scope: { account: "a" }, onState() {} });
+  // @ts-expect-error The scope needs a stable account identifier.
+  await app.invalidateOfflineScope({ organization: "o" });
+  app.watchOffline(
+    // @ts-expect-error Only query aliases can opt in to offline storage.
+    "pizza.tip",
+    { shop: ["a", "b"], amount: 1 },
+    { scope: { account: "a" }, version: "1", onState() {} },
+  );
+
   const tasks = createClient<TaskQueries, TaskMutations>({ endpoint, db: "test", module: "tasks" });
   const outcome = await tasks.mutate("put_task", {
     id: "a",

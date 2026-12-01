@@ -1,5 +1,12 @@
 import { execFileSync } from "node:child_process";
-import { copyFileSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import {
+  copyFileSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -27,6 +34,24 @@ try {
   for (const file of ["example.ts", "types.ts", "goblin-pizza.ts", "provider.ts"]) {
     copyFileSync(join(sdk, "test", file), join(consumer, file));
   }
+  // Compile the actual example shipped in the README, with its host UI bindings.
+  const readme = readFileSync(
+    join(consumer, "node_modules/@flower-local/browser/README.md"),
+    "utf8",
+  );
+  const section = readme.split("## Keep a personal view offline\n")[1]?.split("\n## ")[0];
+  const example = section?.match(/```ts\n([\s\S]*?)\n```/)?.[1];
+  if (!example) throw new Error("Missing offline TypeScript example in the packed README");
+  writeFileSync(
+    join(consumer, "offline-example.ts"),
+    [
+      'import type { kitchen } from "./example.js";',
+      "declare const app: ReturnType<typeof kitchen>;",
+      "declare const session: {localAccountId: string; localOrganizationId: string; tenant: string};",
+      "declare const panel: HTMLElement, storageNotice: HTMLElement;",
+      example,
+    ].join("\n"),
+  );
   run(process.execPath, [
     join(sdk, "node_modules/typescript/bin/tsc"),
     "--strict",
@@ -37,13 +62,20 @@ try {
     "nodenext",
     "example.ts",
     "types.ts",
+    "offline-example.ts",
   ]);
   run(process.execPath, [
     "--input-type=module",
     "-e",
-    'import {kitchen} from "./example.js"; import {createClient} from "@flower-local/browser"; if (typeof kitchen("http://localhost", () => "user").query !== "function" || typeof createClient !== "function") throw new Error("Missing package export");',
+    [
+      'import { kitchen } from "./example.js";',
+      'const app = kitchen("http://localhost", () => "user");',
+      'for (const name of ["query", "mutate", "watch", "watchOffline", "invalidateOfflineScope"]) {',
+      '  if (typeof app[name] !== "function") throw new Error("Missing packaged method " + name);',
+      "}",
+    ].join("\n"),
   ]);
-  console.log("Packed ESM import, example and strict consumer types passed.");
+  console.log("Packed ESM import, README offline example and strict consumer types passed.");
 } finally {
   rmSync(consumer, { recursive: true, force: true });
 }

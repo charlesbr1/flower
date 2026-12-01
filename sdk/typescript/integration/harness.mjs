@@ -3,7 +3,7 @@ import { once } from "node:events";
 import { readFile } from "node:fs/promises";
 import { createServer, request } from "node:http";
 
-// Serve the installed tarball on the API origin and forward requests to the real node.
+// Serve the installed tarball on the application origin and proxy Flower API calls.
 // Closing a watch socket affects A alone: B's calls still reach Flower.
 export async function harness(t) {
   const entry = new URL(process.env.FLOWER_TEST_ENTRY);
@@ -28,7 +28,9 @@ export async function harness(t) {
       }
       return;
     }
-    if (!["/v1/query", "/v1/mutate", "/v1/watch"].includes(req.url)) {
+    // The root and /a are served by the first node, /b by an independent one.
+    const api = /^\/(?:(a|b)\/)?(v1\/(query|mutate|watch))$/.exec(req.url);
+    if (!api) {
       res.writeHead(404).end();
       return;
     }
@@ -36,7 +38,8 @@ export async function harness(t) {
       res.destroy();
       return;
     }
-    const watch = req.url === "/v1/watch";
+    const [, mount, path, operation] = api;
+    const watch = operation === "watch";
     if (watch) {
       attempts++;
       if (disconnected) {
@@ -45,7 +48,10 @@ export async function harness(t) {
       }
     }
     const upstream = request(
-      new URL(req.url, process.env.FLOWER_ENDPOINT),
+      new URL(
+        path,
+        mount === "b" ? process.env.FLOWER_SECONDARY_ENDPOINT : process.env.FLOWER_ENDPOINT,
+      ),
       {
         method: req.method,
         headers: { "content-type": "application/json", accept: req.headers.accept ?? "*/*" },

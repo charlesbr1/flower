@@ -9,26 +9,30 @@ for (const [label, driver] of [
   ["aliceRenewed", "Alice"],
   ["karim", "Karim"],
   ["dispatcher", "dispatcher"],
+  ["mounts", "mount-driver"],
 ]) {
   const token = randomUUID();
-  const response = await fetch(new URL("/v1/mutate", process.env.FLOWER_ENDPOINT), {
-    method: "POST",
-    headers: {
-      authorization: `Bearer ${process.env.FLOWER_ADMIN_TOKEN}`,
-      "content-type": "application/json",
-    },
-    signal: AbortSignal.timeout(10_000),
-    body: JSON.stringify({
-      db: "sdk",
-      module: "routes",
-      name: "grant",
-      principal: { subject: "dispatcher" },
-      args: { digest: hash("sha256", token), driver },
-      idempotency_key: randomUUID(),
-    }),
-  });
-  const result = await response.json();
-  assert.equal(result.ok, true, `grant ${label}: ${response.status} ${result.code}`);
+  // The same credentials address independent route data on both nodes.
+  for (const endpoint of [process.env.FLOWER_ENDPOINT, process.env.FLOWER_SECONDARY_ENDPOINT]) {
+    const response = await fetch(new URL("/v1/mutate", endpoint), {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${process.env.FLOWER_ADMIN_TOKEN}`,
+        "content-type": "application/json",
+      },
+      signal: AbortSignal.timeout(10_000),
+      body: JSON.stringify({
+        db: "sdk",
+        module: "routes",
+        name: "grant",
+        principal: { subject: "dispatcher" },
+        args: { digest: hash("sha256", token), driver },
+        idempotency_key: randomUUID(),
+      }),
+    });
+    const result = await response.json();
+    assert.equal(result.ok, true, `grant ${label}: ${response.status} ${result.code}`);
+  }
   tokens[label] = token;
 }
 process.stdout.write(JSON.stringify(tokens));

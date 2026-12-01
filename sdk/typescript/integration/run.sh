@@ -3,12 +3,14 @@
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 temp=$(mktemp -d)
-server=
+servers=()
 cleanup() {
-  if [[ -n "$server" ]]; then
-    kill "$server" 2>/dev/null || true
-    wait "$server" 2>/dev/null || true
-  fi
+  for server in "${servers[@]-}"; do
+    if [[ -n "$server" ]]; then
+      kill "$server" 2>/dev/null || true
+      wait "$server" 2>/dev/null || true
+    fi
+  done
   rm -rf "$temp"
 }
 trap cleanup EXIT
@@ -40,28 +42,35 @@ check_contract typed-modules-provider provider
 
 # Only the server and provisioning process receive the operator credential.
 admin=$(node -p 'crypto.randomUUID()')
-FLOWER_ADMIN_TOKEN="$admin" "$cli" serve --dir "$temp/data" --id 1 --bootstrap 1 \
-  --http 127.0.0.1:0 --raft 127.0.0.1:0 > "$temp/node.log" 2>&1 &
-server=$!
-ready=
-for ((attempt=0; attempt<150; attempt++)); do
-  address=$(sed -n 's/^listening http=//p' "$temp/node.log")
-  if [[ -n "$address" ]] && curl --silent --fail --max-time 1 "http://$address/health/ready" > /dev/null; then
-    ready=1
-    break
-  fi
-  kill -0 "$server" 2>/dev/null || break
-  sleep 0.2
-done
-if [[ -z "$ready" ]]; then
-  cat "$temp/node.log" >&2
-  exit 1
-fi
+start_node() {
+  local name=$1 log="$temp/$1.log" server address attempt
+  : > "$log"
+  FLOWER_ADMIN_TOKEN="$admin" "$cli" serve --dir "$temp/$name" --id 1 --bootstrap 1 \
+    --http 127.0.0.1:0 --raft 127.0.0.1:0 > "$log" 2>&1 &
+  server=$!
+  servers+=("$server")
+  for ((attempt=0; attempt<150; attempt++)); do
+    address=$(sed -n 's/^listening http=//p' "$log")
+    if [[ -n "$address" ]] && curl --silent --fail --max-time 1 "http://$address/health/ready" > /dev/null; then
+      node_endpoint="http://$address"
+      return 0
+    fi
+    kill -0 "$server" 2>/dev/null || break
+    sleep 0.2
+  done
+  cat "$log" >&2
+  return 1
+}
 
-export FLOWER_ENDPOINT="http://$address"
+start_node a
+export FLOWER_ENDPOINT="$node_endpoint"
+start_node b
+export FLOWER_SECONDARY_ENDPOINT="$node_endpoint"
 FLOWER_ADMIN_TOKEN="$admin" "$cli" deploy --db sdk --module pizza --wasm "$temp/goblin-pizza.wasm"
 FLOWER_ADMIN_TOKEN="$admin" "$cli" deploy --db sdk --module provider --wasm "$temp/typed-modules-provider.wasm"
 FLOWER_ADMIN_TOKEN="$admin" "$cli" deploy --db sdk --module routes --wasm "$temp/sdk-test-routes.wasm"
+FLOWER_ENDPOINT="$FLOWER_SECONDARY_ENDPOINT" FLOWER_ADMIN_TOKEN="$admin" "$cli" deploy \
+  --db sdk --module routes --wasm "$temp/sdk-test-routes.wasm"
 cd sdk/typescript
 export FLOWER_TEST_BEARER
 FLOWER_TEST_BEARER=$(FLOWER_ADMIN_TOKEN="$admin" node integration/provision.mjs)

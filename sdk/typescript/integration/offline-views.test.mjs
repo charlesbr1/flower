@@ -12,9 +12,9 @@ const tokens = JSON.parse(process.env.FLOWER_ROUTE_TOKENS);
 const alice = { account: "local-1", organization: "depot" };
 const karim = { account: "local-2", organization: "depot" };
 
-function dispatcher() {
+function dispatcher(endpoint = process.env.FLOWER_ENDPOINT) {
   const client = createClient({
-    endpoint: process.env.FLOWER_ENDPOINT,
+    endpoint,
     db: "sdk",
     module: "routes",
     credentials: () => tokens.dispatcher,
@@ -53,12 +53,12 @@ async function pageAt(context, url) {
   return page;
 }
 
-async function start(page, token, scope, { delay = false, version = "1" } = {}) {
+async function start(page, token, scope, { delay = false, version = "1", mount = "/" } = {}) {
   await page.evaluate(
-    async ({ token, scope, delay, version }) => {
+    async ({ token, scope, delay, version, mount }) => {
       const { createClient } = await import("/sdk/index.js");
       window.client = createClient({
-        endpoint: location.origin,
+        endpoint: new URL(mount, location.origin),
         db: "sdk",
         module: "routes",
         credentials: () => token,
@@ -106,7 +106,7 @@ async function start(page, token, scope, { delay = false, version = "1" } = {}) 
         },
       );
     },
-    { token, scope, delay, version },
+    { token, scope, delay, version, mount },
   );
 }
 
@@ -469,5 +469,60 @@ test(
     assert.ok(await late.evaluate(() => window.displays.every((state) => state.kind === "empty")));
     await stored(control, first, false);
     await stored(control, second, false);
+  },
+);
+
+test(
+  "one browser profile restores the right route for /a, /b and /a/",
+  { timeout: 60_000 },
+  async (t) => {
+    const routes = new Map([
+      ["/a", "parcel-on-a"],
+      ["/b", "parcel-on-b"],
+    ]);
+    const driver = "mount-driver";
+    await dispatcher(process.env.FLOWER_ENDPOINT)("assign", { parcel: routes.get("/a"), driver });
+    await dispatcher(process.env.FLOWER_SECONDARY_ENDPOINT)("assign", {
+      parcel: routes.get("/b"),
+      driver,
+    });
+    const proxy = await harness(t);
+    const profile = await browserProfile(t);
+    let context = await profile.reopen();
+    const confirmations = new Map();
+
+    async function observe(mount, kind) {
+      const canonical = mount.replace(/\/$/, "");
+      const parcel = routes.get(canonical);
+      const page = await pageAt(context, proxy.url);
+      const watch = page.waitForRequest(
+        (req) => req.method() === "POST" && new URL(req.url()).pathname === `${canonical}/v1/watch`,
+      );
+      await start(page, tokens.mounts, alice, { mount });
+      await watch;
+      const state = await displayed(page, kind, [parcel]);
+      if (kind === "cached")
+        await page.waitForFunction(() => window.errors.some((e) => e.reconnecting));
+      // Include all callbacks, even a wrong cached route immediately replaced by Flower.
+      const renders = await page.evaluate(() => window.displays);
+      for (const render of renders) {
+        if (render.kind !== "empty") assert.deepEqual(render.value, [parcel], mount);
+        if (kind === "cached") assert.notEqual(render.kind, "confirmed", mount);
+      }
+      await page.close();
+      return state;
+    }
+
+    for (const mount of routes.keys()) {
+      confirmations.set(mount, await observe(mount, "confirmed"));
+    }
+    proxy.offline(true);
+    context = await profile.reopen();
+    for (const mount of ["/a", "/b", "/a/"]) {
+      const cached = await observe(mount, "cached");
+      const confirmed = confirmations.get(mount.replace(/\/$/, ""));
+      assert.equal(cached.confirmedAt, confirmed.confirmedAt, mount);
+      assert.equal(cached.revision, confirmed.revision, mount);
+    }
   },
 );

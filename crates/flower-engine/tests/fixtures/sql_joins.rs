@@ -377,56 +377,114 @@ fn missing_parent_reads_observe_the_same_mutations_staged_insert() {
 
 #[test]
 fn parent_and_policy_point_dependencies_reuse_and_repair_the_cached_answer() {
+    use flower_engine::engine::{MutationOptions, PrepareOutcome};
     let mut f = fixture("join-repair");
-    permit(&mut f, "ada");
-    put_project(&mut f, "shared", "ada", true, "Before");
-    put_task(&mut f, "a", Some("shared"), true);
-    let r = f.engine.reader();
-    r.set_query_cache_bytes(1 << 20);
-    let original = result(&f, 20);
-    let misses = r.query_cache_stats().misses;
-    put_project(&mut f, "other", "ada", true, "Elsewhere");
-    assert_eq!(result(&f, 20), original);
-    assert_eq!(r.query_cache_stats().misses, misses);
-    put_project(&mut f, "shared", "ada", true, "After");
-    assert_ne!(result(&f, 20), original);
-    write_row(&mut f, "permits", "ada", None);
-    assert!(result(&f, 20).as_array().unwrap().is_empty());
-    permit(&mut f, "ada");
-    assert_eq!(ids(&result(&f, 20)), ["a"]);
-    for table in ["parents", "policy"] {
-        if table == "parents" {
-            put_project(&mut f, "shared", "ada", true, &"x".repeat(8192));
-        } else {
-            write_row(
-                &mut f,
-                "permits",
-                "ada",
-                Some(Value::from("x".repeat(8192))),
-            );
+    let reader = f.engine.reader();
+    reader.set_query_cache_bytes(1 << 20);
+    let mut position = 0;
+    let mut write = |table: &str, id: &str, row: Option<Value>| {
+        let args = WriteArgs {
+            table: table.into(),
+            id: id.into(),
+            row,
         }
+        .encode()
+        .unwrap();
+        let options = MutationOptions {
+            call: Fixture::who(),
+            ..Default::default()
+        };
+        let PrepareOutcome::Patch(prepared) = f
+            .engine
+            .prepare_mutation(b"db", "sql", "write", &args, &options)
+            .unwrap()
+        else {
+            panic!("expected a prepared mutation")
+        };
+        position += 1;
+        f.engine
+            .apply_patch(&prepared.patch, position)
+            .unwrap()
+            .result
+            .unwrap();
+    };
+    let query = |method: &str, args: Value, expect_hit: bool| {
+        let before = reader.query_cache_stats();
+        let value = reader
+            .invoke_query(b"db", "sql", method, &args, &Fixture::who())
+            .unwrap();
+        let after = reader.query_cache_stats();
         assert_eq!(
-            f.query("small", empty()).unwrap(),
-            Value::from(flower_sql::SQL_BUDGET)
+            (after.hits - before.hits, after.misses - before.misses),
+            if expect_hit { (1, 0) } else { (0, 1) },
+            "{method}"
         );
-        if table == "parents" {
-            put_project(&mut f, "shared", "ada", true, "Fits");
-        } else {
-            permit(&mut f, "ada");
+        value
+    };
+    let joined = |hit| query("joined", params(20).encode().unwrap(), hit);
+    let small = |hit| query("small", empty(), hit);
+    let parent = |name: &str| Some(project("ada", true, name).encode().unwrap());
+    let child = Some(
+        Task {
+            owner: "work".into(),
+            project: Some("shared".into()),
+            share_fk: true,
+            visible: true,
         }
-        assert_eq!(ids(&f.query("small", empty()).unwrap()), ["a"]);
-    }
-    for i in 0..10 {
-        put_task(&mut f, &format!("extra-{i}"), Some("shared"), true);
-    }
-    assert_eq!(
-        f.query("small", empty()).unwrap(),
-        Value::from(flower_sql::SQL_BUDGET)
+        .encode()
+        .unwrap(),
     );
-    for i in 0..10 {
-        write_row(&mut f, "tasks", &format!("extra-{i}"), None);
+    let permit = Some(Value::from("ok"));
+    write("permits", "ada", permit.clone());
+    write("projects", "shared", parent("Before"));
+    write("tasks", "a", child.clone());
+    let original = joined(false);
+    assert_eq!(joined(true), original);
+    write("projects", "other", parent("Elsewhere"));
+    assert_eq!(joined(true), original);
+    write("projects", "shared", parent("After"));
+    assert_ne!(joined(false), original);
+    write("permits", "ada", None);
+    assert!(joined(false).as_array().unwrap().is_empty());
+    write("permits", "ada", permit.clone());
+    assert_eq!(ids(&joined(false)), ["a"]);
+
+    // The guest catches a budget error and returns its code. Its cached
+    // answer still tracks the offending record or overfull equality bucket.
+    let budget = Value::from(flower_sql::SQL_BUDGET);
+    for (table, key, large, fixed) in [
+        (
+            "projects",
+            "shared",
+            parent(&"x".repeat(8192)),
+            parent("Fits"),
+        ),
+        (
+            "permits",
+            "ada",
+            Some(Value::from("x".repeat(8192))),
+            permit,
+        ),
+    ] {
+        write(table, key, large);
+        assert_eq!(small(false), budget);
+        assert_eq!(small(true), budget);
+        write("projects", "other", parent(table));
+        assert_eq!(small(true), budget);
+        write(table, key, fixed);
+        assert_eq!(ids(&small(false)), ["a"]);
+        assert_eq!(ids(&small(true)), ["a"]);
     }
-    assert_eq!(ids(&f.query("small", empty()).unwrap()), ["a"]);
+    for i in 0..10 {
+        write("tasks", &format!("extra-{i}"), child.clone());
+    }
+    assert_eq!(small(false), budget);
+    assert_eq!(small(true), budget);
+    for i in 0..10 {
+        write("tasks", &format!("extra-{i}"), None);
+    }
+    assert_eq!(ids(&small(false)), ["a"]);
+    assert_eq!(ids(&small(true)), ["a"]);
 }
 
 #[test]

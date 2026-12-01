@@ -2,7 +2,7 @@
 <p class="lede">Try the shared task list in two browser tabs, or build its Rust module and call it over HTTP yourself.</p>
 
 <h2 id="compose-demo">Try the tasks demo with Docker Compose</h2>
-<p>With Docker, Compose v2 or newer and a modern browser, download <code>flower-tasks-demo.tar.gz</code> from a <a href="https://github.com/ipsomachina/flower/releases">release with the demo asset</a>. It includes the compiled module, its Rust source, and a web page. The matching server image runs on Linux amd64; ARM hosts need amd64 emulation.</p>
+<p>With Docker, Compose v2 or newer and a modern browser, download <code>flower-tasks-demo.tar.gz</code> from a <a href="https://github.com/ipsomachina/flower/releases">release with the demo asset</a>. It includes the compiled module, its Rust source, and a web page. Docker selects the matching Linux image for Intel/AMD x86-64 or ARM64, including Apple Silicon.</p>
 <pre><code class="language-bash">tar -xzf flower-tasks-demo.tar.gz
 cd flower-tasks-demo
 docker compose up</code></pre>

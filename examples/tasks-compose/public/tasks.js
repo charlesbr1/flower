@@ -13,23 +13,29 @@ function call(path, name, args, extra = {}) {
   });
 }
 
-async function mutate(name, args) {
+async function mutate(name, args, key = crypto.randomUUID()) {
   error.textContent = "";
-  const reply = await call("mutate", name, args, { idempotency_key: crypto.randomUUID() });
+  const reply = await call("mutate", name, args, { idempotency_key: key });
   if (!reply.ok) {
     const problem = await reply.json().catch(() => ({}));
     throw new Error(problem.message || `Request failed (HTTP ${reply.status})`);
   }
 }
 
+let pendingAdd;
 form.addEventListener("submit", async event => {
   event.preventDefault();
   const text = title.value.trim();
   if (!text || form.querySelector("button").disabled) return;
   const button = form.querySelector("button");
   button.disabled = true;
+  // The write can commit before the browser loses the response.
+  if (pendingAdd?.args.title !== text) {
+    pendingAdd = { args: { id: crypto.randomUUID(), title: text }, key: crypto.randomUUID() };
+  }
   try {
-    await mutate("add_task", { id: crypto.randomUUID(), title: text });
+    await mutate("add_task", pendingAdd.args, pendingAdd.key);
+    pendingAdd = undefined;
     if (title.value.trim() === text) title.value = "";
   } catch (reason) {
     error.textContent = reason.message;

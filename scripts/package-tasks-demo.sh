@@ -11,7 +11,7 @@ target=${CARGO_TARGET_DIR:-"$root/web/docs/examples/target"}
 cargo build --locked --manifest-path web/docs/examples/Cargo.toml --package tasks \
   --lib --release --target wasm32-unknown-unknown --target-dir "$target"
 
-stage=$(mktemp -d)
+stage=$(mktemp -d "$(dirname "$out")/.flower-tasks.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
 demo="$stage/flower-tasks-demo"
 mkdir -p "$demo/module/src"
@@ -33,5 +33,26 @@ crate-type = ["cdylib"]
 [dependencies]
 flower-sdk = "=$version"
 EOF
-tar -czf "$out" -C "$stage" flower-tasks-demo
+# Keep local timestamps, ownership and the output filename out of the release asset.
+python3 - "$demo" "$stage/bundle.tar.gz" <<'PY'
+import gzip
+import sys
+import tarfile
+from pathlib import Path
+
+def release_metadata(member):
+    member.uid = member.gid = member.mtime = 0
+    member.uname = member.gname = ""
+    member.mode = 0o755 if member.isdir() else 0o644
+    return member
+
+source = Path(sys.argv[1])
+with (
+    open(sys.argv[2], "wb") as target,
+    gzip.GzipFile(filename="", fileobj=target, mode="wb", mtime=0, compresslevel=9) as compressed,
+    tarfile.open(fileobj=compressed, mode="w", format=tarfile.USTAR_FORMAT) as archive,
+):
+    archive.add(source, arcname=source.name, filter=release_metadata)
+PY
+mv "$stage/bundle.tar.gz" "$out"
 printf 'Tasks demo bundle: %s\n' "$out"

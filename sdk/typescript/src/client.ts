@@ -117,14 +117,22 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
   let identity = new AbortController();
   let lastCredentials: string | undefined;
 
-  function invalidateIdentity() {
+  function replaceIdentity(encoded: string | undefined) {
     const previous = identity;
-    identity = new AbortController();
-    lastCredentials = undefined;
+    const next = new AbortController();
+    identity = next;
+    lastCredentials = encoded;
+    // Aborting can synchronously re-enter the client through an observer.
     previous.abort();
+    return next.signal;
   }
 
-  function currentCredentials(): Json | undefined {
+  function invalidateIdentity() {
+    replaceIdentity(undefined);
+  }
+
+  function currentCredentials() {
+    const owner = identity.signal;
     try {
       const provided = credentials?.();
       // Compare and send the same JSON snapshot. Object key order has no
@@ -132,20 +140,19 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
       const snapshot: Json | undefined =
         provided === undefined ? undefined : JSON.parse(serialize(provided), sortJsonObject);
       const encoded = JSON.stringify(snapshot);
-      if (encoded !== lastCredentials) {
-        invalidateIdentity();
-        lastCredentials = encoded;
-      }
-      return snapshot;
+      return {
+        value: snapshot,
+        owner: owner.aborted || encoded === lastCredentials ? owner : replaceIdentity(encoded),
+      };
     } catch (cause) {
-      invalidateIdentity();
+      if (!owner.aborted) invalidateIdentity();
       throw cause;
     }
   }
 
   function body(name: string, args: unknown, extra: Record<string, unknown> = {}) {
-    const credential = currentCredentials();
-    return serialize({
+    const { value: credential, owner } = currentCredentials();
+    const payload = serialize({
       db,
       module,
       name,
@@ -153,6 +160,7 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
       ...extra,
       ...(credential === undefined ? {} : { credentials: credential }),
     });
+    return { payload, owner };
   }
 
   function post(path: "query" | "mutate" | "watch", payload: string, signal?: AbortSignal) {
@@ -216,8 +224,20 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
     if (typeof idempotencyKey !== "string" || !idempotencyKey) {
       throw new TypeError("A mutation needs a nonempty string idempotency key");
     }
-    const payload = body(name, args, { idempotency_key: idempotencyKey });
-    return { idempotencyKey, payload, owner: identity.signal };
+    return { idempotencyKey, ...body(name, args, { idempotency_key: idempotencyKey }) };
+  }
+
+  function changedIdentity() {
+    return {
+      ok: false,
+      error: {
+        kind: "authorization",
+        code: "client_identity_changed",
+        message: "This request belongs to a previous credential context",
+        execution: "not_started",
+        retryable: false,
+      },
+    } as const;
   }
 
   async function deliver<T, E>(
@@ -225,36 +245,29 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
     options: RequestOptions,
   ): Promise<MutationResult<T, E>> {
     const { idempotencyKey, payload, owner } = intent;
-    if (owner.aborted) {
-      return {
-        ok: false,
-        idempotencyKey,
-        error: {
-          kind: "authorization",
-          code: "client_identity_changed",
-          message: "This mutation belongs to a previous credential context",
-          execution: "not_started",
-          retryable: false,
-        },
-      };
-    }
+    if (owner.aborted) return { ...changedIdentity(), idempotencyKey };
     const outcome = await call<T, E>("mutate", payload, options);
     return { ...outcome, idempotencyKey };
   }
 
-  function watchPayload<T, E>(payload: string, options: WatchOptions<T, E>) {
-    let first = true;
+  function watchPayload<T, E>(
+    request: ReturnType<typeof body>,
+    options: WatchOptions<T, E>,
+    onAccessRefused?: () => void,
+  ) {
+    // An offline watch can spend time opening local storage before dispatch.
+    // Revalidate its captured credentials on that first request as well.
+    let checkCredentials = onAccessRefused !== undefined;
     return startWatch(
       (signal) => {
-        // The first request already captured its credentials. Never continue a
-        // subscription in a new identity, even after a disconnected interval.
-        if (!first) currentCredentials();
-        first = false;
+        if (checkCredentials) currentCredentials();
+        checkCredentials = true;
         signal.throwIfAborted();
-        return post("watch", payload, signal);
+        return post("watch", request.payload, signal);
       },
-      identity.signal,
+      request.owner,
       options,
+      onAccessRefused,
     );
   }
 
@@ -265,8 +278,8 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
       args: NoInfer<Args<Q, K>>,
       options: WatchOptions<Q[K]["result"], Q[K]["errors"]>,
     ) {
-      const payload = body(name, args, { deltas: false });
-      return watchPayload(payload, options);
+      const request = body(name, args, { deltas: false });
+      return watchPayload(request, options);
     },
     watchOffline<K extends Alias<Q>>(
       name: K,
@@ -274,13 +287,13 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
       options: OfflineWatchOptions<Q[K]["result"], Q[K]["errors"]>,
     ) {
       const scope = scopeKey(endpoint, db, module, options.scope);
-      const payload = body(name, args, { deltas: false });
-      const key = viewKey(options.version, name, JSON.parse(payload).args);
+      const request = body(name, args, { deltas: false });
+      const key = viewKey(options.version, name, JSON.parse(request.payload).args);
       return startOfflineWatch<Q[K]["result"], Q[K]["errors"]>(
         scope,
         key,
-        identity.signal,
-        (observer) => watchPayload(payload, observer),
+        request.owner,
+        (observer, onAccessRefused) => watchPayload(request, observer, onAccessRefused),
         options,
       );
     },
@@ -292,7 +305,9 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
       args: NoInfer<Args<Q, K>>,
       options: RequestOptions = {},
     ): Promise<CallResult<Q[K]["result"], Q[K]["errors"]>> {
-      return call<Q[K]["result"], Q[K]["errors"]>("query", body(name, args), options);
+      const { payload, owner } = body(name, args);
+      if (owner.aborted) return changedIdentity();
+      return call<Q[K]["result"], Q[K]["errors"]>("query", payload, options);
     },
     prepareMutation<K extends Alias<M>>(
       name: K,

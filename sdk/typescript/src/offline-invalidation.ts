@@ -11,6 +11,7 @@ interface Listener extends Notice {
 
 const listeners = new Set<Listener>();
 const channelName = "flower.offline-views.v1";
+const noticeKey = "flower.offline-notice.v1";
 let channel: BroadcastChannel | undefined;
 
 // A single opaque stamp also fences online-only delivery while IndexedDB is
@@ -58,7 +59,10 @@ function matching(notice: Notice) {
 
 function openChannel(): BroadcastChannel | undefined {
   try {
-    if (typeof window !== "undefined" && typeof BroadcastChannel !== "undefined") {
+    if (
+      (typeof window !== "undefined" || typeof indexedDB !== "undefined") &&
+      typeof BroadcastChannel !== "undefined"
+    ) {
       return new BroadcastChannel(channelName);
     }
   } catch {
@@ -67,12 +71,35 @@ function openChannel(): BroadcastChannel | undefined {
   return undefined;
 }
 
+function recheckAll() {
+  for (const listener of listeners) listener.recheck();
+}
+
+function onStorage(event: StorageEvent) {
+  if (
+    event.key === noticeKey &&
+    (!channel || event.newValue === null || event.newValue.startsWith("storage:"))
+  )
+    recheckAll();
+}
+
+function onPageShow(event: PageTransitionEvent) {
+  // Frozen pages may resume without receiving messages sent while they were away.
+  if (event.persisted) recheckAll();
+}
+
 export function listen(listener: Listener) {
   if (listeners.size === 0) {
+    globalThis.window?.addEventListener?.("storage", onStorage);
+    globalThis.window?.addEventListener?.("pageshow", onPageShow);
     channel = openChannel();
     if (channel) {
       channel.onmessage = ({ data }) => {
-        if (typeof data?.scope !== "string") return;
+        if (
+          typeof data?.scope !== "string" ||
+          (data.key !== undefined && typeof data.key !== "string")
+        )
+          return;
         for (const other of matching(data)) other.recheck();
       };
     }
@@ -81,6 +108,8 @@ export function listen(listener: Listener) {
   return () => {
     listeners.delete(listener);
     if (!listeners.size) {
+      globalThis.window?.removeEventListener?.("storage", onStorage);
+      globalThis.window?.removeEventListener?.("pageshow", onPageShow);
       channel?.close();
       channel = undefined;
     }
@@ -93,10 +122,30 @@ export function clearLocalScope(scope: string) {
 
 export function announce(notice: Notice) {
   const sender = channel ?? openChannel();
+  let posted = false;
   try {
-    sender?.postMessage(notice);
+    if (sender) {
+      sender.postMessage(notice);
+      posted = true;
+    }
+  } catch {
+    // A closing or restricted channel can reject a post after construction.
   } finally {
     if (sender !== channel) sender?.close();
+  }
+  // Pulse after erasure, so an idle tab without a working channel checks the
+  // committed generations. Keep personal view addresses out of Web Storage.
+  try {
+    globalThis.window?.localStorage?.setItem(
+      noticeKey,
+      (posted ? "broadcast:" : "storage:") + newStamp(),
+    );
+  } catch {
+    try {
+      globalThis.window?.localStorage?.removeItem(noticeKey);
+    } catch {
+      /* Storage is disabled. */
+    }
   }
   for (const listener of matching(notice)) listener.recheck();
 }

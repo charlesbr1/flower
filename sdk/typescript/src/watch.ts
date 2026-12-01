@@ -30,6 +30,12 @@ export interface WatchSubscription<T> {
   cancel(): void;
 }
 
+// The host emits this 503 when reauthorization changes an existing stream's principal.
+// Application errors and authorization hooks are free to choose their own error codes.
+export function isWatchScopeChanged<E>(error: CallError<E>): boolean {
+  return error.kind === "server" && error.status === 503 && error.code === "watch_scope_changed";
+}
+
 function snapshot<T>(text: string, reset: boolean): WatchSnapshot<T> {
   const body = parseWireObject(text);
   if (!Object.hasOwn(body, "value")) throw new TypeError("Watch snapshot has no value");
@@ -180,6 +186,7 @@ export function startWatch<T, E>(
   open: (signal: AbortSignal) => Promise<Response>,
   identity: AbortSignal,
   options: WatchOptions<T, E>,
+  onAccessRefused?: () => void,
 ): WatchSubscription<T> {
   let latest: WatchSnapshot<T> | undefined;
   let observer: WatchOptions<T, E> | undefined = options;
@@ -229,7 +236,10 @@ export function startWatch<T, E>(
           void response.body?.cancel().catch(() => {});
           throw request.signal.reason;
         }
-        if (response.status === 401 || response.status === 403) latest = undefined;
+        if (response.status === 401 || response.status === 403) {
+          latest = undefined;
+          onAccessRefused?.();
+        }
         error = await consume<T, E>(response, request.signal, (update) => {
           if (signal.aborted) return;
           latest = update;
@@ -248,7 +258,7 @@ export function startWatch<T, E>(
         error.kind === "authorization" ||
         error.status === 401 ||
         error.status === 403 ||
-        error.code === "watch_scope_changed";
+        isWatchScopeChanged(error);
       // An intermediary may send its own 502/503 page before Flower answers.
       const gatewayFailure =
         error.kind === "invalid-response" &&

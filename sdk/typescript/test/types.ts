@@ -1,4 +1,4 @@
-import { createClient } from "@flower-local/browser";
+import { createClient, type OfflineView } from "@flower-local/browser";
 import type { Mutations, Queries } from "./goblin-pizza.js";
 import type { Mutations as TaskMutations, Queries as TaskQueries } from "./provider.js";
 
@@ -52,6 +52,16 @@ export async function checkTypes(endpoint: string) {
     {
       // @ts-expect-error This observer cannot handle a missing task.
       onSnapshot: (s: { value: { owner: string } }) => console.log(s.value.owner),
+    },
+  );
+  provider.watchOffline(
+    "get_task",
+    { id: "one" },
+    {
+      scope: { account: "account-a" },
+      version: "1",
+      // @ts-expect-error The cached or confirmed value may be null.
+      onState: (state: OfflineView<NonNullable<TaskQueries["get_task"]["result"]>>) => void state,
     },
   );
   // @ts-expect-error A possibly selected shop method cannot receive world arguments.

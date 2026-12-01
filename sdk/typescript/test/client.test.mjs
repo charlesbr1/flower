@@ -196,3 +196,45 @@ test("invalid UTF-8 cannot turn a damaged server reply into a successful write",
   assert.equal(result.error.execution, "unknown");
   assert.equal(result.error.status, 200);
 });
+
+test("requests keep their original identity when encoding arguments synchronously logs out", async (t) => {
+  let bearer = 0;
+  let sent = 0;
+  const app = createClient({
+    ...address,
+    credentials: () => ({ bearer }),
+    fetch: async () => {
+      sent++;
+      return success();
+    },
+  });
+  const switchWhileEncoding = {
+    toJSON() {
+      bearer++;
+      app.invalidateIdentity();
+      return {};
+    },
+  };
+  const mutation = app.prepareMutation("tip", switchWhileEncoding);
+  const receipts = [
+    await mutation.send(),
+    await app.query("count", switchWhileEncoding),
+    await app.mutate("tip", switchWhileEncoding),
+  ];
+  for (const result of receipts) {
+    assert.equal(result.error.code, "client_identity_changed");
+    assert.equal(result.error.execution, "not_started");
+  }
+  const ordinary = app.watch("count", switchWhileEncoding, { onSnapshot: assert.fail });
+  const offline = app.watchOffline("count", switchWhileEncoding, {
+    scope: { account: "old" },
+    version: "v1",
+    onState: assert.fail,
+  });
+  t.after(() => ordinary.cancel());
+  t.after(() => offline.cancel());
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(sent, 0);
+  assert.equal((await app.query("count", {})).ok, true);
+  assert.equal(sent, 1, "The new context remains usable");
+});

@@ -8,7 +8,7 @@ import {
 import type { OfflineScope } from "./offline-key.js";
 import { offlineStore, StaleView, type StoredView, type ViewLease } from "./offline-store.js";
 import type { CallError } from "./protocol.js";
-import type { WatchOptions, WatchSubscription } from "./watch.js";
+import { isWatchScopeChanged, type WatchOptions, type WatchSubscription } from "./watch.js";
 
 export type OfflineView<T> =
   | { readonly kind: "empty" }
@@ -17,9 +17,9 @@ export type OfflineView<T> =
 export interface OfflineWatchOptions<T, E> {
   scope: OfflineScope;
   version: string;
-  onState(state: OfflineView<T>): void;
-  onError?(error: CallError<E>, reconnecting: boolean): void;
-  onStorageError?(error: unknown): void;
+  onState: (state: OfflineView<T>) => void;
+  onError?: (error: CallError<E>, reconnecting: boolean) => void;
+  onStorageError?: (error: unknown) => void;
   signal?: AbortSignal;
 }
 
@@ -43,12 +43,14 @@ export function startOfflineWatch<T, E>(
   scope: string,
   key: string,
   identity: AbortSignal,
-  subscribe: (options: WatchOptions<T, E>) => WatchSubscription<T>,
+  subscribe: (options: WatchOptions<T, E>, onAccessRefused: () => void) => WatchSubscription<T>,
   options: OfflineWatchOptions<T, E>,
   store = offlineStore,
 ): OfflineSubscription<T> {
   let active = true;
   let refused = false;
+  let erasing: Promise<void> | undefined;
+  let streamEnded = false;
   let received = false;
   let connected = false;
   let writing = false;
@@ -63,7 +65,7 @@ export function startOfflineWatch<T, E>(
 
   function cancel() {
     active = false;
-    pending = undefined;
+    if (!lease) pending = undefined;
     latest = undefined;
     watch?.cancel();
     unlisten?.();
@@ -89,6 +91,7 @@ export function startOfflineWatch<T, E>(
 
   function clear() {
     if (!active) return;
+    pending = undefined;
     cancel();
     publish({ kind: "empty" });
   }
@@ -117,17 +120,23 @@ export function startOfflineWatch<T, E>(
         else effect();
         return;
       }
+      let delivered = false;
       try {
         if (
           !(await store.ifCurrent(lease, () => {
-            if (active && !refused) effect();
+            if (active && !refused) {
+              delivered = true;
+              effect();
+            }
           }))
         )
           clear();
         return;
       } catch (error) {
         if (delay === 100) storageError(error);
-        if (!active || refused) return;
+        // A read transaction can abort after running the callback under its lock.
+        // Retrying or falling back must never invoke that callback twice.
+        if (delivered || !active || refused) return;
         // Never restore a disk result without its transactional generation check.
         if (source === "disk") {
           if (!received) publish({ kind: "empty" });
@@ -168,14 +177,16 @@ export function startOfflineWatch<T, E>(
   async function flush() {
     writing = true;
     try {
-      while (active && !refused && pending) {
+      // Leaving a view stops callbacks immediately. A full value already
+      // received can finish saving under its original identity and generation.
+      while (!identity.aborted && !refused && pending) {
         const entry = pending;
         pending = undefined;
         const reset = resetBaseline;
         resetBaseline = false;
         try {
           if (lease && !(await store.save(lease, entry, reset))) {
-            await restore(() => !pending);
+            if (active) await restore(() => !pending);
             continue;
           }
         } catch (error) {
@@ -184,28 +195,28 @@ export function startOfflineWatch<T, E>(
           storageError(error);
         }
         await deliver("stream", () => {
-          if (!pending) publish({ kind: connected ? "confirmed" : "cached", ...entry });
+          // Deliver each completed write in order, even while a newer one is
+          // waiting. A steady stream must not starve the renderer.
+          publish({ kind: connected ? "confirmed" : "cached", ...entry });
         });
       }
     } finally {
       writing = false;
+      if (!active) pending = undefined;
     }
   }
 
-  async function revoke(error: CallError<E>, wholeScope: boolean) {
-    refused = true;
-    pending = undefined;
-    watch?.cancel();
+  async function eraseRefused(wholeScope: boolean) {
     const notice = wholeScope ? { scope } : { scope, key };
-    const currentStamp = () => active && !identity.aborted && stamp === revocationStamp();
-    const removal = lease
-      ? wholeScope
-        ? store.invalidateScope(scope, lease)
-        : store.invalidateView(lease)
-      : store.invalidateUnleased(scope, notice.key, currentStamp);
-    publish({ kind: "empty" });
+    // Component teardown after displaying the refusal cannot undo the erase.
+    const currentStamp = () => !identity.aborted && stamp === revocationStamp();
     try {
-      if (await removal) {
+      const removed = lease
+        ? wholeScope
+          ? await store.invalidateScope(scope, lease)
+          : await store.invalidateView(lease)
+        : await store.invalidateUnleased(scope, notice.key, currentStamp);
+      if (removed) {
         markRevocation();
         announce(notice);
       }
@@ -214,6 +225,22 @@ export function startOfflineWatch<T, E>(
       announce(notice);
       storageError(cause);
     }
+  }
+
+  function beginRefusal(wholeScope: boolean) {
+    if (!erasing) {
+      refused = true;
+      pending = undefined;
+      erasing = eraseRefused(wholeScope);
+      publish({ kind: "empty" });
+    }
+    return erasing;
+  }
+
+  async function reportRefusal(error: CallError<E>, wholeScope: boolean) {
+    const completion = beginRefusal(wholeScope);
+    watch?.cancel();
+    await completion;
     if (active) {
       cancel();
       latest = { kind: "empty" };
@@ -223,7 +250,7 @@ export function startOfflineWatch<T, E>(
 
   const observer: WatchOptions<T, E> = {
     onSnapshot(snapshot) {
-      if (!active || refused) return;
+      if (!active || refused || streamEnded) return;
       received = true;
       connected = true;
       // A coalesced reset still authorizes a lower revision for the next full value.
@@ -232,15 +259,18 @@ export function startOfflineWatch<T, E>(
       if (!writing) void flush();
     },
     onError(error, reconnecting) {
-      if (!active || refused) return;
-      const wholeScope = error.code === "watch_scope_changed";
+      if (!active || streamEnded) return;
+      streamEnded = !reconnecting;
+      const wholeScope = isWatchScopeChanged(error);
       if (
+        refused ||
         wholeScope ||
         error.kind === "authorization" ||
         error.status === 401 ||
         error.status === 403
       ) {
-        void revoke(error, wholeScope);
+        streamEnded = true;
+        void reportRefusal(error, wholeScope);
         return;
       }
       connected = false;
@@ -264,8 +294,12 @@ export function startOfflineWatch<T, E>(
     if (stamp !== revocationStamp()) return clear();
     // Acquire the session generation before the first request. The snapshot
     // and the (possibly much slower) payload read can then race independently.
-    watch = subscribe(observer);
-    void restore();
+    watch = subscribe(observer, () => {
+      // The HTTP status confirms denial before the typed error body is available.
+      if (active && !streamEnded) beginRefusal(false);
+    });
+    if (!active) watch.cancel();
+    else if (!refused) void restore();
   }
 
   if (identity.aborted || options.signal?.aborted) cancel();

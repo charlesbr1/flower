@@ -1,3 +1,10 @@
+import {
+  type EraseTarget,
+  finishErasures,
+  pendingErasures,
+  rememberErasure,
+} from "./offline-erasure.js";
+import { decimalCounter } from "./protocol.js";
 import type { WatchSnapshot } from "./watch.js";
 
 export interface StoredView<T> {
@@ -126,43 +133,158 @@ function address({ scope, key }: Address) {
   return [scope, key];
 }
 
+interface LeaseRecord {
+  generation: string;
+  // Only an identified history gives revisions a common ordering.
+  history?: NonNullable<WatchSnapshot<unknown>["history"]>;
+  revision?: bigint;
+}
+
+async function leaseRecord(tx: IDBTransaction, view: Address): Promise<LeaseRecord | undefined> {
+  return result(tx.objectStore(LEASES).get(address(view)));
+}
+
+async function targetsCurrent(tx: IDBTransaction, target: EraseTarget) {
+  if (!target.guard) return true;
+  const record = await leaseRecord(tx, { scope: target.scope, key: target.guard.key });
+  return record?.generation === target.guard.generation;
+}
+
+async function checkedRecord(tx: IDBTransaction, lease: ViewLease) {
+  const record = await leaseRecord(tx, lease);
+  if (!record || record.generation !== lease.generation) return undefined;
+  for (const target of pendingErasures(lease.scope, lease.key)) {
+    if (await targetsCurrent(tx, target)) return undefined;
+  }
+  return record;
+}
+
 async function matches(tx: IDBTransaction, lease: ViewLease) {
-  return (await result(tx.objectStore(LEASES).get(address(lease)))) === lease.generation;
+  return (await checkedRecord(tx, lease)) !== undefined;
 }
 
 async function requireCurrent(tx: IDBTransaction, lease: ViewLease) {
-  if (!(await matches(tx, lease))) throw new StaleView();
+  const record = await checkedRecord(tx, lease);
+  if (!record) throw new StaleView();
+  return record;
 }
 
-function usable<T>(record: StoredView<T> | undefined): record is StoredView<T> {
-  const snapshot = record?.snapshot;
-  if (!snapshot || !Number.isSafeInteger(record?.confirmedAt)) return false;
-  const history = snapshot.history;
-  return (
-    Object.hasOwn(snapshot, "value") &&
-    typeof snapshot.reset === "boolean" &&
-    typeof snapshot.revision === "bigint" &&
-    (snapshot.id === undefined || typeof snapshot.id === "bigint") &&
-    (history == null ||
-      (typeof history.group === "string" && typeof history.incarnation === "string"))
-  );
+function erase(tx: IDBTransaction, { scope, key }: EraseTarget) {
+  // All string view keys sort below the empty array at the upper bound.
+  const range =
+    key === undefined ? IDBKeyRange.bound([scope], [scope, []], false, true) : [scope, key];
+  tx.objectStore(LEASES).delete(range);
+  tx.objectStore(VIEWS).delete(range);
+}
+
+async function replay(tx: IDBTransaction, pending: EraseTarget[]) {
+  // Check all conditional generations before deleting any of them. A queued
+  // view erase must not hide an earlier scope erase authorized by that view.
+  const allowed = await Promise.all(pending.map((target) => targetsCurrent(tx, target)));
+  pending.forEach((target, i) => {
+    if (allowed[i]) erase(tx, target);
+  });
+}
+
+async function invalidate(target: EraseTarget, stillCurrent = () => true): Promise<boolean> {
+  const operation = transaction([LEASES, VIEWS], "readwrite", async (tx) => {
+    // Wait until this transaction actually holds the lock before checking
+    // an unleased caller's session (another tab may have invalidated it).
+    await result(
+      tx.objectStore(LEASES).getKey([target.scope, target.guard?.key ?? target.key ?? ""]),
+    );
+    const valid = await targetsCurrent(tx, target);
+    const pending = pendingErasures(target.scope, target.key);
+    if (pending.length) await replay(tx, pending);
+    const removed = valid && stillCurrent();
+    if (removed) erase(tx, target);
+    return { removed, pending };
+  });
+  const outcome = await operation.catch(async (error: unknown) => {
+    if (!stillCurrent()) return { removed: false, pending: [] };
+    try {
+      await rememberErasure(target, stillCurrent);
+    } catch (journalError) {
+      throw new AggregateError(
+        [error, journalError],
+        "Offline erasure failed and could not be queued. Retry invalidation.",
+      );
+    }
+    throw error; // The caller can only report completion after a physical erase.
+  });
+  if (outcome.pending.length) await finishErasures(outcome.pending);
+  return outcome.removed;
+}
+
+function u64(value: unknown): value is bigint {
+  return typeof value === "bigint" && value >= 0n && value <= 0xffff_ffff_ffff_ffffn;
+}
+
+function storedView<T>(record: StoredView<T> | undefined): StoredView<T> | undefined {
+  if (!record) return undefined;
+  const { snapshot, confirmedAt } = record;
+  if (
+    !Number.isSafeInteger(confirmedAt) ||
+    confirmedAt < 0 ||
+    confirmedAt > 8_640_000_000_000_000 ||
+    !snapshot ||
+    typeof snapshot !== "object" ||
+    !Object.hasOwn(snapshot, "value")
+  )
+    return undefined;
+  const { value, revision, id, reset, history } = snapshot;
+  if (!u64(revision) || (id !== undefined && !u64(id)) || typeof reset !== "boolean")
+    return undefined;
+  if (history != null) {
+    if (typeof history.group !== "string" || !history.group) return undefined;
+    try {
+      if (decimalCounter(history.incarnation) === "0") return undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  // Expose only the wire fields understood by this SDK, even for an entry
+  // written by another version of the application in the same browser origin.
+  return {
+    confirmedAt,
+    snapshot: {
+      value,
+      revision,
+      reset,
+      ...(id === undefined ? {} : { id }),
+      ...(history === undefined
+        ? {}
+        : { history: history && { group: history.group, incarnation: history.incarnation } }),
+    },
+  };
 }
 
 export const offlineStore = {
-  claim(scope: string, key: string): Promise<ViewLease> {
-    return transaction([LEASES], "readwrite", async (tx) => {
-      const leases = tx.objectStore(LEASES);
-      const id = [scope, key];
-      let generation: string | undefined = await result(leases.get(id));
-      if (generation === undefined) {
+  async claim(scope: string, key: string): Promise<ViewLease> {
+    for (;;) {
+      const outcome = await transaction([LEASES, VIEWS], "readwrite", async (tx) => {
+        const leases = tx.objectStore(LEASES);
+        const existing = await leaseRecord(tx, { scope, key });
+        // Read the journal under the IDB lock. A claimant cannot get a new
+        // generation until the committed erase has left the journal. If the
+        // erasing tab crashes before cleanup, repeating it is safe.
+        const pending = pendingErasures(scope, key);
+        if (pending.length) {
+          await replay(tx, pending);
+          return { pending };
+        }
+        if (existing) return { generation: existing.generation };
         if ((await result(leases.count())) >= MAX_LEASES) {
           throw new Error("Offline view limit reached. Invalidate unused scopes to release space.");
         }
-        generation = crypto.getRandomValues(new Uint32Array(4)).join("-");
-        await result(leases.add(generation, id));
-      }
-      return { scope, key, generation };
-    });
+        const generation = crypto.getRandomValues(new Uint32Array(4)).join("-");
+        await result(leases.add({ generation }, [scope, key]));
+        return { generation };
+      });
+      if (outcome.pending === undefined) return { scope, key, generation: outcome.generation };
+      // Remove only the intents this transaction observed, after commit.
+      await finishErasures(outcome.pending);
+    }
   },
 
   current(lease: ViewLease): Promise<boolean> {
@@ -185,40 +307,70 @@ export const offlineStore = {
       const record: StoredView<T> | undefined = await result(
         tx.objectStore(VIEWS).get(address(lease)),
       );
-      return usable(record) ? record : undefined;
+      return storedView(record);
     });
   },
 
-  save<T>(lease: ViewLease, view: StoredView<T>): Promise<void> {
+  save<T>(lease: ViewLease, view: StoredView<T>, resetBaseline = false): Promise<boolean> {
     return transaction([LEASES, VIEWS], "readwrite", async (tx) => {
-      await requireCurrent(tx, lease);
-      const views = tx.objectStore(VIEWS);
-      await result(views.put(view, address(lease)));
-      if ((await result(views.count())) > MAX_VIEWS) {
-        const oldest = await result(views.index(CONFIRMATIONS).openKeyCursor());
-        if (oldest) await result(views.delete(oldest.primaryKey));
+      const previous = await requireCurrent(tx, lease);
+      const { history, revision, reset } = view.snapshot;
+      const sameHistory =
+        history &&
+        previous.history &&
+        history.group === previous.history.group &&
+        history.incarnation === previous.history.incarnation;
+      if (
+        !resetBaseline &&
+        !reset &&
+        sameHistory &&
+        previous.revision !== undefined &&
+        revision < previous.revision
+      ) {
+        return false;
       }
+      const key = address(lease);
+      // Keep just enough ordering metadata alongside the generation. Comparing
+      // snapshots in different tabs never needs to clone the previous payload.
+      if (history ? !sameHistory || revision !== previous.revision : previous.history) {
+        const record: LeaseRecord = {
+          generation: lease.generation,
+          ...(history && { history, revision }),
+        };
+        tx.objectStore(LEASES).put(record, key);
+      }
+      const views = tx.objectStore(VIEWS);
+      await result(views.put(view, key));
+      if ((await result(views.count())) > MAX_VIEWS) {
+        const [first, second] = await result(views.index(CONFIRMATIONS).getAllKeys(undefined, 2));
+        if (first === undefined || second === undefined)
+          throw new Error("Missing offline view confirmations");
+        // A clock adjustment or a timestamp tie can make this very write the
+        // oldest. Always keep it and evict the oldest other confirmed view.
+        await result(views.delete(indexedDB.cmp(first, key) === 0 ? second : first));
+      }
+      return true;
     });
   },
 
   invalidateView(lease: ViewLease): Promise<boolean> {
-    return transaction([LEASES, VIEWS], "readwrite", async (tx) => {
-      if (!(await matches(tx, lease))) return false;
-      const key = address(lease);
-      tx.objectStore(LEASES).delete(key);
-      tx.objectStore(VIEWS).delete(key);
-      return true;
-    });
+    const { scope, key, generation } = lease;
+    return invalidate({ scope, key, guard: { key, generation } });
   },
 
   invalidateScope(scope: string, lease?: ViewLease): Promise<boolean> {
-    return transaction([LEASES, VIEWS], "readwrite", async (tx) => {
-      if (lease && (lease.scope !== scope || !(await matches(tx, lease)))) return false;
-      // IndexedDB string keys sort before array keys, including the empty array.
-      const range = IDBKeyRange.bound([scope], [scope, []], false, true);
-      tx.objectStore(LEASES).delete(range);
-      tx.objectStore(VIEWS).delete(range);
-      return true;
+    if (lease && lease.scope !== scope) return Promise.resolve(false);
+    return invalidate({
+      scope,
+      ...(lease && { guard: { key: lease.key, generation: lease.generation } }),
     });
+  },
+
+  invalidateUnleased(
+    scope: string,
+    key: string | undefined,
+    stillCurrent: () => boolean,
+  ): Promise<boolean> {
+    return invalidate({ scope, ...(key === undefined ? {} : { key }) }, stillCurrent);
   },
 };

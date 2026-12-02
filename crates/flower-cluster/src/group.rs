@@ -18,6 +18,19 @@ pub const ROOT: &str = "root";
 /// Longest group name, in bytes.
 pub const MAX_NAME: usize = 63;
 
+/// Private group metadata binding retained data to a restore operation. Checked
+/// before Raft opens its log, publishes a peer or elects a leader. It travels
+/// in Raft snapshots; distributed restore writes a fresh binding in each image.
+pub use flower_engine::txn::RESTORE_ORIGIN;
+
+/// Expected restore generation and whether the plan installs this group. A
+/// group created later starts empty in the same generation.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ExpectedOrigin {
+    pub digest: [u8; 32],
+    pub installed: bool,
+}
+
 /// A group's identity: its name and the uid the catalog gave it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct GroupId {

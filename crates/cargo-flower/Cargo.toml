@@ -34,6 +34,7 @@ rand = "0.9"
 zeroize = "1"
 
 [dev-dependencies]
+flower-client = { path = "../flower-client", features = ["replica"] }
 tokio = { version = "1", features = ["process", "io-util", "time", "net"] }
 # An in-process S3 server for `serve --backup-url s3://…`.
 s3s = "0.17"

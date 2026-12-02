@@ -78,6 +78,10 @@ pub fn is_recovery_row(name: &[u8]) -> bool {
 /// replacement member hosts root. Its keys bind first database and caller key;
 /// receipts never enter transferable business rows or the public API.
 pub const RESTORED_RECEIPTS: &[u8] = b"restore_receipt_v1\0";
+/// Restored origin of a group and root's durable agreement to open it.
+pub const RESTORE_ORIGIN: &[u8] = b"restore_origin_v1";
+pub const RESTORE_OPEN: &[u8] = b"restore_open_v1";
+
 /// Last expiry of this restore's immutable index.
 pub const RESTORED_UNTIL: &[u8] = b"restore_receipts_until_v1";
 
@@ -216,6 +220,10 @@ pub struct ParticipantCommit {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(tag = "command", rename_all = "snake_case")]
 pub enum TxnCommand {
+    /// Root records that each required group proved a live quorum in the
+    /// replacement generation. No application write or external job precedes
+    /// this commit, so a returning member can distinguish founding from rejoin.
+    OpenRestore { origin: [u8; 32] },
     /// The coordinator records a transaction before any participant
     /// hears of it.
     Begin {
@@ -559,6 +567,23 @@ impl crate::engine::Engine {
         let refuse =
             |code: &str, message: String| Ok((Err(fail(code, message)), Finished::default()));
         match command {
+            TxnCommand::OpenRestore { origin } => {
+                if write
+                    .meta(TXN_DB, RESTORE_ORIGIN)
+                    .map_err(Failure::from)?
+                    .as_deref()
+                    != Some(origin.as_slice())
+                {
+                    return refuse(
+                        "restore_origin",
+                        "cannot open a different restore generation".into(),
+                    );
+                }
+                write
+                    .set_meta(TXN_DB, RESTORE_OPEN, origin)
+                    .map_err(Failure::from)?;
+                Ok((Ok(Value::Bool(true)), none))
+            }
             TxnCommand::Begin { record } => {
                 let row = key(COORD_PREFIX, &record.id);
                 if let Some(existing) = write.meta(TXN_DB, &row).map_err(Failure::from)? {

@@ -40,7 +40,7 @@ fn event(item: &BatchItem) -> Option<(Kind, &str)> {
             TxnCommand::Finish { id, .. } => (Kind::Finish, id),
             TxnCommand::Finished { id, .. } => (Kind::Finished, id),
             // Cleaning expired history can hide dependency records.
-            TxnCommand::Collect { .. } => (Kind::Other, ""),
+            TxnCommand::Collect { .. } | TxnCommand::OpenRestore { .. } => (Kind::Other, ""),
         },
         BatchItem::Catalog { change } => match change {
             CatalogChange::AdvanceMove {

@@ -12,15 +12,15 @@ use std::time::Duration;
 
 use flower_cluster::group::GroupId;
 use flower_cluster::host::{GROUP_ID_FILE, GROUPS_DIR, Host};
-use flower_cluster::peer::{MemberRequest, MemberResponse};
+use flower_cluster::peer::{ControlAnswer, ControlRequest, MemberRequest, MemberResponse};
 use flower_crypto::hash::Hasher;
 use openraft::BasicNode;
 use serde::{Deserialize, Serialize};
 
 mod finalize;
 mod replay;
-pub use replay::ReplayScratch;
 pub use finalize::finalize;
+pub use replay::ReplayScratch;
 
 const MARKER: &str = "restore-deployment-v1.json";
 const READY: &str = "restore-installed-v1";
@@ -48,6 +48,14 @@ pub struct Replacement {
 }
 
 impl Replacement {
+    pub fn origin(&self) -> Result<[u8; 32], String> {
+        let bytes = serde_json::to_vec(self).map_err(|e| e.to_string())?;
+        let mut hash = Hasher::default();
+        hash.update(b"flower:restore:origin:v1");
+        hash.update(&bytes);
+        Ok(hash.finish())
+    }
+
     /// Reject ambiguous identities, unsupported topologies or non-dialable
     /// addresses before creating a destination file.
     pub fn validate(&self) -> Result<(), String> {
@@ -143,7 +151,14 @@ impl Installed {
     pub fn read(dir: &Path) -> Result<Option<Self>, String> {
         let bytes = match fs::read(dir.join(MARKER)) {
             Ok(bytes) => bytes,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if dir.join(READY).try_exists().map_err(io_error)?
+                    || dir.join(OPENED).try_exists().map_err(io_error)?
+                {
+                    return Err("installed member has lost its restore marker".into());
+                }
+                return Ok(None);
+            }
             Err(e) => return Err(e.to_string()),
         };
         let marker: Self =
@@ -201,17 +216,33 @@ impl Installed {
         }
     }
 
-    /// Found each Active group exactly once on its deterministic first voter,
-    /// then prove a live quorum in every planned group before allowing duties
-    /// or serving the application. Peers must already be listening.
-    pub async fn bootstrap(&self, host: &Arc<Host>) -> Result<(), String> {
-        for layout in &self.replacement.groups {
-            if layout.voters.first() != Some(&self.member) {
-                continue;
+    /// Found only after every peer confirms it has no Raft state. Any peer
+    /// already initialized is evidence this member must catch up as an amnesiac
+    /// voter instead. A missing peer leaves the first founding attempt closed.
+    async fn found(&self, host: &Host, layout: &GroupLayout) -> Result<(), String> {
+        if layout.voters.first() != Some(&self.member) {
+            return Ok(());
+        }
+        let node = host
+            .group(&layout.group.name)
+            .ok_or_else(|| format!("missing {} on its founder", layout.group))?;
+        let peers = host.peers(&layout.group);
+        let decide = async {
+            for id in layout.voters.iter().filter(|&&id| id != self.member) {
+                loop {
+                    if node.is_initialized().await.map_err(|e| e.to_string())? {
+                        return Ok(());
+                    }
+                    match peers
+                        .info(*id, &self.replacement.peers[id], Duration::from_secs(2))
+                        .await
+                    {
+                        Ok(info) if info.initialized => return Ok(()),
+                        Ok(_) => break,
+                        Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+                    }
+                }
             }
-            let node = host
-                .group(&layout.group.name)
-                .ok_or_else(|| format!("missing {} on its founder", layout.group))?;
             if !node.is_initialized().await.map_err(|e| e.to_string())? {
                 let voters = layout
                     .voters
@@ -222,29 +253,161 @@ impl Installed {
                     .await
                     .map_err(|e| e.to_string())?;
             }
+            Ok(())
+        };
+        tokio::time::timeout(Duration::from_secs(60), decide)
+            .await
+            .map_err(|_| {
+                format!(
+                    "{}: could not establish fresh membership on every voter",
+                    layout.group
+                )
+            })?
+    }
+
+    async fn quorum(host: &Host, group: &GroupId) -> Result<(), String> {
+        let prove = async {
+            loop {
+                if matches!(
+                    host.send(group, MemberRequest::ReadFence, false).await,
+                    Ok(MemberResponse::ReadFence(_))
+                ) {
+                    if let Some(local) = host.group(&group.name) {
+                        if local.read_barrier().await.is_ok() {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(60), prove)
+            .await
+            .map_err(|_| format!("no replacement quorum for {group}; restore still closed"))
+    }
+
+    async fn root_open(&self, host: &Host, commit: bool) -> Result<bool, String> {
+        let request = flower_cluster::txn::TxnRequest::RestoreOpen {
+            origin: self.replacement.origin()?,
+            commit,
+        };
+        let answer = host
+            .send(
+                &GroupId::root(),
+                MemberRequest::Control(ControlRequest::Txn(request)),
+                false,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        match answer {
+            MemberResponse::Control(ControlAnswer::Applied(s)) => {
+                serde_json::from_str(&s).map_err(|e| e.to_string())
+            }
+            _ => Err("root refused the restore opening proof".into()),
         }
-        for layout in &self.replacement.groups {
-            let prove = async {
+    }
+
+    /// The new Raft log starts after the restored application data. A device
+    /// pulling from position zero and a new learner must receive that image;
+    /// replaying only the new log would permanently omit the restored data.
+    async fn seed_snapshots(host: &Host) -> Result<(), String> {
+        for node in host.groups() {
+            if node
+                .raft()
+                .metrics()
+                .borrow()
+                .purged
+                .is_some_and(|id| id.index > 0)
+                && node.incarnation() != 0
+            {
+                continue;
+            }
+            let history = async {
                 loop {
-                    if matches!(
-                        host.send(&layout.group, MemberRequest::ReadFence, false)
-                            .await,
-                        Ok(MemberResponse::ReadFence(_))
-                    ) {
+                    if node.establish_incarnation().await.is_ok_and(|i| i != 0) {
                         break;
                     }
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
             };
-            tokio::time::timeout(Duration::from_secs(60), prove)
+            tokio::time::timeout(Duration::from_secs(60), history)
                 .await
-                .map_err(|_| {
-                    format!(
-                        "no replacement quorum for {}; restore still closed",
-                        layout.group
-                    )
-                })?;
+                .map_err(|_| format!("{} lacks a new history", node.group()))?;
+            node.read_barrier().await.map_err(|e| e.to_string())?;
+            let applied = node
+                .status()
+                .last_applied
+                .filter(|n| *n > 0)
+                .ok_or("restore history has no applied position")?;
+            let raft = node.raft();
+            let wait = raft.wait(Some(Duration::from_secs(300)));
+            raft.trigger().snapshot().await.map_err(|e| e.to_string())?;
+            wait.metrics(
+                |m| m.snapshot.is_some_and(|id| id.index >= applied),
+                "restored origin snapshot",
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            raft.trigger()
+                .purge_log(applied)
+                .await
+                .map_err(|e| e.to_string())?;
+            wait.metrics(
+                |m| m.purged.is_some_and(|id| id.index >= applied),
+                "restored origin log purge",
+            )
+            .await
+            .map_err(|e| e.to_string())?;
         }
+        Ok(())
+    }
+
+    /// Root serializes first opening after every required group has a quorum.
+    /// Once root recorded it, a reinstalled member may never found an empty
+    /// group again. It catches up to the *current* catalog and active groups.
+    pub async fn bootstrap(&self, host: &Arc<Host>) -> Result<(), String> {
+        let root = self
+            .replacement
+            .groups
+            .iter()
+            .find(|g| g.group.is_root())
+            .ok_or("restore needs root")?;
+        self.found(host, root).await?;
+        Self::quorum(host, &root.group).await?;
+        if self.root_open(host, false).await? {
+            host.keep_once().await.map_err(|e| e.to_string())?;
+            let catalog = host.applied_catalog().map_err(|e| e.to_string())?;
+            for g in catalog
+                .groups
+                .values()
+                .filter(|g| g.status == flower_engine::catalog::GroupStatus::Active)
+            {
+                Self::quorum(host, &GroupId::new(&g.name, g.uid)?).await?;
+            }
+        } else {
+            for g in self
+                .replacement
+                .groups
+                .iter()
+                .filter(|g| !g.group.is_root())
+            {
+                self.found(host, g).await?;
+            }
+            for g in self
+                .replacement
+                .groups
+                .iter()
+                .filter(|g| !g.group.is_root())
+            {
+                Self::quorum(host, &g.group).await?;
+            }
+            if !self.root_open(host, true).await? {
+                return Err("root did not commit restore opening".into());
+            }
+        }
+        Self::seed_snapshots(host).await?;
         write_file(
             &host.dir().join("restore-opened.tmp"),
             self.replacement.operation.as_bytes(),

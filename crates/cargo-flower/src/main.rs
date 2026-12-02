@@ -3941,13 +3941,28 @@ async fn serve_node(mut args: ServeArgs) -> Result<(), String> {
         drive: true,
         leader_placement: args.leader_placement == "on",
     };
-    let mut host = Host::open_with_duties(
+    let deployment = replacement
+        .as_ref()
+        .map(|m| {
+            Ok::<_, String>(flower_cluster::host::RestoredDeployment {
+                digest: m.replacement.origin()?,
+                installed: m
+                    .replacement
+                    .groups
+                    .iter()
+                    .map(|g| g.group.clone())
+                    .collect(),
+                founding,
+            })
+        })
+        .transpose()?;
+    let mut host = Host::open_deployment(
         args.id,
         &args.dir,
         runtimes,
         Transport::Tcp(peers.clone()),
         settings,
-        !founding,
+        deployment,
     )
     .await
     .map_err(|error| error.to_string())?;

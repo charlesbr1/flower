@@ -176,6 +176,13 @@ struct Hosted {
     duties: Vec<JoinHandle<()>>,
 }
 
+/// Local bootstrap policy from one validated replacement marker.
+pub struct RestoredDeployment {
+    pub digest: [u8; 32],
+    pub installed: std::collections::BTreeSet<GroupId>,
+    pub founding: bool,
+}
+
 /// A process hosting any number of Raft groups.
 pub struct Host {
     id: NodeId,
@@ -187,6 +194,7 @@ pub struct Host {
     settings: HostSettings,
     groups: RwLock<BTreeMap<Arc<str>, Hosted>>,
     pub(crate) restored_receipts_until: Option<u64>,
+    restore: Option<RestoredDeployment>,
     /// Restore bootstrap serves peers before permitting group duties.
     duties_enabled: std::sync::atomic::AtomicBool,
     /// Serializes opening and closing groups.
@@ -225,19 +233,20 @@ impl Host {
         transport: Transport,
         settings: HostSettings,
     ) -> Result<Host, NodeError> {
-        Self::open_with_duties(id, dir, runtimes, transport, settings, true).await
+        Self::open_deployment(id, dir, runtimes, transport, settings, None).await
     }
 
     /// Open with peer transport available but all scheduled work held until
     /// the replacement deployment proves a quorum in every required group.
-    pub async fn open_with_duties(
+    pub async fn open_deployment(
         id: NodeId,
         dir: &Path,
         runtimes: Arc<dyn RuntimeFactory>,
         transport: Transport,
         settings: HostSettings,
-        duties_enabled: bool,
+        restore: Option<RestoredDeployment>,
     ) -> Result<Host, NodeError> {
+        let duties_enabled = restore.as_ref().is_none_or(|r| !r.founding);
         let (events, _) = broadcast::channel(64);
         let host = Host {
             id,
@@ -249,6 +258,7 @@ impl Host {
             settings,
             groups: RwLock::new(BTreeMap::new()),
             restored_receipts_until: None,
+            restore,
             duties_enabled: std::sync::atomic::AtomicBool::new(duties_enabled),
             changing: AsyncMutex::new(()),
             events,
@@ -513,13 +523,19 @@ impl Host {
             Some(build) => build(group).map_err(|message| NodeError::coded("runtimes", message))?,
             None => self.runtimes.clone(),
         };
-        let node = Node::open_with_durability(
+        let node = Node::open_scoped(
             self.id,
             dir,
             self.settings.raft.clone(),
             factory,
             runtimes,
             self.settings.durability.clone(),
+            self.restore
+                .as_ref()
+                .map(|plan| crate::group::ExpectedOrigin {
+                    digest: plan.digest,
+                    installed: plan.installed.contains(group),
+                }),
         )
         .await?
         .with_flush(self.settings.flush)

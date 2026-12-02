@@ -262,8 +262,13 @@ pub struct PrepareRequest {
 /// What one group asks another about a transaction.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum TxnRequest {
+    /// On the root leader, inspect or record the first opening of a restore.
+    RestoreOpen { origin: [u8; 32], commit: bool },
     /// Reauthorize a duplicate against the current owner without executing it.
-    AuthorizeRestored { step: StepWire, options: CallWire },
+    AuthorizeRestored {
+        step: StepWire,
+        options: Box<CallWire>,
+    },
     /// Prepare these steps (to a participant).
     Prepare(Box<PrepareRequest>),
     /// Apply the decision (to a participant).
@@ -331,6 +336,43 @@ pub(crate) async fn answer(
         Ok(ControlAnswer::Applied(value.encode()?))
     };
     match request {
+        TxnRequest::RestoreOpen { origin, commit } => {
+            if !node.group().is_root() {
+                return Err(NodeError::coded(
+                    "restore_origin",
+                    "only root may open a restore",
+                ));
+            }
+            node.forward_unless_leading()?;
+            node.read_barrier().await?;
+            let read = node
+                .reader()
+                .store()
+                .begin_read()
+                .map_err(NodeError::engine)?;
+            let scope = read
+                .meta(
+                    flower_engine::txn::TXN_DB,
+                    flower_engine::txn::RESTORE_ORIGIN,
+                )
+                .map_err(NodeError::engine)?;
+            if scope.as_deref() != Some(origin.as_slice()) {
+                return Err(NodeError::coded(
+                    "restore_origin",
+                    "root belongs to another operation",
+                ));
+            }
+            let opened = read
+                .meta(flower_engine::txn::TXN_DB, flower_engine::txn::RESTORE_OPEN)
+                .map_err(NodeError::engine)?
+                .as_deref()
+                == Some(origin.as_slice());
+            drop(read);
+            if opened || !commit {
+                return json(&opened);
+            }
+            applied(node.txn_command(TxnCommand::OpenRestore { origin }).await?)
+        }
         TxnRequest::AuthorizeRestored { step, options } => {
             node.forward_unless_leading()?;
             node.read_barrier().await?;
@@ -570,7 +612,7 @@ impl Host {
                     &owner,
                     TxnRequest::AuthorizeRestored {
                         step,
-                        options: CallWire::of(&options.call)?,
+                        options: Box::new(CallWire::of(&options.call)?),
                     },
                 )
                 .await?

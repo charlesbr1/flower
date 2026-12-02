@@ -580,6 +580,7 @@ pub fn finalize(replacement: &Replacement, images: &Path) -> Result<(), String> 
         settle_partition(&groups, p)?;
     }
     index_replies(&groups)?;
+    let origin = replacement.origin()?;
     for (name, group) in groups {
         let read = group.engine.store().begin_read().map_err(err)?;
         for db in StateMachine::replicated_databases_in(&read).map_err(err)? {
@@ -606,6 +607,12 @@ pub fn finalize(replacement: &Replacement, images: &Path) -> Result<(), String> 
         })?;
         write
             .delete_meta(txn::TXN_DB, RESTORE_THROUGH)
+            .map_err(err)?;
+        write
+            .delete_meta(txn::TXN_DB, txn::RESTORE_OPEN)
+            .map_err(err)?;
+        write
+            .set_meta(txn::TXN_DB, flower_cluster::group::RESTORE_ORIGIN, &origin)
             .map_err(err)?;
         StateMachine::restart_history(&write).map_err(err)?;
         Head::Entry(0).record(&write).map_err(err)?;

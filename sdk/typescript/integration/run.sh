@@ -58,16 +58,6 @@ if [[ "$test_suite" != "--sql" ]]; then
   "$cli" build --locked --package sdk-test-routes --out-dir "$temp"
   check_contract sdk-test-routes routes
 fi
-if [[ "$test_suite" != "--browsers" ]]; then
-  for package in sql-queries doc-snippets; do
-    "$cli" build --locked --package "$package" --out-dir "$temp"
-    "$cli" contract typescript --manifest "$temp/$package.manifest.json" --out "$temp/consumer/$package.ts"
-  done
-  cp sdk/typescript/integration/sql-client.ts "$temp/consumer/"
-  node sdk/typescript/node_modules/typescript/bin/tsc --strict --exactOptionalPropertyTypes \
-    --target ES2022 --module NodeNext --outDir "$temp/consumer/compiled" "$temp/consumer/sql-client.ts"
-  export FLOWER_SQL_CLIENT="$temp/consumer/compiled/sql-client.js"
-fi
 
 # The operator credential stays in server-side processes, outside the browser.
 admin=$(node -p 'crypto.randomUUID()')
@@ -99,6 +89,19 @@ if [[ "$test_suite" != "--browsers" ]]; then
   start_node b
   export FLOWER_SECONDARY_ENDPOINT="$node_endpoint"
   endpoints+=("$node_endpoint")
+fi
+export FLOWER_TEST_ENTRY
+FLOWER_TEST_ENTRY=$(cd "$temp/consumer" && node --input-type=module -e 'console.log(import.meta.resolve("@flower-local/browser"))')
+if [[ "$test_suite" == "--sql" || ( "$test_suite" == "integration" && -z "${FLOWER_BENCH_FILE:-}" ) ]]; then
+  "$cli" build --locked --package sql-queries --out-dir "$temp"
+  "$cli" build --locked --manifest-path web/docs/examples/Cargo.toml --package doc-snippets --out-dir "$temp"
+  for package in sql-queries doc-snippets; do
+    "$cli" contract typescript --manifest "$temp/$package.manifest.json" --out "$temp/consumer/$package.ts"
+  done
+  cp sdk/typescript/integration/sql-client.ts "$temp/consumer/"
+  node sdk/typescript/node_modules/typescript/bin/tsc --strict --exactOptionalPropertyTypes \
+    --target ES2022 --module NodeNext --outDir "$temp/consumer/compiled" "$temp/consumer/sql-client.ts"
+  export FLOWER_SQL_CLIENT="$temp/consumer/compiled/sql-client.js"
   for endpoint in "${endpoints[@]}"; do
     FLOWER_ENDPOINT="$endpoint" FLOWER_ADMIN_TOKEN="$admin" "$cli" deploy --db joins --module tasks --wasm "$temp/sql-queries.wasm"
     # Initialize distinct histories for the remount under the same browser origin.
@@ -107,12 +110,10 @@ if [[ "$test_suite" != "--browsers" ]]; then
       "$endpoint/v1/admin/retention" | node -e 'if (!JSON.parse(require("fs").readFileSync(0)).ok) process.exit(1)'
   done
   FLOWER_ADMIN_TOKEN="$admin" "$cli" deploy --db writes --module tasks --wasm "$temp/doc-snippets.wasm"
-fi
-export FLOWER_TEST_ENTRY
-FLOWER_TEST_ENTRY=$(cd "$temp/consumer" && node --input-type=module -e 'console.log(import.meta.resolve("@flower-local/browser"))')
-if [[ "$test_suite" != "--browsers" ]]; then
   FLOWER_SQL_FIXTURE_TOKEN="$admin" node --test sdk/typescript/integration/sql.test.mjs
   if [[ "$test_suite" == "--sql" ]]; then exit; fi
+fi
+if [[ "$test_suite" == "integration" ]]; then
   FLOWER_ADMIN_TOKEN="$admin" "$cli" deploy --db sdk --module pizza --wasm "$temp/goblin-pizza.wasm"
   FLOWER_ADMIN_TOKEN="$admin" "$cli" deploy --db sdk --module provider --wasm "$temp/typed-modules-provider.wasm"
 fi

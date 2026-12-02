@@ -24,6 +24,7 @@ pub struct Metadata {
     pub packages: Vec<Package>,
     pub workspace_members: Vec<String>,
     pub target_directory: PathBuf,
+    pub build_directory: Option<PathBuf>,
 }
 
 /// A package in the metadata.
@@ -146,6 +147,24 @@ fn cargo() -> Command {
     Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
 }
 
+/// Keep the lock file in place: unlinking it lets a new caller lock a
+/// different inode while an earlier waiter still holds the old file open.
+fn lock_file(directory: &Path, name: &str) -> Result<std::fs::File, String> {
+    std::fs::create_dir_all(directory)
+        .map_err(|error| format!("creating {}: {error}", directory.display()))?;
+    let path = directory.join(name);
+    let lock = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|error| format!("opening {}: {error}", path.display()))?;
+    lock.lock()
+        .map_err(|error| format!("locking {}: {error}", path.display()))?;
+    Ok(lock)
+}
+
 impl Build {
     fn manifest_arg(&self, command: &mut Command) {
         if let Some(path) = &self.manifest_path {
@@ -173,27 +192,35 @@ impl Build {
         let metadata: Metadata = serde_json::from_slice(&output.stdout)
             .map_err(|error| format!("decoding cargo metadata: {error}"))?;
         let package = select_package(&metadata, self.package.as_deref())?;
-        // Cargo releases its build lock before we inspect and copy the Wasm.
-        // Another flower build of this package may replace even a fresh
-        // artifact (and different feature sets share the same filename).
-        let lock_path = metadata
-            .target_directory
-            .join(format!(".flower-build-{}.lock", package.name));
-        std::fs::create_dir_all(&metadata.target_directory).map_err(|error| error.to_string())?;
-        let lock = std::fs::File::options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&lock_path)
-            .and_then(|file| {
-                file.lock()?;
-                Ok(file)
-            })
-            .map_err(|error| format!("locking {}: {error}", lock_path.display()))?;
+        // A cdylib's Cargo filename is its library name. Two packages can
+        // share that name, and a fresh build can report the other one's Wasm
+        // even when the builds run sequentially. Isolate that namespace
+        // under Cargo's configured target and intermediate directories.
+        let build_root = metadata
+            .build_directory
+            .as_deref()
+            .unwrap_or(&metadata.target_directory);
+        let mut identity = sha2::Sha256::new();
+        for part in [
+            package.id.as_bytes(),
+            metadata.target_directory.as_os_str().as_encoded_bytes(),
+            build_root.as_os_str().as_encoded_bytes(),
+        ] {
+            identity.update(part);
+            identity.update([0]);
+        }
+        let namespace = Path::new("flower-build").join(hex(&identity.finalize()));
+        let target = metadata.target_directory.join(&namespace);
+        // Feature variants share the final filename. Hold this lock through
+        // copying, including after Cargo releases its own build lock.
+        let _build_lock = lock_file(&target, ".lock")?;
         let mut command = cargo();
+        command
+            .env("CARGO_BUILD_BUILD_DIR", build_root.join(&namespace))
+            .arg("build")
+            .arg("--target-dir")
+            .arg(&target);
         command.args([
-            "build",
             "--lib",
             "--target",
             "wasm32-unknown-unknown",
@@ -229,9 +256,7 @@ impl Build {
         if !status.success() {
             return Err(format!("cargo build failed ({status})"));
         }
-        let result = emit(&artifact?, out_dir, &package.name);
-        drop(lock);
-        result
+        emit(&artifact?, out_dir, &package.name)
     }
 }
 
@@ -512,7 +537,8 @@ fn emit(source: &Path, out_dir: &Path, name: &str) -> Result<Artifact, String> {
     // the module declares, slots unbound.
     let manifest = embedded_manifest(name, &wasm)?;
     let module = check_artifact(&manifest)?;
-    std::fs::create_dir_all(out_dir).map_err(|error| error.to_string())?;
+    // Independent Cargo targets can still publish the same output pair.
+    let _output_lock = lock_file(out_dir, &format!(".flower-{name}.lock"))?;
     let wasm_path = out_dir.join(format!("{name}.wasm"));
     let manifest_path = out_dir.join(format!("{name}.manifest.json"));
     std::fs::write(&wasm_path, &wasm).map_err(|error| error.to_string())?;

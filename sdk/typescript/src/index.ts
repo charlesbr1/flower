@@ -8,6 +8,8 @@ export type {
   RequestOptions,
 } from "./client.js";
 export { createClient } from "./client.js";
+export type { OfflineScope } from "./offline-key.js";
+export type { OfflineSubscription, OfflineView, OfflineWatchOptions } from "./offline-watch.js";
 export type {
   CallError,
   CallMetadata,

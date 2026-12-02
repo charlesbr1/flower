@@ -205,6 +205,14 @@ test("an already-cancelled call skips credentials and arguments and preserves th
   });
   const args = { toJSON: () => assert.fail("cancelled call serialized arguments") };
   const signal = AbortSignal.abort(new Error("user cancelled"));
+  const offline = app.watchOffline("list", args, {
+    scope: { account: "old" },
+    version: "v1",
+    signal,
+    onState: assert.fail,
+  });
+  assert.equal(offline.latest, undefined);
+  offline.cancel();
   const query = await app.query("list", args, { signal });
   const write = await app.mutate("tip", args, { signal, idempotencyKey: "chosen" });
   const generated = await app.mutate("tip", args, { signal });
@@ -292,6 +300,60 @@ test("caller cancellation reaches a dispatched write while its response body is 
   assert.equal(result.idempotencyKey, "retry-this");
 });
 
+test("changing account in a request option cannot send an old action with the next credentials", async (t) => {
+  for (const [method, option] of [
+    ["query", "signal"],
+    ["watch", "signal"],
+    ["mutate", "signal"],
+    ["mutate", "idempotencyKey"],
+    ["prepareMutation", "idempotencyKey"],
+  ]) {
+    await t.test(`${method} reads ${option}`, async () => {
+      let account = "Alice";
+      const sent = [];
+      const app = createClient({
+        ...address,
+        credentials: () => account,
+        fetch: async (_url, init) => {
+          sent.push(JSON.parse(init.body));
+          return success();
+        },
+      });
+      const signal = new AbortController().signal;
+      const key = "alice-action";
+      const options = { signal, idempotencyKey: key, onSnapshot: assert.fail };
+      Object.defineProperty(options, option, {
+        get() {
+          if (account === "Alice") {
+            account = "Karim";
+            app.invalidateIdentity();
+          }
+          return option === "signal" ? signal : key;
+        },
+      });
+
+      const action = app[method]("route", { owner: "Alice" }, options);
+      let result;
+      if (method === "watch") {
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(action.latest, undefined);
+        action.cancel();
+      } else {
+        result = method === "prepareMutation" ? await action.send() : await action;
+      }
+      assert.deepEqual(sent, []);
+      if (result) {
+        assert.equal(result.error.kind, "authorization");
+        assert.equal(result.error.code, "client_identity_changed");
+        assert.equal(result.error.execution, "not_started");
+        if (method !== "query") assert.equal(result.idempotencyKey, key);
+      }
+      assert.equal((await app.query("current", {})).ok, true);
+      assert.equal(sent[0].credentials, "Karim");
+    });
+  }
+});
+
 test("identity changes inside JSON hooks cannot relabel a previous account's request", async () => {
   const app = createClient({
     ...address,
@@ -304,8 +366,23 @@ test("identity changes inside JSON hooks cannot relabel a previous account's req
       return {};
     },
   };
+  const ordinary = app.watch("list", args, { onSnapshot: assert.fail });
+  const offline = app.watchOffline("list", args, {
+    scope: { account: "old" },
+    version: "v1",
+    onState: assert.fail,
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(ordinary.latest, undefined);
+  assert.equal(offline.latest, undefined);
+  ordinary.cancel();
+  offline.cancel();
   const prepared = app.prepareMutation("tip", args);
-  for (const result of [await prepared.send(), await app.query("list", args)]) {
+  for (const result of [
+    await prepared.send(),
+    await app.query("list", args),
+    await app.mutate("tip", args),
+  ]) {
     assert.equal(result.error.code, "client_identity_changed");
     assert.equal(result.error.execution, "not_started");
   }
@@ -456,6 +533,11 @@ test("local JSON validation preserves Unicode scalars and refuses isolated surro
   const broken = String.fromCharCode(0xd800);
   await assert.rejects(app.query("list", { [broken]: "value" }), /JSON value/);
   assert.throws(() => app.prepareMutation("save", { text: broken }), /JSON value/);
+  assert.throws(
+    () => app.prepareMutation("save", { text: JSON.rawJSON(JSON.stringify(broken)) }),
+    /JSON value/,
+  );
+  await assert.rejects(app.query("list", { limit: JSON.rawJSON("1e400") }), /JSON value/);
   await app.mutate("save", { "🌼": "🌱" });
   assert.equal(calls.length, 1);
   assert.deepEqual(calls[0].args, { "🌼": "🌱" });

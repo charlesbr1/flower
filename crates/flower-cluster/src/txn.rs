@@ -33,7 +33,7 @@
 //! exists). Participants never commit on their own.
 
 mod history;
-mod retirement;
+pub(crate) mod retirement;
 pub use history::previous_owners;
 pub use retirement::{Retirement, RetirementPhase};
 

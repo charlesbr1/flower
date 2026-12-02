@@ -32,10 +32,22 @@ pub enum RetirementPhase {
         uid: u64,
         revision: u64,
         terminal: Option<u64>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        coordinator_history_checked: bool,
     },
 }
 
-fn proof_error() -> NodeError {
+/// Wire evidence from the sealed group's leader. Historical log receipts
+/// have no such field and retain their original serialization.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct SealedOutcome {
+    #[serde(flatten)]
+    pub(crate) drain: DrainOutcome,
+    #[serde(default)]
+    pub(crate) coordinator_history_checked: bool,
+}
+
+pub(crate) fn proof_error() -> NodeError {
     NodeError::coded(
         "receipt_drain",
         "missing or mismatched v2 group retirement proof; upgrade every member and retry the same operation",
@@ -122,11 +134,16 @@ impl Host {
             .await?
         {
             Ok(Value::String(raw)) => {
-                serde_json::from_str::<DrainOutcome>(&raw).map_err(|_| proof_error())?
+                serde_json::from_str::<SealedOutcome>(&raw).map_err(|_| proof_error())?
             }
             Ok(_) => return Err(proof_error()),
             Err(failure) => return Ok(Err(failure)),
         };
+        let checked = result.coordinator_history_checked;
+        let result = result.drain;
+        if result.refusal.is_none() && !checked {
+            return Err(proof_error());
+        }
         if (result.uid, result.revision) != (uid, revision) || result.position == 0 {
             return Err(proof_error());
         }
@@ -140,6 +157,7 @@ impl Host {
                     uid,
                     revision,
                     terminal,
+                    coordinator_history_checked: checked,
                 },
             )
             .await?

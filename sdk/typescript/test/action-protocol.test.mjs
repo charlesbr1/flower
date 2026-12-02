@@ -312,3 +312,142 @@ test("a sourced reconciliation can have its own outcome without inventing server
   assert.equal(isActionDecision({ ...resolved, reason: "server_receipt" }), false);
   assert.equal(isActionDecision({ ...resolved, metadata: {} }), false);
 });
+
+test("admission at position zero preserves earlier uncertainty; unstamped duplicates prove a receipt", () => {
+  const body = {
+    ok: false,
+    code: "REASSIGNED",
+    message: "private diagnostic",
+    revision: 23,
+    position: 0,
+  };
+  const problem = {
+    status: 422,
+    code: body.code,
+    message: body.message,
+    origin: "application",
+    execution: "decided",
+    retryable: false,
+  };
+  for (const shape of [body, { ...body, problem, duplicate: false }]) {
+    for (const prior of [true, false]) {
+      assert.deepEqual(reply(shape, 422, prior), {
+        state: prior ? "verify" : "blocked",
+        uncertain: prior,
+        reason: "admission_refused",
+      });
+    }
+    const duplicate = reply({ ...shape, duplicate: true }, 422, true);
+    assert.equal(duplicate.state, "rejected");
+    assert.equal(duplicate.refusal.code, body.code);
+    assert.equal(duplicate.metadata.position, 0n);
+    assert.equal(
+      isActionDecision({ ...duplicate, metadata: { ...duplicate.metadata, duplicate: false } }),
+      false,
+    );
+  }
+  const success = { ok: true, value: null, revision: 23, position: 0 };
+  assert.deepEqual(
+    reply({ ...success, duplicate: false }, 200, false, { "x-flower-protocol-version": "1" }),
+    {
+      state: "retry",
+      uncertain: true,
+      reason: "invalid_response",
+    },
+  );
+  assert.equal(reply(success).state, "retry");
+  assert.equal(reply({ ...success, duplicate: true }, 200, true).state, "confirmed");
+  const access = { ...body, code: "ACCESS_DENIED" };
+  assert.deepEqual(reply(access, 422), {
+    state: "auth",
+    uncertain: false,
+    reason: "access_denied",
+  });
+  assert.deepEqual(reply(access, 422, true), {
+    state: "verify",
+    uncertain: true,
+    reason: "access_denied",
+  });
+});
+
+test("a replicated admission refusal has a log position without a business receipt", () => {
+  for (const [code, transient] of [
+    ["stale_revision", false],
+    ["partition_retired", false],
+    ["transaction_too_large", false],
+    ["transaction_prepared", true],
+    ["queue_purging", true],
+    ["stale_batch", true],
+    ["receipt_budget_exceeded", true],
+    ["partition_moving", true],
+  ]) {
+    for (const prior of [false, true]) {
+      const body = {
+        ok: false,
+        revision: 10,
+        position: 17,
+        duplicate: false,
+        code,
+        message: "aborted before receipt",
+      };
+      assert.deepEqual(reply(body, 422, prior), {
+        state: transient ? "retry" : prior ? "verify" : "blocked",
+        uncertain: prior,
+        reason: code,
+      });
+      assert.equal(
+        isActionDecision({
+          state: "rejected",
+          reason: code,
+          uncertain: false,
+          refusal: { code, message: body.message },
+          metadata: { revision: 10n, position: 17n, duplicate: false },
+        }),
+        false,
+      );
+    }
+  }
+  // Module-defined refusals can use lowercase codes too.
+  assert.equal(
+    reply({ ok: false, revision: 10, position: 17, code: "reassigned", message: "no" }, 422, true)
+      .state,
+    "rejected",
+  );
+});
+
+test("structured receipts reject malformed JSON trees and metadata without discarding JSON field names", () => {
+  const valid = {
+    state: "confirmed",
+    uncertain: false,
+    reason: "server_receipt",
+    metadata: { revision: 0n, position: 1n },
+    value: null,
+  };
+  for (const value of [
+    Array(2),
+    Object.assign([1], { extra: "hidden" }),
+    Object.assign(Array(1), { wrong: 2 }),
+  ])
+    assert.equal(isActionDecision({ ...valid, value }), false);
+  assert.ok(
+    isActionDecision({
+      ...valid,
+      value: JSON.parse('{"__proto__":{},"constructor":[null,"valid"]}'),
+    }),
+  );
+  const rejected = {
+    ...valid,
+    state: "rejected",
+    reason: "REFUSED",
+    refusal: { code: "REFUSED", message: "refused" },
+  };
+  delete rejected.value;
+  assert.ok(isActionDecision(rejected));
+  assert.equal(isActionDecision({ ...rejected, reason: "different" }), false);
+  assert.equal(
+    isActionDecision({ ...rejected, refusal: { ...rejected.refusal, message: "\ud800" } }),
+    false,
+  );
+  assert.equal(isActionMetadata({ revision: 1n, position: 1n, headers: new Map() }), false);
+  assert.equal(isActionMetadata({ revisions: { "\ud800": 1n } }), false);
+});

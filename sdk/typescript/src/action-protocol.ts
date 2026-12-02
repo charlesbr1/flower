@@ -129,8 +129,28 @@ function unsigned(value: unknown): value is bigint {
   return typeof value === "bigint" && value >= 0n && value <= 18446744073709551615n;
 }
 
+function scalar(value: unknown): value is string {
+  return typeof value === "string" && !hasUnpairedSurrogate(value);
+}
+
+function hasReceipt(meta: CallMetadata) {
+  // Node::done_response gives admission refusals position zero. Only an
+  // explicitly replayed, pre-stamping receipt can prove a decision there.
+  return (
+    unsigned(meta.revision) &&
+    unsigned(meta.position) &&
+    (meta.position > 0n || meta.duplicate === true)
+  );
+}
+
 export function isActionMetadata(value: unknown): value is CallMetadata {
-  if (!record(value)) return false;
+  if (
+    !record(value) ||
+    !Object.keys(value).every((key) =>
+      ["revision", "position", "revisions", "positions", "duplicate", "readToken"].includes(key),
+    )
+  )
+    return false;
   for (const key of ["revision", "position"]) {
     if (key in value && value[key] !== null && !unsigned(value[key])) return false;
   }
@@ -139,7 +159,10 @@ export function isActionMetadata(value: unknown): value is CallMetadata {
     if (
       key in value &&
       counters !== null &&
-      !(record(counters) && Object.values(counters).every(unsigned))
+      !(
+        record(counters) &&
+        Object.entries(counters).every(([name, count]) => scalar(name) && unsigned(count))
+      )
     )
       return false;
   }
@@ -148,10 +171,13 @@ export function isActionMetadata(value: unknown): value is CallMetadata {
   if (!("readToken" in value) || token === null) return true;
   return (
     record(token) &&
+    Object.keys(token).every((key) =>
+      ["version", "database", "group", "incarnation", "revision", "position"].includes(key),
+    ) &&
     token.version === 1 &&
-    typeof token.database === "string" &&
+    scalar(token.database) &&
     token.database.length > 0 &&
-    typeof token.group === "string" &&
+    scalar(token.group) &&
     token.group.length > 0 &&
     decimal(token.incarnation) &&
     token.incarnation !== "0" &&
@@ -176,8 +202,14 @@ function json(value: unknown): value is Json {
     if (!Array.isArray(member) && !record(member)) return false;
     if (seen.has(member)) return false;
     seen.add(member);
-    for (const [k, v] of Object.entries(member)) {
-      if (hasUnpairedSurrogate(k)) return false;
+    const entries = Object.entries(member);
+    if (
+      Array.isArray(member) &&
+      (member.length !== entries.length || entries.some(([key], i) => key !== String(i)))
+    )
+      return false;
+    for (const [k, v] of entries) {
+      if (!scalar(k)) return false;
       pending.push(v);
     }
   }
@@ -189,28 +221,29 @@ export function isActionRefusal(value: unknown): value is ActionRefusal {
     record(value) &&
     typeof value.code === "string" &&
     typeof value.message === "string" &&
-    (!("details" in value) || json(value.details))
+    json(value)
   );
 }
 
 export function isActionDecision(value: unknown): value is ActionDecision {
   if (
     !record(value) ||
-    typeof value.reason !== "string" ||
+    !scalar(value.reason) ||
     typeof value.uncertain !== "boolean" ||
-    ("retryAfterMs" in value && !unsigned(value.retryAfterMs)) ||
-    ("metadata" in value && !isActionMetadata(value.metadata))
+    ("retryAfterMs" in value && !unsigned(value.retryAfterMs))
   )
     return false;
   if (value.state === "confirmed" || value.state === "rejected") {
     const meta = value.metadata;
     return (
       value.uncertain === false &&
-      ((record(meta) && unsigned(meta.revision) && unsigned(meta.position)) ||
+      ((isActionMetadata(meta) && hasReceipt(meta)) ||
         (value.reason === "business_evidence" && !("metadata" in value))) &&
       (value.state === "confirmed"
         ? json(value.value) && !("refusal" in value)
-        : isActionRefusal(value.refusal) && !("value" in value))
+        : isActionRefusal(value.refusal) &&
+          !("value" in value) &&
+          (!meta || (value.reason === value.refusal.code && !unrecorded(value.refusal.code))))
     );
   }
   if ("value" in value || "refusal" in value || "metadata" in value) return false;
@@ -258,7 +291,27 @@ const unsafeReceipt = new Set([
   "retry_session_unknown",
   "retry_session_mismatch",
   "outcome_unavailable",
+  "stale_revision",
+  "partition_retired",
+  "transaction_too_large",
 ]);
+
+// Engine::commit_patch can refuse a replicated entry before writing its
+// receipt. The log position identifies that entry, not a decided mutation.
+// When one of these conditions clears, the unchanged f1 can be submitted again.
+const transientAdmission = new Set([
+  "receipt_budget_exceeded",
+  "queue_purging",
+  "transaction_prepared",
+  "stale_batch",
+  "partition_moving",
+  "partition_moved",
+  "retention_not_initialized",
+]);
+
+function unrecorded(code: string) {
+  return unsafeReceipt.has(code) || transientAdmission.has(code);
+}
 
 export function classifyReply(
   raw: string,
@@ -271,6 +324,7 @@ export function classifyReply(
   const wrongDb = metadata.readToken && metadata.readToken.database !== db;
   if (wrongDb) return { state: "retry", uncertain: true, reason: "invalid_response" };
   if (result.ok) {
+    if (!hasReceipt(result)) return { state: "retry", uncertain: true, reason: "invalid_response" };
     return {
       state: "confirmed",
       uncertain: false,
@@ -291,14 +345,14 @@ export function classifyReply(
     const uncertain = previouslyUncertain || error.code === "outcome_unavailable";
     return { state: uncertain ? "verify" : "blocked", uncertain, reason: error.code };
   }
-  if (error.code === "receipt_budget_exceeded") {
+  if (error.code && transientAdmission.has(error.code)) {
     return { state: "retry", uncertain: previouslyUncertain, reason: error.code, ...wait };
   }
   if (
     error.kind === "business" &&
     error.execution === "decided" &&
-    error.revision != null &&
-    error.position != null
+    (response.status === 422 || response.status === 200) &&
+    hasReceipt(error)
   ) {
     return {
       state: "rejected",
@@ -310,6 +364,21 @@ export function classifyReply(
         message: error.message,
         ...("details" in error && { details: error.details as Json }),
       },
+    };
+  }
+  if (error.kind === "business" && error.execution === "decided" && error.position === 0n) {
+    if (error.code === "ACCESS_DENIED" || error.code === "unauthorized")
+      return {
+        state: previouslyUncertain ? "verify" : "auth",
+        uncertain: previouslyUncertain,
+        reason: "access_denied",
+        ...wait,
+      };
+    return {
+      state: previouslyUncertain ? "verify" : "blocked",
+      uncertain: previouslyUncertain,
+      reason: "admission_refused",
+      ...wait,
     };
   }
   const uncertain = previouslyUncertain || error.execution !== "not_started";

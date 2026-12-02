@@ -13,6 +13,9 @@ name = "cargo-flower"
 path = "src/main.rs"
 
 [dependencies]
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+futures = "0.3"
+tempfile = "3"
 flower-server = { version = "0.0.20261105", path = "../flower-server" }
 flower-client = { version = "0.0.20261105", path = "../flower-client" }
 flower-cluster = { version = "0.0.20261105", path = "../flower-cluster" }
@@ -29,9 +32,9 @@ serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
 rand = "0.9"
 zeroize = "1"
-tempfile = "3"
 
 [dev-dependencies]
+flower-client = { path = "../flower-client", features = ["replica"] }
 tokio = { version = "1", features = ["process", "io-util", "time", "net"] }
 # An in-process S3 server for `serve --backup-url s3://…`.
 s3s = "0.17"

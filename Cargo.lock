@@ -470,6 +470,7 @@ dependencies = [
 name = "cargo-flower"
 version = "0.0.20261105"
 dependencies = [
+ "chrono",
  "clap",
  "flower-backup",
  "flower-client",
@@ -479,6 +480,7 @@ dependencies = [
  "flower-openraft",
  "flower-sdk",
  "flower-server",
+ "futures",
  "hyper-util",
  "object_store",
  "rand 0.9.5",
@@ -1339,6 +1341,7 @@ dependencies = [
  "hyper-util",
  "object_store",
  "rand 0.8.8",
+ "rustix",
  "s3s",
  "s3s-fs",
  "serde",

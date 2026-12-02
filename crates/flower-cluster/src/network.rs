@@ -122,6 +122,11 @@ pub struct PeerInfo {
     pub rejoining: bool,
     /// Its build's compatibility.
     pub compatibility: Compatibility,
+    /// This replica has an active distributed recovery driver and retains all
+    /// escrow versions referenced by distributed objects. Older members omit
+    /// the field and consequently cannot attest this capability.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recovery_v1: bool,
 }
 
 /// A leader's request that its group let `to` lead: `to` campaigns,
@@ -262,6 +267,7 @@ impl PeerService {
             initialized,
             rejoining: self.rejoining(),
             compatibility: compatibility().clone(),
+            recovery_v1: self.desk.as_ref().is_some_and(|desk| desk.recovery_ready()),
         })
     }
 

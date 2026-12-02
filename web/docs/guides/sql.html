@@ -66,3 +66,4 @@ cargo flower call --db demo --module tasks --name remove_tasks --mutation --args
 
 <h2 id="compatibility">Compatibility</h2>
 <p>The standalone bounded-write contract is <code>0x5706</code>. The standalone JOIN contract is 17. Together they require state-machine contract <code>0x5713</code> and Raft wire version 7. All members must agree on the contract and the numeric index format. Format 4 uses the default JSON decoder and format 5 uses <code>float_roundtrip</code>. With the default decoder, checking a numeric key-prefix reference can visit additional child keys within the invocation fuel budget. To change the store contract, back up the group and restore it into a fresh directory with the source decoder. See the <a href="operations.html#upgrades">upgrade procedure</a>.</p>
+<p>SQL results on restored data follow the recovered database state. See <a href="backups.html#distributed">multi-group point-in-time recovery</a>.</p>

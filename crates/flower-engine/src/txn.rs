@@ -59,6 +59,32 @@ const KEY_PREFIX: &[u8] = b"txn_key\x00";
 const PREP_PREFIX: &[u8] = b"txn_prep\x00";
 const DONE_PREFIX: &[u8] = b"txn_done\x00";
 
+/// Whether a metadata row belongs to the v1 distributed-recovery transaction
+/// image. The name spans coordinator receipts, their ordinary key index,
+/// participant preparations and already applied decisions.
+pub fn is_recovery_row(name: &[u8]) -> bool {
+    [
+        COORD_PREFIX,
+        KEY_PREFIX,
+        PREP_PREFIX,
+        DONE_PREFIX,
+        RESTORED_RECEIPTS,
+    ]
+    .iter()
+    .any(|prefix| name.starts_with(prefix))
+}
+
+/// Recovery-only receipt index in root's private control database. Every
+/// replacement member hosts root. Its keys bind first database and caller key;
+/// receipts never enter transferable business rows or the public API.
+pub const RESTORED_RECEIPTS: &[u8] = b"restore_receipt_v1\0";
+/// Restored origin of a group and root's durable agreement to open it.
+pub const RESTORE_ORIGIN: &[u8] = b"restore_origin_v1";
+pub const RESTORE_OPEN: &[u8] = b"restore_open_v1";
+
+/// Last expiry of this restore's immutable index.
+pub const RESTORED_UNTIL: &[u8] = b"restore_receipts_until_v1";
+
 /// One database a participant group holds for a transaction.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct PlacedDb {
@@ -177,6 +203,11 @@ pub struct Tombstone {
 /// answered, and answered again on a retry.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct ParticipantCommit {
+    /// The position belongs to an earlier Raft history. Its effects are
+    /// part of this history's restored origin; keep the original position
+    /// and revisions verbatim when returning the caller's retry receipt.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inherited: bool,
     /// The group.
     pub group: String,
     /// The log position of its finish, in its own log.
@@ -189,6 +220,10 @@ pub struct ParticipantCommit {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(tag = "command", rename_all = "snake_case")]
 pub enum TxnCommand {
+    /// Root records that each required group proved a live quorum in the
+    /// replacement generation. No application write or external job precedes
+    /// this commit, so a returning member can distinguish founding from rejoin.
+    OpenRestore { origin: [u8; 32] },
     /// The coordinator records a transaction before any participant
     /// hears of it.
     Begin {
@@ -448,6 +483,27 @@ pub fn tombstone(read: &ReadTxn, id: &str) -> Result<Option<Tombstone>> {
         .transpose()
 }
 
+/// Transfer the provenance of a completed receipt to a fresh Raft history.
+/// Its retry result must still report the original commit positions after a
+/// subsequent backup and restore, even when participant tombstones expired.
+pub fn inherit_receipt(write: &WriteTxn, id: &str) -> Result<()> {
+    let row = key(COORD_PREFIX, id);
+    let bytes = write
+        .meta(TXN_DB, &row)?
+        .ok_or_else(|| Error::corrupt("missing transaction receipt"))?;
+    let mut record: CoordinatorRecord = decode(&bytes)?;
+    if !record.complete {
+        return Err(Error::corrupt("cannot inherit an unfinished decision"));
+    }
+    if record.commits.iter().any(|c| !c.inherited) {
+        for c in &mut record.commits {
+            c.inherited = true;
+        }
+        put(write, &row, &record)?;
+    }
+    Ok(())
+}
+
 /// Every coordinator record the group keeps, in ID order.
 pub fn coordinators(read: &ReadTxn) -> Result<Vec<CoordinatorRecord>> {
     read.scan_meta_prefix(TXN_DB, COORD_PREFIX)?
@@ -511,6 +567,23 @@ impl crate::engine::Engine {
         let refuse =
             |code: &str, message: String| Ok((Err(fail(code, message)), Finished::default()));
         match command {
+            TxnCommand::OpenRestore { origin } => {
+                if write
+                    .meta(TXN_DB, RESTORE_ORIGIN)
+                    .map_err(Failure::from)?
+                    .as_deref()
+                    != Some(origin.as_slice())
+                {
+                    return refuse(
+                        "restore_origin",
+                        "cannot open a different restore generation".into(),
+                    );
+                }
+                write
+                    .set_meta(TXN_DB, RESTORE_OPEN, origin)
+                    .map_err(Failure::from)?;
+                Ok((Ok(Value::Bool(true)), none))
+            }
             TxnCommand::Begin { record } => {
                 let row = key(COORD_PREFIX, &record.id);
                 if let Some(existing) = write.meta(TXN_DB, &row).map_err(Failure::from)? {

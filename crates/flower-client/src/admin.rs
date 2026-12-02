@@ -736,6 +736,50 @@ impl FlowerClient {
         decode_ok(&body)
     }
 
+    /// Linearizable applied prefix and stable membership of one group.
+    pub async fn recovery_probe(
+        &self,
+        group: &str,
+        options: &RequestOptions,
+    ) -> Result<serde_json::Value, FlowerError> {
+        self.recovery_request(group, "probe", None, options).await
+    }
+
+    /// Take one group component for a coordinated base.
+    pub async fn recovery_base(
+        &self,
+        group: &str,
+        options: &RequestOptions,
+    ) -> Result<serde_json::Value, FlowerError> {
+        self.recovery_request(group, "base", None, options).await
+    }
+
+    /// Seal the applied log interval named in the group capture request.
+    pub async fn recovery_archive(
+        &self,
+        group: &str,
+        range: serde_json::Value,
+        options: &RequestOptions,
+    ) -> Result<serde_json::Value, FlowerError> {
+        self.recovery_request(group, "archive", Some(&range), options)
+            .await
+    }
+
+    async fn recovery_request(
+        &self,
+        group: &str,
+        operation: &str,
+        body: Option<&serde_json::Value>,
+        options: &RequestOptions,
+    ) -> Result<serde_json::Value, FlowerError> {
+        let path = format!(
+            "/v1/admin/recovery/{operation}?group={}",
+            encode_query(group)
+        );
+        let body = self.send(Method::Post, &path, body, options).await?;
+        serde_json::from_slice(&body).map_err(|error| FlowerError::Decode(error.to_string()))
+    }
+
     /// One staged-deployment step.
     async fn deployment_step(
         &self,

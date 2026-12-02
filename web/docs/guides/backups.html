@@ -1,7 +1,9 @@
 <h1>Backups and restore</h1>
 <p class="lede">Every member can archive the log continuously into an encrypted backup store — an S3 bucket or a directory. Restore offline to the latest backup, to a named backup, to an exact log position, or to a point in time.</p>
 
-<h2 id="how-it-works">How it works</h2>
+<p>For an application with several Raft groups, enable <a href="#distributed">coordinated recovery</a> to recover the root catalog, both sides of transactions and partition ownership from a single target. The <a href="operations.html#recover-deployment">replacement cluster procedure</a> starts from archives, escrowed keys and new member addresses after total source loss.</p>
+
+<h2 id="how-it-works">How a group backs up its own history</h2>
 
 <ul>
   <li>The group's leader periodically takes a <strong>base</strong> (a full snapshot) and continuously <strong>archives</strong> the log entries applied after it, in segments. A restore loads a base and replays archived entries.</li>
@@ -92,9 +94,50 @@ start the node with --bootstrap to serve the restored state</code></pre>
   <li>Scoped request IDs (<code>f1:</code>/<code>f2:</code>), retry sessions and queue claims minted in the old history are refused with <code>wrong_history</code>; plain idempotency keys replay from restored receipts.</li>
   <li>Log positions restart; synced device replicas see <code>HistoryChanged</code> and must rebuild.</li>
   <li>Everything after the target is gone — including work your workers already did in the outside world. Fence the old deployment (it keeps running if you restored elsewhere), and reconcile external effects.</li>
-  <li>Groups restore independently: a restore is not atomic across groups.</li>
+  <li>The <code>backup</code> command recovers one group. For a deployment with a root catalog and distributed transactions, use <a href="#distributed">coordinated recovery</a>.</li>
 </ul>
 
 <div class="callout">
 <p><span class="callout-title">Upgrades across a compatibility contract</span> A member refuses to open data files written under another compatibility contract, so a Flower upgrade that changes the contract cannot reuse a member's directory. To upgrade across a state-machine change, take a backup with the old build and stop every member. Restore into fresh directories with a new build using the same numeric decoder, then bootstrap. See <a href="operations.html#upgrades">Upgrading Flower</a>.</p>
 </div>
+
+<h2 id="distributed">Coordinated multi-group recovery</h2>
+
+<p>Enable <code>serve --multi-group-recovery</code> together with the existing backup location, keystore and KEK on every source member. Use a shared durable archive and consistent group-specific keystores across those members. Root uses the configured keystore, a data group named <code>g0</code> uses the sibling file with suffix <code>.g0</code>. Escrow all these files, their KEK, application key-wrapping files, Wasm limits and the replacement peer configuration outside the source machines. Every participant must run the recovery-aware version before activation and while managing keys for this archive.</p>
+
+<p>The collector takes one read snapshot per group. Its mutex holds only while pinning that view; the JSON output for a base reports the wait and hold in nanoseconds per group. Writes proceed during encoding and upload. Three rounds of quorum reads and authenticated log ranges certify the common target. The collector can defer a survey that intersects changing topology or an unresolved protocol dependency. A failed collector holds no distributed lock. The <a href="recovery-contract.html">versioned recovery contract</a> describes the cuts.</p>
+
+<pre><code class="language-bash">rec() {
+  "$FLOWER" recovery --backup-dir "$ARCHIVE" --keystore "$KEYSTORE" \
+    --kek-file "$KEK_FILE" --generation "$GENERATION" "$@"
+}
+rec create --endpoint "$SOURCE" --point "$POINT"
+rec watch --endpoint "$SOURCE" --interval-ms 250 --base-ms 3600000
+</code></pre>
+
+<p>Set <code>FLOWER_ADMIN_TOKEN</code> for the online commands. Generate independent random 32-digit lowercase hexadecimal values for <code>GENERATION</code> and <code>POINT</code>. Keep the same point ID on retries, including a lost response. Run <code>watch</code> as an operator service. To publish one incremental target synchronously, run <code>rec tick --endpoint "$SOURCE"</code>. S3 uses <code>--backup-url s3://BUCKET/PREFIX</code> in place of <code>--backup-dir</code>, with the credential and endpoint settings above. The recovery objects sit under <code>flower-recovery/v1</code> in root and each group's archive. All payloads and plan bodies are sealed. Limit object-listing access to archive operators. Directory names and segment paths expose group names, archive generation or incarnation, entry ranges and stored sizes. Status and timeline report positions and opaque operation identifiers. Group-local historical retention can expire its own bases while these components remain pinned.</p>
+
+<pre><code class="language-bash">rec list
+rec status --endpoint "$SOURCE"
+rec status --max-age-ms 5000
+rec timeline --token "$TOKEN" --group root
+rec plan --point "$POINT" --peers peers.json --out named.plan
+rec plan --latest --peers peers.json --out newest.plan
+rec plan --token "$TOKEN" --before "g0@$DELETE_INDEX" --peers peers.json --out before.plan
+rec plan --token "$TOKEN" --through "g0@$DELETE_INDEX" --peers peers.json --out after.plan</code></pre>
+
+<p>Record the group and the Raft position in a mutation's public response. <code>--before</code> excludes that position and <code>--through</code> includes the whole batch. Read the resulting per-group vector, the requested selector and its containing token in the plan output. <code>timeline</code> reports prepare, decision, finish and ownership transitions with opaque operation hashes. A window containing one decision or one cutover supports exact boundaries on either side using the other groups' preparation, freeze and seal records. Wider windows containing interleaved protocols can require a closer witnessed token. A new full point reports <code>previous_base_indices</code> when it can also reconstruct the interval preceding its new base. Check <code>gaps_before</code> for a break. A token with suffix <code>~g0@12</code> names a resolved cut for repeat use.</p>
+
+<p>For civil time, supply <code>--clock-error-ms</code> on the collectors, using a justified bound for their UTC synchronization. Pass an integer Unix millisecond with <code>--at-ms</code> or an RFC 3339 timestamp with <code>--at-utc</code>. Z and explicit offsets are accepted to millisecond precision. The UTC instant must fall in a certified interval with one vector, accounting for the clock error and millisecond rounding. Two equal observed prefixes can certify a quiet interval. Overlap, clock regression or an unobserved instant yields a diagnostic with the nearest tokens. Use one of those tokens explicitly to choose a different target.</p>
+
+<p><code>status</code> opens the archive offline, authenticates shared bases and segments and lists gaps and admissible tokens. <code>--latest</code> chooses the newest recoverable target, including an older one when the newest has lost a component. With an endpoint, status also asks the live leaders for their applied indices and reports each group's lag or refusal. Age is measured from the earliest possible start of the recoverable observation, including its configured clock uncertainty. The operator clock must report current UTC. If the recorded interval runs backwards or ends in the future beyond that uncertainty, <code>age_ms</code> is null and <code>age_error</code> explains the clock disagreement. <code>--max-age-ms</code> exits unsuccessfully when the loss objective is exceeded or the age cannot be established. Exact token selection remains available. An unavailable store cannot certify fresh coverage. On return the collector catches up from retained Raft entries or history-bound archive segments. A real hole can require a new named base, leaving earlier independent points usable.</p>
+
+<p>For example, the rotation drill planned the certified time <code>2026-12-02T02:30:37.427+00:00</code> with <code>--at-utc</code> and recovered root at index 6. The source-loss drill requested <code>--at-ms 0</code> outside its window and received the available tokens. If observations cover the same requested millisecond with conflicting vectors, the command reports <code>ambiguous or unwitnessed instant</code> and emits candidate tokens. No destination is installed by these selections. In the corruption drill a truncated group view excluded its point; the two independent publications on either side of a missing slot remained listed by <code>status</code>.</p>
+
+<h3 id="recovery-keys">Rotate backup keys</h3>
+
+<pre><code class="language-bash">rec rotate --group root
+rec reseal --group root --budget 8
+rec verify --plan named.plan</code></pre>
+
+<p>Rotate each group's backup data key separately. Repeat bounded reseal passes until <code>moved_objects</code> is zero. Keep the KEK and updated keystores in escrow. A plan file contains an operation ID and digest referencing its sealed archive object. Resealing preserves that identity. Historical single-group v1 archives remain usable with <code>backup</code>. A distributed base needs a captured catalog, controls and a certified vector. Treat a restored cluster as a new deployment for future archival and allocate a new generation.</p>

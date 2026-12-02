@@ -1,4 +1,5 @@
-//! Issue a short-lived localhost leaf for the operating system's TLS verifier.
+//! Each call issues a short-lived localhost certificate under its own test CA.
+//! Use a second call for a server the first CA does not authenticate.
 use rcgen::{
     BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
     KeyUsagePurpose,

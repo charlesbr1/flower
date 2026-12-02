@@ -9,7 +9,8 @@ async function policyPage(t) {
   const app = await harness(t);
   const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN });
   t.after(() => browser.close());
-  const page = await browser.newPage();
+  const context = await browser.newContext();
+  const page = await context.newPage();
   await page.goto(app.url);
   await page.evaluate(async () => {
     const { createActionQueue } = await import("/sdk/actions.js");
@@ -23,6 +24,29 @@ async function policyPage(t) {
       min_epoch: 0,
       epoch_ms: null,
     };
+    window.holdDigest = () => {
+      const entered = Promise.withResolvers();
+      const release = Promise.withResolvers();
+      const digest = SubtleCrypto.prototype.digest;
+      SubtleCrypto.prototype.digest = async function (algorithm, bytes) {
+        if (new TextDecoder().decode(bytes).includes("held-digest")) {
+          SubtleCrypto.prototype.digest = digest;
+          entered.resolve();
+          await release.promise;
+        }
+        return digest.call(this, algorithm, bytes);
+      };
+      return { entered: entered.promise, release: release.resolve };
+    };
+    window.brokenReply = () =>
+      new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.error(new TypeError("disconnected"));
+          },
+        }),
+        { status: 503, headers: { "retry-after": "77" } },
+      );
     window.calls = [];
     window.probes = 0;
     window.mode = "ok";
@@ -39,14 +63,21 @@ async function policyPage(t) {
         fetch: async (url, init) => {
           if (url.pathname === "/mount/v1/retry" && url.searchParams.get("db") === "route db") {
             window.probes++;
+            if (window.mode === "held-probe") {
+              window.sent.resolve();
+              await window.answer.promise;
+            }
+            if (window.mode === "broken-probe") return window.brokenReply();
             if (window.mode === "probe-denied")
               return new Response(null, {
                 status: 401,
                 headers: { "retry-after": window.retrySeconds ?? "120" },
               });
+            if (window.mode === "wrapped-url") url.pathname = "/wrapper-local";
             return Response.json(window.identity);
           }
           if (url.pathname !== "/mount/v1/mutate") throw new Error("unexpected URL");
+          if (window.mode === "wrapped-url") url.pathname = "/wrapper-local";
           const body = JSON.parse(init.body);
           window.calls.push({
             name: body.name,
@@ -55,6 +86,15 @@ async function policyPage(t) {
             raw: init.body,
             credential: body.credentials,
           });
+          if (window.mode === "late-denial" && body.credentials !== "renewed") {
+            window.sent.resolve();
+            await window.answer.promise;
+            return Response.json(
+              { ok: false, code: "unauthorized", message: "old token" },
+              { status: 401 },
+            );
+          }
+          if (window.mode === "broken-mutation") return window.brokenReply();
           if (window.mode === "lost" || (window.mode === "lane" && body.args.seq === 1))
             throw new TypeError("secret-test-token");
           if (window.mode === "restore")
@@ -581,4 +621,230 @@ test("renewing credentials keeps just the server floor of a longer local authori
     ];
   });
   assert.deepEqual(result, ["authorization_wait", "retry_after", true, 0, 1]);
+});
+
+test("concurrent gestures keep invocation order within a lane while independent lanes can commit", async (t) => {
+  const page = await policyPage(t);
+  const result = await page.evaluate(async () => {
+    const held = holdDigest();
+    const first = q.enqueue("deliver", { seq: 1, tag: "held-digest" }, { orderKey: "parcel" });
+    await held.entered;
+    const second = q.enqueue("deliver", { seq: 2 }, { orderKey: "parcel" });
+    await q.enqueue("deliver", { seq: 3 }, { orderKey: "other" });
+    await drain();
+    const independent = calls.map((c) => c.args.seq);
+    held.release();
+    const [a, b] = await Promise.all([first, second]);
+    await drain();
+    await drain();
+    return { independent, ordered: a.sequence < b.sequence, sent: calls.map((c) => c.args.seq) };
+  });
+  assert.deepEqual(result, { independent: [3], ordered: true, sent: [3, 1, 2] });
+});
+
+test("a purge in a second tab fences an earlier enqueue whose digest is still pending", async (t) => {
+  const page = await policyPage(t);
+  await page.evaluate(async () => {
+    const held = holdDigest();
+    window.release = held.release;
+    window.recorded = q.enqueue("deliver", { tag: "held-digest" }).then(
+      () => true,
+      () => false,
+    );
+    await held.entered;
+    await q.waiting();
+  });
+  const peer = await page.context().newPage();
+  await peer.goto(page.url());
+  await peer.evaluate(async () => {
+    const { createActionQueue } = await import("/sdk/actions.js");
+    const queue = createActionQueue({
+      endpoint: new URL("/mount", location.origin),
+      db: "route db",
+      module: "routes",
+      contract: "v1",
+      session: () => ({ account: "alice", organization: "org" }),
+    });
+    await queue.purge();
+    queue.lock();
+  });
+  const result = await page.evaluate(async () => {
+    release();
+    const old = await recorded;
+    const fresh = await q.enqueue("deliver", { tag: "fresh" });
+    const rows = await q.page();
+    return [old, rows.items.length, rows.items[0]?.id === fresh.id];
+  });
+  assert.deepEqual(result, [false, 1, true]);
+});
+
+test("the history known when recording started survives replacement during the digest", async (t) => {
+  const page = await policyPage(t);
+  const key = await page.evaluate(async () => {
+    await drain();
+    const held = holdDigest();
+    const pending = q.enqueue("deliver", { tag: "held-digest" });
+    await held.entered;
+    await q.waiting();
+    window.identity.incarnation = "2000000000000002";
+    window.offset += 120000;
+    await drain();
+    held.release();
+    await pending;
+    await drain();
+    return calls[0].key;
+  });
+  assert.match(key, /^f1:1000000000000001:/);
+});
+
+test("a page stops invoking application decoders immediately when the session changes", async (t) => {
+  const page = await policyPage(t);
+  const result = await page.evaluate(async () => {
+    await q.enqueue("deliver", { seq: 1 });
+    await q.enqueue("deliver", { seq: 2 });
+    await drain();
+    let exposed = 0;
+    window.openQueue("v1", {
+      deliver(value) {
+        exposed++;
+        window.login.account = "karim";
+        return value;
+      },
+    });
+    const rejected = await q.page().then(
+      () => false,
+      () => true,
+    );
+    return [rejected, exposed];
+  });
+  assert.deepEqual(result, [true, 1]);
+});
+
+test("HTTP wait advice survives a failed response stream on a probe and on a mutation", async (t) => {
+  const page = await policyPage(t);
+  const result = await page.evaluate(async () => {
+    const row = await q.enqueue("deliver", {});
+    window.mode = "broken-probe";
+    await drain();
+    const probe = await q.waiting();
+    window.offset += 78000;
+    window.mode = "broken-mutation";
+    await drain();
+    const mutation = await q.waiting();
+    const saved = await q.get("deliver", row.id);
+    await drain();
+    return [probe?.reason, mutation?.reason, saved.certainty, calls.length];
+  });
+  assert.deepEqual(result, ["retry_after", "retry_after", "unknown", 1]);
+});
+
+test("a live pause before fetch releases its claim, and in-place credential rotation cannot send an old token", async (t) => {
+  const page = await policyPage(t);
+  const result = await page.evaluate(async () => {
+    const row = await q.enqueue("deliver", {});
+    login.credentials = {
+      toJSON() {
+        q.pause();
+        return "retired";
+      },
+    };
+    await drain();
+    const paused = await q.get("deliver", row.id);
+    login.credentials = {
+      token: "old",
+      toJSON() {
+        const before = this.token;
+        this.token = "new";
+        return before;
+      },
+    };
+    await drain();
+    const rotated = await q.get("deliver", row.id);
+    await q.cancel("deliver", row.id);
+    return [
+      paused.status,
+      paused.certainty,
+      paused.attempts,
+      rotated.status,
+      rotated.certainty,
+      calls.length,
+    ];
+  });
+  assert.deepEqual(result, ["queued", "never-sent", 0, "auth", "never-sent", 0]);
+});
+
+test("an authorization refusal from the old token cannot put a renewed login back on hold", async (t) => {
+  const page = await policyPage(t);
+  const result = await page.evaluate(async () => {
+    window.mode = "late-denial";
+    window.sent = Promise.withResolvers();
+    window.answer = Promise.withResolvers();
+    const row = await q.enqueue("deliver", {});
+    const first = q.resume();
+    await sent.promise;
+    login.credentials = "renewed";
+    const renewal = q.credentialsChanged();
+    answer.resolve();
+    await Promise.all([first, renewal]);
+    await drain();
+    const done = await q.get("deliver", row.id);
+    return [done.status, done.certainty, calls.map((c) => c.credential), await q.waiting()];
+  });
+  assert.deepEqual(result, ["confirmed", "decided", ["secret-test-token", "renewed"], undefined]);
+});
+
+test("an explicit pause supersedes earlier renewal, and resume waits for the replacement worker", async (t) => {
+  const page = await policyPage(t);
+  const result = await page.evaluate(async () => {
+    const row = await q.enqueue("deliver", {});
+    const renewal = q.credentialsChanged();
+    q.pause();
+    await renewal;
+    const afterPause = calls.length;
+    if (afterPause) throw new Error("An older renewal dispatched after an explicit pause");
+    window.mode = "held-probe";
+    window.sent = Promise.withResolvers();
+    window.answer = Promise.withResolvers();
+    const old = q.resume();
+    await sent.promise;
+    q.pause();
+    window.mode = "ok";
+    await q.resume();
+    q.pause();
+    answer.resolve();
+    await old;
+    return [afterPause, calls.length, (await q.get("deliver", row.id)).status];
+  });
+  assert.deepEqual(result, [0, 1, "confirmed"]);
+});
+
+test("a transport wrapper cannot change the destination of later probes or mutations", async (t) => {
+  const page = await policyPage(t);
+  const statuses = await page.evaluate(async () => {
+    window.mode = "wrapped-url";
+    const first = await q.enqueue("deliver", { seq: 1 });
+    await drain();
+    const second = await q.enqueue("deliver", { seq: 2 });
+    await drain();
+    return [(await q.get("deliver", first.id)).status, (await q.get("deliver", second.id)).status];
+  });
+  assert.deepEqual(statuses, ["confirmed", "confirmed"]);
+});
+
+test("regressing retention metadata gives a visible wait and preserves an unsent gesture", async (t) => {
+  const page = await policyPage(t);
+  const result = await page.evaluate(async () => {
+    await drain();
+    const saved = await q.enqueue("deliver", {});
+    window.identity.epoch--;
+    await drain();
+    const gate = await q.waiting();
+    const pending = await q.get("deliver", saved.id);
+    const before = calls.length;
+    window.offset += 120000;
+    window.identity.epoch++;
+    await drain();
+    return [gate?.reason, pending.certainty, before, (await q.get("deliver", saved.id)).status];
+  });
+  assert.deepEqual(result, ["retry_identity_regressed", "never-sent", 0, "confirmed"]);
 });

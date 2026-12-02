@@ -53,6 +53,17 @@ export function usableIdentity(value: RetryIdentity): boolean {
   return isRetryIdentity(value) && value.initialized && value.incarnation !== "0000000000000000";
 }
 
+export function retryIdentityRegressed(
+  known: RetryIdentity | undefined,
+  offered: RetryIdentity,
+): boolean {
+  return (
+    known?.incarnation === offered.incarnation &&
+    (BigInt(offered.epoch) < BigInt(known.epoch) ||
+      BigInt(offered.minEpoch) < BigInt(known.minEpoch))
+  );
+}
+
 export function decodeRetryIdentity(raw: string): RetryIdentity {
   const body = parseWireObject(raw);
   const identity = {

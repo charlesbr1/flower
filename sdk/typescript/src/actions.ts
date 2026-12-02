@@ -8,6 +8,7 @@ import {
   intentDigest,
   networkFailure,
   type RetryIdentity,
+  retryIdentityRegressed,
   scopedKey,
   usableIdentity,
 } from "./action-protocol.js";
@@ -184,7 +185,8 @@ export function createActionQueue<M extends Contract<M>>(
   const { db, module, contract, session, signal, decoders, onError } = options;
   const endpoint = normalizeEndpoint(options.endpoint);
   const request = options.fetch ?? globalThis.fetch.bind(globalThis);
-  if (!contract || !db || !module) throw new TypeError("Missing action destination or contract");
+  if (![contract, db, module].every((field) => typeof field === "string" && field.length > 0))
+    throw new TypeError("Missing action destination or contract");
   const first = session();
   if (!first || signal?.aborted) throw new Error("action_session_locked");
   const scope = scopeKey(endpoint, db, module, first);
@@ -192,9 +194,12 @@ export function createActionQueue<M extends Contract<M>>(
   let locked = false;
   let paused = false;
   let credentialGeneration = 0;
+  let purgeGeneration = 0;
+  const admissions = new Map<string, Promise<StoredAction>>();
   let controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   let running: Promise<void> | undefined;
+  let runningWorker: AbortSignal | undefined;
   let requested = false;
   let lastProbe = 0;
   let nextWake = pollMs;
@@ -282,6 +287,7 @@ export function createActionQueue<M extends Contract<M>>(
     locked = true;
     pause();
     observers.clear();
+    admissions.clear();
     channel?.close();
     channel = undefined;
     signal?.removeEventListener("abort", lock);
@@ -291,6 +297,7 @@ export function createActionQueue<M extends Contract<M>>(
   }
 
   function snapshot<K extends Alias<M>>(row: StoredAction): Snapshot<M, K> {
+    readSession();
     const base = {
       id: row.id,
       contract: row.contract,
@@ -325,6 +332,7 @@ export function createActionQueue<M extends Contract<M>>(
       try {
         const decoder =
           decoders && Object.hasOwn(decoders, base.alias) ? decoders[base.alias] : undefined;
+        readSession(); // A decoder getter or a preceding row may have retired this login.
         const value = decoder ? decoder(r.value) : (r.value as M[K]["result"]);
         return {
           ...base,
@@ -424,6 +432,8 @@ export function createActionQueue<M extends Contract<M>>(
     opts: EnqueueOptions = {},
   ) {
     readSession();
+    const generation = purgeGeneration;
+    const owner = () => generation === purgeGeneration && current();
     const argsJson = freezeArgs(args);
     const { intentId, orderKey, expectedRevision } = opts;
     if (
@@ -443,15 +453,27 @@ export function createActionQueue<M extends Contract<M>>(
       ...(orderKey !== undefined && { orderKey }),
       ...(expectedRevision !== undefined && { precondition: expectedRevision.toString() }),
     };
-    const digest = await intentDigest(frame(input));
-    readSession();
-    const row = await actionStore.enqueue({ ...input, digest }, current);
-    readSession();
-    changed();
-    wake();
-    const value = snapshot<K>(row);
-    readSession();
-    return value;
+    // Hashes can finish out of order. Serialize admission only behind gestures
+    // recorded on this queue for the same lane. Independent lanes can commit now.
+    const previous = orderKey === undefined ? undefined : admissions.get(orderKey);
+    const admission = Promise.all([
+      actionStore.probeScope(scope, owner),
+      intentDigest(frame(input)),
+      previous?.catch(() => undefined),
+    ]).then(([probe, digest]) => actionStore.enqueue({ ...input, digest }, owner, probe));
+    if (orderKey !== undefined) admissions.set(orderKey, admission);
+    try {
+      const row = await admission;
+      readSession();
+      changed();
+      wake();
+      const value = snapshot<K>(row);
+      readSession();
+      return value;
+    } finally {
+      if (orderKey !== undefined && admissions.get(orderKey) === admission)
+        admissions.delete(orderKey);
+    }
   }
 
   async function change(row: StoredAction, patch: Partial<StoredAction>, guard = current) {
@@ -486,22 +508,24 @@ export function createActionQueue<M extends Contract<M>>(
       abort.addEventListener("abort", end, { once: true });
     });
     try {
-      return await Promise.race([
+      dispatch?.();
+      const response = await Promise.race([
+        request(new URL(url), { ...init, signal: abort, redirect: "error", cache: "no-store" }),
         interrupted,
-        (async () => {
-          dispatch?.();
-          const response = await request(url, {
-            ...init,
-            signal: abort,
-            redirect: "error",
-            cache: "no-store",
-          });
-          const raw = new TextDecoder("utf-8", { fatal: true }).decode(
-            await response.arrayBuffer(),
-          );
-          return { response, raw };
-        })(),
       ]);
+      if (init.method === "GET" && !response.ok) {
+        // Retention errors need only status and Retry-After.
+        void response.body?.cancel().catch(() => {});
+        return { response, raw: "" };
+      }
+      try {
+        const bytes = await Promise.race([response.arrayBuffer(), interrupted]);
+        return { response, raw: new TextDecoder("utf-8", { fatal: true }).decode(bytes) };
+      } catch {
+        // Keep HTTP advice even if the body disconnects, times out or is invalid UTF-8.
+        // An empty body cannot be interpreted as a mutation receipt.
+        return { response, raw: "" };
+      }
     } finally {
       abort.removeEventListener("abort", end);
     }
@@ -559,26 +583,29 @@ export function createActionQueue<M extends Contract<M>>(
       },
       active,
     );
-    if (!claim || !active()) return;
+    if (!claim) return;
     let decision: ActionDecision;
     let started = false;
+    const generation = credentialGeneration;
     try {
-      const generation = credentialGeneration;
+      worker.throwIfAborted();
       const creds = credentials();
       if (creds === undefined) throw new Error("credentials_unavailable");
       const encode = (value: Json) =>
         actionBody(db, module, row.alias, row.argsJson, key, row.precondition ?? null, value);
       const body = encode(creds);
-      if (!active()) return;
+      worker.throwIfAborted();
       // Application JSON accessors can synchronously revoke this login while encoding.
       const latest = credentials();
       if (
         latest === undefined ||
-        (latest !== creds && encode(latest) !== body) ||
+        ((latest !== creds || (latest !== null && typeof latest === "object")) &&
+          encode(latest) !== body) ||
         generation !== credentialGeneration
       )
         throw new Error("credentials_unavailable");
-      if (!active()) return;
+      readSession();
+      worker.throwIfAborted();
       const { response, raw } = await exchange(
         mutateUrl,
         {
@@ -597,10 +624,29 @@ export function createActionQueue<M extends Contract<M>>(
         ? networkFailure(prior)
         : { state: "auth", reason: "credentials_unavailable", uncertain: prior };
     }
-    if (!active()) return;
-    const auth = decision.state === "auth" || decision.reason === "access_denied";
-    const attempts = started ? claim.attempts : row.attempts;
-    const nextAt = delay(Math.max(1, attempts), decision.retryAfterMs ?? 0n);
+    if (!current()) return;
+    if (!started && worker.aborted) {
+      // This living owner can prove it never called fetch. A crash would leave
+      // the original claim uncertain; a different generation cannot settle it.
+      await change(claim, {
+        status: row.certainty === "never-sent" ? "queued" : "retry",
+        certainty: row.certainty,
+        attempts: row.attempts,
+        nextAt: Date.now(),
+        reason: "dispatch_paused",
+      });
+      return;
+    }
+    const denied = decision.state === "auth" || decision.reason === "access_denied";
+    const renewed = denied && generation !== credentialGeneration && credentials() !== undefined;
+    const auth = denied && !renewed;
+    const retryWithNewLogin = renewed && decision.state === "auth";
+    if (retryWithNewLogin)
+      decision = { ...decision, state: "retry", reason: "credentials_renewed" };
+    const attempts = retryWithNewLogin ? 0 : started ? claim.attempts : row.attempts;
+    const nextAt = retryWithNewLogin
+      ? Date.now()
+      : delay(Math.max(1, attempts), decision.retryAfterMs ?? 0n);
     const state = decision.state === "retry" && attempts >= budget ? "blocked" : decision.state;
     const waiting = state === "retry" || state === "auth";
     const definitive = state === "confirmed" || state === "rejected";
@@ -633,10 +679,10 @@ export function createActionQueue<M extends Contract<M>>(
           ...(definitive && { receipt: decision }),
         };
       },
-      active,
+      current,
       gate,
     );
-    if (!settled || !active()) return;
+    if (!settled || !current()) return;
     changed();
     return auth || !!decision.retryAfterMs;
   }
@@ -654,6 +700,7 @@ export function createActionQueue<M extends Contract<M>>(
       return;
     }
     if (!rows.length && Date.now() - lastProbe < 60_000) return;
+    const generation = credentialGeneration;
     let identity: RetryIdentity;
     let floor = 0n;
     let denied = false;
@@ -664,8 +711,8 @@ export function createActionQueue<M extends Contract<M>>(
         { method: "GET", headers: { accept: "application/json" } },
         worker,
       );
+      floor = httpInfo(response).retryAfterMs ?? 0n;
       if (!response.ok) {
-        floor = httpInfo(response).retryAfterMs ?? 0n;
         denied = response.status === 401 || response.status === 403;
         throw new Error("retry_identity_unavailable");
       }
@@ -674,8 +721,16 @@ export function createActionQueue<M extends Contract<M>>(
         unavailable = "retry_identity_uninitialized";
         throw new Error(unavailable);
       }
+      if (retryIdentityRegressed(probe.identity, identity)) {
+        unavailable = "retry_identity_regressed";
+        throw new Error(unavailable);
+      }
     } catch {
       if (!active()) return;
+      if (denied && generation !== credentialGeneration && credentials() !== undefined) {
+        if (floor === 0n) return;
+        denied = false; // A late denial can still carry a server-imposed wait.
+      }
       const failures = Math.min(8, (gate?.failures ?? 0) + 1);
       await actionStore.setGate(
         scope,
@@ -712,10 +767,15 @@ export function createActionQueue<M extends Contract<M>>(
   function pump(): Promise<void> {
     if (paused || locked) return Promise.resolve();
     if (running) {
+      if (runningWorker?.aborted) {
+        const owner = controller.signal;
+        return running.then(() => (owner.aborted ? undefined : pump()));
+      }
       requested = true;
       return running;
     }
     const worker = controller.signal;
+    runningWorker = worker;
     nextWake = pollMs;
     running = drain(worker)
       .catch((error) => {
@@ -723,6 +783,7 @@ export function createActionQueue<M extends Contract<M>>(
       })
       .finally(() => {
         running = undefined;
+        runningWorker = undefined;
         if (!paused && !locked) {
           if (timer !== undefined) clearTimeout(timer);
           timer = setTimeout(tick, requested ? 0 : nextWake);
@@ -743,26 +804,39 @@ export function createActionQueue<M extends Contract<M>>(
     await pump();
   }
   async function credentialsChanged() {
-    credentialGeneration++;
+    const generation = ++credentialGeneration;
+    const owner = controller.signal;
     if (credentials() === undefined) return;
-    const gate = await actionStore.gate(scope);
-    if (gate?.reason === "authorization_wait")
-      await actionStore.setGate(scope, undefined, current, gate);
-    let after = 0;
-    for (let visited = 0; visited < actionLimits.entries; visited += batch) {
-      const page = await actionStore.authPage(scope, batch, after);
-      for (const row of page.items)
-        await change(row, {
-          status: "retry",
-          attempts: 0,
-          reason: "credentials_renewed",
-          nextAt: Date.now(),
-        });
-      if (page.next === undefined) break;
-      after = page.next;
-      readSession();
+    const renewed = () => !owner.aborted && generation === credentialGeneration && current();
+    try {
+      const gate = await actionStore.gate(scope);
+      if (!renewed()) return;
+      if (gate?.reason === "authorization_wait")
+        await actionStore.setGate(scope, undefined, renewed, gate);
+      let after = 0;
+      for (let visited = 0; visited < actionLimits.entries; visited += batch) {
+        const page = await actionStore.authPage(scope, batch, after);
+        for (const row of page.items) {
+          if (!renewed()) return;
+          await change(
+            row,
+            {
+              status: "retry",
+              attempts: 0,
+              reason: "credentials_renewed",
+              nextAt: Date.now(),
+            },
+            renewed,
+          );
+        }
+        if (page.next === undefined || !renewed()) break;
+        after = page.next;
+      }
+      if (renewed()) await resume();
+    } catch (error) {
+      // A newer pause or renewal can fence an IndexedDB write already in progress.
+      if (renewed()) throw error;
     }
-    await resume();
   }
 
   signal?.addEventListener("abort", lock, { once: true });
@@ -899,6 +973,8 @@ export function createActionQueue<M extends Contract<M>>(
     async purge() {
       readSession();
       pause();
+      purgeGeneration++;
+      admissions.clear();
       await actionStore.purge(scope, current);
       changed();
     },

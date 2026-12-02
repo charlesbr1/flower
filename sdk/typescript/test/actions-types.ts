@@ -36,6 +36,24 @@ export async function recover(endpoint: string) {
   // @ts-expect-error This shape is invalid when the dispatched alias is assign.
   await queue.enqueue(alias, { parcel: "42", intent: "proof" });
   const { id } = await queue.enqueue("mark_delivered", { parcel: "42", intent: "proof" });
+  const confirmed = { actionId: id, source: "proof", state: "confirmed" } as const;
+  const rejected = { ...confirmed, state: "rejected" } as const;
+  const delivered = { parcel: "42", intent: "proof", driver: "Alice" };
+  await queue.reconcile("mark_delivered", id, { ...confirmed, value: delivered });
+  await queue.reconcile(Math.random() > 0.5 ? "assign" : "grant", id, {
+    ...confirmed,
+    value: null,
+  });
+  // @ts-expect-error A dynamic alias might name mark_delivered, whose result cannot be null.
+  await queue.reconcile(alias, id, { ...confirmed, value: null });
+  // @ts-expect-error A dynamic alias might name assign, whose result must be null.
+  await queue.reconcile(alias, id, { ...confirmed, value: delivered });
+  const moved = { code: "PARCEL_REASSIGNED", message: "Parcel reassigned" } as const;
+  await queue.reconcile(alias, id, { ...rejected, refusal: moved });
+  const other = { code: "ASSIGNMENT_REFUSED", message: "Assignment refused" } as const;
+  await queue.reconcile("assign", id, { ...rejected, refusal: other });
+  // @ts-expect-error The assignment refusal is not a declared delivery refusal.
+  await queue.reconcile(alias, id, { ...rejected, refusal: other });
   const receipt = (await queue.get("mark_delivered", id))?.receipt;
   if (receipt?.state === "confirmed") {
     const parcel: string = receipt.value.parcel;

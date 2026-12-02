@@ -96,6 +96,18 @@ export type ActionEvidence<T, E> = { actionId: string; source: string } & (
   | { state: "rejected"; refusal: E & { code: string; message: string; details?: Json } }
 );
 
+// Evidence for a dynamic alias must fit every mutation it can name. Keep the
+// unions within one mutation's result or declared refusal intact.
+type CommonEvidenceValue<
+  M extends Contract<M>,
+  K extends Alias<M>,
+  Field extends "result" | "errors",
+> = {
+  [P in K]: (value: M[P][Field]) => void;
+}[K] extends (value: infer V) => void
+  ? V
+  : never;
+
 export interface ActionQueue<M extends Contract<M>> {
   enqueue<K extends Alias<M>>(
     alias: K,
@@ -117,7 +129,10 @@ export interface ActionQueue<M extends Contract<M>> {
   reconcile<K extends Alias<M>>(
     alias: K,
     id: string,
-    evidence: ActionEvidence<NoInfer<M[K]["result"]>, NoInfer<M[K]["errors"]>>,
+    evidence: ActionEvidence<
+      NoInfer<CommonEvidenceValue<M, K, "result">>,
+      NoInfer<CommonEvidenceValue<M, K, "errors">>
+    >,
   ): Promise<void>;
   retire<K extends Alias<M>>(alias: K, id: string): Promise<void>;
   retry<K extends Alias<M>>(alias: K, id: string): Promise<void>;

@@ -54,7 +54,9 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use flower_cluster::fsync::sync_parent_directory;
 use flower_cluster::logstore::LogStore;
+use flower_cluster::node::RESTORE_STAGING_DIR;
 use flower_cluster::statemachine::{Chain as BatchChain, StateMachine};
 use flower_cluster::types::ClusterWrite;
 use flower_crypto::aead;
@@ -2181,7 +2183,8 @@ impl Driver {
         finish: impl FnOnce(&mut Engine) -> Result<T, BackupError>,
     ) -> Result<T, BackupError> {
         let staging = tempfile::Builder::new()
-            .prefix(".flower-restore-")
+            .prefix(RESTORE_STAGING_DIR)
+            .rand_bytes(0)
             .tempdir_in(restore_dir(group_path))
             .map_err(io_error)?;
         let ready = staging.path().join("group.redb");
@@ -2254,6 +2257,8 @@ fn publish_restore(
 ) -> Result<(), BackupError> {
     let raft = group.with_file_name("raft.redb");
     let held = staging.path().join("previous-raft.redb");
+    // Make the startup fence durable before moving either live file.
+    sync_parent_directory(staging.path()).map_err(io_error)?;
     let parked = match std::fs::symlink_metadata(&raft) {
         Ok(metadata) if metadata.is_dir() => {
             return Err(BackupError::Io(format!(
@@ -2268,19 +2273,29 @@ fn publish_restore(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
         Err(error) => return Err(io_error(error)),
     };
-    if let Err(error) = std::fs::rename(ready, group) {
-        if parked && let Err(rollback) = std::fs::rename(&held, &raft) {
-            let _ = staging.keep();
-            return Err(BackupError::Io(format!(
-                "installing {} failed ({error}), restoring {} failed ({rollback}), previous log retained at {}",
-                group.display(),
-                raft.display(),
-                held.display(),
-            )));
-        }
+    let install = std::fs::rename(ready, group);
+    if let Err(error) = &install
+        && parked
+        && let Err(rollback) = std::fs::rename(&held, &raft)
+    {
+        let _ = staging.keep();
+        return Err(BackupError::Io(format!(
+            "installing {} failed ({error}), restoring {} failed ({rollback}), previous log retained at {}",
+            group.display(),
+            raft.display(),
+            held.display(),
+        )));
+    }
+    // Both the replacement and a successful rollback must be durable before
+    // startup may interpret a missing Raft file as permission to start fresh.
+    let marker = staging.path().to_owned();
+    if let Err(error) = sync_parent_directory(&marker) {
+        let _ = staging.keep();
         return Err(io_error(error));
     }
-    Ok(())
+    staging.close().map_err(io_error)?;
+    sync_parent_directory(&marker).map_err(io_error)?;
+    install.map_err(io_error)
 }
 
 /// Reload every deployed module of `db` from its installed code, with

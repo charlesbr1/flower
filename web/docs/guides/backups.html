@@ -63,6 +63,7 @@ backup_id=d004740955c0e17b282e95e7a5f9a94d manifest=flower-backup/v1/manifest/ac
 
 <p>Offline restore builds a temporary group beside the destination, reloads the modules and replays the requested log before replacing the group. When replacing an existing store, allow disk space for both groups and the downloaded views. An authentication or replay failure leaves the existing group and Raft log in place. Publishing the files uses two renames. If the machine stops between them, the previous log can remain under <code>.flower-restore-*/previous-raft.redb</code>.</p>
 <p>Restore is offline: stop the member, restore into its directory, start it again with <code>--bootstrap</code>. To restore a whole cluster, stop <strong>every</strong> member, restore the same target on each, and start them together.</p>
+<p>If an in-place restore stops during publication, startup reports <code>.flower-restore-pending</code> and refuses to open the directory, including with <code>--bootstrap</code>. When an earlier version parked the missing Raft log, startup reports the <code>.flower-restore-*/previous-raft.redb</code> staging directory instead. Keep it for inspection and repeat the restore from the archive into a fresh directory before bootstrapping the restored member.</p>
 
 <pre><code class="language-bash"># with FLOWER_BACKUP_URL, FLOWER_BACKUP_KEYSTORE and FLOWER_BACKUP_KEK_FILE set as above
 cargo flower backup restore --dir data                          # the newest state the backups hold

@@ -4770,10 +4770,10 @@ impl Engine {
         ) {
             Admit::Replay(receipt) => {
                 match StoredReceipt::of(&receipt, now).map_err(Failure::from)? {
-                    // A replayed business failure fails the call itself, as
-                    // the original call did; replayed values answer as results.
+                    // Both a value and a business refusal are committed outcomes.
+                    // Keep the receipt location so the caller can identify a replay.
                     StoredReceipt::Replay(result, _, committed) => {
-                        Ok(AdmitOutcome::Replayed(Ok(result?), committed))
+                        Ok(AdmitOutcome::Replayed(result, committed))
                     }
                     StoredReceipt::Released => {
                         Ok(AdmitOutcome::Done(Err(reject(RejectReason::Released))))

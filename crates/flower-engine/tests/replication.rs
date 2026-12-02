@@ -247,10 +247,20 @@ fn prepare_failure_replicates_receipt() {
     assert_eq!(revision, 0);
     assert_eq!(applied(&engine, b"db"), 1);
     // Retries replay the failure instead of re-executing: no patch.
-    let failure = engine
+    let replay = engine
         .prepare_mutation(b"db", "app", "fail", &Value::Null, &options)
-        .unwrap_err();
+        .unwrap();
+    let PrepareOutcome::Replayed(Err(failure), committed) = replay else {
+        panic!("expected the original committed refusal, got {replay:?}");
+    };
     assert_eq!(failure.code, "BOOM");
+    assert_eq!(
+        committed,
+        Some(flower_engine::retry::Committed {
+            revision: 0,
+            position: 1
+        })
+    );
     // Success receipts replay as values without proposing either.
     let options = retry_options(b"intent-2", 9);
     let prepared = unwrap_patch(

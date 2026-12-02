@@ -171,6 +171,8 @@ The queue obtains the current database retry identity from `GET /v1/retry?db=…
 
 After a lost response, identical redelivery can retrieve the receipt. Flower can accept a predecessor incarnation after a partition move. A restored history or retired epoch can refuse the old key. `GET /v1/retry` reports retention policy and identity. The mutation response establishes whether its receipt can still be recovered. Neither device time nor a previously observed epoch establishes that a replay is safe. Revoked access, a key collision or an unavailable receipt after an uncertain dispatch require verification. Application proof may also be unavailable. Leave the action visible in that case.
 
+Flower nodes built with this branch return a recorded scoped business refusal with its revision, position and `duplicate: true` on redelivery. Earlier nodes can return HTTP 500 with unknown execution for the same replay. The queue retains `verify` until the application supplies business evidence.
+
 ```ts
 const checked = await app.query("delivery_proof", { intent });
 if (checked.ok && checked.value?.parcel === parcel && checked.value.intent === intent) {

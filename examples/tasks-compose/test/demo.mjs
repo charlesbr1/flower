@@ -71,7 +71,7 @@ try {
     await status(page, "Live");
   }));
   await add(a, "Send the parcel");
-  await task(b, "Send the parcel").check();
+  await task(b, "Send the parcel").click();
   await Promise.all(pages.map(page => task(page, "Send the parcel").waitFor({ state: "detached" })));
   // Flower commits the write, but the submitting tab loses the acknowledgement.
   let committedRequest;

@@ -25,7 +25,33 @@ export async function checkTypes(endpoint: string) {
   // @ts-expect-error The tip is a number.
   app.prepareMutation("pizza.tip", { shop: ["a", "b"], amount: "1" });
 
+  const watch = app.watch("pizza.shop", ["tenant-1", "store-0"], {
+    onSnapshot({ value, revision, reset }) {
+      const current: [number, bigint, boolean] = [value.tips, revision, reset];
+      void current;
+    },
+  });
+  watch.cancel();
+  // @ts-expect-error Only public query aliases can be watched.
+  app.watch("pizza.tip", { shop: ["a", "b"], amount: 1 }, { onSnapshot() {} });
+  // @ts-expect-error The watched query requires its own argument shape.
+  app.watch("pizza.shop", "a", { onSnapshot() {} });
   const alias = Math.random() > 0.5 ? "pizza.world" : "pizza.shop";
+  // @ts-expect-error The same dynamic alias must also be narrowed before subscribing.
+  app.watch(alias, {}, { onSnapshot() {} });
+  const provider = createClient<TaskQueries, TaskMutations>({
+    endpoint,
+    db: "sdk",
+    module: "provider",
+  });
+  provider.watch(
+    "get_task",
+    { id: "one" },
+    {
+      // @ts-expect-error This observer cannot handle a missing task.
+      onSnapshot: (s: { value: { owner: string } }) => console.log(s.value.owner),
+    },
+  );
   // @ts-expect-error A possibly selected shop method cannot receive world arguments.
   await app.query(alias, {});
   const tips = await app.mutate("pizza.tip", { shop: ["a", "b"], amount: 1 });
@@ -89,6 +115,11 @@ export function checkClosedArguments(endpoint: string, anyValue: Json) {
   app.query("nested", { entries: [42] });
   // @ts-expect-error An empty Rust enum emitted as never is uncallable.
   app.query("unavailable", null);
+  app.watch(choice, { common: {} }, { onSnapshot() {} });
+  // @ts-expect-error Arrays are not empty JSON objects.
+  app.watch("empty", [], { onSnapshot() {} });
+  // @ts-expect-error The selected watch might reject the left-only nested key.
+  app.watch(choice, { common: { left: true } }, { onSnapshot() {} });
 }
 
 // A library can re-export an uninstantiated client factory using its own contracts.

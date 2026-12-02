@@ -39,7 +39,9 @@ class Archive:
     def measure(self, *args):
         """RSS and logical scratch high-water sampled during one offline command."""
         from exercise import process_sample
-        peak_rss = peak_tmp = 0
+        peak_rss = peak_tmp = peak_stage = peak_total = 0
+        dest = Path(args[args.index("--dir")+1]) if "--dir" in args else None
+        stage = dest.parent/f".{dest.name}.flower-restore" if dest else None
         with tempfile.TemporaryDirectory(dir=self.root, prefix="cli-tmp-") as tmp:
             env = dict(self.env, TMPDIR=tmp, TMP=tmp, TEMP=tmp)
             with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as error:
@@ -52,7 +54,11 @@ class Archive:
                             raise TimeoutError(f"{args[0]} timed out")
                         try:
                             peak_rss = max(peak_rss, process_sample([proc.pid]).get("rss_bytes", 0))
-                            peak_tmp = max(peak_tmp, bytes_below(Path(tmp)))
+                            scratch = bytes_below(Path(tmp))
+                            staging = bytes_below(stage) if stage and stage.exists() else 0
+                            peak_tmp = max(peak_tmp, scratch)
+                            peak_stage = max(peak_stage, staging)
+                            peak_total = max(peak_total, scratch+staging)
                         except (FileNotFoundError, ProcessLookupError, OSError):
                             # Scratch can vanish during a final successful rename.
                             pass
@@ -67,6 +73,7 @@ class Archive:
                 output.seek(0)
                 data = output.read()
         return dict(sampled_peak_rss_bytes=peak_rss, sampled_temporary_bytes=peak_tmp,
+                    sampled_destination_staging_bytes=peak_stage, sampled_scratch_plus_stage_bytes=peak_total,
                     result=json.loads(data) if data else None)
 
 

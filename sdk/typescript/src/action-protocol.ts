@@ -1,4 +1,4 @@
-import { frozenMutationBody, type Json } from "./json.js";
+import { frozenMutationBody, type Json, snapshotCredentials } from "./json.js";
 import {
   type CallMetadata,
   counter,
@@ -105,7 +105,15 @@ export function actionBody(
   // A stored token must be exactly one JSON value before interpolation in the
   // envelope. Do not stringify the parse result: JS can round valid wire numbers.
   JSON.parse(argsWire);
-  return frozenMutationBody(db, module, name, argsWire, key, expectedRevision, credentials);
+  return frozenMutationBody(
+    db,
+    module,
+    name,
+    argsWire,
+    key,
+    expectedRevision,
+    snapshotCredentials(credentials),
+  );
 }
 
 export interface ActionRefusal {
@@ -243,7 +251,9 @@ export function isActionDecision(value: unknown): value is ActionDecision {
         ? json(value.value) && !("refusal" in value)
         : isActionRefusal(value.refusal) &&
           !("value" in value) &&
-          (!meta || (value.reason === value.refusal.code && !unrecorded(value.refusal.code))))
+          (!meta ||
+            (value.reason === value.refusal.code &&
+              ((record(meta) && meta.duplicate === true) || !unrecorded(value.refusal.code)))))
     );
   }
   if ("value" in value || "refusal" in value || "metadata" in value) return false;
@@ -344,17 +354,25 @@ export function classifyReply(
     const uncertain = previouslyUncertain || error.execution !== "not_started";
     return { state: uncertain ? "verify" : "auth", uncertain, reason: "access_denied", ...wait };
   }
-  if (error.code && unsafeReceipt.has(error.code)) {
-    const uncertain = previouslyUncertain || error.code === "outcome_unavailable";
-    return { state: uncertain ? "verify" : "blocked", uncertain, reason: error.code, ...wait };
-  }
-  if (error.code && transientAdmission.has(error.code)) {
-    return { state: "retry", uncertain: previouslyUncertain, reason: error.code, ...wait };
-  }
+  const failureEnvelope = response.status === 422 || response.status === 200;
+  // Both the apply path and Node::done_response set duplicate only after
+  // reading a matching stored outcome. A guest can choose a code also used
+  // for admission. Older peers categorize queue_purging and overloaded by
+  // code alone; the HTTP layer maps transaction_too_large to 413 by name.
+  const replay =
+    error.duplicate === true &&
+    ((failureEnvelope &&
+      (error.kind === "business" ||
+        error.code === "queue_purging" ||
+        error.code === "overloaded")) ||
+      (response.status === 413 && error.code === "transaction_too_large"));
   if (
-    error.kind === "business" &&
-    error.execution === "decided" &&
-    (response.status === 422 || response.status === 200) &&
+    error.code !== undefined &&
+    (replay ||
+      (failureEnvelope &&
+        error.kind === "business" &&
+        error.execution === "decided" &&
+        !unrecorded(error.code))) &&
     hasReceipt(error)
   ) {
     return {
@@ -369,6 +387,13 @@ export function classifyReply(
         ...("details" in error && { details: error.details as Json }),
       },
     };
+  }
+  if (error.code && unsafeReceipt.has(error.code)) {
+    const uncertain = previouslyUncertain || error.code === "outcome_unavailable";
+    return { state: uncertain ? "verify" : "blocked", uncertain, reason: error.code, ...wait };
+  }
+  if (error.code && transientAdmission.has(error.code)) {
+    return { state: "retry", uncertain: previouslyUncertain, reason: error.code, ...wait };
   }
   if (error.kind === "business" && error.execution === "decided" && error.position === 0n) {
     if (error.code === "ACCESS_DENIED" || error.code === "unauthorized")

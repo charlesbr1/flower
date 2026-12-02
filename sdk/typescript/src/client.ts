@@ -1,5 +1,11 @@
 import { normalizeEndpoint } from "./endpoint.js";
-import { freezeArgs, frozenMutationBody, type Json, parseSortedJson, serialize } from "./json.js";
+import {
+  freezeArgs,
+  frozenMutationBody,
+  type Json,
+  serialize,
+  snapshotCredentials,
+} from "./json.js";
 import { type OfflineScope, scopeKey, viewKey } from "./offline-key.js";
 import {
   invalidateOfflineScope,
@@ -163,8 +169,7 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
       const provided = credentials?.();
       // Compare and send the same JSON snapshot. Object key order has no
       // meaning to Flower, and getters/toJSON must only run once per read.
-      const snapshot: Json | undefined =
-        provided === undefined ? undefined : parseSortedJson(serialize(provided));
+      const snapshot = snapshotCredentials(provided);
       // A provider or toJSON hook can sign out while producing its snapshot.
       if (before.aborted) return { credential: snapshot, owner: before };
       const encoded = JSON.stringify(snapshot);

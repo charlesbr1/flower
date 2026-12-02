@@ -205,6 +205,32 @@ test("timeouts, undecodable replies, repeated not_started and auth refusals reta
   }
 });
 
+test("direct, prepared and queued requests use the same credentials snapshot", async () => {
+  const keys = [];
+  const credentials = {
+    toJSON(key) {
+      keys.push(key);
+      return key === "" ? { login: "Alice" } : { login: "Karim" };
+    },
+  };
+  const sent = [];
+  const app = createClient({
+    endpoint: "https://flower.test",
+    db: "d",
+    module: "m",
+    credentials: () => credentials,
+    fetch: async (_url, init) => {
+      sent.push(JSON.parse(init.body).credentials);
+      return Response.json({ ok: true, value: null, revision: 0, position: 1 });
+    },
+  });
+  assert.ok((await app.mutate("deliver", {})).ok);
+  assert.ok((await app.prepareMutation("deliver", {}).send()).ok);
+  const queued = JSON.parse(actionBody("d", "m", "deliver", "{}", key, null, credentials));
+  assert.deepEqual([...sent, queued.credentials], Array(3).fill({ login: "Alice" }));
+  assert.deepEqual(keys, ["", "", "", ""]);
+});
+
 test("scoped refusals never trigger an automatic re-key or masquerade as a decided business rejection", () => {
   for (const code of [
     "identity_conflict",
@@ -452,4 +478,35 @@ test("structured receipts reject malformed JSON trees and metadata without disca
   );
   assert.equal(isActionMetadata({ revision: 1n, position: 1n, headers: new Map() }), false);
   assert.equal(isActionMetadata({ revisions: { "\ud800": 1n } }), false);
+});
+
+test("a stored guest refusal can share a code with admission; access refusals disclose no receipt", () => {
+  for (const [code, status] of [
+    ["stale_revision", 422],
+    ["epoch_retired", 422],
+    ["receipt_budget_exceeded", 200],
+    ["queue_purging", 422],
+    ["overloaded", 422],
+    ["transaction_too_large", 413],
+  ]) {
+    const body = {
+      ok: false,
+      code,
+      message: "guest refusal",
+      details: { parcel: "P" },
+      revision: 3,
+      position: 0,
+      duplicate: true,
+    };
+    const replay = reply(body, status, true);
+    assert.equal(replay.state, "rejected");
+    assert.deepEqual(replay.refusal, { code, message: body.message, details: body.details });
+    assert.equal(replay.metadata.duplicate, true);
+    const denied = reply(body, 403, true);
+    assert.deepEqual(denied, { state: "verify", uncertain: true, reason: "access_denied" });
+    assert.notEqual(
+      reply({ ...body, position: 12, duplicate: false }, status, true).state,
+      "rejected",
+    );
+  }
 });

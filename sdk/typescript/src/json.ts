@@ -62,6 +62,13 @@ export function serialize(value: unknown): string {
   });
 }
 
+/** Take one transport credential snapshot in the same JSON context for every call. */
+export function snapshotCredentials(value: Json | undefined): Json | undefined {
+  if (value === undefined || (typeof value === "string" && !hasUnpairedSurrogate(value)))
+    return value;
+  return parseSortedJson(serialize(value));
+}
+
 /** Preserve the actual JSON member context for toJSON("args") and retain raw number tokens. */
 export function freezeArgs(args: unknown): string {
   return serialize({ args }).slice('{"args":'.length, -1);

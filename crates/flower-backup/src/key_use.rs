@@ -4,7 +4,7 @@
 //! Thus every write that passed its fence is either still pinned or visible
 //! in the subsequent archive inventory, even across separate keystore copies.
 
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt};
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt, PutMode};
 
@@ -50,6 +50,47 @@ impl<'a> KeyUse<'a> {
         // No ciphertext request was issued.
         pin.release().await;
         Err(refusal)
+    }
+
+    /// One writer may supersede a historical manifest at a time. Each contender
+    /// registers a unique intent before checking the shared directory. Two
+    /// overlapping writers cannot both observe only themselves. Cancellation
+    /// leaves an intent removable by the normal quiescent reclamation.
+    pub(crate) async fn reserve_manifest(
+        objects: &'a dyn ObjectStore,
+        version: u32,
+        manifest: &str,
+    ) -> Result<Self, BackupError> {
+        let digest = flower_crypto::hash::sha256(manifest.as_bytes());
+        let identity = flower_engine::hex::encode(&digest[..16]);
+        let dir = Path::from(format!("{PENDING}/{version}/reseal/{identity}"));
+        let intent = dir.clone().join(new_id());
+        objects
+            .put_opts(&intent, Vec::new().into(), PutMode::Create.into())
+            .await
+            .map_err(store_error)?;
+        let pin = Self {
+            objects,
+            version,
+            intent,
+        };
+        let contenders = objects
+            .list(Some(&dir))
+            .take(2)
+            .try_collect::<Vec<_>>()
+            .await;
+        let error = match contenders {
+            Ok(found) if matches!(found.as_slice(), [item] if item.location == pin.intent && item.size == 0) =>
+            {
+                return Ok(pin);
+            }
+            Ok(_) => BackupError::Refused(format!(
+                "reseal in progress for {manifest}; retry or reclaim abandoned key uses for version {version} after all writers stop"
+            )),
+            Err(error) => store_error(error),
+        };
+        pin.release().await;
+        Err(error)
     }
 
     /// Release only after confirmed completion. A cancelled operation or an
@@ -140,15 +181,24 @@ async fn close(objects: &dyn ObjectStore, version: u32) -> Result<(), BackupErro
     Ok(())
 }
 
+fn valid_intent(suffix: &str) -> bool {
+    use crate::recovery_store::opaque_id;
+    if let Some(reseal) = suffix.strip_prefix("reseal/") {
+        return reseal
+            .split_once('/')
+            .is_some_and(|(manifest, writer)| opaque_id(manifest) && opaque_id(writer));
+    }
+    opaque_id(suffix)
+}
+
 /// Only call after every writer and outstanding store request has stopped.
 pub(crate) async fn reclaim(objects: &dyn ObjectStore, version: u32) -> Result<usize, BackupError> {
     close(objects, version).await?;
     let dir = Path::from(format!("{PENDING}/{version}"));
     let prefix = format!("{dir}/");
     let mut reclaimed = 0;
-    // Refuse the whole operation before deleting anything if a foreign
-    // object is present. Both passes stream the listing, and even a backend
-    // change between passes cannot turn a nonempty object into a marker.
+    // Validate the entire scope before deleting anything. Recheck each item
+    // as the second pass streams the deletion list.
     for deleting in [false, true] {
         let mut listing = objects.list(Some(&dir));
         while let Some(item) = listing.try_next().await.map_err(store_error)? {
@@ -157,7 +207,7 @@ pub(crate) async fn reclaim(objects: &dyn ObjectStore, version: u32) -> Result<u
                     .location
                     .as_ref()
                     .strip_prefix(&prefix)
-                    .is_some_and(crate::recovery_store::opaque_id)
+                    .is_some_and(valid_intent)
             {
                 return Err(BackupError::Format(format!(
                     "unexpected key-use marker {}",
@@ -174,4 +224,37 @@ pub(crate) async fn reclaim(objects: &dyn ObjectStore, version: u32) -> Result<u
         }
     }
     Ok(reclaimed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn reclaimed_manifest_intent_has_a_distinct_successor_identity() {
+        let objects = crate::Driver::memory_store();
+        let old = KeyUse::reserve_manifest(objects.as_ref(), 1, "manifest")
+            .await
+            .unwrap();
+        let old_path = old.intent.clone();
+        drop(old);
+        assert!(
+            KeyUse::reserve_manifest(objects.as_ref(), 1, "manifest")
+                .await
+                .is_err()
+        );
+        assert_eq!(reclaim(objects.as_ref(), 1).await.unwrap(), 1);
+        let new = KeyUse::reserve_manifest(objects.as_ref(), 1, "manifest")
+            .await
+            .unwrap();
+        assert_ne!(old_path, new.intent);
+        let _ = objects.delete(&old_path).await;
+        assert!(
+            KeyUse::reserve_manifest(objects.as_ref(), 1, "manifest")
+                .await
+                .is_err()
+        );
+        new.release().await;
+        assert_eq!(reclaim(objects.as_ref(), 1).await.unwrap(), 0);
+    }
 }

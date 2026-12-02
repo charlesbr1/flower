@@ -75,7 +75,7 @@ use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
 use openraft::EntryPayload;
 
 use crate::error::BackupError;
-use crate::key_use::Publication;
+use crate::key_use::{KeyUse, Publication};
 use crate::manifest::{
     BackupManifest, LogSegment, MANIFEST_VERSION, ManifestObject, SEGMENT_VERSION, SegmentEntry,
 };
@@ -1431,6 +1431,34 @@ impl Driver {
         Ok(None)
     }
 
+    async fn expire_manifest(
+        &self,
+        name: &str,
+        manifest: &BackupManifest,
+    ) -> Result<bool, BackupError> {
+        let version = match manifest.objects.iter().map(|view| view.key_version).min() {
+            Some(version) => version,
+            None => self.peek_object_version(name).await?,
+        };
+        let claim = KeyUse::reserve_manifest(self.store.as_ref(), version, name).await?;
+        let removed = async {
+            if !self.exists(name).await? || self.exists(&successor_name(name)).await? {
+                return Ok(false);
+            }
+            if let Some(ancestor) = &manifest.supersedes {
+                self.delete(ancestor).await?;
+            }
+            self.delete(name).await?;
+            for object in &manifest.objects {
+                self.delete(&object.name).await?;
+            }
+            Ok(true)
+        }
+        .await;
+        claim.release().await;
+        removed
+    }
+
     /// Enforce retention by time: keep every point of the last `window`
     /// restorable, however many bases that takes, and let the rest go. In
     /// each history the newest base at or before the horizon (`window` ago)
@@ -1528,11 +1556,9 @@ impl Driver {
             if !dropped {
                 continue;
             }
-            self.delete(name).await?;
-            deleted_manifests += 1;
-            for object in &manifest.objects {
-                self.delete(&object.name).await?;
-                deleted_objects += 1;
+            if self.expire_manifest(name, manifest).await? {
+                deleted_manifests += 1;
+                deleted_objects += manifest.objects.len();
             }
         }
         let mut deleted_segments = 0usize;
@@ -1560,7 +1586,10 @@ impl Driver {
     /// segment, archive-position and manifest headers through 8-byte
     /// range reads. The current version never retires.
     pub async fn retire_versions(&self) -> Result<Vec<u32>, BackupError> {
-        let current = self.key.current().map_err(BackupError::Crypto)?;
+        let current = self
+            .key
+            .authenticated_current()
+            .map_err(BackupError::Crypto)?;
         let versions = self.key.versions().map_err(BackupError::Crypto)?;
         let mut referenced = HashSet::new();
         // Close before inventorying. A later rotation can add a new current
@@ -1610,13 +1639,62 @@ impl Driver {
     /// All writers sharing this group archive and their outstanding store
     /// requests must be stopped before invoking this offline operation.
     pub async fn reclaim_recovery_key_uses(&self, version: u32) -> Result<usize, BackupError> {
-        let current = self.key.current().map_err(BackupError::Crypto)?;
+        let current = self
+            .key
+            .authenticated_current()
+            .map_err(BackupError::Crypto)?;
         if version == 0 || version >= current {
             return Err(BackupError::Refused(format!(
                 "expected a superseded key version below current version {current}"
             )));
         }
         crate::key_use::reclaim(self.store.as_ref(), version).await
+    }
+
+    /// Publish one successor and remove its parent after all replacement views
+    /// are durable. An unresolved manifest PUT retains the superseded-key intent.
+    async fn reencrypt_manifest(
+        &self,
+        name: &str,
+        mut manifest: BackupManifest,
+        stale: &[usize],
+        publication: &mut Publication<'_>,
+        claim: &mut Option<KeyUse<'_>>,
+        version: u32,
+    ) -> Result<bool, BackupError> {
+        let successor = successor_name(name);
+        if !self.exists(name).await? || self.exists(&successor).await? {
+            return Ok(false);
+        }
+        let mut replaced = Vec::with_capacity(stale.len());
+        for &position in stale {
+            let object = &mut manifest.objects[position];
+            let new_name = object_name("obj");
+            let uploaded = self.reseal(&object.name, &new_name, publication).await?;
+            replaced.push(std::mem::replace(&mut object.name, new_name));
+            object.key_version = uploaded.version;
+            object.ciphertext_len = uploaded.stored;
+        }
+        if let Some(ancestor) = manifest.supersedes.replace(name.to_owned()) {
+            // Removing the parent must not make an older interrupted generation live again.
+            self.delete(&ancestor).await?;
+        }
+        let bytes = encode_json(&manifest)?;
+        publication.version().await?;
+        if let Err(error) = self.put_sealed(&successor, &bytes, publication).await {
+            if !matches!(self.exists(&successor).await, Ok(true)) {
+                drop(claim.take());
+                return Err(BackupError::Refused(format!(
+                    "{error}; uncertain successor for {name}; reclaim key uses for version {version} after all writers stop"
+                )));
+            }
+            return Err(error);
+        }
+        self.delete(name).await?;
+        for object in replaced {
+            self.delete(&object).await?;
+        }
+        Ok(true)
     }
 
     /// Copy up to `budget` objects forward under the current
@@ -1626,9 +1704,9 @@ impl Driver {
     /// recency order; segments and archive positions reseal in place
     /// under their own names. Each manifest publishes before anything
     /// it replaces goes: new views, then the superseding manifest, and
-    /// only then the old views and manifest. An error at any step
-    /// leaves every published name restorable; reruns and
-    /// [`Driver::gc_orphans`] converge.
+    /// only then the old manifest and views. Acknowledged failures before
+    /// publication can be retried. Unknown publication outcomes retain their
+    /// intent until [`Driver::reclaim_recovery_key_uses`] runs after quiescence.
     pub async fn reencrypt(&self, budget: usize) -> Result<ReencryptSummary, BackupError> {
         let mut publication = self.publication();
         let current = self.key.current().map_err(BackupError::Crypto)?;
@@ -1647,32 +1725,40 @@ impl Driver {
                 .map(|(index, _)| index)
                 .take(budget - moved)
                 .collect();
-            if stale.is_empty() {
+            let oldest = manifest
+                .objects
+                .iter()
+                .map(|object| object.key_version)
+                .min();
+            // A base without views still has a sealed manifest to rotate.
+            let version = match oldest {
+                Some(version) if !stale.is_empty() => version,
+                Some(_) => continue,
+                None => self.peek_object_version(&name).await?,
+            };
+            if version >= current {
                 continue;
             }
-            let mut next = manifest.clone();
-            let mut replaced = Vec::with_capacity(stale.len());
-            for position in stale {
-                let object = &manifest.objects[position];
-                let new_name = object_name("obj");
-                let uploaded = self
-                    .reseal(&object.name, &new_name, &mut publication)
-                    .await?;
-                next.objects[position].name = new_name;
-                next.objects[position].key_version = uploaded.version;
-                next.objects[position].ciphertext_len = uploaded.stored;
-                replaced.push(object.name.clone());
-                moved += 1;
+            let mut claim =
+                Some(KeyUse::reserve_manifest(self.store.as_ref(), version, &name).await?);
+            let rewritten = self
+                .reencrypt_manifest(
+                    &name,
+                    manifest,
+                    &stale,
+                    &mut publication,
+                    &mut claim,
+                    version,
+                )
+                .await;
+            if let Some(pin) = claim {
+                pin.release().await;
             }
-            next.supersedes = Some(name.clone());
-            let next_name = object_name("manifest");
-            self.put_sealed(&next_name, &encode_json(&next)?, &mut publication)
-                .await?;
-            for object in &replaced {
-                self.delete(object).await?;
+            if rewritten? {
+                // A manifest-only migration consumes one unit of the bounded pass.
+                moved += stale.len().max(1);
+                manifests_done += 1;
             }
-            self.delete(&name).await?;
-            manifests_done += 1;
         }
         if moved < budget {
             for seg_name in self.list(SEGMENT_DIR).await? {
@@ -2642,6 +2728,14 @@ impl Driver {
         upload.finish().await
     }
 
+    async fn exists(&self, name: &str) -> Result<bool, BackupError> {
+        match self.store.head(&ObjPath::from(name)).await {
+            Ok(_) => Ok(true),
+            Err(object_store::Error::NotFound { .. }) => Ok(false),
+            Err(e) => Err(store_error(e)),
+        }
+    }
+
     /// Delete one object. Deleting a missing object succeeds, so
     /// interrupted runs that already removed it converge.
     async fn delete(&self, name: &str) -> Result<(), BackupError> {
@@ -2852,8 +2946,16 @@ fn advance_clock(engine: &Engine, proposed_ms: u64, index: u64) -> Result<(), Ba
     txn.commit().map_err(BackupError::engine)
 }
 
-/// Wall-clock milliseconds since the epoch.
-/// A duration in whole ms, saturating.
+/// One opaque successor locator per historical parent, independent of the worker.
+fn successor_name(parent: &str) -> String {
+    let id = sha256(parent.as_bytes());
+    format!(
+        "{PREFIX}/manifest/{}",
+        flower_engine::hex::encode(&id[..16])
+    )
+}
+
+/// A duration in whole milliseconds, saturating on overflow.
 fn as_ms(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
@@ -2863,6 +2965,7 @@ fn modified_ms(meta: &ObjectMeta) -> u64 {
     u64::try_from(meta.last_modified.timestamp_millis()).unwrap_or(0)
 }
 
+/// Wall-clock milliseconds since the Unix epoch.
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

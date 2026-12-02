@@ -587,6 +587,18 @@ async fn reencrypt_failure_keeps_latest_restorable() {
             .await
             .unwrap_or_else(|error| panic!("after failing {failing}: {error}"));
 
+        if failing.contains("manifest") {
+            // An error before the server acknowledges the successor is ambiguous.
+            assert!(
+                offline
+                    .reencrypt(1)
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("reseal in progress")
+            );
+            assert_eq!(offline.reclaim_recovery_key_uses(1).await.unwrap(), 1);
+        }
         // A rerun plus collection converges on one live manifest under
         // the new version, and the old version retires.
         offline.reencrypt(100).await.unwrap();
@@ -931,6 +943,149 @@ async fn stored_manifests(
             (name, manifest)
         })
         .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn empty_historical_base_reseals_its_manifest() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(InMemory::new());
+    let keys = dir.path().join("archive.keys");
+    let engine = Engine::new(GroupStore::create(dir.path().join("group.redb")).unwrap());
+    let driver = Driver::new(
+        store.clone(),
+        &keys,
+        kek(),
+        Arc::new(tokio::sync::Mutex::new(engine)),
+        LogStore::open(&dir.path().join("raft.redb")).unwrap(),
+        builder(),
+    )
+    .unwrap();
+    let old = driver.backup_now().await.unwrap();
+    assert_eq!(old.objects, 0);
+    BackupKey::open(&keys, kek()).unwrap().rotate().unwrap();
+    let summary = driver.reencrypt(1).await.unwrap();
+    assert_eq!(summary.manifests, 1);
+    assert_eq!(driver.retire_versions().await.unwrap(), [1]);
+    let restored = driver
+        .restore_latest(&dir.path().join("new.redb"))
+        .await
+        .unwrap();
+    assert_ne!(restored.manifest, old.manifest);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn overlapping_reseals_preserve_all_advertised_views() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = fixture(dir.path());
+    engine
+        .deploy(b"db2", "app", [7; 32], b"", &manifest(), runtime())
+        .unwrap();
+    StateMachine::register_database(engine.store(), b"db2").unwrap();
+    let store = Arc::new(Hooked::default());
+    let keystore = dir.path().join("archive.keys");
+    let source = Driver::new(
+        store.clone(),
+        &keystore,
+        kek(),
+        Arc::new(tokio::sync::Mutex::new(engine)),
+        LogStore::open(&dir.path().join("raft.redb")).unwrap(),
+        builder(),
+    )
+    .unwrap();
+    assert_eq!(source.backup_now().await.unwrap().objects, 2);
+    let key = BackupKey::open(&keystore, kek()).unwrap();
+    key.rotate().unwrap();
+    let partial = Driver::offline(store.clone(), &keystore, kek(), builder()).unwrap();
+    let complete = Driver::offline(store.clone(), &keystore, kek(), builder()).unwrap();
+    store.pause_next_put("flower-backup/v1/manifest/");
+    let (a, b) = tokio::join!(partial.reencrypt(1), async {
+        store.paused.notified().await;
+        let result = complete.reencrypt(2).await;
+        // Interrupt cleanup immediately after the chosen successor is published.
+        store.fail_deletes.store(true, SeqCst);
+        store.resume.notify_one();
+        result
+    });
+    assert!(a.unwrap_err().to_string().contains("failure deleting"));
+    assert!(b.unwrap_err().to_string().contains("reseal in progress"));
+    store.fail_deletes.store(false, SeqCst);
+    assert_eq!(complete.list_backups().await.unwrap().len(), 1);
+    complete
+        .restore_latest(&dir.path().join("after-interruption.redb"))
+        .await
+        .unwrap();
+    assert_eq!(complete.reencrypt(2).await.unwrap().moved_objects, 1);
+    assert!(complete.retire_versions().await.unwrap().is_empty());
+    assert_eq!(complete.reclaim_recovery_key_uses(1).await.unwrap(), 1);
+    assert_eq!(complete.retire_versions().await.unwrap(), [1]);
+    let manifests = stored_manifests(&*store, &key).await;
+    assert_eq!(manifests.len(), 1);
+    for (name, manifest) in manifests {
+        assert_eq!(manifest.objects.len(), 2);
+        complete
+            .restore_backup(
+                &dir.path().join(format!(
+                    "{}.redb",
+                    manifest.objects[0].name.rsplit('/').next().unwrap()
+                )),
+                &name,
+            )
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn retention_cannot_expire_a_manifest_while_it_is_being_resealed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = fixture(dir.path());
+    engine
+        .deploy(b"db2", "app", [7; 32], b"", &manifest(), runtime())
+        .unwrap();
+    StateMachine::register_database(engine.store(), b"db2").unwrap();
+    let store = Arc::new(Hooked::default());
+    let keys = dir.path().join("archive.keys");
+    let driver = Driver::new(
+        store.clone(),
+        &keys,
+        kek(),
+        Arc::new(tokio::sync::Mutex::new(engine)),
+        LogStore::open(&dir.path().join("raft.redb")).unwrap(),
+        builder(),
+    )
+    .unwrap();
+    let first = driver.backup_now().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    BackupKey::open(&keys, kek()).unwrap().rotate().unwrap();
+    driver.backup_now().await.unwrap();
+    store.pause_next_put("flower-backup/v1/manifest/");
+    let (a, b) = tokio::join!(driver.reencrypt(1), async {
+        store.paused.notified().await;
+        let result = driver
+            .enforce_retention(Duration::ZERO, Duration::ZERO)
+            .await;
+        store.resume.notify_one();
+        result
+    });
+    a.unwrap();
+    let retained = driver.list_backups().await.unwrap();
+    let copy = retained
+        .iter()
+        .find(|m| m.backup_id == first.backup_id)
+        .unwrap();
+    driver
+        .restore_backup(&dir.path().join("retained.redb"), &copy.manifest)
+        .await
+        .unwrap();
+    assert!(b.unwrap_err().to_string().contains("reseal in progress"));
+    assert_eq!(
+        driver
+            .enforce_retention(Duration::ZERO, Duration::ZERO)
+            .await
+            .unwrap()
+            .kept,
+        1
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2784,6 +2939,21 @@ async fn retired_key_fences_a_stale_escrow_copy_and_cancelled_writes_remain_pinn
     pending.abort();
     assert!(pending.await.unwrap_err().is_cancelled());
     assert_eq!(keys.rotate().unwrap(), 2);
+    let wrong = Driver::offline(store.clone(), &keystore, [11; 32], builder()).unwrap();
+    assert!(matches!(
+        wrong.reclaim_recovery_key_uses(1).await,
+        Err(BackupError::Crypto(_))
+    ));
+    assert!(matches!(
+        wrong.retire_versions().await,
+        Err(BackupError::Crypto(_))
+    ));
+    assert!(matches!(
+        store
+            .head(&ObjPath::from("flower-recovery-key-use/v1/closed/1"))
+            .await,
+        Err(object_store::Error::NotFound { .. })
+    ));
     assert!(manager.retire_versions().await.unwrap().is_empty());
     manager.gc_orphans().await.unwrap();
     assert!(manager.retire_versions().await.unwrap().is_empty());

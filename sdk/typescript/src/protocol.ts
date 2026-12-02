@@ -414,6 +414,26 @@ export function decodeFailure<E>(
     ...httpInfo(response),
     ...ordering(body, response),
   };
+  // Older peers reported certain guest codes as admission faults even when
+  // replaying an existing receipt. Only those specific mappings are compatible.
+  if (
+    write &&
+    !recorded &&
+    problem &&
+    info.duplicate === true &&
+    [200, 413, 422].includes(response.status) &&
+    parsed.origin !== "authorization"
+  ) {
+    const oldMapping =
+      parsed.execution === "not_started" &&
+      ((response.status === 413 &&
+        code === "transaction_too_large" &&
+        parsed.origin === "protocol") ||
+        (response.status !== 413 && code === "queue_purging" && parsed.origin === "host") ||
+        (response.status !== 413 && code === "overloaded" && parsed.origin === "admission"));
+    if (!oldMapping && (parsed.origin !== "application" || parsed.execution !== "decided"))
+      throw new TypeError("Contradictory duplicate refusal");
+  }
   if (recorded) {
     if (
       (response.status !== 422 && response.status !== 200) ||

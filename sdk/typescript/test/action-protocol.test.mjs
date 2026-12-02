@@ -511,6 +511,37 @@ test("a stored guest refusal can share a code with admission; access refusals di
   }
 });
 
+test("legacy duplicate receipts reject contradictory explicit outcomes", () => {
+  for (const [status, code, origin, execution, accepted] of [
+    [422, "wrong_history", "admission", "not_started", false],
+    [422, "REASSIGNED", "application", "not_started", false],
+    [422, "REASSIGNED", "application", "unknown", false],
+    [422, "overloaded", "admission", "not_started", true],
+    [422, "queue_purging", "host", "not_started", true],
+    [413, "transaction_too_large", "protocol", "not_started", true],
+  ]) {
+    const message = "previous delivery";
+    const body = {
+      ok: false,
+      code,
+      message,
+      duplicate: true,
+      revision: 3,
+      position: 11,
+      problem: { status, code, message, origin, execution, retryable: false },
+    };
+    const result = reply(body, status, true);
+    if (accepted) assert.equal(result.state, "rejected");
+    else assert.equal(result.reason, "invalid_response");
+    const denied = reply(
+      { ...body, problem: { ...body.problem, origin: "authorization" } },
+      status,
+      true,
+    );
+    assert.deepEqual(denied, { state: "verify", uncertain: true, reason: "access_denied" });
+  }
+});
+
 test("a first recorded refusal resolves an uncertain action even when its code is reserved", () => {
   for (const code of [
     "epoch_retired",

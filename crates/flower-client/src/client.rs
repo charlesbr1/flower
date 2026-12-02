@@ -827,7 +827,7 @@ impl FlowerClient {
         let reply = self
             .send_with(Method::Post, "/v1/query", Some(&body), &headers, options)
             .await?;
-        let response = decode_call(&reply.body)?;
+        let response = decode_call(&reply.body, false)?;
         response.validate(false).map_err(FlowerError::Decode)?;
         let mut staleness = reply
             .headers
@@ -1022,16 +1022,29 @@ impl FlowerClient {
         options: &RequestOptions,
     ) -> Result<CallResponse, FlowerError> {
         let bytes = self.send(Method::Post, path, Some(body), options).await?;
-        decode_call(&bytes)
+        decode_call(&bytes, path == "/v1/mutate")
     }
 }
 
 /// Decode a call envelope: business failures surface as
 /// [`FlowerError::Business`].
-fn decode_call(bytes: &[u8]) -> Result<CallResponse, FlowerError> {
+fn decode_call(bytes: &[u8], mutation: bool) -> Result<CallResponse, FlowerError> {
     let call: CallResponse = serde_json::from_slice(bytes)
         .map_err(|error| FlowerError::Decode(format!("call envelope: {error}")))?;
-    finish(call)
+    if call.ok {
+        Ok(call)
+    } else {
+        // Only recorded refusals require write coordinates. Earlier failures can omit them.
+        call.validate(mutation && call.receipt_recorded)
+            .map_err(FlowerError::Decode)?;
+        Err(FlowerError::Business {
+            code: call.code.unwrap_or_else(|| "business".to_string()),
+            message: call.message.unwrap_or_default(),
+            revision: call.revision,
+            position: call.position,
+            details: call.details,
+        })
+    }
 }
 
 /// A server's status.
@@ -1156,22 +1169,6 @@ impl FlowerClient {
     ) -> Result<T, FlowerError> {
         let body = self.send(Method::Get, path, None, options).await?;
         serde_json::from_slice(&body).map_err(|error| FlowerError::Decode(error.to_string()))
-    }
-}
-
-/// Finish a 200 call envelope: success decodes, business failure errors.
-fn finish(call: CallResponse) -> Result<CallResponse, FlowerError> {
-    if call.ok {
-        Ok(call)
-    } else {
-        call.validate(false).map_err(FlowerError::Decode)?;
-        Err(FlowerError::Business {
-            code: call.code.unwrap_or_else(|| "business".to_string()),
-            message: call.message.unwrap_or_default(),
-            revision: call.revision,
-            position: call.position,
-            details: call.details,
-        })
     }
 }
 

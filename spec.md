@@ -711,8 +711,7 @@ request-time SQL cannot supply replacement ceilings. Request-owned parameter
 metadata infers column contexts (including decimal strings), rejects missing or
 extra names and incompatible contexts, and never leaks static schemas per call.
 Binding work reduces the execution budget. Endpoint `require_index()` rejects
-requests without a proven indexed path. It uses host operation 36, within the
-same state machine contract 10 and stored value format 4.
+requests without a proven indexed path. Host operation 36 was introduced in state machine contract 10.
 
 Named read-only SQL plans use `SqlQuery<Params, Row>` components, called from
 ordinary query, mutation or derived callbacks with `run(ctx, &params)`. The host
@@ -730,8 +729,9 @@ complete results at one pinned snapshot, including staged writes; it has no
 pagination or value-ordered index ranges. `explain(ctx)` and offline
 `cargo flower sql-explain --manifest FILE --plan NAME` expose the plan and its
 configured limits, distinguishing the proven one-row point bound from bounded
-nonunique equality buckets. Host operation 35 and
-decimal schemas require state machine contract 10; stored value format remains 4.
+nonunique equality buckets. Host operation 35 and decimal schemas were introduced
+in state machine contract 10. The member and backup value format identifies the
+JSON number decoder used for stored indexes (4 for default, 5 for float_roundtrip).
 See [SQL.md](SQL.md) for exact semantics, compatibility and deferred features.
 
 ### One declaration per operation

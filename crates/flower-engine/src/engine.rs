@@ -1574,14 +1574,8 @@ impl StoredReceipt {
         if receipt.expired(now) {
             return Ok(StoredReceipt::Expired);
         }
-        let result = match receipt.result.as_ref() {
-            None => return Ok(StoredReceipt::Released),
-            Some(Outcome::Value(json)) => Ok(parse_value(json)?),
-            Some(Outcome::Failure(data)) => {
-                let mut failure = fail(data.code.clone(), data.message.clone());
-                failure.details = data.details.as_deref().map(parse_value).transpose()?;
-                Err(failure)
-            }
+        let Some(result) = receipt.decoded_outcome()? else {
+            return Ok(StoredReceipt::Released);
         };
         Ok(StoredReceipt::Replay(
             result,
@@ -4567,7 +4561,11 @@ fn dedup_hit(
     else {
         return Ok(None);
     };
-    let committed = Receipt::decode(&stored).map_err(Failure::from)?.committed;
+    let durable = Receipt::decode(&stored).map_err(Failure::from)?;
+    if &durable.fingerprint != owner {
+        return Ok(Some(Hit::Refuse(foreign_receipt())));
+    }
+    let committed = durable.committed;
     Ok(Some(Hit::Replay(decode_envelope(value), committed)))
 }
 
@@ -4712,14 +4710,24 @@ impl Engine {
         db: &[u8],
         options: &MutationOptions,
     ) -> crate::error::Result<Option<Option<Committed>>> {
+        let read = self.shared.store.begin_read()?;
+        Ok(Self::read_call_receipt(&read, db, options)?.map(|receipt| receipt.committed))
+    }
+
+    /// The exact receipt on this snapshot, including its intent/owner
+    /// fingerprint. A writer can compare a staged replay with durable evidence.
+    pub fn read_call_receipt(
+        read: &ReadTxn,
+        db: &[u8],
+        options: &MutationOptions,
+    ) -> crate::error::Result<Option<Receipt>> {
         let identity = match (&options.retry, &options.idempotency_key) {
             (Some(retry), _) => retry.identity.encode()?,
             (None, Some(key)) => unscoped_identity_key(key),
             (None, None) => return Ok(None),
         };
-        let read = self.shared.store.begin_read()?;
         read.get_receipt(db, &identity)?
-            .map(|bytes| Receipt::decode(&bytes).map(|receipt| receipt.committed))
+            .map(|bytes| Receipt::decode(&bytes))
             .transpose()
     }
 

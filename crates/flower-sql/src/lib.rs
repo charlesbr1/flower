@@ -428,10 +428,17 @@ impl Plan {
     pub fn explain(&self) -> Value {
         let mut result = BTreeMap::new();
         result.insert("version".into(), Value::Number(2.0));
-        let (name, dependencies, bound, probes) = match &self.access {
-            access::Path::Scan => ("bounded_collection_scan", "whole_collection", false, 0),
-            access::Path::Key(_) => ("primary_key_lookup", "record", true, 1),
-            access::Path::Index { name, fields, .. } => {
+        let (name, dependencies, bound, probes, index_seeks) = match &self.access {
+            access::Path::Scan => ("bounded_collection_scan", "whole_collection", None, 0, 0),
+            access::Path::Key(selector) => {
+                let maximum = self.max_selector_probes(core::slice::from_ref(selector));
+                ("primary_key_lookup", "record", Some(maximum), maximum, 0)
+            }
+            access::Path::Index {
+                name,
+                fields,
+                values,
+            } => {
                 result.insert("index".into(), Value::String(name.clone()));
                 result.insert(
                     "equality_fields".into(),
@@ -440,14 +447,17 @@ impl Plan {
                 (
                     "index_equality",
                     "index_bucket_and_records",
-                    false,
+                    None,
                     self.budget.candidates,
+                    self.max_selector_probes(values),
                 )
             }
         };
         result.insert("access".into(), Value::String(name.into()));
         let right_probes = if let Some(join) = self.join() {
-            let maximum = if bound { 1 } else { self.budget.candidates };
+            let maximum = bound
+                .unwrap_or(self.budget.candidates)
+                .min(self.budget.candidates);
             let details = BTreeMap::from([
                 (
                     "kind".into(),
@@ -486,33 +496,26 @@ impl Plan {
         );
         result.insert(
             "candidate_bound".into(),
-            if bound {
-                Value::Number(1.0)
-            } else {
-                Value::Null
-            },
+            bound.map_or(Value::Null, |n| Value::Number(n.into())),
         );
         result.insert(
             "collection".into(),
             Value::String(self.ast.collection.clone()),
         );
-        result.insert("input_bound_proven".into(), Value::Bool(bound));
+        result.insert("input_bound_proven".into(), Value::Bool(bound.is_some()));
         result.insert(
             "max_candidates".into(),
             Value::Number(self.budget.candidates.into()),
         );
         result.insert(
             "overflow_probe".into(),
-            Value::Number(if bound { 0.0 } else { 1.0 }),
-        );
-        result.insert(
-            "max_index_seeks".into(),
-            Value::Number(if matches!(self.access, access::Path::Index { .. }) {
-                1.0
-            } else {
+            Value::Number(if bound.is_some_and(|n| n <= self.budget.candidates) {
                 0.0
+            } else {
+                1.0
             }),
         );
+        result.insert("max_index_seeks".into(), Value::Number(index_seeks.into()));
         result.insert("max_bytes".into(), Value::Number(self.budget.bytes.into()));
         result.insert("max_work".into(), Value::Number(self.budget.work.into()));
         result.insert(
@@ -1151,9 +1154,9 @@ impl<S> Evaluator<'_, S> {
             }
         }
         let order = compare(&a.key, &b.key, self.plan.key)?;
-        if order == Ordering::Equal && a.key != b.key {
-            // Legacy decimal strings can include leading zeros. Distinct
-            // stored keys with equal logical values still need a total order.
+        if order == Ordering::Equal {
+            // Leading decimal zeros and signed numeric zeros can identify
+            // distinct stored keys even when their logical values compare equal.
             return Ok(a.key.canonical_json()?.cmp(&b.key.canonical_json()?));
         }
         Ok(order)

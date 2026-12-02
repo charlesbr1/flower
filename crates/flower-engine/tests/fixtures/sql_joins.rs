@@ -219,6 +219,14 @@ pub fn write(
     }
 }
 #[mutation]
+pub fn store_null_task(ctx: &mut MutationCtx<'_, '_>, id: String) -> Result<()> {
+    ctx.set(
+        CollectionRef::local(Tasks::NAME),
+        &Value::from(id),
+        Value::Null,
+    )
+}
+#[mutation]
 pub fn staged_abort(ctx: &mut MutationCtx<'_, '_>, project: Project) -> Result<()> {
     Projects::set(ctx, &"shared".into(), &project)?;
     let inner = JOIN.run(ctx, &params(20))?.encode()?;
@@ -288,6 +296,7 @@ static APP: App = App::new(&[
     &MANUAL,
     &SMALL_METHOD,
     &WRITE,
+    &STORE_NULL_TASK,
     &STAGED_ABORT,
     &SEED_PAIRS,
     &COMPLETE_REFERENCE,
@@ -671,6 +680,147 @@ fn parent_and_policy_point_dependencies_reuse_and_repair_the_cached_answer() {
 }
 
 #[test]
+fn rejected_join_work_leaves_the_callers_fuel_margin() {
+    let manifest = NativeRuntime::new(&APP)
+        .manifest()
+        .unwrap()
+        .canonical_json()
+        .unwrap();
+    let mut definition: serde_json::Value = serde_json::from_str(&manifest).unwrap();
+    for plan in definition["sql"].as_array_mut().unwrap() {
+        if matches!(plan["name"].as_str(), Some("small" | "small_left")) {
+            plan["work"] = 100_000.into();
+            plan["bytes"] = 200_000.into();
+        }
+    }
+    for method in definition["definitions"].as_array_mut().unwrap() {
+        if matches!(method["name"].as_str(), Some("small" | "small_left")) {
+            method["timeout_ms"] = 120.into(); // 120,000 units of invocation fuel
+        } else if method["name"] == "raw" {
+            method["timeout_ms"] = 90.into();
+        }
+    }
+    let manifest = parse_value(&serde_json::to_vec(&definition).unwrap()).unwrap();
+    let mut f = Fixture::with_app("join-work-margin", manifest, &APP);
+    permit(&mut f, "ada");
+    put_project(&mut f, "shared", "ada", true, &"x".repeat(80_000));
+    put_task(&mut f, "a", Some("shared"), true);
+    for method in ["small", "small_left"] {
+        // Reading the parent fits. Visiting its 80,000-byte name again would
+        // take total work over 160,000. Only the SQL ceiling is exhausted.
+        assert_eq!(
+            f.query(method, empty()).unwrap(),
+            Value::from(flower_sql::SQL_BUDGET)
+        );
+        // The same SQL work really does exhaust a 90,000-unit invocation.
+        assert_eq!(
+            f.sql(method, params(100).encode().unwrap())
+                .unwrap_err()
+                .code,
+            "budget_exhausted"
+        );
+    }
+}
+
+#[test]
+fn oversized_join_policy_keys_stop_before_reading_or_certifying_the_target() {
+    let certified = |f: &Fixture, method: &str, subject: String, claims: Option<Value>| {
+        let options = CallOptions {
+            principal: Some(Principal::new(subject, None, claims).unwrap()),
+            ..Default::default()
+        };
+        let args = empty();
+        let view = f.engine.reader().view().unwrap();
+        let auth = view
+            .authorize(b"db", "sql", method, &args, &options)
+            .unwrap();
+        view.query_certified(b"db", &auth, &args, &options).unwrap()
+    };
+    let mut f = fixture("oversized-policy-key");
+    put_project(&mut f, "shared", "ada", true, "Fits");
+    put_task(&mut f, "a", Some("shared"), true);
+    for method in ["small", "small_left"] {
+        let (ordinary, missing_permit) = certified(&f, method, "no-permit".into(), None);
+        assert!(ordinary.as_array().is_some());
+        // Both keys exceed the 4 KiB SQL ceiling, the second only after JSON
+        // escaping. Neither target can repair the error by changing its row.
+        for subject in ["s".repeat(65_536), "\u{1}".repeat(1024)] {
+            let (answer, rejected) = certified(&f, method, subject, None);
+            assert_eq!(answer, Value::from(flower_sql::SQL_BUDGET));
+            assert!(!rejected.is_broad());
+            assert_eq!(rejected.dependencies() + 1, missing_permit.dependencies());
+            assert!(rejected.allocation_cost() < 4096);
+        }
+    }
+
+    // Fourteen references to one claim, the clock and a final claim make
+    // one physical lookup. A missing final component suppresses the lookup
+    // even if the earlier components would overflow a complete key.
+    let mut operands = vec![Operand::claim(&["part"]); 14];
+    operands.extend([Operand::now(), Operand::claim(&["last"])]);
+    let rule = Rule::stored("permits", Operand::list(operands))
+        .to_value()
+        .canonical_json()
+        .unwrap();
+    let manifest = NativeRuntime::new(&APP)
+        .manifest()
+        .unwrap()
+        .canonical_json()
+        .unwrap();
+    let mut definition: serde_json::Value = serde_json::from_str(&manifest).unwrap();
+    let mut types = vec![serde_json::json!({"type":"string"}); 14];
+    types.extend([
+        serde_json::json!({"type":"number"}),
+        serde_json::json!({"type":"string"}),
+    ]);
+    for collection in definition["collections"].as_array_mut().unwrap() {
+        if collection["name"] == "projects" {
+            collection["access"]["read"] = serde_json::from_str(&rule).unwrap();
+        } else if collection["name"] == "permits" {
+            collection["key"] = serde_json::json!({"type":"tuple","elements":types});
+        }
+    }
+    let manifest = parse_value(&serde_json::to_vec(&definition).unwrap()).unwrap();
+    let mut f = Fixture::with_app("oversized-composite-policy-key", manifest, &APP);
+    put_project(&mut f, "shared", "ada", true, "Fits");
+    put_task(&mut f, "a", Some("shared"), true);
+    for method in ["small", "small_left"] {
+        let query = |bytes: Option<usize>, last| {
+            use flower_engine::certificate::Validity;
+            let mut claims = std::collections::BTreeMap::new();
+            if let Some(size) = bytes {
+                claims.insert("part".into(), Value::from("x".repeat(size)));
+            }
+            if last {
+                claims.insert("last".into(), Value::from("end"));
+            }
+            let (answer, certificate) =
+                certified(&f, method, "ada".into(), Some(Value::Object(claims)));
+            assert_eq!(
+                certificate.validity(),
+                if bytes.is_some() {
+                    Validity::Polled
+                } else {
+                    Validity::Stable
+                }
+            );
+            (answer, certificate.dependencies())
+        };
+        let (small, probed) = query(Some(8), true);
+        assert!(small.as_array().is_some());
+        let (incomplete, skipped) = query(Some(65_536), false);
+        assert_eq!(incomplete, small);
+        assert_eq!(skipped + 1, probed);
+        assert_eq!(query(None, true), (incomplete, skipped));
+        for bytes in [512, 65_536] {
+            let (rejected, dependencies) = query(Some(bytes), true);
+            assert_eq!(rejected, Value::from(flower_sql::SQL_BUDGET));
+            assert_eq!(dependencies, skipped);
+        }
+    }
+}
+
+#[test]
 fn joins_charge_each_left_candidate_rejected_by_policy_or_inner_matching() {
     for visible in [true, false] {
         let child = Task {
@@ -795,6 +945,41 @@ fn nullable_task_schema_deploys_and_runs_both_indexed_joins() {
             expected
         );
     }
+    // Replacing an object with NULL removes it from both declared indexes.
+    // Restoring its fields puts it back into the owner bucket.
+    f.mutate(
+        "store_null_task",
+        StoreNullTaskArgs { id: "a".into() }.encode().unwrap(),
+    )
+    .unwrap();
+    {
+        let read = f.engine.store().begin_read().unwrap();
+        let tasks = read.intern_id(b"db", b"sql\0tasks").unwrap().unwrap();
+        assert_eq!(
+            read.get_record(b"db", tasks, br#""a""#).unwrap().as_deref(),
+            Some(b"null".as_slice())
+        );
+        for index in ["by_owner", "by_project"] {
+            let name = flower_engine::host::qualify_index("sql", "tasks", index);
+            let id = read.intern_id(b"db", name.as_bytes()).unwrap().unwrap();
+            assert!(
+                read.scan_index(b"db", id, 1, &[], Default::default())
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
+    for query in ["joined", "preserved"] {
+        assert_eq!(
+            f.query(query, params(1).encode().unwrap()).unwrap(),
+            Value::Array(Vec::new())
+        );
+    }
+    put_task(&mut f, "a", Some("shared"), true);
+    assert_eq!(
+        f.query("preserved", params(1).encode().unwrap()).unwrap(),
+        expected
+    );
 }
 
 #[test]

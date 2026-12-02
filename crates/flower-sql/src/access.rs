@@ -26,9 +26,9 @@ pub struct Index {
 pub enum Access<'a> {
     /// Explicitly permitted bounded full collection scan.
     CollectionScan,
-    /// At most one staged-or-committed row, including absent-key observation.
+    /// A logical primary key. Numeric zero has two physical spellings, including inside tuples.
     PrimaryKey(&'a Value),
-    /// A complete equality bucket. It may contain arbitrarily many rows.
+    /// Complete equality buckets for the components. Each may contain arbitrarily many rows.
     IndexEquality {
         index: &'a str,
         components: Vec<&'a Value>,
@@ -65,17 +65,36 @@ fn equality<'a>(predicate: &'a Predicate, field: &str) -> Option<&'a Expr> {
     }
 }
 
-fn exact_bytes(schema: Schema, tuple_key: bool) -> bool {
+fn indexed_equality(schema: Schema, tuple_key: bool) -> bool {
     match schema {
-        Schema::Nullable { inner } => exact_bytes(*inner, tuple_key),
+        Schema::Nullable { inner } => indexed_equality(*inner, tuple_key),
         Schema::String { .. }
         | Schema::Enum { .. }
         | Schema::Boolean
         | Schema::Int { .. }
         | Schema::Number { .. }
         | Schema::Null => true,
-        Schema::Tuple { elements } if tuple_key => elements.iter().all(|s| exact_bytes(*s, true)),
+        Schema::Tuple { elements } if tuple_key => {
+            elements.iter().all(|s| indexed_equality(*s, true))
+        }
         _ => false,
+    }
+}
+
+// A selector may address both signed encodings of numeric zero. Tuple
+// components vary independently, including when a tuple contains another tuple.
+fn schema_encodings(schema: Schema) -> u32 {
+    match schema {
+        Schema::Nullable { inner } => schema_encodings(*inner),
+        Schema::Number { min, max } | Schema::Int { min, max }
+            if min.is_none_or(|n| n <= 0.0) && max.is_none_or(|n| n >= 0.0) =>
+        {
+            2
+        }
+        Schema::Tuple { elements } => elements.iter().fold(1_u32, |n, &element| {
+            n.saturating_mul(schema_encodings(element))
+        }),
+        _ => 1,
     }
 }
 
@@ -91,13 +110,27 @@ fn value<'a>(expr: &'a Expr, params: &'a Value) -> Result<&'a Value> {
 }
 
 impl Plan {
+    pub(crate) fn max_selector_probes(&self, selectors: &[Expr]) -> u32 {
+        let cap = self.budget.work.min(self.budget.bytes);
+        selectors.iter().fold(1_u32, |n, expr| {
+            let count = match expr {
+                Expr::Literal(Value::Number(v)) if *v == 0.0 => 2,
+                Expr::Literal(_) => 1,
+                _ => self
+                    .expr_schema(expr)
+                    .map_or(cap, |(s, _, _)| schema_encodings(s)),
+            };
+            n.saturating_mul(count).min(cap)
+        })
+    }
+
     /// Choose a policy-equivalent access path from the deployed catalog.
     /// `allow_scan = false` rejects deployment when no safe path exists.
     /// Choosing indexes by name makes the result independent of catalog order.
     pub fn with_indexes(mut self, indexes: &[Index], allow_scan: bool) -> Result<Self> {
         self.access = Path::Scan;
         if let Some(predicate) = &self.ast.predicate {
-            if exact_bytes(self.key, true)
+            if indexed_equality(self.key, true)
                 && let Some(expr) = equality(predicate, "_key")
             {
                 self.access = Path::Key(expr.clone());
@@ -112,7 +145,7 @@ impl Plan {
                         let Some(field) = fields.iter().find(|f| f.name == name) else {
                             break;
                         };
-                        if !exact_bytes(field.schema, false) {
+                        if !indexed_equality(field.schema, false) {
                             break;
                         }
                         let Some(expr) = equality(predicate, name) else {

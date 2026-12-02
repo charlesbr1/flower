@@ -214,7 +214,9 @@ pub fn compatibility() -> &'static Compatibility {
         // right columns. State machine 13 rejects these manifests.
         // 15: JOINs bind nullable object sources and their indexes, reserve
         // _key in their fields, and charge work for every driving candidate.
-        state_machine: 15,
+        // 16: indexed NULL records have no field buckets, JOIN policy keys
+        // and fuel charges are bounded, and SQL equality probes both signed zeros.
+        state_machine: 16,
         snapshot_format: SYNC_SNAPSHOT_VERSION,
         // 2: `$queue` rows split into ready (scope, priority, turn,
         // due), waiting, claimed, dead and completed classes under a
@@ -280,8 +282,8 @@ mod tests {
     #[test]
     fn join_manifests_require_homogeneous_members_and_a_fresh_store() {
         let current = compatibility();
-        assert_eq!(current.state_machine, 15);
-        for older in [12, 13, 14] {
+        assert_eq!(current.state_machine, 16);
+        for older in [12, 13, 14, 15] {
             let previous = Compatibility {
                 state_machine: older,
                 ..current.clone()

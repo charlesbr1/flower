@@ -1472,3 +1472,6 @@ fn manifest_rebinding_rejects_schema_drift_duplicates_and_invalid_source() {
 
 #[path = "fixtures/sql_joins.rs"]
 mod joins;
+
+#[path = "fixtures/sql_signed_zero.rs"]
+mod signed_zero;

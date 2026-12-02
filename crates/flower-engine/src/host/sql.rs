@@ -15,16 +15,18 @@ struct JoinPolicyRows<'s, 'h, 'p> {
 }
 
 impl Rows for JoinPolicyRows<'_, '_, '_> {
+    fn check_key_parts(&mut self, parts: &[std::borrow::Cow<'_, Value>]) -> OpResult<()> {
+        self.host.check_join_key(self.evaluator, |limit| {
+            crate::json::key_parts_fit(parts, limit)
+        })?;
+        Ok(())
+    }
+
     fn row(&mut self, collection: &str, key: &Value) -> OpResult<Option<Value>> {
-        // The ordinary policy reader treats malformed composite lookup keys
-        // as absent. Keep that rule while metering every actual read.
-        let Ok(key) = render(key) else {
-            return Ok(None);
-        };
         let Ok(collection) = self.host.collection_id(self.module, collection) else {
             return Ok(None);
         };
-        self.host.sql_join_point(collection, &key, self.evaluator)
+        self.host.sql_join_point(collection, key, self.evaluator)
     }
 }
 
@@ -34,6 +36,56 @@ fn scan_failure() -> OpError {
         "SQL input candidate or byte budget exceeded",
     )
     .into()
+}
+
+// Logical numeric equality identifies the two physical JSON encodings of zero.
+// A tuple primary key or a compound index can contain several independent zeros.
+fn zero_count(value: &Value) -> u32 {
+    match value {
+        Value::Number(n) if *n == 0.0 => 1,
+        Value::Array(items) => items.iter().map(zero_count).fold(0, u32::saturating_add),
+        _ => 0,
+    }
+}
+
+fn variant_count(zeros: u32, limit: usize) -> OpResult<usize> {
+    // Every seek requires at least one byte and one unit of work. Refuse an
+    // impossible expansion before enumerating or allocating any addresses.
+    1usize
+        .checked_shl(zeros)
+        .filter(|n| *n <= limit)
+        .ok_or_else(scan_failure)
+}
+
+fn set_zero_signs(value: &mut Value, bits: &mut usize) {
+    match value {
+        Value::Number(n) if *n == 0.0 => {
+            *n = if *bits & 1 == 0 { 0.0 } else { -0.0 };
+            *bits >>= 1;
+        }
+        Value::Array(items) => {
+            for item in items {
+                set_zero_signs(item, bits);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn render_variant(value: &Value, bits: &mut usize, bytes: usize) -> OpResult<Vec<u8>> {
+    // The final variant has a minus sign at every zero, so a successful
+    // query must be able to render the original selector within this budget.
+    if !crate::json::key_fits(value, bytes) {
+        return Err(scan_failure());
+    }
+    match value {
+        Value::Number(_) | Value::Array(_) => {
+            let mut variant = value.clone();
+            set_zero_signs(&mut variant, bits);
+            Ok(render(&variant)?)
+        }
+        _ => Ok(render(value)?),
+    }
 }
 
 impl Host<'_> {
@@ -161,7 +213,9 @@ impl Host<'_> {
             flower_sql::Access::CollectionScan => {
                 self.sql_scan(collection, budget.candidates as usize, bytes)
             }
-            flower_sql::Access::PrimaryKey(key) => self.sql_key(collection, key, bytes),
+            flower_sql::Access::PrimaryKey(key) => {
+                self.sql_key(collection, key, budget.candidates as usize, bytes)
+            }
             flower_sql::Access::IndexEquality { index, components } => {
                 let (index, arity) = self.index_id(&module, name, index)?;
                 if arity != components.len() {
@@ -262,8 +316,7 @@ impl Host<'_> {
                     .and_then(|fields| fields.get(&join.foreign_key));
                 let matched = match reference {
                     Some(foreign @ Value::String(id)) => cached_parent(&mut parents, id, || {
-                        let Some(row) =
-                            self.sql_join_point(target, &render(foreign)?, &mut evaluator)?
+                        let Some(row) = self.sql_join_point(target, foreign, &mut evaluator)?
                         else {
                             return Ok(None);
                         };
@@ -289,7 +342,10 @@ impl Host<'_> {
             evaluator.limit_work(self.session.fuel_left());
             evaluator.finish().map_err(OpError::from)
         })();
-        self.session.spend(evaluator.work().into())?;
+        // A refused expression can cost more than the remaining SQL budget.
+        // The statement may consume its ceiling, not the invocation's margin.
+        self.session
+            .spend(evaluator.work().min(plan.budget().work).into())?;
         Ok(Value::Array(outcome?))
     }
 
@@ -323,18 +379,40 @@ impl Host<'_> {
         result
     }
 
-    fn sql_join_point(
+    fn check_join_key(
         &mut self,
-        collection: u32,
-        key: &[u8],
         evaluator: &mut flower_sql::JoinEvaluator<'_>,
-    ) -> OpResult<Option<Value>> {
+        fits: impl FnOnce(usize) -> bool,
+    ) -> OpResult<usize> {
         // The point seek itself consumes one unit of invocation fuel. A
         // bounded lookup that overflows reports no size; reserve its input
         // allowance, not the unrelated ceiling for projection and sorting.
         evaluator.limit_work(self.session.fuel_left().saturating_sub(1));
         let available = evaluator.remaining_input_bytes();
-        let (row, size) = match self.sql_point(collection, key, available) {
+        if !available.checked_sub(128).is_some_and(fits) {
+            // The key itself cannot fit. No change to its target record can
+            // repair this failure. The rows from which it was obtained were
+            // already observed before reading their values or policy.
+            self.session.spend(1)?;
+            evaluator.charge_input(available)?;
+            return Err(scan_failure());
+        }
+        Ok(available)
+    }
+
+    fn sql_join_point(
+        &mut self,
+        collection: u32,
+        key: &Value,
+        evaluator: &mut flower_sql::JoinEvaluator<'_>,
+    ) -> OpResult<Option<Value>> {
+        let available =
+            self.check_join_key(evaluator, |limit| crate::json::key_fits(key, limit))?;
+        // Ordinary policy reads treat an invalid composite key as absent.
+        let Ok(key) = render(key) else {
+            return Ok(None);
+        };
+        let (row, size) = match self.sql_point(collection, &key, available) {
             Err(error) if error.failure.code == flower_sql::SQL_BUDGET => {
                 evaluator.charge_input(available)?;
                 return Err(error);
@@ -376,14 +454,53 @@ impl Host<'_> {
         Ok((value, size))
     }
 
-    fn sql_key(&mut self, collection: u32, key: &Value, bytes: usize) -> OpResult<SqlInput> {
-        let key = render(key)?;
-        let (value, size) = self.sql_point(collection, &key, bytes)?;
-        let mut rows = BTreeMap::new();
-        if let Some(value) = value {
-            rows.insert(key, value);
+    fn sql_key(
+        &mut self,
+        collection: u32,
+        key: &Value,
+        candidates: usize,
+        bytes: usize,
+    ) -> OpResult<SqlInput> {
+        let zeros = zero_count(key);
+        if zeros == 0 {
+            let key = render(key)?;
+            let (value, size) = self.sql_point(collection, &key, bytes)?;
+            let mut rows = BTreeMap::new();
+            if let Some(value) = value {
+                rows.insert(key, value);
+            }
+            return Ok(SqlInput { rows, bytes: size });
         }
-        Ok(SqlInput { rows, bytes: size })
+        // Even a missing record costs its key (at least one byte) and the
+        // 128-byte point-read allowance.
+        let variants = variant_count(zeros, bytes / 129)?;
+        // Each sql_point charges its own seek. Leave enough shared fuel for
+        // all of those seeks as well as the cumulative input at evaluation.
+        let bytes = bytes.min(self.session.fuel_left().saturating_sub(variants as u64) as usize);
+        let mut input = SqlInput {
+            rows: BTreeMap::new(),
+            bytes: 0,
+        };
+        for mut bits in 0..variants {
+            let remaining = bytes - input.bytes;
+            let key = render_variant(key, &mut bits, remaining)?;
+            // After the final permitted row, check subsequent addresses for
+            // existence without decompressing or copying another payload.
+            let available = if input.rows.len() == candidates {
+                remaining.min(key.len() + 128)
+            } else {
+                remaining
+            };
+            let (row, size) = self.sql_point(collection, &key, available)?;
+            input.bytes += size;
+            if let Some(row) = row {
+                if input.rows.len() == candidates {
+                    return Err(scan_failure());
+                }
+                input.rows.insert(key, row);
+            }
+        }
+        Ok(input)
     }
 
     fn sql_scan(&mut self, collection: u32, candidates: usize, bytes: usize) -> OpResult<SqlInput> {
@@ -439,33 +556,73 @@ impl Host<'_> {
         candidates: usize,
         bytes: usize,
     ) -> OpResult<SqlInput> {
-        // One seek plus at most one row probe per candidate; reserve even on
-        // exhaustion. A nonunique equality bucket has no cardinality proof.
-        self.session.spend((2 * candidates + 1) as u64)?;
+        let zeros = values
+            .iter()
+            .map(|value| zero_count(value))
+            .fold(0, u32::saturating_add);
+        let variants = if zeros == 0 {
+            1
+        } else {
+            // One or more bytes per component plus its four-byte frame.
+            variant_count(zeros, bytes / (5 * values.len()))?
+        };
+        // Reserve candidate/record probes once for the whole union, plus one
+        // index seek per physical prefix, including empty buckets.
+        self.session.spend((2 * candidates + variants) as u64)?;
         let bytes = bytes.min(self.session.fuel_left().min(usize::MAX as u64) as usize);
-        let mut components = Vec::new();
-        let mut used = 0usize;
-        for value in values {
-            let part = render(value)?;
-            used = used.saturating_add(part.len()).saturating_add(4);
-            if used > bytes {
-                return Err(scan_failure());
+        let mut input = SqlInput {
+            rows: BTreeMap::new(),
+            bytes: 0,
+        };
+        let mut remaining_candidates = candidates;
+        for mut bits in 0..variants {
+            let mut components = Vec::with_capacity(values.len());
+            for value in values {
+                let part = if zeros == 0 {
+                    render(value)?
+                } else {
+                    render_variant(value, &mut bits, bytes - input.bytes)?
+                };
+                input.bytes = input.bytes.saturating_add(part.len()).saturating_add(4);
+                if input.bytes > bytes {
+                    return Err(scan_failure());
+                }
+                components.push(part);
             }
-            components.push(part);
+            remaining_candidates -= self.sql_bucket(
+                collection,
+                index,
+                &components,
+                remaining_candidates,
+                bytes,
+                &mut input,
+            )?;
         }
+        Ok(input)
+    }
+
+    fn sql_bucket(
+        &mut self,
+        collection: u32,
+        index: u32,
+        components: &[Vec<u8>],
+        candidates: usize,
+        bytes: usize,
+        input: &mut SqlInput,
+    ) -> OpResult<usize> {
         self.session.record_dep(encode_range_dep(
             index,
             &RangeDep {
-                prefix: components.clone(),
+                prefix: components.to_vec(),
                 ..Default::default()
             },
         )?);
         let staged = self
             .session
             .staged
-            .bounded_index_keys(index, &components, candidates, bytes - used)
+            .bounded_index_keys(index, components, candidates, bytes - input.bytes)
             .ok_or_else(scan_failure)?;
-        used += staged.iter().map(|(key, _)| key.len() + 128).sum::<usize>();
+        input.bytes += staged.iter().map(|(key, _)| key.len() + 128).sum::<usize>();
         let refs: Vec<_> = components.iter().map(Vec::as_slice).collect();
         let committed = self
             .read
@@ -474,13 +631,13 @@ impl Host<'_> {
                 index,
                 &refs,
                 candidates - staged.len(),
-                bytes - used,
+                bytes - input.bytes,
             )?
             .ok_or_else(scan_failure)?;
-        used += committed.iter().map(|key| key.len() + 128).sum::<usize>();
+        input.bytes += committed.iter().map(|key| key.len() + 128).sum::<usize>();
+        let physical_candidates = committed.len() + staged.len();
         let mut keys: BTreeMap<_, _> = committed.into_iter().map(|key| (key, true)).collect();
         keys.extend(staged);
-        let mut rows = BTreeMap::new();
         for (key, present) in keys {
             if !present {
                 continue;
@@ -489,14 +646,14 @@ impl Host<'_> {
             self.session
                 .record_dep(encode_record_dep(collection, &key)?);
             let available = bytes
-                .checked_sub(used.saturating_add(128))
+                .checked_sub(input.bytes.saturating_add(128))
                 .ok_or_else(scan_failure)?;
             if let Some(row) = self.sql_record(collection, &key, available)? {
-                used += row.len() + 128;
-                rows.insert(key, row);
+                input.bytes += row.len() + 128;
+                input.rows.insert(key, row);
             }
         }
-        Ok(SqlInput { rows, bytes: used })
+        Ok(physical_candidates)
     }
 }
 

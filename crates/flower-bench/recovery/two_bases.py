@@ -12,7 +12,7 @@ import time
 from urllib.request import Request, urlopen
 
 from drill import Archive
-from exercise import Members
+from exercise import Members, command
 
 
 def read_balances(cluster):
@@ -65,7 +65,7 @@ def verify_replacement(cluster, present, original_payment):
     }
 
 
-def run(binary, guest, root, backup_url=None, s3_env=None, wait_for_collection=False):
+def run(binary, guest, root, backup_url=None, s3_env=None, wait_for_collection=False, legacy_planner=None):
     source = Members(binary,root/"source",3)
     source.env.update(s3_env or {})
     archive = Archive(binary,root,source.env,backup_url)
@@ -107,6 +107,16 @@ def run(binary, guest, root, backup_url=None, s3_env=None, wait_for_collection=F
                          "--peers",peers,"--out",plan)
         assert info["resolved"]["positions"]["g0"]==deleted-int(present)
         archive.run("verify","--plan",plan)
+        compatibility = {}
+        if legacy_planner and present:
+            old_plan = replacement.root / "version-1.plan"
+            args = archive.argv("plan", "--token", second["token"], selector, f"g0@{deleted}",
+                                "--peers", peers, "--out", old_plan)
+            original = json.loads(command([str(legacy_planner), *args[1:]], archive.env))
+            restored = archive.run("verify", "--plan", old_plan)
+            assert "route" not in original, "supply a version 1 planner"
+            assert original["resolved"] == restored["resolved"] == info["resolved"]
+            compatibility["version_1_slice"] = {"verified": True, "positions": restored["resolved"]["positions"]}
         def install(i):
             archive.run("restore","--plan",plan,"--member",str(i+1),"--dir",replacement.directory(i))
         with ThreadPoolExecutor(3) as pool:
@@ -115,7 +125,7 @@ def run(binary, guest, root, backup_url=None, s3_env=None, wait_for_collection=F
             replacement.start()
             observed = verify_replacement(replacement, present, payment)
             print(json.dumps({"selector": selector, "deletion_index": deleted,
-                              "positions": info["resolved"]["positions"], **evidence, **observed}), flush=True)
+                              "positions": info["resolved"]["positions"], **evidence, **compatibility, **observed}), flush=True)
         finally:
             replacement.stop()
 
@@ -156,6 +166,7 @@ if __name__=="__main__":
     cli.add_argument("--guest",required=True,type=Path)
     cli.add_argument("--wait-for-collection", action="store_true",
                      help="wait for periodic transaction collection after deletion and verify its archived index")
+    cli.add_argument("--legacy-planner", type=Path, help="also verify a version 1 sliced plan issued by this earlier executable")
     storage=cli.add_mutually_exclusive_group()
     storage.add_argument("--backup-url", help="S3 archive URL for a dedicated test bucket")
     storage.add_argument("--local-s3", action="store_true", help="start a local Moto S3 service")
@@ -163,4 +174,5 @@ if __name__=="__main__":
     with tempfile.TemporaryDirectory(prefix="flower-two-bases-") as tmp:
         backend = local_s3() if args.local_s3 else contextlib.nullcontext((args.backup_url, {}))
         with backend as (url, s3_env):
-            run(args.server.resolve(),args.guest.resolve(),Path(tmp),url,s3_env,args.wait_for_collection)
+            run(args.server.resolve(),args.guest.resolve(),Path(tmp),url,s3_env,args.wait_for_collection,
+                args.legacy_planner.resolve(strict=True) if args.legacy_planner else None)

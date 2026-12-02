@@ -1,0 +1,570 @@
+{
+  "reviewed_runtime": "168654b459ee4ac155ac26930adc96f62c3012ed",
+  "binary_target": "aarch64-apple-darwin",
+  "release_binary_sha256": "2e679ab6dbd6a62a21ad01b993cdfc4447733be7a7c11c9baf0a71c41bda8eec",
+  "source_loss_on_reviewed_release": {
+    "store": "signed S3 on loopback",
+    "members_per_replacement": 3,
+    "checks": {
+      "--before": {
+        "selector": "--before",
+        "deletion_index": 13,
+        "positions": {
+          "g0": 12,
+          "g1": 8,
+          "root": 12
+        },
+        "version_1_slice": {
+          "verified": true,
+          "positions": {
+            "g0": 12,
+            "g1": 8,
+            "root": 12
+          }
+        },
+        "present": true,
+        "retry": [
+          83,
+          17
+        ],
+        "next": [
+          81,
+          19
+        ],
+        "document": {
+          "args": "document",
+          "input": {
+            "text": "original"
+          },
+          "key": "[\"document\",{\"text\":\"original\"}]"
+        },
+        "audit": {
+          "args": "audit",
+          "input": {
+            "text": "legitimate"
+          },
+          "key": "[\"audit\",{\"text\":\"legitimate\"}]"
+        },
+        "balances_before_retry": {
+          "bank0": 83,
+          "bank1": 17
+        },
+        "balances_after_retry": {
+          "bank0": 83,
+          "bank1": 17
+        },
+        "balances_after_fresh": {
+          "bank0": 81,
+          "bank1": 19
+        },
+        "source_payment": {
+          "ok": true,
+          "value": [
+            83,
+            17
+          ],
+          "revision": 3,
+          "position": 11,
+          "revisions": {
+            "bank0": 3,
+            "bank1": 1
+          },
+          "positions": {
+            "g0": 11,
+            "g1": 7
+          },
+          "duplicate": false
+        },
+        "retry_response": {
+          "http_status": 200,
+          "body": {
+            "ok": true,
+            "value": [
+              83,
+              17
+            ],
+            "revision": 3,
+            "position": 11,
+            "revisions": {
+              "bank0": 3,
+              "bank1": 1
+            },
+            "positions": {
+              "g0": 11,
+              "g1": 7
+            },
+            "duplicate": true
+          }
+        },
+        "fresh_response": {
+          "http_status": 200,
+          "body": {
+            "ok": true,
+            "value": [
+              81,
+              19
+            ],
+            "revision": 4,
+            "position": 6,
+            "revisions": {
+              "bank0": 4,
+              "bank1": 3
+            },
+            "positions": {
+              "g0": 6,
+              "g1": 4
+            },
+            "duplicate": false
+          }
+        }
+      },
+      "--through": {
+        "selector": "--through",
+        "deletion_index": 13,
+        "positions": {
+          "g0": 13,
+          "g1": 8,
+          "root": 12
+        },
+        "present": false,
+        "retry": [
+          83,
+          17
+        ],
+        "next": [
+          81,
+          19
+        ],
+        "document": null,
+        "audit": {
+          "args": "audit",
+          "input": {
+            "text": "legitimate"
+          },
+          "key": "[\"audit\",{\"text\":\"legitimate\"}]"
+        },
+        "balances_before_retry": {
+          "bank0": 83,
+          "bank1": 17
+        },
+        "balances_after_retry": {
+          "bank0": 83,
+          "bank1": 17
+        },
+        "balances_after_fresh": {
+          "bank0": 81,
+          "bank1": 19
+        },
+        "source_payment": {
+          "ok": true,
+          "value": [
+            83,
+            17
+          ],
+          "revision": 3,
+          "position": 11,
+          "revisions": {
+            "bank0": 3,
+            "bank1": 1
+          },
+          "positions": {
+            "g0": 11,
+            "g1": 7
+          },
+          "duplicate": false
+        },
+        "retry_response": {
+          "http_status": 200,
+          "body": {
+            "ok": true,
+            "value": [
+              83,
+              17
+            ],
+            "revision": 3,
+            "position": 11,
+            "revisions": {
+              "bank0": 3,
+              "bank1": 1
+            },
+            "positions": {
+              "g0": 11,
+              "g1": 7
+            },
+            "duplicate": true
+          }
+        },
+        "fresh_response": {
+          "http_status": 200,
+          "body": {
+            "ok": true,
+            "value": [
+              81,
+              19
+            ],
+            "revision": 5,
+            "position": 6,
+            "revisions": {
+              "bank0": 5,
+              "bank1": 3
+            },
+            "positions": {
+              "g0": 6,
+              "g1": 4
+            },
+            "duplicate": false
+          }
+        }
+      }
+    }
+  },
+  "targeted_checks_during_review": {
+    "mixed_raft_archive_range": {
+      "change": "f566675ebf118c7c8aa887743726819c830bf81b",
+      "joined_range_identical_to_fully_retained_control": true
+    },
+    "immutable_segment_retry": {
+      "change": "1ee0b0f87f17442bdec2183a92e5c9c8a17a8fc5",
+      "single_put_and_multipart": true,
+      "signed_s3_conditional_promotion": true
+    },
+    "key_retirement": {
+      "change": "7287c420484ab6cc4d9f9a4cd59a6fec87d6a2e8",
+      "delayed_historical_view_and_manifest": true,
+      "delayed_global_publication": true,
+      "separate_stale_escrow_and_cancelled_write": true,
+      "offline_reclamation": {
+        "rotate": {
+          "current": 2,
+          "group": "root",
+          "previous": 1
+        },
+        "reclaim": {
+          "group": "root",
+          "reclaimed_key_uses": 1,
+          "version": 1
+        },
+        "repeat": {
+          "group": "root",
+          "reclaimed_key_uses": 0,
+          "version": 1
+        },
+        "missing_acknowledgement": "refused",
+        "nonempty_object": "preserved",
+        "other_group_and_version": "preserved",
+        "unrelated_archive": "preserved"
+      }
+    },
+    "journal_origin": {
+      "change": "404acf26cc65fd0abb16f4c713775d0f85357e06",
+      "refused_foreign_operation_and_voter": true,
+      "verified_snapshot_upgrade": true
+    },
+    "founder_restart": {
+      "change": "5ae141d5839acf07e024454064bd7d07d91f13d0",
+      "founder_killed_after_genesis": true,
+      "replacement_quorum_resumed": true
+    },
+    "target_selection": {
+      "change": "c337f2b6e24dc5819744e19d743901edba61f9fe",
+      "native_applied_timeline": true,
+      "clock_rollback_diagnostic": true,
+      "bounds_and_group_validation": true,
+      "surviving_routes": {
+        "changed_old_view_blocks_tick": true,
+        "missing_old_view_blocks_tick": true,
+        "latest_via_previous_base": 3,
+        "sealed_routes_did_not_switch": true,
+        "named_retry_survived_primary_loss": true,
+        "timeline_reported_shorter_route": true,
+        "both_routes_damaged_fallback": 2,
+        "missing_publication": 2,
+        "independent_points_available": [
+          1,
+          3
+        ]
+      },
+      "prior_sealed_plan": {
+        "v1_and_v2_vectors_match": true,
+        "v2_route": "previous_base",
+        "positions": {
+          "g0": 12,
+          "g1": 9,
+          "root": 13
+        }
+      },
+      "decision_and_cutover": {
+        "before-decision": {
+          "positions": {
+            "g0": 8,
+            "g1": 6,
+            "root": 12
+          },
+          "balances": [
+            100,
+            0
+          ],
+          "owner": [
+            "g1",
+            1
+          ]
+        },
+        "after-decision": {
+          "positions": {
+            "g0": 9,
+            "g1": 6,
+            "root": 12
+          },
+          "balances": [
+            83,
+            17
+          ],
+          "owner": [
+            "g1",
+            1
+          ]
+        },
+        "before-cutover": {
+          "positions": {
+            "g0": 17,
+            "g1": 8,
+            "root": 15
+          },
+          "balances": [
+            83,
+            17
+          ],
+          "owner": [
+            "g1",
+            1
+          ]
+        },
+        "after-cutover": {
+          "positions": {
+            "g0": 17,
+            "g1": 8,
+            "root": 16
+          },
+          "balances": [
+            83,
+            17
+          ],
+          "owner": [
+            "g0",
+            2
+          ]
+        }
+      }
+    },
+    "placement_and_receipts": [
+      {
+        "original_route": "local",
+        "recovered": [
+          -7,
+          7
+        ],
+        "duplicate": true,
+        "fresh": [
+          -11,
+          11
+        ],
+        "ambiguous_increment_refused": false,
+        "live_retry_after_move": true,
+        "original_revision": 1,
+        "original_position": 13,
+        "recovered_revision": 1,
+        "recovered_position": 13
+      },
+      {
+        "original_route": "distributed",
+        "recovered": [
+          -7,
+          7
+        ],
+        "duplicate": true,
+        "fresh": [
+          -11,
+          11
+        ],
+        "ambiguous_increment_refused": false,
+        "live_retry_after_move": true,
+        "original_revision": 1,
+        "original_position": 9,
+        "recovered_revision": 1,
+        "recovered_position": 9,
+        "replacement_move": {
+          "confirmed_after_restore": {
+            "ok": true,
+            "value": [
+              -14,
+              14
+            ],
+            "revision": 4,
+            "position": 13,
+            "revisions": {
+              "bank0": 4,
+              "bank1": 4
+            },
+            "positions": {
+              "g0": 9,
+              "g1": 13
+            },
+            "duplicate": false
+          },
+          "replay": {
+            "ok": true,
+            "value": [
+              -14,
+              14
+            ],
+            "revision": 4,
+            "position": 13,
+            "revisions": {
+              "bank0": 4,
+              "bank1": 4
+            },
+            "positions": {
+              "g0": 9,
+              "g1": 13
+            },
+            "duplicate": true
+          },
+          "old_quorum_unavailable": "/v1/transaction on member 1: 503 b'{\"code\":\"quorum\",\"message\":\"not enough for a quorum, cluster: {voters:[{2:BasicNode { addr: \\\\\"127.0.0.1:24576\\\\\" },3:BasicNode { addr: \\\\\"127.0.0.1:24546\\\\\" }}], learners:[]}, got: {2}\",\"ok\":false,\"problem\":{\"code\":\"quorum\",\"execution\":\"unknown\",\"message\":\"not enough for a quorum, cluster: {voters:[{2:BasicNode { addr: \\\\\"127.0.0.1:24576\\\\\" },3:BasicNode { addr: \\\\\"127.0.0.1:24546\\\\\" }}], learners:[]}, got: {2}\",\"origin\":\"host\",\"retryable\":true,\"status\":503}}'",
+          "unaffected_at_restore": [
+            -1,
+            1
+          ],
+          "balances_while_quorum_unavailable": [
+            -14,
+            14
+          ],
+          "fresh_transfer": {
+            "ok": true,
+            "value": [
+              -16,
+              16
+            ],
+            "revision": 6,
+            "position": 18,
+            "revisions": {
+              "bank0": 6,
+              "bank1": 5
+            },
+            "duplicate": false
+          }
+        }
+      },
+      {
+        "original_route": "local",
+        "recovered": [
+          -7,
+          7
+        ],
+        "duplicate": true,
+        "fresh": [
+          -11,
+          11
+        ],
+        "ambiguous_increment_refused": true,
+        "live_retry_after_move": false,
+        "original_revision": 1,
+        "original_position": 13,
+        "recovered_revision": 1,
+        "recovered_position": 13,
+        "upgrade": {
+          "legacy_second_value": [
+            -14,
+            14
+          ],
+          "refusal": "cargo-flower: caller key identifies retained local and distributed outcomes for the same database",
+          "prior_token": "590572dfe5f5047939518598b1fa4103.00000000000000000001.07072d0684961a93d9df40ad0c4d105d"
+        }
+      },
+      {
+        "original_route": "distributed",
+        "recovered": [
+          -7,
+          7
+        ],
+        "duplicate": true,
+        "fresh": [
+          -11,
+          11
+        ],
+        "ambiguous_increment_refused": true,
+        "live_retry_after_move": false,
+        "original_revision": 1,
+        "original_position": 9,
+        "recovered_revision": 1,
+        "recovered_position": 9,
+        "upgrade": {
+          "legacy_second_value": [
+            -14,
+            14
+          ],
+          "refusal": "cargo-flower: caller key identifies retained local and distributed outcomes for the same database",
+          "prior_token": "54e913d4301dc13ba9ab344eefc0cce8.00000000000000000001.872b7b069db48bde6b009972c5644e3f"
+        }
+      }
+    ],
+    "mixed_fleet": {
+      "mixed_rollout": {
+        "old_voter": 3,
+        "refused_generation": true,
+        "legacy_backup": true,
+        "upgraded_generation": true
+      },
+      "v1_rollout": {
+        "old_voter": 3,
+        "refused_generation": true,
+        "legacy_backup": true,
+        "upgraded_generation": true,
+        "v1_leader_refused": true,
+        "v1_voter_refused_increment": true,
+        "v1_record_readable": true,
+        "v1_learner_refused_before_log": true,
+        "first_upgraded_increment": {
+          "root": 9
+        },
+        "v1_positions": {
+          "root": 5
+        }
+      }
+    },
+    "group_retirement": {
+      "retained_group": "active",
+      "refused": "group_receipts_retained",
+      "removed": "empty",
+      "proof": {
+        "op": "retire-empty",
+        "revision": "000000000000001c",
+        "terminal": 12,
+        "uid": "83a1b6e5c567fb82"
+      },
+      "restored_duplicate": [
+        -7,
+        7
+      ],
+      "fresh_balances": [
+        -10,
+        10
+      ]
+    },
+    "group_retirement_fault_cases": [
+      "receipt_drain_replays_the_old_refusal_and_fences_delayed_starts",
+      "receipt_drain_intermediate_cut_reopens_and_completed_proof_survives"
+    ],
+    "group_retirement_rolling_upgrade": {
+      "v1_leader_refusal": "receipt_drain",
+      "v1_voter_refusal": "membership",
+      "after_complete_upgrade": {
+        "op": "r",
+        "revision": "0000000000000004",
+        "terminal": 3,
+        "uid": "a81194f599a55bce"
+      }
+    }
+  },
+  "last_benchmarked_runtime": "e70f046796badfc498dcca7f7ec4f1f138c167cc",
+  "previous_full_acceptance_runtime": "348cc242bc710e19e677590ba3d0b05e37e13f44"
+}

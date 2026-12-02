@@ -135,7 +135,7 @@ python3 crates/flower-bench/recovery/two_bases.py --server "$server" --guest "$g
 python3 crates/flower-bench/recovery/two_bases.py --server "$server" --guest "$guest" --wait-for-collection
 ```
 
-With `--wait-for-collection`, the exercise waits 65 seconds after the deletion without issuing another application write, allowing the transaction resolver to run its periodic collection. The exercise requires the archived `g0` timeline to show a `collect` entry between the deletion and the second base. It emits that entry's index with both restored targets. Each JSON line records the document and audit queries, both public balance reads before and after the duplicate retry, the new transfer's receipt, and both final balance reads. The option also works with `--local-s3`.
+With `--wait-for-collection`, the exercise waits 65 seconds after the deletion without issuing another application write, allowing the transaction resolver to run its periodic collection. The exercise requires the archived `g0` timeline to show a `collect` entry between the deletion and the second base. It emits that entry's index with both restored targets. Each JSON line records the document and audit queries, both public balance reads before and after the duplicate retry, the new transfer's receipt, and both final balance reads. The option also works with `--local-s3`. Pass `--legacy-planner PATH` to issue the before-deletion plan with the version 1 executable at `11a77b7` and verify its original vector with the current CLI.
 
 ## Target and failure exercises
 
@@ -189,6 +189,8 @@ faults, archive lag, first successful transaction and per-stage tables.
 reruns and their host samples.
 
 ## Source-loss validation
+
+The [release review](results/review.md) and its [machine-readable results](results/review.json) record the current recovery paths, fault exercises and public API receipts.
 
 The production revision `348cc242bc710e19e677590ba3d0b05e37e13f44` was restored into three fresh member processes after deleting the source directories. The two-base exercise reads both account balances separately through the public API. The lost-reply retry returns the original receipt and leaves both balances at 83 and 17. A new transfer changes them to 81 and 19. The audit entry is present on both sides of the deletion. The document query returns its original contents before the deletion and null once the deletion is included.
 

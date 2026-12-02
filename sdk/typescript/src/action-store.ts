@@ -6,6 +6,7 @@ import {
   type RetryIdentity,
   usableIdentity,
 } from "./action-protocol.js";
+import { parseSortedJson } from "./json.js";
 import { decimalCounter } from "./protocol.js";
 
 /** Only data crossing this boundary may be written to the journal. */
@@ -379,14 +380,25 @@ function checkLimit(m: Scope) {
     throw new Error("Action journal limit reached");
 }
 
-function sameContent(a: ActionInput, b: ActionInput) {
+function canonicalArgs(wire: string) {
+  // Compare across runtimes, including older browsers reopening raw numeric
+  // tokens written by a newer browser. Tag strings (including keys) and encode
+  // numbers as text before parsing, so even 2^53 and 2^53+1 stay distinct.
+  const tagged = wire.replace(/"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g, (token) =>
+    token[0] === '"' ? `"s${token.slice(1)}` : `"n${token}"`,
+  );
+  return JSON.stringify(parseSortedJson(tagged));
+}
+
+function sameContent(a: ActionInput, b: ActionInput, compareObjects = false) {
   // The gesture ID (and therefore its digest) can differ for repeated enqueue
   // with an application-supplied idempotency key.
   return (
     a.scope === b.scope &&
     a.alias === b.alias &&
     a.contract === b.contract &&
-    a.argsJson === b.argsJson &&
+    (a.argsJson === b.argsJson ||
+      (compareObjects && canonicalArgs(a.argsJson) === canonicalArgs(b.argsJson))) &&
     a.orderKey === b.orderKey &&
     a.precondition === b.precondition
   );
@@ -409,7 +421,7 @@ export const actionStore = {
         if (previous) {
           const existing = unpack(previous);
           guard(current);
-          if (!existing.version || !sameContent(existing, input))
+          if (!existing.version || !sameContent(existing, input, true))
             throw new Error("Action intent ID conflict");
           return existing;
         }

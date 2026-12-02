@@ -385,3 +385,48 @@ test("explicit retirement of a nonexecuted refusal releases its lane", async (t)
     forgotten: true,
   });
 });
+
+test("intent IDs compare objects by members without rounding lost-precision wire numbers", async (t) => {
+  const [page] = await pages(t, 1);
+  const x = await page.evaluate(async () => {
+    const gesture = {
+      intentId: "tap",
+      argsJson: '{"x":{"n":9007199254740993,"s":"n9007199254740993"},"other":2}',
+    };
+    const original = await store.enqueue(makeInput("one", gesture));
+    const repeated = await store.enqueue(
+      makeInput("two", {
+        ...gesture,
+        argsJson: '{"other":2,"x":{"s":"n9007199254740993","n":9007199254740993}}',
+      }),
+    );
+    let conflicts = 0;
+    for (const argsJson of [
+      '{"other":2,"x":{"s":"n9007199254740993","n":9007199254740992}}',
+      '{"other":2,"x":{"s":"n9007199254740993","n":"9007199254740993"}}',
+    ]) {
+      try {
+        await store.enqueue(makeInput("three", { ...gesture, argsJson }));
+      } catch (e) {
+        if (e.message === "Action intent ID conflict") conflicts++;
+      }
+    }
+    const distinct = await store.enqueue(
+      makeInput("different-tap", { argsJson: gesture.argsJson }),
+    );
+    return {
+      original: original.id,
+      repeated: repeated.id,
+      conflicts,
+      distinct: distinct.id,
+      wire: repeated.argsJson,
+    };
+  });
+  assert.deepEqual(x, {
+    original: "one",
+    repeated: "one",
+    conflicts: 2,
+    distinct: "different-tap",
+    wire: '{"x":{"n":9007199254740993,"s":"n9007199254740993"},"other":2}',
+  });
+});

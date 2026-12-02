@@ -1,4 +1,4 @@
-import { type Json, parseSortedJson } from "./json.js";
+import { type Json, parseSortedJson, serialize } from "./json.js";
 
 /** Stable, opaque local identifiers supplied by the signed-in application. */
 export interface OfflineScope {
@@ -70,6 +70,6 @@ export function viewKey(version: string, name: string, payload: string): string 
   // Work from the wire encoding. A getter or toJSON on the caller's arguments
   // must never run a second time and select a different view from the request.
   const { args } = parseSortedJson(payload) as { args: Json };
-  const key = JSON.stringify([version, name, args]);
+  const key = serialize([version, name, args]);
   return hasNumber(args) ? `numeric:${key}` : key;
 }

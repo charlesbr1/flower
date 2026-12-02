@@ -583,8 +583,8 @@ test("coalescing keeps the reset baseline even when the final wire snapshot is n
   const { events, states } = await observe(t, store);
   events.onSnapshot(snapshot(["old"], 50n));
   await settled();
-  events.onSnapshot(snapshot([], 1n));
-  events.onSnapshot({ ...snapshot(["new"], 2n), reset: false });
+  events.onSnapshot(snapshot([], 1n, "2"));
+  events.onSnapshot({ ...snapshot(["new"], 2n, "2"), reset: false });
   gate.resolve();
   await settled();
   assert.equal(states.at(-1)?.kind, "confirmed");
@@ -668,7 +668,7 @@ test("an unreadable peer baseline cannot be bypassed by a subsequent failed put"
   }
 });
 
-test("a failed put cannot display an older non-reset revision over a known server result", async (t) => {
+test("a failed put cannot display an older revision in the same history over a known server result", async (t) => {
   const store = memoryStore();
   const { states, events } = await observe(t, store);
   events.onSnapshot(snapshot("current", 10n));
@@ -679,7 +679,10 @@ test("a failed put cannot display an older non-reset revision over a known serve
   events.onSnapshot({ ...snapshot("older", 9n), reset: false });
   await settled();
   assert.equal(states.at(-1)?.snapshot.value, "current");
-  events.onSnapshot(snapshot("new baseline", 1n));
+  events.onSnapshot(snapshot("late reset", 9n));
+  await settled();
+  assert.equal(states.at(-1)?.snapshot.value, "current");
+  events.onSnapshot(snapshot("new baseline", 1n, "2"));
   await settled();
   assert.equal(states.at(-1)?.snapshot.value, "new baseline");
 });

@@ -22,6 +22,7 @@ import {
   type WriteResult,
 } from "./protocol.js";
 import {
+  credentialsChanged,
   credentialsUnavailable,
   startWatch,
   type WatchOptions,
@@ -172,8 +173,9 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
       const snapshot = snapshotCredentials(provided);
       // A provider or toJSON hook can sign out while producing its snapshot.
       if (before.aborted) return { credential: snapshot, owner: before };
-      const encoded = JSON.stringify(snapshot);
-      const owner = encoded === lastCredentials ? before : replaceIdentity(encoded);
+      const encoded = snapshot === undefined ? undefined : serialize(snapshot);
+      const owner =
+        encoded === lastCredentials ? before : replaceIdentity(encoded, credentialsChanged);
       return { credential: snapshot, owner };
     } catch (cause) {
       if (!before.aborted) replaceIdentity(undefined, credentialsUnavailable);

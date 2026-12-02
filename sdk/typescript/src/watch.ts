@@ -10,6 +10,7 @@ import {
 } from "./protocol.js";
 import { InvalidEventStream, readErrorText, readEvents } from "./sse.js";
 
+export const credentialsChanged = Symbol("credentialsChanged");
 export const credentialsUnavailable = Symbol("credentialsUnavailable");
 
 export interface WatchSnapshot<T> {
@@ -268,9 +269,23 @@ export function startWatch<T, E>(
   }
 
   function retire() {
-    if (identity.reason === credentialsUnavailable && !signal.aborted && !external?.aborted) {
+    const unavailable = identity.reason === credentialsUnavailable;
+    if (
+      (unavailable || identity.reason === credentialsChanged) &&
+      !signal.aborted &&
+      !external?.aborted
+    ) {
       latest = undefined;
-      notify((listener) => listener.onError?.(unavailableCredentialsError(), false));
+      const error: CallError<never> = unavailable
+        ? unavailableCredentialsError()
+        : {
+            kind: "authorization",
+            code: "client_identity_changed",
+            message: "This watch belongs to a previous credential context",
+            execution: "not_started",
+            retryable: false,
+          };
+      notify((listener) => listener.onError?.(error, false));
     }
     cancel();
   }

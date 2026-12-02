@@ -801,6 +801,36 @@ fn step(write: &WriteTxn, change: &CatalogChange, now_ms: u64) -> Result<Step> {
     }
 }
 
+/// Finish an in-flight move in a private restore image. The catalog cutover
+/// fixes the owner and epoch. The restore has activated that owner and removed
+/// the temporary copy, so there is no live operation to drive in the new
+/// history. Keep its audit record at this revision.
+pub fn settle_restored_move(write: &WriteTxn, partition: &str) -> Result<()> {
+    let Some(mut entry) = read_partition(write, partition)? else {
+        return Err(Error::corrupt("missing restored partition"));
+    };
+    let Some(mut movement) = entry.movement.take() else {
+        return Ok(());
+    };
+    let cut_over = matches!(movement.phase, MovePhase::Activating | MovePhase::Retiring);
+    movement.phase = if cut_over {
+        MovePhase::Complete
+    } else {
+        MovePhase::Aborted
+    };
+    if !cut_over {
+        movement.reason = Some("cancelled by coordinated restore before catalog cutover".into());
+    }
+    entry.status = PartitionStatus::Active;
+    record_finished(write, &movement)?;
+    put(write, &key(PARTITION_PREFIX, partition), &entry)?;
+    let revision = write
+        .meta_u64(CATALOG_DB, REVISION_ROW)?
+        .checked_add(1)
+        .ok_or_else(|| Error::corrupt("catalog revision overflow"))?;
+    write.set_meta_u64(CATALOG_DB, REVISION_ROW, revision)
+}
+
 /// A finished move of `partition` under `op`, from history.
 fn finished_move(write: &WriteTxn, partition: &str, op: &str) -> Result<Option<Movement>> {
     for (_, value) in write.scan_meta_prefix(CATALOG_DB, MOVE_PREFIX)? {

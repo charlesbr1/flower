@@ -1,0 +1,630 @@
+use super::super::GroupLayout;
+use super::*;
+use flower_cluster::group::GroupId;
+use flower_engine::catalog::CatalogChange;
+use flower_engine::movement;
+use flower_engine::patch::{Patch, RecordWrite, encode_multi_patch};
+use flower_engine::placement::Stage;
+use flower_engine::txn::{Participant, PlacedDb, PreparedRecord};
+use std::fs;
+
+fn change(group: &Group, cmd: CatalogChange) {
+    let tx = group.engine.store().begin_write().unwrap();
+    catalog::apply(&tx, &cmd, 100).unwrap().unwrap();
+    tx.commit().unwrap();
+}
+
+fn fixture(dir: &Path) -> (Replacement, Group, Group) {
+    let plan = Replacement {
+        operation: "1".repeat(32),
+        plan_digest: "a".repeat(64),
+        peers: [(1, "127.0.0.1:8001".into())].into(),
+        groups: vec![
+            GroupLayout {
+                group: GroupId::root(),
+                voters: [1].into(),
+            },
+            GroupLayout {
+                group: GroupId::new("east", 42).unwrap(),
+                voters: [1].into(),
+            },
+        ],
+    };
+    let data = dir.join("groups/east");
+    fs::create_dir_all(&data).unwrap();
+    for path in [dir, &data] {
+        GroupStore::create(path.join(GROUP_FILE))
+            .unwrap()
+            .claim_contract(flower_cluster::compat::storage_contract())
+            .unwrap()
+            .unwrap();
+    }
+    let root = Group::open(0, &dir.join(GROUP_FILE)).unwrap();
+    let east = Group::open(42, &data.join(GROUP_FILE)).unwrap();
+    StateMachine::register_database(root.engine.store(), catalog::CATALOG_DB).unwrap();
+    for cmd in [
+        CatalogChange::CreateGroup {
+            group: "east".into(),
+            uid: 42,
+            members: vec![1],
+            op: "cg".into(),
+        },
+        CatalogChange::GroupInitializing {
+            group: "east".into(),
+            uid: 42,
+            founder: 1,
+        },
+        CatalogChange::GroupActive {
+            group: "east".into(),
+            uid: 42,
+        },
+    ] {
+        change(&root, cmd);
+    }
+    (plan, root, east)
+}
+
+fn place(root: &Group, owner: &Group, group: &str, db: &str) {
+    change(
+        root,
+        CatalogChange::CreatePartition {
+            partition: db.into(),
+            group: group.into(),
+            op: db.into(),
+        },
+    );
+    owner
+        .change_placement(
+            db,
+            PlacementCommand::Create {
+                epoch: 1,
+                op: db.into(),
+            },
+        )
+        .unwrap();
+    change(
+        root,
+        CatalogChange::PartitionReady {
+            partition: db.into(),
+            op: db.into(),
+        },
+    );
+}
+
+fn prepare(group: &mut Group, p: &Participant, value: &[u8]) {
+    let patch = Patch {
+        failed: false,
+        db: p.dbs[0].db.as_bytes().to_vec(),
+        versions: vec![],
+        records: vec![RecordWrite {
+            collection: 1,
+            key: b"k".to_vec(),
+            value: Some(value.into()),
+        }],
+        indexes: vec![],
+        derived: vec![],
+        drops: vec![],
+        receipts: vec![],
+        result: b"null".to_vec(),
+        expected_revision: None,
+        base_revision: 0,
+    };
+    group
+        .deliver(TxnCommand::Prepare {
+            record: PreparedRecord {
+                id: "tx".into(),
+                coordinator: "root".into(),
+                coordinator_uid: 0,
+                dbs: p.dbs.clone(),
+                patch: flower_engine::hex::encode(&encode_multi_patch(&[patch]).unwrap()),
+                results: vec![],
+                prepared_ms: 0,
+                reads: None,
+            },
+        })
+        .unwrap();
+}
+
+#[test]
+fn undecided_or_decided_with_one_participant_pending() {
+    for committed in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (plan, mut root, mut east) = fixture(dir);
+        place(&root, &east, "east", "b");
+        StateMachine::register_database(root.engine.store(), b"a").unwrap();
+        let parts = [("root", 0, "a", 0), ("east", 42, "b", 1)]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (name, uid, db, epoch))| Participant {
+                group: name.into(),
+                uid,
+                dbs: vec![PlacedDb {
+                    db: db.into(),
+                    epoch,
+                    steps: vec![i],
+                }],
+            })
+            .collect::<Vec<_>>();
+        let record = CoordinatorRecord {
+            id: "tx".into(),
+            key: Some("0102".into()),
+            participants: parts.clone(),
+            steps: 2,
+            decision: None,
+            results: vec![],
+            reason: None,
+            details: None,
+            code: None,
+            finished: vec![],
+            commits: vec![],
+            complete: false,
+            created_ms: 0,
+            decided_ms: None,
+            completed_ms: None,
+        };
+        root.deliver(TxnCommand::Begin {
+            record: Box::new(record),
+        })
+        .unwrap();
+        prepare(&mut root, &parts[0], b"6");
+        prepare(&mut east, &parts[1], b"4");
+        if committed {
+            root.deliver(TxnCommand::Decide {
+                id: "tx".into(),
+                decision: Decision::Commit,
+                results: vec!["6".into(), "4".into()],
+                reason: None,
+                details: None,
+                code: None,
+            })
+            .unwrap();
+            root.deliver(TxnCommand::Finish {
+                id: "tx".into(),
+                decision: Decision::Commit,
+            })
+            .unwrap();
+        }
+        drop((root, east));
+        finalize(&plan, dir).unwrap();
+        let root = GroupStore::open(dir.join(GROUP_FILE)).unwrap();
+        let east = GroupStore::open(dir.join("groups/east").join(GROUP_FILE)).unwrap();
+        let read = root.begin_read().unwrap();
+        let record = txn::by_key(&read, "0102").unwrap().unwrap();
+        assert!(record.complete);
+        assert_eq!(
+            record.decision,
+            Some(if committed {
+                Decision::Commit
+            } else {
+                Decision::Abort
+            })
+        );
+        for (store, db, val) in [(&root, b"a", b"6"), (&east, b"b", b"4")] {
+            let read = store.begin_read().unwrap();
+            assert!(!txn::is_locked(&read, db).unwrap());
+            assert_eq!(
+                read.get_record(db, 1, b"k").unwrap(),
+                committed.then(|| val.to_vec())
+            );
+        }
+    }
+}
+
+#[test]
+fn catalog_cutover_selects_source_or_destination_and_exact_epoch() {
+    for cut_over in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (plan, root, east) = fixture(dir);
+        place(&root, &root, "root", "tenant");
+        let tx = root.engine.store().begin_write().unwrap();
+        tx.put_record(b"tenant", 1, b"k", b"27").unwrap();
+        tx.commit().unwrap();
+        let change_phase = |phase| {
+            change(
+                &root,
+                CatalogChange::AdvanceMove {
+                    partition: "tenant".into(),
+                    op: "move".into(),
+                    phase,
+                },
+            )
+        };
+        change(
+            &root,
+            CatalogChange::BeginMove {
+                partition: "tenant".into(),
+                destination: "east".into(),
+                op: "move".into(),
+            },
+        );
+        change_phase(MovePhase::Freezing);
+        root.change_placement(
+            "tenant",
+            PlacementCommand::Freeze {
+                epoch: 1,
+                op: "move".into(),
+            },
+        )
+        .unwrap();
+        change_phase(MovePhase::Importing);
+        east.change_placement(
+            "tenant",
+            PlacementCommand::ImportBegin {
+                epoch: 2,
+                op: "move".into(),
+                source: "root".into(),
+                stage: Stage::Rest,
+                keep: false,
+            },
+        )
+        .unwrap();
+        let read = root.engine.store().begin_read().unwrap();
+        let page = movement::export_page(&read, b"tenant", None, 1 << 20).unwrap();
+        let digest = movement::digest(&read, b"tenant").unwrap().hex();
+        drop(read);
+        east.change_placement(
+            "tenant",
+            PlacementCommand::ImportRows {
+                epoch: 2,
+                op: "move".into(),
+                page: 0,
+                rows: flower_engine::hex::encode(&movement::encode_changes(&page.changes)),
+            },
+        )
+        .unwrap();
+        east.change_placement(
+            "tenant",
+            PlacementCommand::ImportSeal {
+                epoch: 2,
+                op: "move".into(),
+                revision: 0,
+                digest,
+            },
+        )
+        .unwrap();
+        if cut_over {
+            change_phase(MovePhase::Activating);
+        }
+        drop((root, east));
+        finalize(&plan, dir).unwrap();
+        let root = GroupStore::open(dir.join(GROUP_FILE)).unwrap();
+        let east = GroupStore::open(dir.join("groups/east").join(GROUP_FILE)).unwrap();
+        let catalog = Catalog::read(&root.begin_read().unwrap()).unwrap();
+        let p = &catalog.partitions["tenant"];
+        assert_eq!(p.status, PartitionStatus::Active);
+        assert_eq!(
+            (p.owner.as_str(), p.epoch),
+            if cut_over { ("east", 2) } else { ("root", 1) }
+        );
+        for (store, authoritative) in [(&root, !cut_over), (&east, cut_over)] {
+            let read = store.begin_read().unwrap();
+            assert_eq!(
+                read.get_record(b"tenant", 1, b"k").unwrap(),
+                authoritative.then(|| b"27".to_vec())
+            );
+            assert_eq!(
+                matches!(
+                    placement::read(&read, b"tenant").unwrap(),
+                    Some(Placement::Active { .. })
+                ),
+                authoritative
+            );
+        }
+    }
+}
+
+#[test]
+fn refused_if_participant_has_applied_a_commit_outside_the_coordinator_cut() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (plan, root, mut east) = fixture(tmp.path());
+    place(&root, &east, "east", "b");
+    let east_part = Participant {
+        group: "east".into(),
+        uid: 42,
+        dbs: vec![PlacedDb {
+            db: "b".into(),
+            epoch: 1,
+            steps: vec![1],
+        }],
+    };
+    prepare(&mut east, &east_part, b"9");
+    east.deliver(TxnCommand::Finish {
+        id: "tx".into(),
+        decision: Decision::Commit,
+    })
+    .unwrap();
+    drop((root, east));
+    let failure = finalize(&plan, tmp.path()).unwrap_err();
+    assert!(
+        failure.contains("finish outside its coordinator cut"),
+        "{failure}"
+    );
+}
+
+#[test]
+fn simultaneous_publication_cannot_replace_a_foreign_empty_directory() {
+    let tmp = tempfile::tempdir().unwrap();
+    let staged = tmp.path().join("stage");
+    let foreign = tmp.path().join("foreign");
+    fs::create_dir(&staged).unwrap();
+    fs::create_dir(&foreign).unwrap();
+    fs::write(staged.join("from-archive"), b"data").unwrap();
+    assert!(super::super::publish_directory(&staged, &foreign).is_err());
+    assert!(!foreign.join("from-archive").exists());
+    assert!(staged.join("from-archive").is_file());
+}
+
+#[test]
+fn retry_receipt_survives_tombstone_collection_and_a_second_restore() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let (plan, mut root, mut east) = fixture(dir);
+    place(&root, &east, "east", "b");
+    StateMachine::register_database(root.engine.store(), b"a").unwrap();
+    let parts = [("root", 0, "a", 0), ("east", 42, "b", 1)]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (name, uid, db, epoch))| Participant {
+            group: name.into(),
+            uid,
+            dbs: vec![PlacedDb {
+                db: db.into(),
+                epoch,
+                steps: vec![i],
+            }],
+        })
+        .collect::<Vec<_>>();
+    let record = CoordinatorRecord {
+        id: "tx".into(),
+        key: Some("fe".into()),
+        participants: parts.clone(),
+        steps: 2,
+        decision: None,
+        results: vec![],
+        reason: None,
+        details: None,
+        code: None,
+        finished: vec![],
+        commits: vec![],
+        complete: false,
+        created_ms: 0,
+        decided_ms: None,
+        completed_ms: None,
+    };
+    root.deliver(TxnCommand::Begin {
+        record: Box::new(record),
+    })
+    .unwrap();
+    prepare(&mut root, &parts[0], b"8");
+    prepare(&mut east, &parts[1], b"2");
+    root.deliver(TxnCommand::Decide {
+        id: "tx".into(),
+        decision: Decision::Commit,
+        results: vec!["8".into(), "2".into()],
+        reason: None,
+        details: None,
+        code: None,
+    })
+    .unwrap();
+    let mut proofs = Vec::new();
+    for (g, name) in [(&mut root, "root"), (&mut east, "east")] {
+        g.deliver(TxnCommand::Finish {
+            id: "tx".into(),
+            decision: Decision::Commit,
+        })
+        .unwrap();
+        let tomb = txn::tombstone(&g.engine.store().begin_read().unwrap(), "tx")
+            .unwrap()
+            .unwrap();
+        proofs.push(ParticipantCommit {
+            group: name.into(),
+            position: tomb.position,
+            revisions: tomb.revisions,
+            inherited: false,
+        });
+        g.deliver(TxnCommand::Collect {
+            records_before_ms: 0,
+            tombstones_before_ms: u64::MAX,
+            limit: 10,
+        })
+        .unwrap();
+        assert!(
+            txn::tombstone(&g.engine.store().begin_read().unwrap(), "tx")
+                .unwrap()
+                .is_none()
+        );
+    }
+    root.deliver(TxnCommand::Finished {
+        id: "tx".into(),
+        groups: vec!["root".into(), "east".into()],
+        commits: proofs.clone(),
+    })
+    .unwrap();
+    drop((root, east));
+    let failure = finalize(&plan, dir).unwrap_err();
+    assert!(
+        failure.contains("has not reached its recorded finish"),
+        "{failure}"
+    );
+    for (file, p) in [
+        dir.join(GROUP_FILE),
+        dir.join("groups/east").join(GROUP_FILE),
+    ]
+    .into_iter()
+    .zip(&proofs)
+    {
+        let store = GroupStore::open(file).unwrap();
+        let write = store.begin_write().unwrap();
+        write
+            .set_meta_u64(txn::TXN_DB, RESTORE_THROUGH, p.position)
+            .unwrap();
+        write.commit().unwrap();
+    }
+    finalize(&plan, dir).unwrap();
+    // In the next history these old log positions can be much larger than
+    // its current index. The earlier origin already incorporated the commit.
+    finalize(&plan, dir).unwrap();
+    let store = GroupStore::open(dir.join(GROUP_FILE)).unwrap();
+    let read = store.begin_read().unwrap();
+    let record = txn::by_key(&read, "fe").unwrap().unwrap();
+    assert_eq!(record.results, ["8", "2"]);
+    for (commit, original) in record.commits.iter().zip(proofs) {
+        assert!(commit.inherited);
+        assert_eq!(
+            (commit.position, &commit.revisions),
+            (original.position, &original.revisions)
+        );
+    }
+}
+
+fn east_keyed_record(id: &str) -> CoordinatorRecord {
+    CoordinatorRecord {
+        id: id.into(),
+        key: Some("fe".into()),
+        participants: [("east", 42, "b", 1), ("root", 0, "a", 0)]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (name, uid, db, epoch))| Participant {
+                group: name.into(),
+                uid,
+                dbs: vec![PlacedDb {
+                    db: db.into(),
+                    epoch,
+                    steps: vec![i],
+                }],
+            })
+            .collect(),
+        steps: 2,
+        decision: None,
+        results: vec![],
+        reason: None,
+        details: None,
+        code: None,
+        finished: vec![],
+        commits: vec![],
+        complete: false,
+        created_ms: 0,
+        decided_ms: None,
+        completed_ms: None,
+    }
+}
+
+#[test]
+fn expired_inherited_receipt_does_not_remove_a_new_outcome_for_the_same_key() {
+    use flower_cluster::txn::{KEEP_RECORDS, restored_receipt_key};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let (plan, root, mut east) = fixture(dir);
+    place(&root, &east, "east", "b");
+    StateMachine::register_database(root.engine.store(), b"a").unwrap();
+    let mut record = east_keyed_record("original");
+    east.deliver(TxnCommand::Begin {
+        record: Box::new(record.clone()),
+    })
+    .unwrap();
+    drop((root, east));
+    // The first restore aborts the undecided transaction and indexes its reply.
+    finalize(&plan, dir).unwrap();
+    let address = restored_receipt_key(b"b", &[0xfe]);
+    let read_reply = || {
+        let root = GroupStore::open(dir.join(GROUP_FILE)).unwrap();
+        let read = root.begin_read().unwrap();
+        read.meta(txn::TXN_DB, &address)
+            .unwrap()
+            .map(|bytes| serde_json::from_slice::<CoordinatorRecord>(&bytes).unwrap())
+    };
+    assert_eq!(
+        read_reply()
+            .expect("first restore indexed the original reply")
+            .id,
+        "original"
+    );
+
+    // A real collector removes expired coordinator records and tombstones.
+    // The inherited index is still present when the same caller key is reused.
+    let now = KEEP_RECORDS.as_millis() as u64 + 1;
+    for (uid, file) in [
+        (0, dir.join(GROUP_FILE)),
+        (42, dir.join("groups/east").join(GROUP_FILE)),
+    ] {
+        let mut group = Group::open(uid, &file).unwrap();
+        let write = group.engine.store().begin_write().unwrap();
+        StateMachine::advance_expiry_clock(&write, now).unwrap();
+        write.commit().unwrap();
+        group.clock = now;
+        group
+            .deliver(TxnCommand::Collect {
+                records_before_ms: 1,
+                tombstones_before_ms: 1,
+                limit: 16,
+            })
+            .unwrap();
+    }
+    let mut east = Group::open(42, &dir.join("groups/east").join(GROUP_FILE)).unwrap();
+    record.id = "reused".into();
+    east.deliver(TxnCommand::Begin {
+        record: Box::new(record),
+    })
+    .unwrap();
+    east.deliver(TxnCommand::Decide {
+        id: "reused".into(),
+        decision: Decision::Abort,
+        results: vec![],
+        reason: Some("new refusal".into()),
+        details: None,
+        code: None,
+    })
+    .unwrap();
+    drop(east);
+
+    finalize(&plan, dir).unwrap();
+    let reply = read_reply().expect("second restore must preserve the new reply");
+    assert_eq!(reply.id, "reused");
+    assert_eq!(reply.reason.as_deref(), Some("new refusal"));
+    assert_eq!(reply.completed_ms, Some(now));
+}
+
+#[test]
+fn an_unrelated_root_clock_cannot_expire_the_east_coordinators_only_receipt() {
+    use flower_cluster::txn::{KEEP_RECORDS, restored_receipt_key, restored_until};
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let (plan, root, mut east) = fixture(dir);
+    place(&root, &east, "east", "b");
+    StateMachine::register_database(root.engine.store(), b"a").unwrap();
+
+    let east_time = 100;
+    for (group, clock) in [
+        (&east, east_time),
+        (&root, east_time + 2 * KEEP_RECORDS.as_millis() as u64),
+    ] {
+        let write = group.engine.store().begin_write().unwrap();
+        StateMachine::advance_expiry_clock(&write, clock).unwrap();
+        write.commit().unwrap();
+    }
+    east.clock = east_time;
+    east.deliver(TxnCommand::Begin {
+        record: Box::new(east_keyed_record("held")),
+    })
+    .unwrap();
+    drop((root, east));
+
+    finalize(&plan, dir).unwrap();
+    let root = GroupStore::open(dir.join(GROUP_FILE)).unwrap();
+    let read = root.begin_read().unwrap();
+    let address = restored_receipt_key(b"b", &[0xfe]);
+    let bytes = read
+        .meta(txn::TXN_DB, &address)
+        .unwrap()
+        .expect("root must retain the east receipt");
+    let reply: CoordinatorRecord = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(reply.id, "held");
+    assert_eq!(reply.completed_ms, Some(east_time));
+    assert_eq!(
+        read.meta_u64(txn::TXN_DB, txn::RESTORED_UNTIL).unwrap(),
+        restored_until(&reply)
+    );
+}

@@ -706,6 +706,21 @@ impl Node {
     where
         N: PeerFactory,
     {
+        Self::open_scoped(id, dir, config, network, runtimes, durability, None).await
+    }
+
+    pub(crate) async fn open_scoped<N>(
+        id: NodeId,
+        dir: &Path,
+        config: Arc<Config>,
+        network: N,
+        runtimes: Arc<dyn RuntimeFactory>,
+        durability: Durability,
+        origin: Option<crate::group::ExpectedOrigin>,
+    ) -> Result<Self, NodeError>
+    where
+        N: PeerFactory,
+    {
         let synced = durability.fsync;
         // A file an earlier boot left unsynced may lack writes this member
         // acknowledged: it rejoins its group (see `crate::fsync`).
@@ -725,7 +740,8 @@ impl Node {
         }
         let opener = durability.clone();
         let files: FileOpener = Arc::new(move |path| fsync::open(path, &opener));
-        let mut node = Self::open_files(id, dir, config, network, runtimes, files, lost).await?;
+        let mut node =
+            Self::open_files(id, dir, config, network, runtimes, files, (lost, origin)).await?;
         if lost {
             // The rejoining mark is in the Raft file, unsynced with fsync
             // off: make it durable before the markers that caught the loss
@@ -760,7 +776,7 @@ impl Node {
     where
         N: PeerFactory,
     {
-        Self::open_files(id, dir, config, network, runtimes, files, false).await
+        Self::open_files(id, dir, config, network, runtimes, files, (false, None)).await
     }
 
     /// [`Node::open_with`], rejoining whatever the files hold when they
@@ -772,7 +788,7 @@ impl Node {
         network: N,
         runtimes: Arc<dyn RuntimeFactory>,
         files: FileOpener,
-        lost: bool,
+        recovery: (bool, Option<crate::group::ExpectedOrigin>),
     ) -> Result<Self, NodeError>
     where
         N: PeerFactory,
@@ -791,7 +807,7 @@ impl Node {
         let (engine, logs, amnesiac, lost_tail, accounting, opened) =
             tokio::task::spawn_blocking(move || {
                 let (engine, logs, amnesiac, lost_tail) =
-                    Self::recover_storage(id, &recovery_dir, &recovery_runtimes, &files, lost)?;
+                    Self::recover_storage(id, &recovery_dir, &recovery_runtimes, &files, recovery)?;
                 // No applied entry is durable in the group file before it is
                 // in the log: the leader's own appends may be unflushed.
                 let log = logs.downgrade();
@@ -1038,7 +1054,7 @@ impl Node {
         dir: &Path,
         runtimes: &Arc<dyn RuntimeFactory>,
         files: &FileOpener,
-        lost: bool,
+        (lost, origin): (bool, Option<crate::group::ExpectedOrigin>),
     ) -> Result<(Engine, LogStore, bool, bool), NodeError> {
         std::fs::create_dir_all(dir).map_err(|error| NodeError::coded("io", error))?;
         let group_path = dir.join(GROUP_FILE);
@@ -1051,6 +1067,7 @@ impl Node {
             .map_err(NodeError::engine)?;
         compat::check_store(&group_path, claimed)
             .map_err(|message| NodeError::coded(compat::INCOMPATIBLE_STORE, message))?;
+        Self::check_origin(&store, origin)?;
         let mut engine = Engine::new(store);
         StateMachine::recover(&mut engine, runtimes)
             .map_err(|message| NodeError::coded("recover", message))?;
@@ -1085,6 +1102,56 @@ impl Node {
         let lost_tail = !logs.take_clean_shutdown().map_err(raft_log)?
             && logs.uncommit_own_vote(id).map_err(raft_log)?;
         Ok((engine, logs, amnesiac, lost_tail))
+    }
+
+    fn check_origin(
+        store: &GroupStore,
+        expected: Option<crate::group::ExpectedOrigin>,
+    ) -> Result<(), NodeError> {
+        use crate::group::RESTORE_ORIGIN;
+        use flower_engine::txn::TXN_DB;
+        let read = store.begin_read().map_err(NodeError::engine)?;
+        let stored = read
+            .meta(TXN_DB, RESTORE_ORIGIN)
+            .map_err(NodeError::engine)?;
+        match (stored, expected) {
+            (None, None) => Ok(()),
+            (Some(found), Some(expected)) if found == expected.digest => {
+                if expected.require_open
+                    && read
+                        .meta(TXN_DB, flower_engine::txn::RESTORE_OPEN)
+                        .map_err(NodeError::engine)?
+                        .as_deref()
+                        != Some(expected.digest.as_slice())
+                {
+                    return Err(NodeError::coded(
+                        "restore_activation",
+                        "opened member lacks its committed root activation; reinstall its sealed plan in a fresh directory",
+                    ));
+                }
+                Ok(())
+            }
+            (None, Some(expected))
+                if !expected.installed
+                    && StateMachine::replicated_databases_in(&read)
+                        .map_err(NodeError::failure)?
+                        .is_empty()
+                    && StateMachine::group_applied_in(&read)
+                        .map_err(NodeError::failure)?
+                        .is_none() =>
+            {
+                drop(read);
+                let write = store.begin_write().map_err(NodeError::engine)?;
+                write
+                    .set_meta(TXN_DB, RESTORE_ORIGIN, &expected.digest)
+                    .map_err(NodeError::engine)?;
+                write.commit().map_err(NodeError::engine)
+            }
+            _ => Err(NodeError::coded(
+                "restore_origin",
+                "group data and restore operation differ; install this member's sealed plan before serving",
+            )),
+        }
     }
 
     /// Reset per-database applied-log positions when opening over a

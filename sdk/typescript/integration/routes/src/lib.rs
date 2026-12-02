@@ -8,7 +8,7 @@ use flower_sdk::auth::{Access, AuthRequest, Authentication, Authorization, Princ
 use flower_sdk::crypto::hex_encode;
 use flower_sdk::{
     App, FlowerError, FlowerType, MethodCtx, MutationCtx, QueryCtx, Result, Value, collection,
-    export, fail, mutation, query,
+    export, fail, fail_with, mutation, query,
 };
 
 #[collection(name = "accounts", key = String, value = String)]
@@ -151,6 +151,17 @@ pub fn delivery_proof(ctx: &mut QueryCtx<'_, '_>, intent: String) -> Result<Opti
     Proofs::get(ctx, &(driver.subject, intent))
 }
 
+// Low-level guest failures can share a code with Flower's routing advice.
+#[mutation(http)]
+pub fn refuse_transfer(ctx: &mut MutationCtx<'_, '_>, parcel: String) -> Result<()> {
+    let _ = ctx;
+    Err(fail_with(
+        "partition_moved",
+        "Parcel belongs to a different delivery area",
+        Value::String(parcel),
+    ))
+}
+
 #[query(http, access = dispatch)]
 pub fn delivery_count(ctx: &mut QueryCtx<'_, '_>, parcel: String, driver: String) -> Result<u64> {
     Ok(ParcelCounts::get(ctx, &(parcel, driver))?.unwrap_or(0))
@@ -191,6 +202,7 @@ static APP: App = App::new(&[
     &ASSIGN_BATCH,
     &MARK_DELIVERED,
     &DELIVERY_PROOF,
+    &REFUSE_TRANSFER,
     &DELIVERY_COUNT,
     &DRIVER_COUNT,
     &MY_ROUTE,

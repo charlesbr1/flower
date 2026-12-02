@@ -173,6 +173,8 @@ After a lost response, identical redelivery can retrieve the receipt. Flower can
 
 Flower nodes built with this branch return a recorded scoped business refusal with its revision, position and `duplicate: true` on redelivery. Earlier nodes can return HTTP 500 with unknown execution for the same replay. The queue retains `verify` until the application supplies business evidence. New f1 receipts are bound to the authenticated subject and tenant across credential rotation. Upgrade all serving members before relying on this protection. A stored f1 receipt from an older node contains no owner proof. The upgraded node returns `outcome_unavailable` for matching legacy content. Keep the original key and reconcile with authorized business evidence.
 
+A guest can also return an error code that Flower uses for routing or admission. A current node identifies a durably recorded refusal with `receipt_recorded: true` and its commit coordinates. The queue can then display the business refusal and its details on the first response as well as on replay. Without this evidence or a matching duplicate receipt, reserved codes retain their conservative recovery semantics.
+
 ```ts
 const checked = await app.query("delivery_proof", { intent });
 const pending = await queue.get("mark_delivered", saved.id);

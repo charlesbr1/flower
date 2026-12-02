@@ -576,6 +576,39 @@ test("Flower serializes a delivery racing the dispatcher's reassignment", async 
   }
 });
 
+test("a guest refusal sharing a routing code retains its business details on first send and replay", async (t) => {
+  const { browser, proxy, parcel } = await fixture(t);
+  const page = browser.page;
+  const alias = "refuse_transfer";
+  await startQueue(page);
+  const record = () =>
+    page.evaluate(({ alias, parcel }) => window.q.enqueue(alias, { parcel }), { alias, parcel });
+  const first = await record();
+  const decided = await until(page, first.id, ["rejected"], alias);
+  assert.equal(decided.receipt.refusal.code, "partition_moved");
+  assert.equal(decided.receipt.refusal.details, parcel);
+  assert.equal(decided.receipt.metadata.duplicate, false);
+
+  const loss = proxy.dropNextMutation(tokens.actionAlice);
+  const second = await record();
+  const { reply, key } = await loss;
+  proxy.offline(true);
+  await browser.close();
+  const [a, b] = await twoTabs(browser, proxy, key);
+  const [replay, other] = await Promise.all(
+    [a, b].map((tab) => until(tab, second.id, ["rejected"], alias)),
+  );
+  assert.deepEqual(replay.receipt, other.receipt);
+  assert.equal(replay.certainty, "decided");
+  assert.equal(replay.requestId, key);
+  assert.deepEqual(replay.receipt.refusal, decided.receipt.refusal);
+  assert.equal(replay.receipt.metadata.duplicate, true);
+  assert.equal(replay.receipt.metadata.revision, BigInt(reply.revision));
+  assert.equal(replay.receipt.metadata.position, BigInt(reply.position));
+  assert.equal(proxy.mutationCount, 3);
+  assert.equal(await count(parcel), 0);
+});
+
 test(
   "a lost decided refusal replays the original refusal after Alice regains the parcel",
   { timeout: 45_000 },

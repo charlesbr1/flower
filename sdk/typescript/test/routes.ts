@@ -12,4 +12,5 @@ export interface Mutations {
   "assign_batch": { args: { "parcels": Array<string>; "driver": string; }; result: null; errors: Json };
   "grant": { args: { "digest": string; "driver"?: (string | null); }; result: null; errors: Json };
   "mark_delivered": { args: { "parcel": string; "intent": string; }; result: { "parcel": string; "intent": string; "driver": string; }; errors: { "code": "DELIVERY_WRITE_FAILED" | "DRIVER_REQUIRED" | "PARCEL_REASSIGNED"; "message": string; "details"?: Json; } };
+  "refuse_transfer": { args: { "parcel": string; }; result: null; errors: Json };
 }

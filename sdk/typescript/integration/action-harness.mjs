@@ -138,9 +138,9 @@ export async function enqueue(page, parcel, intent) {
     { parcel, intent },
   );
 }
-export async function until(page, id, statuses) {
+export async function until(page, id, statuses, alias = "mark_delivered") {
   return page.evaluate(
-    ({ id, statuses }) =>
+    ({ id, statuses, alias }) =>
       new Promise((resolve, reject) => {
         let last;
         let generation = -1;
@@ -152,7 +152,7 @@ export async function until(page, id, statuses) {
             ),
           );
         }, 22_000);
-        const stop = window.q.observe("mark_delivered", id, (row) => {
+        const stop = window.q.observe(alias, id, (row) => {
           if (!row) return;
           if (row.generation < generation) {
             clearTimeout(timeout);
@@ -169,7 +169,7 @@ export async function until(page, id, statuses) {
           }
         });
       }),
-    { id, statuses },
+    { id, statuses, alias },
   );
 }
 

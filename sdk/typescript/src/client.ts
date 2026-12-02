@@ -1,5 +1,6 @@
 import { normalizeEndpoint } from "./endpoint.js";
 import {
+  encodeExpectedRevision,
   freezeArgs,
   frozenMutationBody,
   type Json,
@@ -17,7 +18,9 @@ import {
   type CallError,
   type CallResult,
   decodeCall,
+  encodeReadBound,
   invalidResponse,
+  type ReadToken,
   transportError,
   type WriteResult,
 } from "./protocol.js";
@@ -43,8 +46,15 @@ export interface RequestOptions {
   signal?: AbortSignal;
 }
 
+export interface QueryOptions extends RequestOptions {
+  /** Require a read at least as recent as this token from the same database. */
+  atLeast?: ReadToken;
+}
+
 export interface MutationOptions extends RequestOptions {
   idempotencyKey?: string;
+  /** Require the database to be at this revision when applying the mutation. */
+  expectedRevision?: bigint;
 }
 
 export type MutationResult<T, E> = WriteResult<T, E> & { idempotencyKey: string };
@@ -115,7 +125,7 @@ export interface FlowerClient<Q extends Contract<Q>, M extends Contract<M>> {
   query<K extends Alias<Q>>(
     name: K,
     args: NoInfer<Args<Q, K>>,
-    options?: RequestOptions,
+    options?: QueryOptions,
   ): Promise<CallResult<Q[K]["result"], Q[K]["errors"]>>;
   mutate<K extends Alias<M>>(
     name: K,
@@ -125,7 +135,7 @@ export interface FlowerClient<Q extends Contract<Q>, M extends Contract<M>> {
   prepareMutation<K extends Alias<M>>(
     name: K,
     args: NoInfer<Args<M, K>>,
-    options?: Pick<MutationOptions, "idempotencyKey">,
+    options?: Omit<MutationOptions, "signal">,
   ): PreparedMutation<M[K]["result"], M[K]["errors"]>;
 }
 
@@ -194,11 +204,31 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
     return { payload, owner };
   }
 
-  function post(path: "query" | "mutate" | "watch", payload: string, signal?: AbortSignal) {
+  function mutationBody(name: string, args: unknown, key: string, revision: string | null) {
+    const { credential, owner } = currentCredentials();
+    const payload = frozenMutationBody(
+      db,
+      module,
+      name,
+      freezeArgs(args),
+      key,
+      revision,
+      credential,
+    );
+    return { payload, owner };
+  }
+
+  function post(
+    path: "query" | "mutate" | "watch",
+    payload: string,
+    signal?: AbortSignal,
+    atLeast?: string,
+  ) {
     return request(new URL(`v1/${path}`, endpoint), {
       method: "POST",
       headers: {
         "content-type": "application/json",
+        ...(atLeast && { "x-flower-at-least": atLeast }),
         accept: path === "watch" ? "text/event-stream" : "application/json",
       },
       redirect: "error",
@@ -234,11 +264,13 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
     path: "query",
     requestBody: ReturnType<typeof body>,
     signal: AbortSignal | undefined,
+    atLeast?: ReturnType<typeof encodeReadBound>,
   ): Promise<CallResult<T, E>>;
   async function call<T, E>(
     path: "query" | "mutate",
     { owner, payload }: ReturnType<typeof body>,
     signal: AbortSignal | undefined,
+    atLeast?: ReturnType<typeof encodeReadBound>,
   ): Promise<CallResult<T, E>> {
     if (owner.aborted) return { ok: false, error: identityChanged("not_started") };
     if (signal?.aborted) return { ok: false, error: cancelled(signal, "not_started") };
@@ -254,8 +286,8 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
       signal?.addEventListener("abort", interrupt, { once: true });
     });
     let response: Response | undefined;
-    async function receive() {
-      const reply = await post(path, payload, controller.signal);
+    async function receive(): Promise<CallResult<T, E>> {
+      const reply = await post(path, payload, controller.signal, atLeast?.header);
       response = reply;
       // An injected Fetch implementation may still return a response after abort.
       if (controller.signal.aborted) {
@@ -273,7 +305,7 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
         raw = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
       } catch {
         return {
-          ok: false as const,
+          ok: false,
           error: invalidResponse("Call response is not valid UTF-8", reply),
         };
       }
@@ -281,9 +313,20 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
       const token = result.ok ? result.readToken : result.error.readToken;
       if (token && token.database !== db) {
         return {
-          ok: false as const,
+          ok: false,
           error: invalidResponse("Read token belongs to a different database", reply),
         };
+      }
+      if (result.ok && atLeast) {
+        if (!reply.headers.has("x-flower-read-token") || !token) {
+          return { ok: false, error: invalidResponse("Missing causal read acknowledgment", reply) };
+        }
+        if (BigInt(token.revision) < atLeast.revision) {
+          return {
+            ok: false,
+            error: invalidResponse("Read token is below the requested revision", reply),
+          };
+        }
       }
       return result;
     }
@@ -385,18 +428,20 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
     async query<K extends Alias<Q>>(
       name: K,
       args: NoInfer<Args<Q, K>>,
-      options: RequestOptions = {},
+      options: QueryOptions = {},
     ): Promise<CallResult<Q[K]["result"], Q[K]["errors"]>> {
       const owner = identity.signal;
       const signal = options.signal;
       if (signal?.aborted) return { ok: false, error: cancelled(signal, "not_started") };
+      const token = options.atLeast;
+      const atLeast = token === undefined ? undefined : encodeReadBound(token, db);
       if (owner.aborted) return { ok: false, error: identityChanged("not_started") };
-      return call<Q[K]["result"], Q[K]["errors"]>("query", body(name, args), signal);
+      return call<Q[K]["result"], Q[K]["errors"]>("query", body(name, args), signal, atLeast);
     },
     prepareMutation<K extends Alias<M>>(
       name: K,
       args: NoInfer<Args<M, K>>,
-      options: Pick<MutationOptions, "idempotencyKey"> = {},
+      options: Omit<MutationOptions, "signal"> = {},
     ): PreparedMutation<M[K]["result"], M[K]["errors"]> {
       const owner = identity.signal;
       const idempotencyKey = mutationKey(options);
@@ -410,18 +455,10 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
           return deliver<M[K]["result"], M[K]["errors"]>(idempotencyKey, intent, signal);
         },
       };
+      const revision = encodeExpectedRevision(options.expectedRevision);
       if (!owner.aborted) {
-        const { credential, owner: current } = currentCredentials();
-        const payload = frozenMutationBody(
-          db,
-          module,
-          name,
-          freezeArgs(args),
-          idempotencyKey,
-          null,
-          credential,
-        );
-        if (!current.aborted) preparedBodies.set(handle, { payload, owner: current });
+        const intent = mutationBody(name, args, idempotencyKey, revision);
+        if (!intent.owner.aborted) preparedBodies.set(handle, intent);
       }
       return Object.freeze(handle);
     },
@@ -436,9 +473,10 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
       if (signal?.aborted) {
         return { ok: false, idempotencyKey, error: cancelled(signal, "not_started") };
       }
+      const revision = encodeExpectedRevision(options.expectedRevision);
       if (owner.aborted)
         return { ok: false, idempotencyKey, error: identityChanged("not_started") };
-      const intent = body(name, args, { idempotency_key: idempotencyKey });
+      const intent = mutationBody(name, args, idempotencyKey, revision);
       return deliver<M[K]["result"], M[K]["errors"]>(idempotencyKey, intent, signal);
     },
   };

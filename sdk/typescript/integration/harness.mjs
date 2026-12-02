@@ -25,6 +25,7 @@ export async function harness(
   let duplicateCount = 0;
   let retryCount = 0;
   let mutationFault;
+  let lastMutationReadToken;
   let gatewayTimeout;
   let replayDelayMs;
   const scripts = (await readdir(new URL(".", entry)))
@@ -60,7 +61,9 @@ export async function harness(
     if (req.url === "/") {
       res
         .writeHead(200, { "content-type": "text/html" })
-        .end("<!doctype html><title>SDK test</title>");
+        .end(
+          "<!doctype html><meta name='viewport' content='width=device-width, initial-scale=1'><title>SDK test</title>",
+        );
       return;
     }
     if (/^\/sdk\/[\w-]+\.js$/.test(req.url)) {
@@ -85,6 +88,10 @@ export async function harness(
       return;
     }
     const [, , path, operation] = api;
+    const headers = {};
+    for (const name of ["accept", "content-type", "authorization", "x-flower-at-least"]) {
+      if (req.headers[name] !== undefined) headers[name] = req.headers[name];
+    }
     if (operation === "retry") retryCount++;
     if (operation === "mutate") {
       mutationCount++;
@@ -98,11 +105,7 @@ export async function harness(
         }
         const response = await fetch(new URL(path, endpoint), {
           method: "POST",
-          headers: Object.fromEntries(
-            ["accept", "content-type", "authorization", "x-flower-read-token"]
-              .filter((name) => req.headers[name] !== undefined)
-              .map((name) => [name, req.headers[name]]),
-          ),
+          headers,
           body,
           signal: AbortSignal.timeout(15_000),
         });
@@ -113,6 +116,7 @@ export async function harness(
         } catch {
           /* forward malformed responses too */
         }
+        lastMutationReadToken = reply?.read_token;
         if (reply?.duplicate) duplicateCount++;
         if (fault) {
           // No credentials leave the proxy: only a match against the expected
@@ -140,12 +144,18 @@ export async function harness(
           }
           await fault.release.promise;
         }
-        const headers = {};
-        for (const name of ["content-type", "retry-after", "x-flower-read-token"]) {
+        const responseHeaders = {};
+        for (const name of [
+          "content-type",
+          "retry-after",
+          "x-flower-protocol-version",
+          "x-flower-read-token",
+          "x-flower-consistency",
+        ]) {
           const value = response.headers.get(name);
-          if (value !== null) headers[name] = value;
+          if (value !== null) responseHeaders[name] = value;
         }
-        res.writeHead(response.status, headers).end(bytes);
+        res.writeHead(response.status, responseHeaders).end(bytes);
       } catch (error) {
         fault?.arrived.reject(error);
         res.destroy();
@@ -162,10 +172,6 @@ export async function harness(
     }
     // The API can go offline before Flower has sent any response headers.
     calls.add(res);
-    const headers = {};
-    for (const name of ["accept", "content-type", "authorization"]) {
-      if (req.headers[name] !== undefined) headers[name] = req.headers[name];
-    }
     const upstream = request(
       new URL(path + requested.search, endpoint),
       { method: req.method, headers },
@@ -232,6 +238,9 @@ export async function harness(
       const release = Promise.withResolvers();
       mutationFault = { drop: false, credential, arrived, release };
       return { arrived: arrived.promise, release: release.resolve };
+    },
+    get lastMutationReadToken() {
+      return lastMutationReadToken;
     },
     get mutationCount() {
       return mutationCount;

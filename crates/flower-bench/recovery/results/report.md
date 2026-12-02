@@ -10,7 +10,7 @@ All heavyweight comparisons used the same machine-wide advisory lock as the join
 
 On e70f046 the 250 ms collector recovered wire-42 of IDs 0–47 on two data groups and wire-32 on eight. The loss-to-first-new-transfer times were 13.01 s and 21.50 s. The corresponding cut ages were 412 ms and 1391–1409 ms. During a 1.161 s store interruption the source confirmed 16 transfers. The published cut covered both participant positions of the last of those transfers 478 ms after the store returned.
 
-With multi-group recovery inactive, the nine complete low-load comparison pairs ran exactly 234 public calls per trial. Root used 145 writer writes and batches per trial, the distributed configuration 577. Each side performed 18 watch evaluations. Across configurations the paired median change in add p95 ranged from −6.49% to +11.29%. The sampled server RSS rose consistently, with per-configuration paired medians from +0.84% to +1.48%. The VM inspection and the full tail-latency, CPU and I/O ranges below quantify the limits of these observations.
+With multi-group recovery inactive, the nine complete low-load comparison pairs ran exactly 234 public calls per trial. Root recorded 145–146 writer writes and committed batches per trial. Distributed runs recorded 577–580, including background activity. Each side performed 18 watch evaluations. Across configurations the paired median change in add p95 ranged from −6.49% to +11.29%. The sampled server RSS rose consistently, with per-configuration paired medians from +0.84% to +1.48%. The VM inspection and the full tail-latency, CPU and I/O ranges below quantify the limits of these observations.
 
 ## Measured server revisions
 

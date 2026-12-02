@@ -129,7 +129,7 @@ impl Archived {
         deployment::finalize(&replacement, dir).unwrap();
     }
     pub fn stored(&self, dir: &Path) -> GroupStore {
-        GroupStore::open(&self.path(dir).join("group.redb")).unwrap()
+        GroupStore::open(self.path(dir).join("group.redb")).unwrap()
     }
     pub fn engine(&self, dir: &Path, db: &[u8]) -> Engine {
         let mut engine = Engine::new(self.stored(dir));

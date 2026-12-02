@@ -18,7 +18,7 @@ import {
   type CallError,
   type CallResult,
   decodeCall,
-  encodeReadToken,
+  encodeReadBound,
   invalidResponse,
   type ReadToken,
   transportError,
@@ -264,13 +264,13 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
     path: "query",
     requestBody: ReturnType<typeof body>,
     signal: AbortSignal | undefined,
-    atLeast?: string,
+    atLeast?: ReturnType<typeof encodeReadBound>,
   ): Promise<CallResult<T, E>>;
   async function call<T, E>(
     path: "query" | "mutate",
     { owner, payload }: ReturnType<typeof body>,
     signal: AbortSignal | undefined,
-    atLeast?: string,
+    atLeast?: ReturnType<typeof encodeReadBound>,
   ): Promise<CallResult<T, E>> {
     if (owner.aborted) return { ok: false, error: identityChanged("not_started") };
     if (signal?.aborted) return { ok: false, error: cancelled(signal, "not_started") };
@@ -286,8 +286,8 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
       signal?.addEventListener("abort", interrupt, { once: true });
     });
     let response: Response | undefined;
-    async function receive() {
-      const reply = await post(path, payload, controller.signal, atLeast);
+    async function receive(): Promise<CallResult<T, E>> {
+      const reply = await post(path, payload, controller.signal, atLeast?.header);
       response = reply;
       // An injected Fetch implementation may still return a response after abort.
       if (controller.signal.aborted) {
@@ -305,7 +305,7 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
         raw = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
       } catch {
         return {
-          ok: false as const,
+          ok: false,
           error: invalidResponse("Call response is not valid UTF-8", reply),
         };
       }
@@ -313,9 +313,20 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
       const token = result.ok ? result.readToken : result.error.readToken;
       if (token && token.database !== db) {
         return {
-          ok: false as const,
+          ok: false,
           error: invalidResponse("Read token belongs to a different database", reply),
         };
+      }
+      if (result.ok && atLeast) {
+        if (!reply.headers.has("x-flower-read-token") || !token) {
+          return { ok: false, error: invalidResponse("Missing causal read acknowledgment", reply) };
+        }
+        if (BigInt(token.revision) < atLeast.revision) {
+          return {
+            ok: false,
+            error: invalidResponse("Read token is below the requested revision", reply),
+          };
+        }
       }
       return result;
     }
@@ -423,7 +434,7 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
       const signal = options.signal;
       if (signal?.aborted) return { ok: false, error: cancelled(signal, "not_started") };
       const token = options.atLeast;
-      const atLeast = token === undefined ? undefined : encodeReadToken(token, db);
+      const atLeast = token === undefined ? undefined : encodeReadBound(token, db);
       if (owner.aborted) return { ok: false, error: identityChanged("not_started") };
       return call<Q[K]["result"], Q[K]["errors"]>("query", body(name, args), signal, atLeast);
     },

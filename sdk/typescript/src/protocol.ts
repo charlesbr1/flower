@@ -214,7 +214,7 @@ function readToken(value: unknown): ReadToken {
   };
 }
 
-export function encodeReadToken(value: ReadToken, database: string): string {
+export function encodeReadBound(value: ReadToken, database: string) {
   const token = readToken(value);
   if (token.database !== database)
     throw new TypeError("Read token belongs to a different database");
@@ -226,10 +226,11 @@ export function encodeReadToken(value: ReadToken, database: string): string {
   const bytes = new TextEncoder().encode(JSON.stringify(token));
   // Flower accepts up to 8192 unpadded base64url characters.
   if (bytes.length > 6144) throw new TypeError("Read token too large");
-  return btoa(String.fromCharCode(...bytes))
+  const header = btoa(String.fromCharCode(...bytes))
     .replace(/=/g, "")
     .replace(/\+/g, "-")
     .replace(/\//g, "_");
+  return { header, revision: BigInt(token.revision) };
 }
 
 function headerToken(encoded: string): ReadToken {

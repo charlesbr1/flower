@@ -52,7 +52,16 @@ test("causal queries forward only the supplied database token and preserve its e
     db: token.database,
     fetch: async (_url, init) => {
       sent.push(new Headers(init.headers).get("x-flower-at-least"));
-      return success();
+      return Response.json(
+        { ok: true, value: null },
+        {
+          headers: {
+            "x-flower-read-token": Buffer.from(
+              JSON.stringify({ ...token, group: "moved", incarnation: "2", position: "0" }),
+            ).toString("base64url"),
+          },
+        },
+      );
     },
   });
   assert.equal((await app.query("count", {}, { atLeast: token })).ok, true);
@@ -82,6 +91,39 @@ test("causal queries forward only the supplied database token and preserve its e
   );
   assert.equal(changed.error.code, "client_identity_changed");
   assert.equal(sent.length, 2);
+});
+
+test("causal reads require a response header meeting the original revision", async () => {
+  const minimum = {
+    version: 1,
+    database: address.db,
+    group: "0",
+    incarnation: "1",
+    revision: "9007199254740993",
+    position: "0",
+  };
+  const old = { ...minimum, revision: "9007199254740992" };
+  const withoutHeader = Response.json({ ok: true, value: "old", read_token: minimum });
+  const belowMinimum = Response.json(
+    { ok: true, value: "old" },
+    {
+      headers: { "x-flower-read-token": Buffer.from(JSON.stringify(old)).toString("base64url") },
+    },
+  );
+  const replies = [withoutHeader, belowMinimum];
+  const app = createClient({
+    ...address,
+    fetch: async () => {
+      minimum.revision = "0";
+      return replies.shift();
+    },
+  });
+  for (let i = 0; i < 2; i++) {
+    minimum.revision = "9007199254740993";
+    const result = await app.query("count", {}, { atLeast: minimum });
+    assert.equal(result.ok, false);
+    assert.equal(result.error.kind, "invalid-response");
+  }
 });
 
 test("prepared intent fixes key and bytes before sending, with explicit replay only", async () => {

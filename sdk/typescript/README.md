@@ -43,7 +43,7 @@ if (receipt.ok && receipt.readToken) {
 }
 ```
 
-A lagging replica can return HTTP 503. Retry with the same token to keep the bound. A restored database can return HTTP 409 with `wrong_history`. To accept the restored history, explicitly issue a new query without that token. When serving across origins, configure the proxy to allow `x-flower-at-least` on requests and expose `x-flower-read-token` on responses.
+The SDK checks the returned token before exposing a successful result. A missing acknowledgment or an older revision produces an `invalid-response` error. A lagging replica can return HTTP 503. Retry with the same token to keep the bound. A restored database can return HTTP 409 with `wrong_history`. To accept the restored history, explicitly issue a new query without that token. When serving across origins, configure the proxy to allow `x-flower-at-least` on requests and expose `x-flower-read-token` on responses.
 
 Queries that use foreign-key joins and mutations that update or delete a bounded set of rows use the same generated aliases as other calls. Use `watch` or `watchOffline` on a watchable joined query to receive its complete result when a dependency changes. The Rust module declares the join, the write limit and the result type. Regenerate the contract when the deployed module’s API changes.
 

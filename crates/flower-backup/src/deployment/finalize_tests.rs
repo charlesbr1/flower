@@ -472,6 +472,40 @@ fn refused_if_participant_has_applied_a_commit_outside_the_coordinator_cut() {
 }
 
 #[test]
+fn an_orphan_abort_tombstone_survives_without_a_coordinator() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let (plan, root, mut east) = fixture(dir);
+    place(&root, &east, "east", "b");
+    let participant = Participant {
+        group: "east".into(),
+        uid: 42,
+        dbs: vec![PlacedDb {
+            db: "b".into(),
+            epoch: 1,
+            steps: vec![1],
+        }],
+    };
+    prepare(&mut east, &participant, b"9");
+    east.deliver(TxnCommand::Finish {
+        id: "tx".into(),
+        decision: Decision::Abort,
+    })
+    .unwrap();
+    drop((root, east));
+
+    finalize(&plan, dir).unwrap();
+    let store = GroupStore::open(dir.join("groups/east").join(GROUP_FILE)).unwrap();
+    let read = store.begin_read().unwrap();
+    assert_eq!(
+        txn::tombstone(&read, "tx").unwrap().unwrap().decision,
+        Decision::Abort
+    );
+    assert!(!txn::is_locked(&read, b"b").unwrap());
+    assert!(read.get_record(b"b", 1, b"k").unwrap().is_none());
+}
+
+#[test]
 fn simultaneous_publication_cannot_replace_a_foreign_empty_directory() {
     let tmp = tempfile::tempdir().unwrap();
     let staged = tmp.path().join("stage");
@@ -639,9 +673,82 @@ fn east_keyed_record(id: &str) -> CoordinatorRecord {
     }
 }
 
+fn collect_original_receipt(dir: &Path) -> u64 {
+    let now = flower_cluster::txn::KEEP_RECORDS.as_millis() as u64 + 1;
+    for (uid, file) in [
+        (0, dir.join(GROUP_FILE)),
+        (42, dir.join("groups/east").join(GROUP_FILE)),
+    ] {
+        let mut group = Group::open(uid, &file).unwrap();
+        let write = group.engine.store().begin_write().unwrap();
+        StateMachine::advance_expiry_clock(&write, now).unwrap();
+        write.commit().unwrap();
+        group.clock = now;
+        group
+            .deliver(TxnCommand::Collect {
+                records_before_ms: 1,
+                tombstones_before_ms: 1,
+                limit: 16,
+            })
+            .unwrap();
+    }
+    now
+}
+
+#[test]
+fn a_new_local_reply_supersedes_a_collected_distributed_reply_on_second_restore() {
+    use flower_cluster::txn::restored_receipt_key;
+    use flower_engine::retry::{Outcome, Receipt, unscoped_identity_key};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let (plan, root, mut east) = fixture(dir);
+    place(&root, &east, "east", "b");
+    east.deliver(TxnCommand::Begin {
+        record: Box::new(east_keyed_record("original")),
+    })
+    .unwrap();
+    drop((root, east));
+    finalize(&plan, dir).unwrap();
+    collect_original_receipt(dir);
+
+    let local = Receipt {
+        result: Some(Outcome::Value(b"[3,3]".to_vec())),
+        fingerprint: [0; 32],
+        floor: 0,
+        expires_at: 0,
+        committed: None,
+    }
+    .encode()
+    .unwrap();
+    let identity = unscoped_identity_key(&[0xfe]);
+    let east_file = dir.join("groups/east").join(GROUP_FILE);
+    {
+        let east = GroupStore::open(&east_file).unwrap();
+        let write = east.begin_write().unwrap();
+        write.put_receipt(b"b", &identity, &local).unwrap();
+        write.commit().unwrap();
+    }
+
+    finalize(&plan, dir).unwrap();
+    let root = GroupStore::open(dir.join(GROUP_FILE)).unwrap();
+    let read = root.begin_read().unwrap();
+    let address = restored_receipt_key(b"b", &[0xfe]);
+    assert!(read.meta(txn::TXN_DB, &address).unwrap().is_none());
+    assert_eq!(read.meta_u64(txn::TXN_DB, txn::RESTORED_UNTIL).unwrap(), 0);
+    let east = GroupStore::open(east_file).unwrap();
+    assert_eq!(
+        east.begin_read()
+            .unwrap()
+            .get_receipt(b"b", &identity)
+            .unwrap(),
+        Some(local)
+    );
+}
+
 #[test]
 fn expired_inherited_receipt_does_not_remove_a_new_outcome_for_the_same_key() {
-    use flower_cluster::txn::{KEEP_RECORDS, restored_receipt_key};
+    use flower_cluster::txn::restored_receipt_key;
 
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
@@ -673,24 +780,7 @@ fn expired_inherited_receipt_does_not_remove_a_new_outcome_for_the_same_key() {
 
     // A real collector removes expired coordinator records and tombstones.
     // The inherited index is still present when the same caller key is reused.
-    let now = KEEP_RECORDS.as_millis() as u64 + 1;
-    for (uid, file) in [
-        (0, dir.join(GROUP_FILE)),
-        (42, dir.join("groups/east").join(GROUP_FILE)),
-    ] {
-        let mut group = Group::open(uid, &file).unwrap();
-        let write = group.engine.store().begin_write().unwrap();
-        StateMachine::advance_expiry_clock(&write, now).unwrap();
-        write.commit().unwrap();
-        group.clock = now;
-        group
-            .deliver(TxnCommand::Collect {
-                records_before_ms: 1,
-                tombstones_before_ms: 1,
-                limit: 16,
-            })
-            .unwrap();
-    }
+    let now = collect_original_receipt(dir);
     let mut east = Group::open(42, &dir.join("groups/east").join(GROUP_FILE)).unwrap();
     record.id = "reused".into();
     east.deliver(TxnCommand::Begin {

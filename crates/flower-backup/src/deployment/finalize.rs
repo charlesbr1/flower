@@ -508,10 +508,62 @@ fn lookup(groups: &Groups, coord: &str, id: &str) -> Result<Option<CoordinatorRe
     txn::coordinator(&read, id).map_err(err)
 }
 
-fn check_controls(groups: &Groups, name: &str) -> Result<(), String> {
+fn receipt_scope<'a>(
+    receipt: &'a CoordinatorRecord,
+    key: &str,
+) -> Result<(&'a str, Vec<u8>), String> {
+    let first = receipt
+        .participants
+        .first()
+        .and_then(|p| p.dbs.iter().find(|db| db.steps.contains(&0)))
+        .ok_or("restore receipt lacks its first database at the coordinator")?;
+    let key = flower_engine::hex::decode(key).ok_or("invalid restore caller key")?;
+    Ok((&first.db, key))
+}
+
+fn check_controls(groups: &Groups, name: &str, catalog: &Catalog) -> Result<(), String> {
     let group = &groups[name];
     let read = group.engine.store().begin_read().map_err(err)?;
+    let mut index_cleanup = None;
     visit_controls(&read, |key, value| {
+        if key.starts_with(txn::RESTORED_RECEIPTS) {
+            let receipt: CoordinatorRecord =
+                serde_json::from_slice(value).map_err(|_| "invalid restore receipt")?;
+            let caller_key = receipt.key.as_deref().ok_or("unkeyed restore receipt")?;
+            let (db, raw_key) = receipt_scope(&receipt, caller_key)?;
+            if name != "root"
+                || !receipt.complete
+                || key != flower_cluster::txn::restored_receipt_key(db.as_bytes(), &raw_key)
+            {
+                return Err("misplaced or unfinished restore receipt".into());
+            }
+            let coordinator = &receipt.participants[0];
+            if let Some(owner) = groups
+                .get(&coordinator.group)
+                .filter(|g| g.uid == coordinator.uid)
+            {
+                let read = owner.engine.store().begin_read().map_err(err)?;
+                if txn::coordinator(&read, &receipt.id)
+                    .map_err(err)?
+                    .is_some_and(|r| r.key == receipt.key)
+                {
+                    return Ok(());
+                }
+            } else if !catalog
+                .groups
+                .get(&coordinator.group)
+                .is_some_and(|g| g.uid == coordinator.uid && g.receipt_drain_proven())
+            {
+                return Err("cannot verify the inherited receipt's coordinator".into());
+            }
+            // Replicated collection or a certified drain released this binding.
+            // A later transaction may reuse the key locally or at another group.
+            let write = match &index_cleanup {
+                Some(write) => write,
+                None => index_cleanup.insert(group.engine.store().begin_write().map_err(err)?),
+            };
+            write.delete_meta(txn::TXN_DB, key).map_err(err)?;
+        }
         if let Some(stored_key) = key.strip_prefix(b"txn_key\0") {
             let txid =
                 std::str::from_utf8(value).map_err(|_| "invalid retry receipt transaction ID")?;
@@ -569,14 +621,20 @@ fn check_controls(groups: &Groups, name: &str) -> Result<(), String> {
                     found = true;
                 }
             }
-            if !found {
+            // A participant can abort a delayed preparation after the coordinator
+            // collected its record. Its tombstone rejects retries and applies no data.
+            if !found && done.decision == Decision::Commit {
                 return Err(format!(
                     "group {name} has a finish outside its coordinator cut"
                 ));
             }
         }
         Ok(())
-    })
+    })?;
+    if let Some(write) = index_cleanup {
+        write.commit().map_err(err)?;
+    }
+    Ok(())
 }
 
 /// Bind complete replies to their first logical database, independently of
@@ -587,11 +645,10 @@ fn index_replies(groups: &Groups, catalog: &Catalog) -> Result<(), String> {
     let root = &groups["root"];
     let write = root.engine.store().begin_write().map_err(err)?;
     let mut latest = 0;
-    for (name, group) in groups {
+    for group in groups.values() {
         let read = group.engine.store().begin_read().map_err(err)?;
         visit_controls(&read, |row, value| {
-            let from_index = row.starts_with(txn::RESTORED_RECEIPTS);
-            if !from_index && !row.starts_with(b"txn_coord\0") {
+            if !row.starts_with(b"txn_coord\0") {
                 return Ok(());
             }
             let receipt: CoordinatorRecord =
@@ -602,28 +659,20 @@ fn index_replies(groups: &Groups, catalog: &Catalog) -> Result<(), String> {
             let Some(caller_key) = receipt.key.as_deref() else {
                 return Ok(());
             };
-            let first = receipt
-                .participants
-                .iter()
-                .flat_map(|p| &p.dbs)
-                .find(|d| d.steps.contains(&0))
-                .ok_or("restore receipt lacks first database")?;
-            let key = flower_engine::hex::decode(caller_key).ok_or("invalid restore caller key")?;
-            let address = restored_receipt_key(first.db.as_bytes(), &key);
+            let (db, key) = receipt_scope(&receipt, caller_key)?;
+            let address = restored_receipt_key(db.as_bytes(), &key);
             // Local multi-database transactions retain the ordinary caller
             // key in their first business database. A source may have accepted
             // two outcomes across a route change. Independent proposal clocks
             // cannot prove that a retained local reply and 2PC reply are disjoint.
-            let placement = catalog.partitions.get(&first.db);
+            let placement = catalog.partitions.get(db);
             let owner = placement.map_or("root", |p| p.owner.as_str());
             if !placement.is_some_and(|p| p.status == PartitionStatus::Retired)
                 && let Some(owner) = groups.get(owner)
             {
                 let read = owner.engine.store().begin_read().map_err(err)?;
                 let identity = flower_engine::retry::unscoped_identity_key(&key);
-                if let Some(bytes) = read
-                    .get_receipt(first.db.as_bytes(), &identity)
-                    .map_err(err)?
+                if let Some(bytes) = read.get_receipt(db.as_bytes(), &identity).map_err(err)?
                     && flower_engine::retry::Receipt::decode(&bytes)
                         .map_err(err)?
                         .result
@@ -634,37 +683,16 @@ fn index_replies(groups: &Groups, catalog: &Catalog) -> Result<(), String> {
             }
             // Keep the persisted deadline bound for image compatibility. Zero identifies an empty index.
             latest = latest.max(restored_until(&receipt));
-            if from_index {
-                if name != "root" || row != address.as_slice() {
-                    return Err("misplaced restore receipt".into());
-                }
-                // Root's inherited row is already in the write transaction.
-                // Its pinned pre-write value must never overwrite a newer native reply.
-                return Ok(());
-            }
             if let Some(old) = write.meta(txn::TXN_DB, &address).map_err(err)? {
+                if old == value {
+                    return Ok(());
+                }
                 let known: CoordinatorRecord =
                     serde_json::from_slice(&old).map_err(|_| "invalid indexed receipt")?;
                 if known.id != receipt.id {
-                    // A distinct native outcome can supersede an inherited one
-                    // only at the same coordinator, after its old record was
-                    // collected and the replicated key now resolves to the new ID.
-                    // Independent groups' proposal clocks prove no such order.
-                    let same_coordinator = known
-                        .participants
-                        .first()
-                        .is_some_and(|p| p.group == *name && p.uid == group.uid);
-                    if !same_coordinator
-                        || txn::coordinator(&read, &known.id).map_err(err)?.is_some()
-                        || !txn::by_key(&read, caller_key)
-                            .map_err(err)?
-                            .is_some_and(|r| r.id == receipt.id)
-                    {
-                        return Err(
-                            "caller key identifies two retained outcomes for the same database"
-                                .into(),
-                        );
-                    }
+                    return Err(
+                        "caller key identifies two retained outcomes for the same database".into(),
+                    );
                 }
             }
             write.set_meta(txn::TXN_DB, &address, value).map_err(err)?;
@@ -728,7 +756,7 @@ pub fn finalize(replacement: &Replacement, images: &Path) -> Result<(), String> 
     validate_receipt_drains(&groups, &catalog)?;
     let names = groups.keys().cloned().collect::<Vec<_>>();
     for name in &names {
-        check_controls(&groups, name)?;
+        check_controls(&groups, name, &catalog)?;
     }
     for name in names {
         let read = groups[&name].engine.store().begin_read().map_err(err)?;

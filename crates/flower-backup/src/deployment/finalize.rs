@@ -632,8 +632,7 @@ fn index_replies(groups: &Groups, catalog: &Catalog) -> Result<(), String> {
                     return Err("caller key identifies retained local and distributed outcomes for the same database".into());
                 }
             }
-            // This is a conservative fast-path bound. The public lookup checks
-            // the individual receipt's own deadline, including after a long restore.
+            // Keep the persisted deadline bound for image compatibility. Zero identifies an empty index.
             latest = latest.max(restored_until(&receipt));
             if from_index {
                 if name != "root" || row != address.as_slice() {

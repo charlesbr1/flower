@@ -3,10 +3,10 @@
 //! header, against a local hyper server that serves HTTP/1.1 and
 //! HTTP/2 on one port and counts the connections it accepts.
 
-use std::convert::Infallible;
-#[path = "fixtures/tls/mod.rs"]
+#[path = "../src/testing/conformance/tls.rs"]
 mod tls;
 
+use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -198,7 +198,7 @@ async fn version(client: &FlowerClient) -> Result<String, FlowerError> {
 
 #[tokio::test]
 async fn https_with_a_ca_file_negotiates_http2() {
-    let trusted = tls::localhost();
+    let trusted = tls::localhost().unwrap();
     let server = serve(Some(acceptor(trusted.path()))).await;
     let client = FlowerClient::builder(&server.base)
         .ca_file(trusted.path().join("ca.crt"))
@@ -220,7 +220,7 @@ async fn https_with_a_ca_file_negotiates_http2() {
 #[tokio::test]
 async fn https_refuses_servers_its_roots_do_not_vouch_for() {
     // No extra root: the test CA is unknown to the platform.
-    let trusted = tls::localhost();
+    let trusted = tls::localhost().unwrap();
     let server = serve(Some(acceptor(trusted.path()))).await;
     let plain = FlowerClient::builder(&server.base).build().unwrap();
     let error = version(&plain).await.unwrap_err();
@@ -229,7 +229,7 @@ async fn https_refuses_servers_its_roots_do_not_vouch_for() {
         "{error:?}"
     );
     // A leaf signed by a root the client does not trust.
-    let other = tls::localhost();
+    let other = tls::localhost().unwrap();
     let untrusted = serve(Some(acceptor(other.path()))).await;
     let client = client(
         &untrusted.base,

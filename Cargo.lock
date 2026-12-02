@@ -1363,7 +1363,6 @@ dependencies = [
  "futures-util",
  "getrandom 0.2.17",
  "libc",
- "rcgen",
  "reqwest 0.13.5",
  "rustc-demangle",
  "serde",

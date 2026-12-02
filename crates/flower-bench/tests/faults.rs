@@ -29,6 +29,7 @@ use flower_client::client::{FlowerClient, MutationOptions, MutationResult, Reque
 use flower_client::error::FlowerError;
 use flower_client::partitions::PartitionInfo;
 use flower_client::retry::Retry;
+use flower_client::testing::conformance::tls;
 use flower_client::transaction::{TransactionOptions, TransactionResult, TransactionStep};
 use flower_client::transport::{Credentials, HttpTransport, Transport, TransportOptions};
 use serde_json::{Value, json};
@@ -1285,9 +1286,6 @@ async fn a_transaction_across_groups_stays_whole_through_a_frozen_participant_an
     cluster.shutdown().await;
 }
 
-#[path = "../../flower-client/tests/fixtures/tls/mod.rs"]
-mod tls;
-
 /// Write task `key` through member `index` alone, which forwards it to
 /// the leader over the Raft port.
 async fn put_through(cluster: &Cluster, index: usize, key: &str, title: &str) {
@@ -1382,7 +1380,7 @@ async fn raft_answer(addr: SocketAddr, ca: Option<&Path>, hello: &[u8]) -> Optio
 #[tokio::test(flavor = "multi_thread")]
 async fn members_speak_tls_on_both_ports_through_forwarding_and_a_leader_kill() {
     let _turn = TURN.lock().await;
-    let dir = tls::localhost();
+    let dir = tls::localhost().unwrap();
     let files = TlsFiles {
         cert: dir.path().join("node.crt"),
         key: dir.path().join("node.key"),

@@ -18,6 +18,8 @@ use openraft::BasicNode;
 use serde::{Deserialize, Serialize};
 
 mod finalize;
+mod replay;
+pub use replay::ReplayScratch;
 pub use finalize::finalize;
 
 const MARKER: &str = "restore-deployment-v1.json";

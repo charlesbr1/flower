@@ -83,6 +83,15 @@ impl RecoveryStore {
         self.read_at(&path, DOMAIN, sequence).await
     }
 
+    /// Bind an operator plan to the original serialized record. New optional
+    /// fields with defaults must not invalidate previously sealed plans.
+    pub async fn record_digest(&self, sequence: u64) -> Result<String, BackupError> {
+        let raw: Box<serde_json::value::RawValue> = self.read(sequence).await?;
+        Ok(flower_engine::hex::encode(&flower_crypto::hash::sha256(
+            raw.get().as_bytes(),
+        )))
+    }
+
     pub async fn read_plan<T: DeserializeOwned>(&self, operation: &str) -> Result<T, BackupError> {
         let path = self.plan_path(operation)?;
         self.read_at(&path, path.as_ref(), 0).await

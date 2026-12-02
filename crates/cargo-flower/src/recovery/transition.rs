@@ -133,17 +133,17 @@ pub(super) async fn timeline(a: &Archive, token: &str, g: &str) -> Result<()> {
         .map(|e| Ok(json!({"index":e.index,"kind":e.kind,"operation_hash":digest(&e.id)?})))
         .collect::<Result<Vec<_>>>()?;
     print(
-        json!({"token":token,"group":g,"uid":c.target.group.uid,"incarnation":c.target.incarnation,"floor":c.floor,"through":c.target.index,"events":list}),
+        json!({"token":token,"group":g,"uid":c.target.group.uid,"incarnation":c.target.incarnation,"floor":c.floor(),"through":c.target.index,"events":list}),
     )
 }
 
 pub(super) async fn cut(a: &Archive, r: &mut Record, s: &select::Slice) -> Result<()> {
-    if s.through < r.groups[&s.group].floor {
+    if s.through < r.groups[&s.group].floor() {
         return Err("transition precedes this witness interval; select an earlier token".into());
     }
     let mut logs = BTreeMap::new();
     for (g, c) in &r.groups {
-        logs.insert(g.clone(), events(a, c, c.floor).await?);
+        logs.insert(g.clone(), events(a, c, c.floor()).await?);
     }
     let mut pivots = logs[&s.group].iter().filter(|e| {
         matches!(e.kind, Kind::Cutover | Kind::Decide)
@@ -178,7 +178,7 @@ pub(super) async fn cut(a: &Archive, r: &mut Record, s: &select::Slice) -> Resul
             // untouched participant may already be prepared at the lower cut.
             log.iter()
                 .find(|e| e.kind == Kind::Prepare)
-                .map_or(c.floor, |e| e.index)
+                .map_or(c.floor(), |e| e.index)
         } else {
             // The source acknowledges its freeze before root advances to
             // Importing. The destination seals the rest before root cuts over.
@@ -187,7 +187,7 @@ pub(super) async fn cut(a: &Archive, r: &mut Record, s: &select::Slice) -> Resul
                 .iter()
                 .find(|e| e.kind == Kind::Seal && rest.is_none_or(|x| e.index > x.index));
             let freeze = log.iter().find(|e| e.kind == Kind::Freeze);
-            freeze.or(seal).map_or(c.floor, |e| e.index)
+            freeze.or(seal).map_or(c.floor(), |e| e.index)
         };
         c.target.index = index;
         c.segments.retain(|x| x.first <= index);

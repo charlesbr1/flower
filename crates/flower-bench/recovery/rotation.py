@@ -1,0 +1,69 @@
+#!/usr/bin/env python3
+"""Exercise the operator's key rotation, UTC selection and resume commands."""
+import argparse
+import datetime
+import json
+from pathlib import Path
+import tempfile
+import time
+
+from drill import Archive
+from exercise import Members, command
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--server", required=True, type=Path)
+    parser.add_argument("--guest", required=True, type=Path)
+    args = parser.parse_args()
+    binary, guest = args.server.resolve(), args.guest.resolve()
+    with tempfile.TemporaryDirectory(prefix="flower-key-drill-") as tmp:
+        root = Path(tmp)
+        source = Members(binary, root/"source", 1)
+        archive = Archive(binary, root, source.env)
+        source.options += ["--multi-group-recovery","--backup-dir",str(archive.objects),
+                           "--keystore",str(archive.key),"--kek-file",str(archive.kek)]
+        peers = root/"peers.json"
+        peers.write_text(json.dumps(source.peers()))
+        plan = root/"point.plan"
+        try:
+            source.start()
+            source.create(0,guest)
+            source.mutate("bank0","add",{"name":"balance","by":19},"fund")
+            a=archive.run("create","--endpoint",source.url(0),"--clock-error-ms","0","--point","e"*32)
+            until_ms=int(time.time()*1000)+5
+            time.sleep(.025)
+            b=archive.run("tick","--endpoint",source.url(0),"--clock-error-ms","0")
+            if a["stable_utc_ms"] is not None:
+                until_ms=a["stable_utc_ms"][0]
+            elif b["stable_utc_ms"] is not None:
+                a=b
+                until_ms=b["stable_utc_ms"][0]
+            else:
+                assert a["positions"]==b["positions"],(a,b)
+            iso=datetime.datetime.fromtimestamp(until_ms/1000,datetime.timezone.utc).isoformat(timespec="milliseconds")
+            selected=archive.run("plan","--at-utc",iso,"--peers",peers,"--out",plan)
+            assert selected["resolved"]["positions"]==a["positions"]
+            live=archive.run("status","--endpoint",source.url(0))
+            assert live["groups"]["root"]["live_lag_entries"]>=0
+            assert len(archive.run("list"))==2
+        finally:
+            source.stop()
+        rotated=archive.run("rotate","--group","root")
+        assert rotated["current"]>rotated["previous"]
+        passes=0
+        while True:
+            result=archive.run("reseal","--group","root","--budget","8")
+            passes+=1
+            if result["moved_objects"]==0:break
+            assert passes<256
+        archive.run("verify","--plan",plan)
+        member=root/"new-member"
+        archive.run("restore","--plan",plan,"--member","1","--dir",member)
+        archive.run("resume","--plan",plan,"--member","1","--dir",member)
+        print(json.dumps({"selected_utc":iso,"positions":a["positions"],"rotation":rotated,
+                          "reseal_passes":passes,"resumed_member":1}))
+
+
+if __name__=="__main__":
+    main()

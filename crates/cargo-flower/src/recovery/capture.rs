@@ -227,7 +227,7 @@ async fn collect(
         components.insert(
             name.clone(),
             Component {
-                floor: base.probe.index,
+                floor: Some(base.probe.index),
                 target: base.probe.clone(),
                 base,
                 segments: vec![],
@@ -244,6 +244,14 @@ async fn collect(
     let start = now()?;
     let low = sweep(&client, &groups).await?;
     let low_done = now()?;
+    // Give a quiet deployment a representable UTC interval even on loopback.
+    // No leader, mutex or admission permit is held during the observation.
+    if let Some(error) = online.clock_error_ms {
+        tokio::time::sleep(Duration::from_millis(
+            error.saturating_mul(2).saturating_add(4).min(100),
+        ))
+        .await;
+    }
     let mid = sweep(&client, &groups).await?;
     let high_start = now()?;
     let high = sweep(&client, &groups).await?;
@@ -299,11 +307,11 @@ async fn collect(
             }
         }
         c.segments.extend(data);
-        c.floor = if common_anchor {
+        c.floor = Some(if common_anchor {
             c.target.index
         } else {
             m.index
-        };
+        });
         c.target = m.clone();
         witness.insert(
             name.clone(),
@@ -340,7 +348,7 @@ async fn collect(
     // above has authenticated; no old view needs downloading again.
     if full_drill {
         let layout = select::validation_layout(&r)?;
-        let dir = tempfile::tempdir().map_err(err)?;
+        let dir = a.scratch()?;
         a.materialize(&r, &layout, dir.path()).await?;
     }
     Ok(r)
@@ -370,4 +378,59 @@ pub(super) async fn publish(a: &Archive, online: &Online, point: Option<String>)
         }
     }
     Err("concurrent collectors advanced the stream five times; retry".into())
+}
+
+/// Keep the last authenticated prefix in the running collector. Competing
+/// operators still arbitrate at a conditional slot create. Storage errors
+/// discard this cache, so a response lost after publication is rediscovered.
+pub(super) async fn watch(
+    a: &Archive,
+    online: &Online,
+    interval_ms: u64,
+    base_ms: u64,
+) -> Result<()> {
+    let mut previous: Option<Record> = None;
+    let mut last_base = None;
+    loop {
+        let attempt = async {
+            if previous.is_none() {
+                last_base = None;
+                let slots = a.store.slots().await.map_err(err)?;
+                for slot in slots.into_iter().rev() {
+                    let r = a.record(slot).await?;
+                    if previous.is_none() {
+                        previous = Some(r.clone());
+                    }
+                    if r.point.is_some() {
+                        last_base = Some(r.observed_to_ms);
+                        break;
+                    }
+                }
+            }
+            let time = now()?;
+            let point = last_base
+                .is_none_or(|t| time.saturating_sub(t) >= base_ms)
+                .then(new_id);
+            let record = collect(a, online, previous.as_ref(), point).await?;
+            if !a.store.append(record.slot, &record).await.map_err(err)? {
+                return Err("another collector published first".into());
+            }
+            Ok::<_, String>(record)
+        }
+        .await;
+        match attempt {
+            Ok(r) => {
+                print(r.summary())?;
+                if r.point.is_some() {
+                    last_base = Some(r.observed_to_ms);
+                }
+                previous = Some(r);
+            }
+            Err(e) => {
+                previous = None;
+                eprintln!("coverage blocked: {e}");
+            }
+        }
+        tokio::select! { _=tokio::signal::ctrl_c()=>return Ok(()), _=tokio::time::sleep(Duration::from_millis(interval_ms))=>{}}
+    }
 }

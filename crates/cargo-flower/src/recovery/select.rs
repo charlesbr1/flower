@@ -71,8 +71,27 @@ fn select<'a>(records: &'a [Record], target: &Target) -> Result<&'a Record> {
             exact.push(r);
         }
     }
+    let mut watermark = 0;
+    let mut regressed = false;
+    for r in records {
+        if let Some(error) = r.clock_error_ms {
+            let end = r.observed_to_ms.saturating_add(error);
+            if end < r.observed_from_ms.saturating_sub(error) || end < watermark {
+                regressed = true;
+            }
+            watermark = watermark.max(r.observed_to_ms.saturating_sub(error));
+        }
+    }
     if let Some(&first) = exact.first()
+        && !regressed
         && exact.iter().all(|r| same_cut(r, first))
+        && records.iter().all(|r| {
+            same_cut(r, first)
+                || r.clock_error_ms.is_none_or(|error| {
+                    at < r.observed_from_ms.saturating_sub(error)
+                        || at > r.observed_to_ms.saturating_add(error)
+                })
+        })
     {
         return Ok(first);
     }
@@ -91,8 +110,15 @@ fn select<'a>(records: &'a [Record], target: &Target) -> Result<&'a Record> {
         .filter(|r| r.observed_from_ms <= at && at <= r.observed_to_ms)
         .map(Record::token)
         .collect();
+    let reason = if regressed {
+        "collector UTC bounds regressed"
+    } else if before.is_none() && inside.is_empty() || after.is_none() && inside.is_empty() {
+        "outside the observed UTC window"
+    } else {
+        "ambiguous or unwitnessed instant"
+    };
     Err(format!(
-        "UTC millisecond {at} has no unique certified cut; select --token explicitly: {}",
+        "UTC millisecond {at}: {reason}; select --token explicitly: {}",
         json!({"before":before.map(Record::token),"overlapping":inside,"after":after.map(Record::token),"oldest":records[0].token(),"latest":latest.token()})
     ))
 }
@@ -252,7 +278,7 @@ pub(super) async fn plan(a: &Archive, mut target: Target, peers: &Path, out: &Pa
     let peers: BTreeMap<u64, String> =
         serde_json::from_slice(&std::fs::read(peers).map_err(err)?).map_err(err)?;
     let operation = new_id();
-    let record_digest = digest(r)?;
+    let record_digest = a.store.record_digest(r.slot).await.map_err(err)?;
     let binding = digest(&(&record_digest, &slice, &peers, &operation))?;
     let replacement = layout(&selected, peers, operation, binding)?;
     let plan = Plan {
@@ -265,7 +291,7 @@ pub(super) async fn plan(a: &Archive, mut target: Target, peers: &Path, out: &Pa
         replacement,
     };
     // Verify every object and finalize in isolation before issuing the plan.
-    let scratch = tempfile::tempdir().map_err(err)?;
+    let scratch = a.scratch()?;
     let timings = a
         .materialize(&selected, &plan.replacement, scratch.path())
         .await?;
@@ -301,20 +327,26 @@ pub(super) async fn apply(a: &Archive, path: &Path, dest: Option<(u64, &Path)>) 
     if std::fs::metadata(path).map_err(err)?.len() > 16 << 20 {
         return Err("oversized plan".into());
     }
-    let locator: Locator =
-        serde_json::from_slice(&std::fs::read(path).map_err(err)?).map_err(err)?;
-    if locator.version != 1 || locator.generation != a.generation {
-        return Err("foreign restore plan reference".into());
-    }
-    let plan: Plan = a.store.read_plan(&locator.operation).await.map_err(err)?;
-    if digest(&plan)? != locator.digest || plan.replacement.operation != locator.operation {
-        return Err("substituted restore plan".into());
-    }
+    let bytes = std::fs::read(path).map_err(err)?;
+    let plan: Plan = if bytes.starts_with(flower_crypto::aead::STREAM_MAGIC) {
+        let key = BackupKey::open(&a.keystore, a.kek).map_err(err)?;
+        serde_json::from_slice(&key.open_sealed(&bytes).map_err(err)?).map_err(err)?
+    } else {
+        let locator: Locator = serde_json::from_slice(&bytes).map_err(err)?;
+        if locator.version != 1 || locator.generation != a.generation {
+            return Err("foreign restore plan reference".into());
+        }
+        let plan: Plan = a.store.read_plan(&locator.operation).await.map_err(err)?;
+        if digest(&plan)? != locator.digest || plan.replacement.operation != locator.operation {
+            return Err("substituted restore plan".into());
+        }
+        plan
+    };
     if plan.version != 1 || plan.generation != a.generation {
         return Err("foreign restore plan".into());
     }
     let mut r = a.record(plan.slot).await?;
-    if plan.record_digest != digest(&r)? {
+    if plan.record_digest != a.store.record_digest(r.slot).await.map_err(err)? {
         return Err("global manifest changed since planning".into());
     }
     verify_witness(a, &r).await?;
@@ -322,11 +354,16 @@ pub(super) async fn apply(a: &Archive, path: &Path, dest: Option<(u64, &Path)>) 
         project(a, &mut r, s).await?;
     }
     plan.replacement.validate()?;
-    let scratch = tempfile::tempdir().map_err(err)?;
-    let timings = a.materialize(&r, &plan.replacement, scratch.path()).await?;
-    if let Some((id, d)) = dest {
+    let timings = if let Some((id, d)) = dest {
+        let scratch = deployment::ReplayScratch::open(&a.scratch_dir, &plan.replacement, id)?;
+        let timings = a.materialize(&r, &plan.replacement, scratch.path()).await?;
         deployment::install(&plan.replacement, scratch.path(), id, d)?;
-    }
+        scratch.finish()?;
+        timings
+    } else {
+        let scratch = a.scratch()?;
+        a.materialize(&r, &plan.replacement, scratch.path()).await?
+    };
     print(
         json!({"operation":plan.replacement.operation,"verified":true,"timings":timings,"resolved":resolved(&r,plan.target.as_ref()),"member":dest.map(|(id,_)|id)}),
     )
@@ -337,6 +374,7 @@ pub(super) async fn status(
     max_age: Option<u64>,
     client: Option<&FlowerClient>,
 ) -> Result<()> {
+    let mut audited = Audited::default();
     let mut admissible = Vec::new();
     let mut gaps = Vec::new();
     let mut last = None;
@@ -348,7 +386,7 @@ pub(super) async fn status(
         prior_slot = slot;
         let checked = async {
             let r = a.record(slot).await?;
-            validate(a, &r).await?;
+            audited.record(a, &r).await?;
             Ok::<_, String>(r)
         }
         .await;
@@ -417,45 +455,92 @@ fn resolved(r: &Record, slice: Option<&Slice>) -> Value {
 
 async fn validate(a: &Archive, r: &Record) -> Result<()> {
     verify_witness(a, r).await?;
-    let scratch = tempfile::tempdir().map_err(err)?;
+    let scratch = a.scratch()?;
     a.materialize(r, &validation_layout(r)?, scratch.path())
         .await
         .map(|_| ())
 }
 
-async fn verify_witness(a: &Archive, r: &Record) -> Result<()> {
-    for (g, c) in &r.groups {
-        let w = r
-            .witness
-            .get(g)
-            .ok_or_else(|| format!("{g}: missing progress witness"))?;
-        if w.low > c.target.index || c.target.index > w.high {
-            return Err(format!("{g}: invalid witness bounds"));
+#[derive(Default)]
+struct Audited {
+    verified: std::collections::BTreeSet<String>,
+}
+impl Audited {
+    fn remember(&mut self, hash: String) {
+        if self.verified.len() >= 8192 {
+            self.verified.clear();
         }
-        let mut at = w.low;
-        let driver = a.driver(&c.target.group)?;
-        for seg in &w.proof {
-            if seg.first > at.saturating_add(1)
-                || seg.last <= at
-                || seg.group != c.target.group
-                || seg.incarnation != c.target.incarnation
-            {
-                return Err(format!("{g}: broken proof after {at}"));
-            }
+        self.verified.insert(hash);
+    }
+    async fn segment(&mut self, driver: &Driver, seg: &RecoverySegment) -> Result<()> {
+        let hash = digest(&("segment", seg))?;
+        if !self.verified.contains(&hash) {
             driver
                 .read_recovery_segment(seg)
                 .await
-                .map_err(|e| format!("{g}: {}: {e}", seg.object))?;
-            at = seg.last;
+                .map_err(|e| format!("{} {}: {e}", seg.group, seg.object))?;
+            self.remember(hash);
         }
-        if at != w.high {
-            return Err(format!(
-                "{g}: incomplete proof, ends at {at} instead of {}",
-                w.high
-            ));
-        }
+        Ok(())
     }
-    Ok(())
+    async fn record(&mut self, a: &Archive, r: &Record) -> Result<()> {
+        for c in r.groups.values() {
+            let driver = a.driver(&c.target.group)?;
+            let hash = digest(&("base", &c.base))?;
+            if !self.verified.contains(&hash) {
+                let scratch = a.scratch()?;
+                driver
+                    .restore_recovery_group(
+                        &scratch.path().join("group.redb"),
+                        &c.base,
+                        &[],
+                        c.base.probe.index,
+                    )
+                    .await
+                    .map_err(|e| format!("{}: {e}", c.target.group))?;
+                self.remember(hash);
+            }
+            capture::chain(&c.target, c.base.probe.index, c.target.index, &c.segments)?;
+            for seg in &c.segments {
+                self.segment(&driver, seg).await?;
+            }
+        }
+        self.witness(a, r).await
+    }
+    async fn witness(&mut self, a: &Archive, r: &Record) -> Result<()> {
+        for (g, c) in &r.groups {
+            let w = r
+                .witness
+                .get(g)
+                .ok_or_else(|| format!("{g}: missing progress witness"))?;
+            if w.low > c.target.index || c.target.index > w.high {
+                return Err(format!("{g}: invalid witness bounds"));
+            }
+            let mut at = w.low;
+            let driver = a.driver(&c.target.group)?;
+            for seg in &w.proof {
+                if seg.first > at.saturating_add(1)
+                    || seg.last <= at
+                    || seg.group != c.target.group
+                    || seg.incarnation != c.target.incarnation
+                {
+                    return Err(format!("{g}: broken proof after {at}"));
+                }
+                self.segment(&driver, seg).await?;
+                at = seg.last;
+            }
+            if at != w.high {
+                return Err(format!(
+                    "{g}: incomplete proof, ends at {at} instead of {}",
+                    w.high
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+async fn verify_witness(a: &Archive, r: &Record) -> Result<()> {
+    Audited::default().witness(a, r).await
 }
 
 fn utc_ms(s: &str) -> Result<u64> {

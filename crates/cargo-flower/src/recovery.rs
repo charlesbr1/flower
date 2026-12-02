@@ -51,6 +51,9 @@ pub(super) struct Args {
     /// Operator-generated 128-bit archive generation, lowercase hex.
     #[arg(long, env = "FLOWER_RECOVERY_GENERATION")]
     generation: String,
+    /// Private replay volume. Apply a filesystem quota to bound temporary space.
+    #[arg(long, env = "FLOWER_RECOVERY_SCRATCH_DIR")]
+    scratch_dir: Option<PathBuf>,
     #[command(flatten)]
     guest: GuestArgs,
     #[command(subcommand)]
@@ -93,6 +96,18 @@ enum Op {
         base_ms: u64,
     },
     List,
+    /// Rotate the group's backup data key, retaining earlier versions.
+    Rotate {
+        #[arg(long)]
+        group: String,
+    },
+    /// Reseal at most this many immutable objects under the current version.
+    Reseal {
+        #[arg(long)]
+        group: String,
+        #[arg(long, default_value_t = 64)]
+        budget: usize,
+    },
     /// Inspect protocol events and Raft indices without dumping business payloads.
     Timeline {
         #[arg(long)]
@@ -139,7 +154,8 @@ enum Op {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Component {
     base: RecoveryBase,
-    floor: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    floor: Option<u64>,
     segments: Vec<RecoverySegment>,
     target: RecoveryProbe,
 }
@@ -157,6 +173,7 @@ struct Witness {
 struct Record {
     version: u8,
     slot: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     publication: String,
     generation: String,
     point: Option<String>,
@@ -168,8 +185,17 @@ struct Record {
     witness: BTreeMap<String, Witness>,
 }
 
+impl Component {
+    fn floor(&self) -> u64 {
+        self.floor.unwrap_or(self.target.index)
+    }
+}
+
 impl Record {
     fn token(&self) -> String {
+        if self.publication.is_empty() {
+            return format!("{}.{:020}", self.generation, self.slot);
+        }
         format!("{}.{:020}.{}", self.generation, self.slot, self.publication)
     }
     fn positions(&self) -> BTreeMap<&str, u64> {
@@ -195,6 +221,7 @@ impl Record {
 }
 
 struct Archive {
+    scratch_dir: PathBuf,
     location: BackupLocation,
     keystore: PathBuf,
     kek: [u8; 32],
@@ -212,7 +239,12 @@ impl Archive {
         let key = BackupKey::open(&args.store.keystore, kek).map_err(err)?;
         let objects = location.open_with_fsync(false, true)?;
         let store = RecoveryStore::new(objects, key, &args.generation).map_err(err)?;
+        let scratch_dir = args.scratch_dir.clone().unwrap_or_else(std::env::temp_dir);
+        if !scratch_dir.is_dir() {
+            return Err("scratch volume must be an existing directory".into());
+        }
         Ok(Self {
+            scratch_dir,
             location,
             keystore: args.store.keystore.clone(),
             kek,
@@ -222,19 +254,36 @@ impl Archive {
         })
     }
 
+    fn scratch(&self) -> Result<tempfile::TempDir> {
+        tempfile::Builder::new()
+            .prefix("flower-recovery-")
+            .tempdir_in(&self.scratch_dir)
+            .map_err(err)
+    }
+
+    fn location_for(&self, g: &str) -> Result<(BackupLocation, PathBuf)> {
+        flower_cluster::group::validate_name(g)?;
+        if g == "root" {
+            return Ok((self.location.clone(), self.keystore.clone()));
+        }
+        let mut path = self.keystore.clone().into_os_string();
+        path.push(format!(".{g}"));
+        Ok((
+            self.location.join(&format!("groups/{g}")),
+            PathBuf::from(path),
+        ))
+    }
+
     fn driver(&self, g: &GroupId) -> Result<Driver> {
         GroupId::new(&g.name, g.uid)?;
-        let (location, key) = if g.is_root() {
-            (self.location.clone(), self.keystore.clone())
-        } else {
-            let mut k = self.keystore.clone().into_os_string();
-            k.push(format!(".{}", g.name));
-            (
-                self.location.join(&format!("groups/{}", g.name)),
-                PathBuf::from(k),
-            )
-        };
-        Driver::offline(location.open(false)?, &key, self.kek, self.runtimes.clone()).map_err(err)
+        let (location, key) = self.location_for(&g.name)?;
+        Driver::offline(
+            location.open_with_fsync(false, true)?,
+            &key,
+            self.kek,
+            self.runtimes.clone(),
+        )
+        .map_err(err)
     }
 
     async fn record(&self, slot: u64) -> Result<Record> {
@@ -338,29 +387,38 @@ pub(super) async fn run(args: Args) -> Result<()> {
             if interval_ms == 0 || base_ms == 0 {
                 return Err("intervals must be positive".into());
             }
-            loop {
-                let attempt = async {
-                    let latest_base = a
-                        .records()
-                        .await?
-                        .into_iter()
-                        .rev()
-                        .find(|r| r.point.is_some());
-                    let time = now()?;
-                    let point = latest_base
-                        .is_none_or(|r| time.saturating_sub(r.observed_to_ms) >= base_ms)
-                        .then(new_id);
-                    capture::publish(&a, &online, point).await
-                }
-                .await;
-                match attempt {
-                    Ok(r) => print(r.summary())?,
-                    Err(e) => eprintln!("coverage blocked: {e}"),
-                }
-                tokio::select! { _=tokio::signal::ctrl_c()=>return Ok(()), _=tokio::time::sleep(Duration::from_millis(interval_ms))=>{}}
-            }
+            capture::watch(&a, &online, interval_ms, base_ms).await
         }
         Op::Timeline { token, group } => transition::timeline(&a, &token, &group).await,
+        Op::Rotate { group } => {
+            let (_, path) = a.location_for(&group)?;
+            let key = BackupKey::open(&path, a.kek).map_err(err)?;
+            let previous = key.current().map_err(err)?;
+            if previous == 0 {
+                return Err(format!("{group}: no existing backup key"));
+            }
+            let current = key.rotate().map_err(err)?;
+            print(json!({"group":group,"previous":previous,"current":current}))
+        }
+        Op::Reseal { group, budget } => {
+            let (loc, key) = a.location_for(&group)?;
+            if budget == 0 || !key.is_file() {
+                return Err(
+                    "reseal requires an existing group keystore and a positive budget".into(),
+                );
+            }
+            let driver = Driver::offline(
+                loc.open_with_fsync(false, true)?,
+                &key,
+                a.kek,
+                a.runtimes.clone(),
+            )
+            .map_err(err)?;
+            let result = driver.reencrypt(budget).await.map_err(err)?;
+            print(
+                json!({"group":group,"moved_objects":result.moved_objects,"manifests":result.manifests,"segments":result.segments}),
+            )
+        }
         Op::List => print(json!(
             a.records()
                 .await?

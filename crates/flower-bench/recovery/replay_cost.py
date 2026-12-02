@@ -37,8 +37,11 @@ def restore(binary, archive, root, label, selector, expected, base):
         fresh = members.transfer("post-restore", 1)
         assert fresh["value"] == [-expected - 1, expected + 1] and not fresh["duplicate"]
         end = CLOCK()
+        route = verified["result"]["resolved"]
+        assert route["positions"] == resolved["positions"]
+        assert route["base_indices"] == base and route["previous_base_indices"] is None
         return dict(target=label, positions=resolved["positions"], transfers=expected,
-                    replay_entries=sum(n - base[g] for g, n in resolved["positions"].items()),
+                    replay_entries=sum(n - route["base_indices"][g] for g, n in route["positions"].items()),
                     plan_ms=1000 * (planned - start), verify_ms=1000 * (checked - planned),
                     install_ms=1000 * (installed - checked), bootstrap_ms=1000 * (ready - installed),
                     recovery_start_to_new_transfer_ms=1000 * (end - start),

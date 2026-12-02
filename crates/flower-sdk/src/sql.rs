@@ -6,7 +6,7 @@ use alloc::{string::String, vec, vec::Vec};
 use core::marker::PhantomData;
 
 use crate::schema::Schema;
-use crate::{Component, FlowerType, HostOp, ReadCtx, Result, Value, fail};
+use crate::{Component, FlowerType, HostOp, MutationCtx, ReadCtx, Result, Value, fail};
 
 /// Maximum bytes in one request-time SQL statement.
 pub const MAX_SQL_BYTES: usize = 16_384;
@@ -177,6 +177,78 @@ impl<P: FlowerType, R: FlowerType> SqlQuery<P, R> {
 
 impl<P: FlowerType, R: FlowerType> Component for SqlQuery<P, R> {
     fn sql(&self) -> Option<&SqlDef> {
+        Some(&self.definition)
+    }
+}
+
+/// Manifest declaration for an indexed write bound at deployment.
+#[derive(Clone, Copy, Debug)]
+pub struct SqlWriteDef {
+    pub name: &'static str,
+    pub statement: &'static str,
+    pub params: Schema,
+    pub budget: SqlBudget,
+    /// Maximum distinct, visible rows the statement may target.
+    pub targets: u32,
+}
+
+/// A named write over one local collection. Register it as an App component.
+pub struct SqlWrite<P> {
+    definition: SqlWriteDef,
+    marker: PhantomData<fn(P)>,
+}
+
+impl<P: FlowerType> SqlWrite<P> {
+    /// Require exact primary-key or complete index equality. Both physical
+    /// candidates and visible targets have independent, inclusive ceilings.
+    pub const fn new(
+        name: &'static str,
+        statement: &'static str,
+        budget: SqlBudget,
+        targets: u32,
+    ) -> Self {
+        Self {
+            definition: SqlWriteDef {
+                name,
+                statement,
+                params: P::SCHEMA,
+                budget,
+                targets,
+            },
+            marker: PhantomData,
+        }
+    }
+
+    /// Return the number of directly targeted rows, including unchanged assignments.
+    /// The count excludes cascades and hooks. A recoverable statement error
+    /// rolls back the batch and lets the caller continue its mutation. Fatal
+    /// failures and commit-time constraints can still abort the whole mutation.
+    pub fn run(&self, ctx: &mut MutationCtx<'_, '_>, params: &P) -> Result<u32> {
+        u32::decode(ctx.host_op(
+            HostOp::SqlWrite,
+            Value::Array(vec![
+                Value::from(self.definition.name),
+                params.encode()?,
+                Value::Bool(false),
+            ]),
+        )?)
+    }
+
+    /// Describe the bound plan without selecting or changing rows.
+    pub fn explain(&self, ctx: &mut impl ReadCtx) -> Result<Value> {
+        ctx.host_op(
+            HostOp::SqlWrite,
+            Value::Array(vec![
+                Value::from(self.definition.name),
+                Value::Null,
+                Value::Bool(true),
+            ]),
+        )
+    }
+}
+
+impl<P: FlowerType> Component for SqlWrite<P> {
+    fn sql_write(&self) -> Option<&SqlWriteDef> {
         Some(&self.definition)
     }
 }

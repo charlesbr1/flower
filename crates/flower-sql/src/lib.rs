@@ -1,6 +1,6 @@
-//! A bounded, read-only SQL dialect. Named plans, including foreign-key joins,
-//! bind at deployment. Scoped endpoints bind single-collection statements at
-//! request time. Evaluation sees only policy-filtered rows supplied by the host.
+//! Bounded SQL reads, named foreign-key joins and indexed set writes. Named plans
+//! bind at deployment. Scoped endpoints bind single-collection reads at request time.
+//! Evaluation sees only policy-filtered rows supplied by the host.
 //! All scans, expression work and retained bytes have explicit ceilings.
 
 #![no_std]
@@ -9,7 +9,9 @@ extern crate alloc;
 mod access;
 mod dynamic;
 mod parse;
+mod write;
 pub use access::{Access, Index};
+pub use write::{WriteOperation, WritePlan, WriteSelector, write_collection};
 
 use alloc::{
     boxed::Box,

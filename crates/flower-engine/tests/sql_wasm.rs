@@ -11,14 +11,20 @@ use flower_sdk::Value;
 
 #[test]
 fn typed_sql_example_executes_through_real_wasm() {
-    let wasm = example::wasm();
+    // The artifact override exercises older guests against the current host.
+    let old = std::env::var_os("FLOWER_TEST_SQL_READ_WASM");
+    let wasm = old.as_ref().map_or_else(example::wasm, |p| {
+        std::fs::read(p).expect("prebuilt sql-queries Wasm")
+    });
     let mut runtime = WasmBackend::new().unwrap();
     runtime.register("sql", &wasm).unwrap();
     let manifest = runtime.manifest("sql").unwrap();
     let module = flower_engine::descriptors::load_module(&manifest).unwrap();
     assert!(module.sql.contains_key("orders.open"));
-    assert!(module.sql.contains_key("tasks.with_project"));
-    assert!(module.sql.contains_key("tasks.with_optional_project"));
+    if old.is_none() {
+        assert!(module.sql.contains_key("tasks.with_project"));
+        assert!(module.sql.contains_key("tasks.with_optional_project"));
+    }
     assert_eq!(module.sql_endpoints.len(), 1);
     assert!(module.http.contains_key("sql"));
     assert_eq!(
@@ -108,6 +114,11 @@ fn typed_sql_example_executes_through_real_wasm() {
         explain.as_object().unwrap()["index"],
         Value::from("by_owner_status")
     );
+    if old.is_some() {
+        drop(engine);
+        std::fs::remove_file(path).unwrap();
+        return;
+    }
     let mutate = |engine: &mut Engine, subject: Option<&str>, name, args: serde_json::Value| {
         let args = parse_value(&serde_json::to_vec(&args).unwrap()).unwrap();
         let options = MutationOptions {

@@ -5,8 +5,9 @@ Both plan and endpoint handles offer `explain_typed`, returning `SqlExplain` wit
 typed resource ceilings and the original response for extension fields.
 `SqlBudget::new` names ceilings independently of access policy; `scan` remains
 available. Parser diagnostics carry zero-based UTF-8 `start_byte` and exclusive
-`end_byte` offsets; an end-of-input error has an empty span. Evaluator budget
-errors include the exhausted budget dimension in `details.budget`.
+`end_byte` offsets; an end-of-input error has an empty span. For parser errors in a named plan,
+deployment and offline `cargo flower sql-explain` report the plan name and byte range.
+Evaluator budget errors include the exhausted budget dimension in `details.budget`.
 
 Status: **single-collection reads and named foreign-key INNER and LEFT JOINs are implemented**. Named typed plans,
 request-time SQL through scoped SDK endpoints,
@@ -223,7 +224,10 @@ Declare the statement as `SqlQuery<TaskFilter, ProjectTask>`, register it with
 - The certificate records the driving access, the right keys it probes and
   policy reads. Renaming a parent therefore refreshes the watch even without a
   write to a task. An unrelated project leaves a precise certificate valid.
-  Certificate overflow uses Flower's existing broad invalidation.
+  Above 4,096 dependencies the watch uses broad database invalidation. It
+  still responds to clocks and managed-key changes observed by the query or
+  its policies. If a derived value remains unexplored, either event can wake
+  the watch. A watch that read only ordinary records keeps its original clock schedule.
 - Request-time endpoints accept single-collection statements only, including
   EXPLAIN. Chained joins, secondary-key targets and cross-module joins are
   outside this dialect.
@@ -292,7 +296,14 @@ Flower stores numeric `-0` and `0` with different bytes. SQL treats them as
 equal and probes both forms in primary keys and equality indexes. With two zero
 components it probes four combinations. The probes share the same budgets and
 record dependencies even for empty buckets or missing keys. String foreign
-keys still take one probe per distinct parent.
+keys still take one probe per distinct parent. A schema change can leave older
+records in place. Equality lookups account for zeros inside stored JSON arrays
+and objects when the selector can match historical data. EXPLAIN uses the plan
+ceilings if the parameter contract leaves the number of zeros unbounded. If
+the current field type is NULL and the parameter is decimal, the comparison
+uses the parameter's numeric semantics. Old values such as `"07"` and `"7"`
+can both match. This predicate needs a bounded scan or an index selected by
+another required condition.
 
 Nonunique equality buckets can be arbitrarily large. Their physical committed
 and staged entries must fit the candidate cap before any row/predicate is
@@ -382,7 +393,11 @@ order.
   one seek per physical bucket. Each primary-key probe costs one unit and
   checks the overlay before the committed record.
 - **Bytes** bound decoded scan payloads and per-row framing allowances, plus
-  parameter, projected-row, key and sort payloads. Stored expansion lengths are
+  parameter, projected-row, key and sort payloads. Primary keys and index
+  components must fit after canonical JSON escaping, before the host encodes
+  them. A selector too large to probe creates no dependency on that address.
+  A probed record whose value is too large still creates a dependency.
+  Stored expansion lengths are
   checked before decompression, and staged lengths before copying. This is a
   logical retained-byte budget, not an exact allocator/RSS measurement; row and
   expression ceilings also bound object/container overhead. Defaults are never
@@ -425,7 +440,9 @@ were introduced in **state_machine 10**. Named INNER JOINs require
 **state_machine 14**. Nullable object source binding and accounting for every
 driving candidate require **state_machine 15**. Version **16** handles stored
 NULL values in indexed collections, bounds JOIN policy keys and fuel charges,
-and reads both stored encodings of numeric zero for SQL equality.
+and reads both stored encodings of numeric zero for SQL equality. Version
+**17** extends those bounds to driving selectors and covers equality lookups
+on legacy JSON values after a schema change.
 Every member validates deployment entries and executes
 plans. The peer protocol remains **raft_wire 7**.
 Peer handshakes reject older members; deployments must not run in mixed

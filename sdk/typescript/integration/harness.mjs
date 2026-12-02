@@ -90,7 +90,11 @@ export async function harness(
         const body = await text(req);
         const response = await fetch(new URL(path, endpoint), {
           method: "POST",
-          headers: { "content-type": "application/json" },
+          headers: Object.fromEntries(
+            ["accept", "content-type", "authorization", "x-flower-read-token"]
+              .filter((name) => req.headers[name] !== undefined)
+              .map((name) => [name, req.headers[name]]),
+          ),
           body,
           signal: AbortSignal.timeout(15_000),
         });
@@ -117,7 +121,12 @@ export async function harness(
           }
           await fault.release.promise;
         }
-        res.writeHead(response.status, { "content-type": "application/json" }).end(bytes);
+        const headers = {};
+        for (const name of ["content-type", "retry-after", "x-flower-read-token"]) {
+          const value = response.headers.get(name);
+          if (value !== null) headers[name] = value;
+        }
+        res.writeHead(response.status, headers).end(bytes);
       } catch (error) {
         fault?.arrived.reject(error);
         res.destroy();

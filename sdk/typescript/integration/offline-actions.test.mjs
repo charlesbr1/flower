@@ -483,13 +483,47 @@ test("Flower serializes a delivery racing the dispatcher's reassignment", async 
   for (let i = 0; i < 4; i++) {
     await assign(parcel);
     const before = await count(parcel);
+    const intent = randomUUID();
     const [delivery] = await Promise.all([
-      alice.mutate("mark_delivered", { parcel, intent: randomUUID() }),
+      alice.mutate("mark_delivered", { parcel, intent }),
       assign(parcel, "Karim"),
     ]);
     if (!delivery.ok) assert.equal(delivery.error.code, "PARCEL_REASSIGNED");
     assert.equal(await count(parcel), before + Number(delivery.ok));
+    assert.deepEqual(
+      await proof(tokens.actionAlice, intent),
+      delivery.ok ? { parcel, intent, driver } : null,
+    );
     const after = await call(recipient, "query", "my_route", {});
     assert.ok(after.includes(parcel), "both serial orders leave the assignment with Karim");
   }
 });
+
+test(
+  "a lost decided refusal replays the original refusal after Alice regains the parcel",
+  { timeout: 45_000 },
+  async (t) => {
+    const { proxy, browser, parcel, intent } = await fixture(t);
+    await assign(parcel, "Karim");
+    await startQueue(browser.page);
+    const lost = proxy.dropNextMutation(tokens.actionAlice);
+    const row = await enqueue(browser.page, parcel, intent);
+    const { reply } = await lost;
+    proxy.offline(true);
+    assert.equal(reply.ok, false);
+    assert.equal(reply.code, "PARCEL_REASSIGNED");
+    assert.equal(reply.duplicate, false);
+    await browser.close();
+    await assign(parcel);
+    const [a] = await twoTabs(browser, proxy);
+    const { receipt, certainty } = await until(a, row.id, ["rejected"]);
+    assert.equal(certainty, "decided");
+    assert.equal(receipt.refusal.code, reply.code);
+    assert.equal(receipt.metadata.duplicate, true);
+    assert.equal(receipt.metadata.revision, BigInt(reply.revision));
+    assert.equal(receipt.metadata.position, BigInt(reply.position));
+    assert.equal(await count(parcel), 0);
+    assert.equal(await proof(tokens.actionRenewed, intent), null);
+    diagnostic(t, "decided refusal after redelivery", 0, proxy);
+  },
+);

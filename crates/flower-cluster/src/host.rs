@@ -186,6 +186,8 @@ pub struct Host {
     admission: Admission,
     settings: HostSettings,
     groups: RwLock<BTreeMap<Arc<str>, Hosted>>,
+    /// Restore bootstrap serves peers before permitting group duties.
+    duties_enabled: std::sync::atomic::AtomicBool,
     /// Serializes opening and closing groups.
     changing: AsyncMutex<()>,
     events: broadcast::Sender<GroupEvent>,
@@ -222,6 +224,19 @@ impl Host {
         transport: Transport,
         settings: HostSettings,
     ) -> Result<Host, NodeError> {
+        Self::open_with_duties(id, dir, runtimes, transport, settings, true).await
+    }
+
+    /// Open with peer transport available but all scheduled work held until
+    /// the replacement deployment proves a quorum in every required group.
+    pub async fn open_with_duties(
+        id: NodeId,
+        dir: &Path,
+        runtimes: Arc<dyn RuntimeFactory>,
+        transport: Transport,
+        settings: HostSettings,
+        duties_enabled: bool,
+    ) -> Result<Host, NodeError> {
         let (events, _) = broadcast::channel(64);
         let host = Host {
             id,
@@ -232,6 +247,7 @@ impl Host {
             admission: Admission::new(settings.admission.clone()),
             settings,
             groups: RwLock::new(BTreeMap::new()),
+            duties_enabled: std::sync::atomic::AtomicBool::new(duties_enabled),
             changing: AsyncMutex::new(()),
             events,
             remote: Mutex::new(BTreeMap::new()),
@@ -430,7 +446,14 @@ impl Host {
         let control: std::sync::Weak<dyn crate::peer::ControlHandler> = weak;
         node.member_desk().set_control(control);
         let (stop, stopped) = watch::channel(false);
-        let duties = self.start_duties(&node, stopped);
+        let duties = if self
+            .duties_enabled
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            self.start_duties(&node, stopped)
+        } else {
+            Vec::new()
+        };
         if let Transport::InProcess(registry) = &self.transport {
             registry.register_peer(node.peer_service());
         }
@@ -480,6 +503,21 @@ impl Host {
             Some(configure) => configure(group, node),
             None => node,
         })
+    }
+
+    /// Release a bootstrap hold after all required groups proved readiness.
+    pub async fn enable_duties(&self) {
+        let _changing = self.changing.lock().await;
+        if self
+            .duties_enabled
+            .swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            return;
+        }
+        let mut groups = self.groups.write().unwrap_or_else(PoisonError::into_inner);
+        for hosted in groups.values_mut() {
+            hosted.duties = self.start_duties(&hosted.node, hosted.stop.subscribe());
+        }
     }
 
     /// Start a group's duties.

@@ -19,6 +19,7 @@
 //!   frame.
 //! - [`driver`]: the backup driver.
 
+pub mod deployment;
 pub mod driver;
 pub mod error;
 pub mod manifest;

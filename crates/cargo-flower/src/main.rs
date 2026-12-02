@@ -3712,10 +3712,24 @@ async fn serve_node(mut args: ServeArgs) -> Result<(), String> {
         .map_err(|error| error.to_string())?;
     let wrapping_file = args.wrapping_key_file();
     let tls = args.peer_tls()?;
+    let replacement = flower_backup::deployment::Installed::read(&args.dir)?;
+    let mut token = peer_token(args.peer_token, args.admin_token.as_deref(), &raft_addr)?;
+    let mut founding = false;
+    if let Some(marker) = &replacement {
+        if !args.bootstrap.is_empty() {
+            return Err(
+                "a restored directory takes its membership from its sealed plan; omit --bootstrap"
+                    .into(),
+            );
+        }
+        marker.check_installed(&args.dir)?;
+        marker.check_listener(args.id, raft_addr)?;
+        founding = !marker.opened(&args.dir)?;
+        token = Some(marker.peer_token(token.as_deref())?);
+    }
     let peers = PeerConfig {
         tls,
-        token: peer_token(args.peer_token, args.admin_token.as_deref(), &raft_addr)?
-            .map(Into::into),
+        token: token.map(Into::into),
         max_frame: args.raft_max_frame_bytes,
         max_connections: args.raft_max_connections,
         max_queued_bytes: args.raft_queued_input_bytes,
@@ -3909,12 +3923,13 @@ async fn serve_node(mut args: ServeArgs) -> Result<(), String> {
         drive: true,
         leader_placement: args.leader_placement == "on",
     };
-    let host = Host::open(
+    let host = Host::open_with_duties(
         args.id,
         &args.dir,
         runtimes,
         Transport::Tcp(peers.clone()),
         settings,
+        !founding,
     )
     .await
     .map_err(|error| error.to_string())?;
@@ -3947,6 +3962,10 @@ async fn serve_node(mut args: ServeArgs) -> Result<(), String> {
     }
     drop(root);
     let host = Arc::new(host);
+    if founding && let Some(marker) = &replacement {
+        marker.bootstrap(&host).await?;
+        host.enable_duties().await;
+    }
     host.start();
     let factory: StateFactory = {
         let (host, drivers) = (host.clone(), drivers.clone());

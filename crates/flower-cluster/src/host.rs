@@ -282,6 +282,14 @@ impl Host {
     /// spans groups. Replacement deployments also enable this at open.
     pub fn enable_native_transaction_receipts(&mut self) {
         self.check_native_transaction_receipts = true;
+        for hosted in self
+            .groups
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+        {
+            hosted.node.member_desk().require_recovery_v2();
+        }
     }
 
     /// Enable the immutable index on an installed replacement generation.
@@ -487,6 +495,9 @@ impl Host {
                 self.open_node(&group, &dir, factory).await?
             }
         };
+        if self.check_native_transaction_receipts {
+            node.member_desk().require_recovery_v2();
+        }
         let node = Arc::new(node);
         // Its leader answers other groups' control requests.
         let weak = Arc::downgrade(&node);

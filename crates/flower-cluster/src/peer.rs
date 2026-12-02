@@ -250,6 +250,7 @@ pub struct MemberDesk {
     control: RwLock<Option<Weak<dyn ControlHandler>>>,
     api_url: RwLock<Option<String>>,
     recovery_ready: AtomicBool,
+    requires_recovery_v2: AtomicBool,
 }
 
 impl MemberDesk {
@@ -260,6 +261,7 @@ impl MemberDesk {
             control: RwLock::new(None),
             api_url: RwLock::new(None),
             recovery_ready: AtomicBool::new(false),
+            requires_recovery_v2: AtomicBool::new(false),
         }
     }
 
@@ -276,8 +278,20 @@ impl MemberDesk {
             .unwrap_or_else(PoisonError::into_inner) = Some(forwarder);
     }
 
+    /// Keep a recovery-enabled source or replacement on a compatible membership.
+    pub(crate) fn require_recovery_v2(&self) {
+        self.requires_recovery_v2.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn requires_recovery_v2(&self) -> bool {
+        self.requires_recovery_v2.load(Ordering::Acquire)
+    }
+
     /// Advertise this group's capture capability once its backup driver exists.
     pub fn set_recovery_ready(&self, ready: bool) {
+        if ready {
+            self.require_recovery_v2();
+        }
         self.recovery_ready.store(ready, Ordering::Release);
     }
 

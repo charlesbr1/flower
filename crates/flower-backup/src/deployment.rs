@@ -160,10 +160,47 @@ fn publish_directory(stage: &Path, dest: &Path) -> Result<(), String> {
 }
 
 fn write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let mut f = File::create(path).map_err(io_error)?;
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(false);
+    #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+    }
+    let mut f = options.open(path).map_err(io_error)?;
+    let meta = f.metadata().map_err(io_error)?;
+    if !meta.is_file() {
+        return Err(format!("expected a regular file at {}", path.display()));
+    }
+    // Truncate only after checking the inode we actually opened.
+    #[cfg(unix)]
+    if std::os::unix::fs::MetadataExt::nlink(&meta) != 1 {
+        return Err(format!(
+            "refusing to modify a linked file at {}",
+            path.display()
+        ));
+    }
+    f.set_len(0).map_err(io_error)?;
     f.write_all(bytes)
         .and_then(|()| f.sync_all())
         .map_err(io_error)
+}
+
+fn staging_directory(path: &Path) -> Result<(), String> {
+    match fs::create_dir(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            if fs::symlink_metadata(path).map_err(io_error)?.is_dir() {
+                Ok(())
+            } else {
+                Err(format!(
+                    "expected a staging directory at {}",
+                    path.display()
+                ))
+            }
+        }
+        Err(e) => Err(io_error(e)),
+    }
 }
 
 fn private_stage(dir: &Path) -> bool {
@@ -446,6 +483,41 @@ impl Installed {
         Ok(())
     }
 
+    /// The keeper discovers files by enumerating the local directory. Check
+    /// that every still-active voter installed here actually opened.
+    pub fn check_local_voters(&self, host: &Host) -> Result<(), String> {
+        use flower_engine::catalog::{GroupStatus, group};
+        let root = host.root();
+        let read = root
+            .reader()
+            .store()
+            .begin_read()
+            .map_err(|e| e.to_string())?;
+        for layout in self
+            .replacement
+            .groups
+            .iter()
+            .filter(|g| !g.group.is_root() && g.voters.contains(&self.member))
+        {
+            let name = &layout.group.name;
+            let entry = group(&read, name)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("root has no catalog entry for planned group {name}"))?;
+            if entry.status == GroupStatus::Active
+                && entry.members.contains(&self.member)
+                && host
+                    .group(name)
+                    .is_none_or(|node| node.group().uid != entry.uid)
+            {
+                return Err(format!(
+                    "missing local voter image for {name}#{:016x}; reinstall this member's sealed plan in a fresh directory",
+                    entry.uid
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Root serializes first opening after every required group has a quorum.
     /// Once root recorded it, a reinstalled member may never found an empty
     /// group again. It catches up to the *current* catalog and active groups.
@@ -489,6 +561,7 @@ impl Installed {
                 return Err("root did not commit restore opening".into());
             }
         }
+        self.check_local_voters(host)?;
         Self::seed_snapshots(host).await?;
         // A leader's commit reply may precede this follower's apply. Its
         // durable sidecar can authorize a restart only once the same root
@@ -611,8 +684,9 @@ fn install_observing(
         .filter(|g| g.voters.contains(&member))
     {
         let dir = path_for(building, &g.group);
-        fs::create_dir_all(&dir).map_err(io_error)?;
         if !g.group.is_root() {
+            staging_directory(&building.join(GROUPS_DIR))?;
+            staging_directory(&dir)?;
             write_file(
                 &dir.join(GROUP_ID_FILE),
                 format!("{} {:016x}\n", g.group.name, g.group.uid).as_bytes(),
@@ -797,6 +871,42 @@ mod tests {
             install(&plan, &images, 2, &data).is_err(),
             "resume confirmed a missing root"
         );
+    }
+
+    #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+    #[test]
+    fn resumed_install_never_writes_through_links_in_its_staging_tree() {
+        use std::os::unix::fs::symlink;
+        for link in ["groups", "groups/east", "groups/east/group.id"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            let dest = root.join("member");
+            let images = root.join("images");
+            fs::create_dir_all(images.join("groups/east")).unwrap();
+            fs::write(images.join(GROUP_FILE), b"root").unwrap();
+            let plan = replacement();
+            assert!(install(&plan, &images, 2, &dest).is_err());
+            fs::write(images.join("groups/east").join(GROUP_FILE), b"east").unwrap();
+            let stage = root.join(".member.flower-restore");
+            let linked = stage.join(link);
+            let external = root.join("unrelated");
+            fs::create_dir_all(external.join("east")).unwrap();
+            let (target, canary) = match link {
+                "groups" => (external.clone(), external.join("east/group.id")),
+                "groups/east" => (external.clone(), external.join("group.id")),
+                _ => (external.join("group.id"), external.join("group.id")),
+            };
+            fs::write(&canary, b"other group").unwrap();
+            if linked.is_dir() {
+                fs::remove_dir_all(&linked).unwrap();
+            } else {
+                fs::remove_file(&linked).unwrap();
+            }
+            symlink(target, linked).unwrap();
+            let result = install(&plan, &images, 2, &dest);
+            assert_eq!(fs::read(canary).unwrap(), b"other group", "{link}");
+            assert!(result.is_err() && !dest.exists(), "{link}: {result:?}");
+        }
     }
 
     #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]

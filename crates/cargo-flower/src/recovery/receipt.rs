@@ -32,7 +32,7 @@ fn owner_matches(catalog: &Catalog, coordinator: &Participant, db: &PlacedDb) ->
     owner == coordinator.group && uid == Some(coordinator.uid)
 }
 
-pub(super) fn requires_drill(
+pub(super) fn requires_replay(
     record: &CoordinatorRecord,
     catalog: &Catalog,
     displaced: Option<&Displaced>,
@@ -47,44 +47,9 @@ pub(super) fn requires_drill(
         || displaced.is_none_or(|names| !names.is_empty() && names.contains(&identity(&db.db)))
 }
 
-/// Read only private scratch. The finalizer rebuilt this index from all
-/// retained ordinary keys, including inherited receipts. Omitted metadata
-/// (legacy records or over 256 displaced databases) requests a full drill.
-pub(super) fn displaced(images: &Path) -> Result<Option<Displaced>> {
-    let root = GroupStore::open(images.join("group.redb")).map_err(err)?;
-    let read = root.begin_read().map_err(err)?;
-    let catalog = Catalog::read(&read).map_err(err)?;
-    let prefix = keys::encode_db(TXN_DB).map_err(err)?;
-    let mut names = Displaced::new();
-    let mut after = None;
-    loop {
-        let page = read
-            .scan_db_raw_page(SnapshotTable::Meta, TXN_DB, after.as_deref(), 8)
-            .map_err(err)?;
-        let Some((key, _)) = page.last() else {
-            return Ok(Some(names));
-        };
-        after = Some(key.clone());
-        for (key, value) in page {
-            let name = keys::decode_record_suffix(&key, prefix.len()).map_err(err)?;
-            if name.starts_with(RESTORED_RECEIPTS) {
-                let receipt: CoordinatorRecord = serde_json::from_slice(&value).map_err(err)?;
-                let (coordinator, db) =
-                    first(&receipt).ok_or("restore receipt lacks its first database")?;
-                if !owner_matches(&catalog, coordinator, db) {
-                    names.insert(identity(&db.db));
-                    if names.len() > 256 {
-                        return Ok(None);
-                    }
-                }
-            }
-        }
-    }
-}
-
 /// Two bounded Bloom filters record which first-database caller keys may have
 /// a native business receipt or a coordinator response. A positive match
-/// requires a full offline drill. A negative match rules out this ambiguity.
+/// requires a full offline replay. A negative match rules out this ambiguity.
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct Forms {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -199,8 +164,9 @@ impl Forms {
     pub(super) fn from_images(
         images: &Path,
         layout: &flower_backup::deployment::Replacement,
-    ) -> Result<Self> {
+    ) -> Result<(Self, Option<Displaced>)> {
         use flower_cluster::statemachine::StateMachine;
+        let mut displaced = Some(Displaced::new());
         let mut forms = Self {
             ownership_checked: true,
             ..Default::default()
@@ -233,6 +199,7 @@ impl Forms {
                 }
             }
             if g.group.is_root() {
+                let catalog = Catalog::read(&read).map_err(err)?;
                 let prefix = keys::encode_db(TXN_DB).map_err(err)?;
                 let mut after = None;
                 loop {
@@ -248,13 +215,25 @@ impl Forms {
                             .map_err(err)?
                             .starts_with(RESTORED_RECEIPTS)
                         {
-                            forms.coordinator(&serde_json::from_slice(&v).map_err(err)?)?;
+                            let receipt: CoordinatorRecord =
+                                serde_json::from_slice(&v).map_err(err)?;
+                            let (coordinator, db) = first(&receipt)
+                                .ok_or("restore receipt lacks its first database")?;
+                            forms.coordinator(&receipt)?;
+                            if let Some(names) = &mut displaced
+                                && !owner_matches(&catalog, coordinator, db)
+                            {
+                                names.insert(identity(&db.db));
+                                if names.len() > 256 {
+                                    displaced = None;
+                                }
+                            }
                         }
                     }
                 }
             }
         }
-        Ok(forms)
+        Ok((forms, displaced))
     }
 }
 

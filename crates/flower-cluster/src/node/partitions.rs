@@ -30,6 +30,7 @@ impl Node {
         request: crate::txn::Retirement,
     ) -> Result<Result<Value, Failure>, NodeError> {
         use crate::txn::RetirementPhase;
+        use crate::txn::retirement::{SealedOutcome, proof_error};
         self.forward_unless_leading()?;
         let _membership = self.membership_ops.lock().await;
         self.attest_recovery_v2(false).await?;
@@ -61,11 +62,41 @@ impl Node {
                         "wrong group incarnation or reservation",
                     ));
                 }
-                self.propose_txn(
-                    flower_engine::txn::TxnCommand::DrainReceipts { uid, revision },
-                    None,
-                )
-                .await
+                let outcome = self
+                    .propose_txn(
+                        flower_engine::txn::TxnCommand::DrainReceipts { uid, revision },
+                        None,
+                    )
+                    .await?;
+                let drain: flower_engine::txn::DrainOutcome = match outcome {
+                    Ok(Value::String(raw)) => {
+                        serde_json::from_str(&raw).map_err(|_| proof_error())?
+                    }
+                    Ok(_) => return Err(proof_error()),
+                    Err(failure) => return Ok(Err(failure)),
+                };
+                if drain.refusal.is_none() {
+                    self.read_barrier().await?;
+                    let refusal = self
+                        .with_reader(|reader| {
+                            let read = reader.store().begin_read().map_err(NodeError::engine)?;
+                            flower_engine::txn::sealed_retirement_refusal(&read)
+                                .map_err(NodeError::engine)
+                        })
+                        .await?;
+                    if let Some(reason) = refusal {
+                        // Keep the reservation. The successful seal prevents new
+                        // starts while replicated collection removes old commits.
+                        return Ok(Err(Failure::new("group_receipts_retained", reason)));
+                    }
+                }
+                let response = SealedOutcome {
+                    coordinator_history_checked: drain.refusal.is_none(),
+                    drain,
+                };
+                Ok(Ok(Value::String(
+                    serde_json::to_string(&response).map_err(|_| proof_error())?,
+                )))
             }
             RetirementPhase::Finish {
                 group,
@@ -73,7 +104,11 @@ impl Node {
                 uid,
                 revision,
                 terminal,
+                coordinator_history_checked,
             } => {
+                if terminal.is_some() && !coordinator_history_checked {
+                    return Err(proof_error());
+                }
                 self.propose_catalog(CatalogChange::FinishReceiptDrain {
                     group,
                     op,

@@ -313,7 +313,134 @@ fn catalog_cutover_selects_source_or_destination_and_exact_epoch() {
                 authoritative
             );
         }
+        if !cut_over {
+            let tx = root.begin_write().unwrap();
+            catalog::apply(
+                &tx,
+                &CatalogChange::BeginMove {
+                    bind_group_uids: true,
+                    partition: "tenant".into(),
+                    destination: "east".into(),
+                    op: "next".into(),
+                },
+                200,
+            )
+            .unwrap()
+            .unwrap();
+            tx.commit().unwrap();
+            let c = Catalog::read(&root.begin_read().unwrap()).unwrap();
+            let next = c.partitions["tenant"].movement.as_ref().unwrap();
+            let w = east.begin_write().unwrap();
+            placement::apply(
+                &w,
+                b"tenant",
+                &PlacementCommand::ImportBegin {
+                    epoch: next.epoch,
+                    op: next.op.clone(),
+                    source: next.source.clone(),
+                    stage: Stage::Base,
+                    keep: false,
+                },
+                1,
+            )
+            .unwrap()
+            .0
+            .expect("the first new move must be able to import");
+        }
     }
+}
+
+#[test]
+fn pending_move_checks_both_group_uids_and_the_provisional_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, root, east) = fixture(dir.path());
+    place(&root, &root, "root", "tenant");
+    change(
+        &root,
+        CatalogChange::BeginMove {
+            bind_group_uids: true,
+            partition: "tenant".into(),
+            destination: "east".into(),
+            op: "move".into(),
+        },
+    );
+    let catalog = Catalog::read(&root.engine.store().begin_read().unwrap()).unwrap();
+    let p = &catalog.partitions["tenant"];
+    east.change_placement(
+        "tenant",
+        PlacementCommand::ImportBegin {
+            epoch: 2,
+            op: "different attempt".into(),
+            source: "root".into(),
+            stage: Stage::Base,
+            keep: false,
+        },
+    )
+    .unwrap();
+    let groups = [("root".to_string(), root), ("east".to_string(), east)].into();
+    let mut changed_group = p.clone();
+    changed_group
+        .movement
+        .as_mut()
+        .unwrap()
+        .group_uids
+        .as_mut()
+        .unwrap()
+        .destination += 1;
+    assert!(
+        settle_partition(&groups, &changed_group)
+            .unwrap_err()
+            .contains("identities")
+    );
+    assert!(
+        settle_partition(&groups, p)
+            .unwrap_err()
+            .contains("destination image")
+    );
+}
+
+#[test]
+fn restored_aborting_move_accepts_the_source_thaw_before_root_acknowledges_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let (plan, root, east) = fixture(dir);
+    place(&root, &root, "root", "tenant");
+    change(
+        &root,
+        CatalogChange::BeginMove {
+            bind_group_uids: true,
+            partition: "tenant".into(),
+            destination: "east".into(),
+            op: "move".into(),
+        },
+    );
+    change(
+        &root,
+        CatalogChange::AbortMove {
+            partition: "tenant".into(),
+            op: "move".into(),
+            reason: "cancelled".into(),
+        },
+    );
+    root.change_placement(
+        "tenant",
+        PlacementCommand::Thaw {
+            epoch: 1,
+            op: "move".into(),
+            next: 3,
+        },
+    )
+    .unwrap();
+    drop((root, east));
+    finalize(&plan, dir).unwrap();
+    let root = GroupStore::open(dir.join(GROUP_FILE)).unwrap();
+    let read = root.begin_read().unwrap();
+    let p = &Catalog::read(&read).unwrap().partitions["tenant"];
+    assert_eq!(p.owner, "root");
+    assert_eq!(
+        placement::read(&read, b"tenant").unwrap(),
+        Some(Placement::Active { epoch: p.epoch })
+    );
 }
 
 #[test]

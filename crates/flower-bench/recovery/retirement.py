@@ -33,10 +33,16 @@ def exercise(server, guest, root):
         source.create(2, guest)
         original = source.transfer_lost_reply("retain", 7)
         assert original["value"] == [-7, 7]
-        source.api("/v1/admin/groups", {"operation": "create", "group": "empty",
-                   "members": [1, 2, 3], "op": "create-empty"})
-        until("former owner running", lambda: entry(source, "empty")["status"] == "active" and entry(source, "empty").get("leader"))
+        for name in ("empty", "history"):
+            source.api("/v1/admin/groups", {"operation": "create", "group": name,
+                       "members": [1, 2, 3], "op": "create-" + name})
+            until(name + " running", lambda: entry(source, name)["status"] == "active"
+                  and entry(source, name).get("leader"))
         move("empty")
+        move("history")
+        unkeyed = source.transfer_body(None, 3)
+        del unkeyed["idempotency_key"]
+        assert source.api("/v1/transaction", unkeyed)["value"] == [-10, 10]
         move("g1")
         try:
             remove("g0")
@@ -48,11 +54,19 @@ def exercise(server, guest, root):
         assert not entry(source, "g0").get("receipt_drain")
         twice = source.transfer("retain", 7)
         assert twice.get("duplicate") and twice["value"] == [-7, 7], twice
+        try:
+            remove("history")
+        except RuntimeError as err:
+            assert "group_receipts_retained" in str(err) and "committed coordinator history" in str(err), err
+        else:
+            raise AssertionError("removal discarded the decision for a surviving commit tombstone")
+        retained = entry(source, "history")
+        assert retained["status"] == "active" and retained["receipt_drain"].get("terminal") is None
         remove("empty")
         retired = entry(source, "empty")
         proof = retired["receipt_drain"]
         assert retired["status"] == "removed" and proof["uid"] == retired["uid"] and proof["terminal"] > 0
-        assert source.transfer("fresh-after-drain", 1)["value"] == [-8, 8]
+        assert source.transfer("fresh-after-drain", 1)["value"] == [-11, 11]
         point = archive.run("create", "--endpoint", source.url(0), "--point", "d" * 32)
     finally:
         source.stop()
@@ -68,14 +82,16 @@ def exercise(server, guest, root):
     try:
         restored.start()
         assert entry(restored, "empty")["receipt_drain"] == proof
+        assert entry(restored, "history")["status"] == "active"
+        assert not entry(restored, "history").get("receipt_drain")
         again = restored.transfer("retain", 7)
         assert again.get("duplicate") and again["value"] == [-7, 7], again
-        assert restored.transfer("fresh-after-restore", 2)["value"] == [-10, 10]
-        assert [restored.query("bank" + str(i), "counter", "balance") for i in range(2)] == [-10, 10]
+        assert restored.transfer("fresh-after-restore", 2)["value"] == [-13, 13]
+        assert [restored.query("bank" + str(i), "counter", "balance") for i in range(2)] == [-13, 13]
     finally:
         restored.stop()
     return {"retained_group": "active", "refused": "group_receipts_retained", "removed": "empty",
-            "proof": proof, "restored_duplicate": again["value"], "fresh_balances": [-10, 10]}
+            "proof": proof, "restored_duplicate": again["value"], "retained_unkeyed_commit": True, "fresh_balances": [-13, 13]}
 
 
 if __name__ == "__main__":

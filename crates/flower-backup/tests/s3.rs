@@ -489,6 +489,7 @@ async fn s3_distributed_point_survives_source_loss_and_wrong_key() {
     let identities = online.recovery_fingerprints(&base, &refs).await.unwrap();
     assert!(identities.contains_key(&base.manifest) && identities.contains_key(&refs[0].object));
     let saved = (base.clone(), refs.clone());
+    let slot = 1;
     let store = RecoveryStore::new(
         objects.clone(),
         BackupKey::open(&keystore, kek()).unwrap(),
@@ -504,9 +505,13 @@ async fn s3_distributed_point_survives_source_loss_and_wrong_key() {
             assert!(store.write_plan(op, &saved).await.is_err());
             assert!(store.read_plan::<serde_json::Value>(op).await.is_err());
         } else {
-            assert!(store.append(0, &saved).await.is_err());
+            assert!(store.append(slot, &saved).await.is_err());
             assert!(store.slots().await.unwrap().is_empty());
         }
+        assert!(
+            faults.0.lock().unwrap().is_none(),
+            "pre-PUT fault never triggered for {path}"
+        );
         // A dropped PUT reply may be retried by the SDK. No caller assumes
         // success: an independent storage reader checks the durable identity.
         faults.arm(path, PutFault::After);
@@ -524,15 +529,18 @@ async fn s3_distributed_point_survives_source_loss_and_wrong_key() {
             );
             assert!(reopened.write_plan(op, &0).await.is_err());
         } else {
-            let _ = store.append(0, &saved).await;
+            let _ = store.append(slot, &saved).await;
             assert_eq!(
-                reopened.read::<serde_json::Value>(0).await.unwrap(),
+                reopened.read::<serde_json::Value>(slot).await.unwrap(),
                 serde_json::to_value(&saved).unwrap()
             );
-            assert!(!reopened.append(0, &0).await.unwrap());
-            assert_eq!(reopened.slots().await.unwrap(), vec![0]);
+            assert!(!reopened.append(slot, &0).await.unwrap());
+            assert_eq!(reopened.slots().await.unwrap(), vec![slot]);
         }
-        assert!(faults.0.lock().unwrap().is_none(), "fault never triggered");
+        assert!(
+            faults.0.lock().unwrap().is_none(),
+            "post-PUT fault never triggered for {path}"
+        );
     }
     drop(online);
     source.shutdown().await.unwrap();
@@ -543,7 +551,7 @@ async fn s3_distributed_point_survives_source_loss_and_wrong_key() {
         .read::<(
             flower_backup::driver::capture::RecoveryBase,
             Vec<flower_backup::driver::capture::RecoverySegment>,
-        )>(0)
+        )>(slot)
         .await
         .unwrap();
     assert_eq!((base.clone(), refs.clone()), saved);

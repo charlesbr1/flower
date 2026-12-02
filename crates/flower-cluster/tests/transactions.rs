@@ -798,3 +798,101 @@ async fn archived_decision_finishes_every_participant_after_leader_and_source_lo
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restored_router_cannot_resurrect_a_collected_native_key_after_clock_rollback() {
+    use flower_cluster::txn::{restored_receipt_key, restored_until};
+    use flower_engine::txn::{RESTORED_UNTIL, TXN_DB};
+
+    let mut hosts = Hosts::start(1).await;
+    hosts.group("east", vec![1]).await;
+    hosts.deploy("a").await;
+    hosts.partition("b", "east").await;
+    let steps = [step("a", "incr"), step("b", "incr")];
+    let key = b"lost";
+    let options = MutationOptions {
+        idempotency_key: Some(key.to_vec()),
+        ..Default::default()
+    };
+    let original = hosts
+        .host(1)
+        .distributed_transaction(&steps, &options)
+        .await
+        .unwrap();
+    assert_eq!(
+        value(&original.outcome),
+        Value::Array(vec![Value::Number(1.0); 2])
+    );
+    {
+        let root = hosts.host(1).root();
+        let receipt = root
+            .coordinator_by_key(&flower_engine::hex::encode(key))
+            .await
+            .unwrap()
+            .unwrap();
+        let image = root.reader().store().begin_write().unwrap();
+        image
+            .set_meta(
+                TXN_DB,
+                &restored_receipt_key(b"a", key),
+                &serde_json::to_vec(&receipt).unwrap(),
+            )
+            .unwrap();
+        image
+            .set_meta_u64(TXN_DB, RESTORED_UNTIL, restored_until(&receipt))
+            .unwrap();
+        image.commit().unwrap();
+        // Advance the replicated collector past the first receipt. The next
+        // leader will see a wall clock still inside its original window.
+        root.txn_command(TxnCommand::Collect {
+            records_before_ms: u64::MAX,
+            tombstones_before_ms: u64::MAX,
+            limit: 128,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    }
+    let second = hosts
+        .host(1)
+        .distributed_transaction(&steps, &options)
+        .await
+        .unwrap();
+    assert!(!second.duplicate);
+    assert_eq!(
+        value(&second.outcome),
+        Value::Array(vec![Value::Number(2.0); 2])
+    );
+    hosts.crash(1).await;
+    hosts.restart_with_index(1, true).await;
+    let host = hosts.host(1);
+    hosts.owner("a").await;
+    let retried = host
+        .distributed_transaction(&steps, &options)
+        .await
+        .unwrap();
+    assert!(retried.duplicate);
+    assert_eq!(value(&retried.outcome), value(&second.outcome));
+    assert_eq!(read(&hosts.owner("a").await, "a").await, 2.0);
+    assert_eq!(read(&hosts.owner("b").await, "b").await, 2.0);
+    host.root()
+        .txn_command(TxnCommand::Collect {
+            records_before_ms: u64::MAX,
+            tombstones_before_ms: u64::MAX,
+            limit: 128,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let reused = host
+        .distributed_transaction(&steps, &options)
+        .await
+        .unwrap();
+    assert!(!reused.duplicate);
+    assert_eq!(
+        value(&reused.outcome),
+        Value::Array(vec![Value::Number(3.0); 2])
+    );
+    drop(host);
+    hosts.stop().await;
+}

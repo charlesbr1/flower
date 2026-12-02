@@ -222,6 +222,8 @@ const screen = mountDeliveryScreen(document.getElementById("routes")!, {
 
 The route comes from `watchOffline("my_route", …)`. The action list displays local gestures and “En attente de confirmation” beside a pending parcel. A parcel can leave a route through reassignment or delivery. Only the server decision or an authorized `delivery_proof` for the gesture establishes the outcome. The guest checks the principal and current assignment inside the mutation. A refused reassignment displays `PARCEL_REASSIGNED`. Call `screen.credentialsChanged()` on renewal and await `screen.logout()` on the active screen before aborting the login or switching account. This locks the journal, clears the personal view and detaches the DOM. Closing an ordinary screen retains its cache for the next visit.
 
+If the browser cannot erase the cached route, `screen.logout()` rejects. The screen is already blank and its queue is locked. Retry `screen.logout()` after storage recovers, while the original login is still active. A successful retry completes the physical erase.
+
 For a cold start offline the application shell must also be available. The integration harness installs a service worker while online and caches the shell and installed ESM modules. API traffic, credentials and the connectivity probe use the network. The browser tests reopen the same Chromium profile with network access disabled, recover the queued gesture and then reconnect. The harness's drop-after-commit proxy and dispatcher's independent effect counter distinguish a missing reply from a missing write. Run `npm run test:integration` with the prerequisites below to reproduce these cases.
 
 ## Contracts and diagnostics

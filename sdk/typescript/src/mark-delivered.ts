@@ -47,9 +47,9 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
     account: session.account,
     ...(session.organization !== undefined && { organization: session.organization }),
   };
-  let open = true;
-  function currentSession() {
-    if (!open || signal.aborted) return undefined;
+  let state: "open" | "logging-out" | "closed" = "open";
+  function matchingSession() {
+    if (signal.aborted) return undefined;
     try {
       const current = readSession();
       if (current?.account === scope.account && current.organization === scope.organization)
@@ -58,6 +58,9 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
       // An unavailable login cannot authorize this screen.
     }
     return undefined;
+  }
+  function currentSession() {
+    return state === "open" ? matchingSession() : undefined;
   }
   const notice = element("output");
   const route = element("ul");
@@ -90,6 +93,7 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
   let stop = () => {};
   let watch: OfflineSubscription<string[]> | undefined;
   function active() {
+    if (state !== "open") return false;
     if (currentSession()) return true;
     close();
     return false;
@@ -278,9 +282,10 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
       },
     );
   }
-  function close() {
-    if (!open) return;
-    open = false;
+  function detach(next: "logging-out" | "closed") {
+    const wasOpen = state === "open";
+    state = next;
+    if (!wasOpen) return;
     queue.lock();
     app.invalidateIdentity();
     watch?.cancel();
@@ -288,6 +293,9 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
     stop();
     if (route.parentNode === root) root.replaceChildren();
     signal.removeEventListener("abort", close);
+  }
+  function close() {
+    detach("closed");
   }
   let loggingOut: Promise<void> | undefined;
   root.replaceChildren(
@@ -318,10 +326,18 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
     },
     async logout() {
       if (loggingOut) return loggingOut;
-      if (!active()) return;
-      close();
+      if (state === "closed" || !matchingSession()) {
+        close();
+        return;
+      }
+      detach("logging-out");
       loggingOut = app.invalidateOfflineScope(scope);
-      await loggingOut;
+      try {
+        await loggingOut;
+        close();
+      } finally {
+        loggingOut = undefined;
+      }
     },
   };
 }

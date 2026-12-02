@@ -487,6 +487,37 @@ test(
   },
 );
 
+test("the delivery screen retries a failed logout erase before the login ends", async (t) => {
+  const { browser, parcel } = await fixture(t);
+  const page = browser.page;
+  await mountExample(page);
+  await page.getByText("Tournée confirmée par Flower").waitFor();
+  await page.getByRole("listitem").filter({ hasText: parcel }).waitFor();
+  const failed = await page.evaluate(async () => {
+    const remove = IDBObjectStore.prototype.delete;
+    IDBObjectStore.prototype.delete = function (key) {
+      const request = remove.call(this, key);
+      if (this.name === "views") this.transaction.abort();
+      return request;
+    };
+    try {
+      return await window.screenHandle.logout().then(
+        () => false,
+        () => true,
+      );
+    } finally {
+      IDBObjectStore.prototype.delete = remove;
+    }
+  });
+  assert.equal(failed, true);
+  assert.equal(await page.locator("main").textContent(), "");
+  await page.evaluate(() => window.screenHandle.logout());
+  const reopened = await browser.open(true);
+  await mountExample(reopened);
+  await reopened.getByText("Aucune tournée enregistrée.").waitFor();
+  assert.equal(await reopened.getByRole("listitem").filter({ hasText: parcel }).count(), 0);
+});
+
 test("a retired delivery screen cannot reopen a watch or clear its successor", async (t) => {
   const { browser, parcel } = await fixture(t);
   const page = browser.page;

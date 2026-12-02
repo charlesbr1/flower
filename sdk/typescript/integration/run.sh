@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 # Build the Rust examples and serve them on OS-assigned loopback ports.
 set -euo pipefail
+# Resolve a supplied archive relative to the caller's working directory.
+archive=${FLOWER_TEST_ARCHIVE:-}
+if [[ -n "$archive" ]]; then
+  archive=$(node -e 'console.log(require("node:path").resolve(process.argv[1]))' "$archive")
+fi
 cd "$(dirname "$0")/../../.."
 temp=$(mktemp -d)
 servers=()
@@ -20,13 +25,19 @@ trap 'exit 1' INT TERM
 # Install exactly what an application receives. The consumer has no development
 # dependencies and resolves the SDK by its public package name.
 mkdir "$temp/consumer"
-archive=$(cd sdk/typescript && npm pack --silent --pack-destination "$temp")
+if [[ -z "$archive" ]]; then
+  name=$(cd sdk/typescript && npm pack --silent --pack-destination "$temp")
+  archive="$temp/$name"
+else
+  cp "$archive" "$temp/sdk.tgz"
+  archive="$temp/sdk.tgz"
+fi
 node -e 'const fs = require("node:fs"), { createHash } = require("node:crypto");
-  console.log("Installed SDK archive SHA-256", createHash("sha256").update(fs.readFileSync(process.argv[1])).digest("hex"))' "$temp/$archive"
+  console.log("Installed SDK archive SHA-256", createHash("sha256").update(fs.readFileSync(process.argv[1])).digest("hex"))' "$archive"
 (
   cd "$temp/consumer"
   printf '%s\n' '{"type":"module","private":true}' > package.json
-  npm install --offline --ignore-scripts --no-audit --no-fund "$temp/$archive"
+  npm install --offline --ignore-scripts --no-audit --no-fund "$archive"
 )
 cp sdk/typescript/integration/calls.test.mjs "$temp/consumer/"
 

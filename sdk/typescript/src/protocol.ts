@@ -193,24 +193,44 @@ export function counter(body: WireObject, key: string): bigint {
 
 function readToken(value: unknown): ReadToken {
   const token = object(value);
+  const { database, group, incarnation } = token;
   if (
     counter(token, "version") !== 1n ||
-    typeof token.database !== "string" ||
-    !token.database ||
-    typeof token.group !== "string" ||
-    !token.group ||
-    token.incarnation === "0"
+    typeof database !== "string" ||
+    !database ||
+    typeof group !== "string" ||
+    !group ||
+    incarnation === "0"
   ) {
     throw new TypeError("Invalid or unsupported read token");
   }
   return {
     version: 1,
-    database: token.database,
-    group: token.group,
-    incarnation: decimalCounter(token.incarnation),
+    database,
+    group,
+    incarnation: decimalCounter(incarnation),
     revision: decimalCounter(token.revision),
     position: decimalCounter(token.position),
   };
+}
+
+export function encodeReadBound(value: ReadToken, database: string) {
+  const token = readToken(value);
+  if (token.database !== database)
+    throw new TypeError("Read token belongs to a different database");
+  if (token.database.length + token.group.length > 6144)
+    throw new TypeError("Read token too large");
+  if (hasUnpairedSurrogate(token.database) || hasUnpairedSurrogate(token.group)) {
+    throw new TypeError("Invalid Unicode in read token");
+  }
+  const bytes = new TextEncoder().encode(JSON.stringify(token));
+  // Flower accepts up to 8192 unpadded base64url characters.
+  if (bytes.length > 6144) throw new TypeError("Read token too large");
+  const header = btoa(String.fromCharCode(...bytes))
+    .replace(/=/g, "")
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_");
+  return { header, revision: BigInt(token.revision) };
 }
 
 function headerToken(encoded: string): ReadToken {

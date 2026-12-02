@@ -7,7 +7,7 @@ Use the public HTTP aliases and wire types from your deployed Rust module in a b
 In a Flower checkout, run `npm ci && npm pack` in `sdk/typescript` to build the SDK archive. Install the Flower CLI with `cargo install --path crates/cargo-flower` from the repository root if needed. In your application, install the archive and generate the TypeScript contract from the manifest you deployed.
 
 ```sh
-npm install /path/to/flower-local-browser-0.3.0.tgz
+npm install /path/to/flower-local-browser-0.4.0.tgz
 cargo flower contract typescript --manifest goblin-pizza.manifest.json --out goblin-pizza.ts
 ```
 
@@ -32,6 +32,21 @@ if (receipt.ok) console.log(receipt.value, receipt.revision, receipt.duplicate);
 
 The provider synchronously returns the module's current JSON credentials. The SDK reads it when starting a call or watch and checks it again on watch reconnect and prepared mutation delivery. Omit the provider for public methods. Use an absolute HTTP(S) endpoint on the application's origin because Flower does not send CORS headers. A reverse proxy mounted at `https://example.test/flower` receives requests at `/flower/v1/…`. The endpoint accepts a base path and rejects user info, queries and fragments. Pass an optional `{ signal }` to cancel a query or mutation delivery.
 
+## Read after a write
+
+Pass the receipt’s read token to a query that must see that write. Flower checks the database history and the replica’s progress before serving the result. A new database can return a receipt without a token.
+
+```ts
+if (receipt.ok && receipt.readToken) {
+  const updated = await app.query("pizza.shop", shop, { atLeast: receipt.readToken });
+  if (updated.ok) console.log(updated.value.tips);
+}
+```
+
+The SDK checks the returned token before exposing a successful result. A missing acknowledgment or an older revision produces an `invalid-response` error. A lagging replica can return HTTP 503. Retry with the same token to keep the bound. A restored database can return HTTP 409 with `wrong_history`. To accept the restored history, explicitly issue a new query without that token. When serving across origins, configure the proxy to allow `x-flower-at-least` on requests and expose `x-flower-read-token` on responses.
+
+Queries that use foreign-key joins and mutations that update or delete a bounded set of rows use the same generated aliases as other calls. Use `watch` or `watchOffline` on a watchable joined query to receive its complete result when a dependency changes. The Rust module declares the join, the write limit and the result type. Regenerate the contract when the deployed module’s API changes.
+
 ## Watch a query
 
 ```ts
@@ -48,7 +63,7 @@ const latest = subscription.latest; // undefined until the first snapshot
 subscription.cancel();
 ```
 
-Flower delivers full snapshots. The first snapshot on each connection has `reset: true`, so a view can replace its state after missed updates. Reconnects use increasing, cancellable delays and honor the server's retry hint. The server on this branch reports a leader transition as retryable. Older v1 servers can report `forward` with `retryable: false`. Reopen that subscription after election.
+Flower delivers full snapshots. The first snapshot on each connection has `reset: true`, so a view can replace its state after missed updates. Reconnects use increasing, cancellable delays and honor the server's retry hint. If the server reports a leader transition as `forward` with `retryable: false`, reopen the subscription after election.
 
 An access refusal stops the subscription and clears its in-memory snapshot. Call `app.invalidateIdentity()` synchronously when switching accounts or signing out, then open a watch for the new account. A credential change observed on another call or reconnect also clears watches from the old context. If reading the credentials throws, active watches clear their cached values and report `client_credentials_unavailable` once. Pass a `signal` or call `cancel()` to end a watch.
 
@@ -137,6 +152,8 @@ A failed server-triggered erase calls `onStorageError`. When Web Storage and Web
 Upgrades preserve compatible, unambiguous records. IndexedDB schema v3 views remain available in v4. Upgrading from v1 or v2 discards origin-only keys, whose API mount path is unknown. The old numeric key format could have rounded raw JSON numbers, so the upgrade also drops all keys from those schemas whose arguments contain a number. The affected views need one online confirmation to repopulate them. A pending deletion from an older SDK without generation information clears its recorded target when a matching storage operation replays it.
 
 ## Mutation outcomes and recovery
+
+For a conditional write, pass `{ expectedRevision: snapshot.revision }` to `mutate` or `prepareMutation` using the revision from a watch snapshot. A mutation receipt also carries a revision. The value is a `bigint` for the whole database. An intervening write can cause Flower to return `stale_revision`. Refresh the data before deciding whether to submit a new intent. A prepared mutation retains the original revision on every send.
 
 For a single delivery, `await app.mutate("pizza.tip", { shop, amount: 3 })` includes the generated `idempotencyKey` in its result. To retain the intent before making a request, call `prepareMutation` as above. Pass `{ idempotencyKey: savedKey }` to use your own key. Each send rechecks the credential context before sending the captured arguments, credentials and key. If reading a request option triggers an account switch, the SDK stops the old call before dispatch. A mutation keeps its idempotency key. Call `app.invalidateIdentity()` at sign-out or account switch. This releases saved mutation payloads, cancels pending requests and discards late responses from the previous identity. A write interrupted after dispatch returns its key with `execution: "unknown"`. Reconcile that write under its original account. Retrying an old handle then returns `client_identity_changed` with `execution: "not_started"` without sending it. If credentials rotate for the same account, prepare the original arguments with the original key after confirming that identity. Each delivery through a prepared handle is explicit.
 
@@ -272,14 +289,14 @@ The SDK development checks run on Node.js 24 in CI.
 
 Run `npm ci`, `npm test`, `npm run check` and `npm run test:pack`. The packaging test installs the archive in an empty consumer, compiles the examples from the packaged README and `test/example.ts`, checks strict consumer types with both the minimum and development TypeScript versions under NodeNext and Bundler resolution, and imports the ESM client.
 
-For `npm run test:integration`, install the workspace Rust build tools and the `wasm32-unknown-unknown` target. Set `CHROME_BIN` to an installed Chrome executable or run `npx playwright-core install chromium` first. The harness installs the tarball in a fresh consumer, builds Flower and the example modules, checks the generated contracts and starts temporary local nodes. Browser pages import the installed ESM and exercise live updates, reconnection, cancellation, offline reloads, reassignment, access refusal and cross-tab account changes through a same-origin proxy. Playwright is a development dependency used only to drive the browser.
+For `npm run test:integration`, install the workspace Rust build tools and the `wasm32-unknown-unknown` target. Set `FLOWER_TEST_ARCHIVE` to an existing SDK tarball to test those exact bytes. Set `CHROME_BIN` to an installed Chrome executable or run `npx playwright-core install chromium` first. The harness installs the tarball in a fresh consumer, builds Flower and the example modules, checks the generated contracts and starts temporary local nodes. Browser pages import the installed ESM and exercise live updates, reconnection, cancellation, offline reloads, reassignment, access refusal and cross-tab account changes through a same-origin proxy. Playwright is a development dependency used only to drive the browser.
 
 ### Desktop and mobile browser checks
 
-`npm run test:browsers` runs the reassignment, lost response and expired receipt scenarios against the installed package and a live Flower node. Choose drivers with `FLOWER_MATRIX_TARGETS`, a comma-separated list. For example, on macOS with Safari WebDriver and an Xcode iPhone simulator available:
+`npm run test:browsers` runs the reassignment, lost response and expired receipt scenarios against the installed package and a live Flower node. Choose drivers with `FLOWER_MATRIX_TARGETS`, a comma-separated list. For desktop and emulated mobile coverage of online calls and watches, pass the same portable targets to `npm run test:integration`. Install the pinned Firefox and WebKit builds with `npx playwright-core install firefox webkit`. For example, on macOS with Safari WebDriver and an Xcode iPhone simulator available:
 
 ```sh
 FLOWER_MATRIX_TARGETS=chrome,firefox,safari,safari-ios,chrome-android-emulated,firefox-android-emulated npm run test:browsers
 ```
 
-The emulated mobile profiles exercise phone screen dimensions and touch input on the desktop Chrome and Firefox engines. The Safari iOS target terminates and relaunches Mobile Safari on a disposable iPhone simulator. On macOS, Safari WebDriver closes all application tabs and opens fresh ones in the same isolated session so IndexedDB survives. Chrome and Firefox restart with the same temporary profile. Set `CHROME_BIN` or `FIREFOX_BIN` to select an installed executable. The test output reports the browser identity and the independent server counters for each target.
+The portable targets are `chrome`, `firefox`, `webkit`, `chrome-android-emulated`, `firefox-android-emulated` and `webkit-ios-emulated`. The emulated profiles exercise phone dimensions and touch input on desktop engines. The Safari iOS target terminates and relaunches Mobile Safari on a disposable iPhone simulator. On macOS, Safari WebDriver closes all application tabs and opens fresh ones in the same isolated session so IndexedDB survives. Chrome and Firefox restart with the same temporary profile. Set `CHROME_BIN` or `FIREFOX_BIN` to select an installed executable. The test output reports the browser identity and the independent server counters for each target.

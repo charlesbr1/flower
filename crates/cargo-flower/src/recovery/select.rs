@@ -46,7 +46,12 @@ struct IndexEntry {
 
 impl IndexEntry {
     fn new(record: Record) -> Result<Self> {
-        let targets: Vec<_> = record.groups.iter().map(|(g, c)| (g, &c.target)).collect();
+        // An applied index in one group incarnation identifies its catalog and membership.
+        let targets: Vec<_> = record
+            .groups
+            .values()
+            .map(|c| (&c.target.group, c.target.incarnation, c.target.index))
+            .collect();
         Ok(Self {
             cut: digest(&targets)?,
             token: record.token(),
@@ -66,9 +71,6 @@ impl IndexEntry {
 
 fn select<'a>(records: &'a [IndexEntry], target: &Target) -> Result<&'a IndexEntry> {
     let latest = records.last().ok_or("no published recovery targets")?;
-    if target.latest {
-        return Ok(latest);
-    }
     if let Some(token) = &target.token {
         return records
             .iter()
@@ -447,7 +449,48 @@ async fn prepare(
     Ok((selected, plan, timings))
 }
 
+fn requested_slice(target: &Target, groups: &BTreeMap<String, Component>) -> Result<Option<Slice>> {
+    target
+        .before
+        .as_ref()
+        .or(target.through.as_ref())
+        .map(|text| {
+            let (group, index) = text.split_once('@').ok_or("expected group@index")?;
+            let i: u64 = index.parse().map_err(err)?;
+            let tip = groups
+                .get(group)
+                .ok_or_else(|| format!("{group}: group absent from target"))?
+                .target
+                .index;
+            if i > tip {
+                return Err(format!(
+                    "{group}: entry {i} is beyond the archived target {tip}"
+                ));
+            }
+            let through = if target.before.is_some() {
+                i.checked_sub(1).ok_or("no position before index zero")?
+            } else {
+                i
+            };
+            Ok::<_, String>(Slice {
+                group: group.into(),
+                through,
+            })
+        })
+        .transpose()
+}
+
 pub(super) async fn plan(a: &Archive, mut target: Target, peers: &Path, out: &Path) -> Result<()> {
+    match out.symlink_metadata() {
+        Ok(_) => return Err(format!("{}: plan output already exists", out.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        Err(e) => return Err(err(e)),
+    }
+    let parent = out
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(err)?;
     let mut records = Vec::new();
     let mut gaps = Vec::new();
     let mut previous_slot = 0;
@@ -469,6 +512,7 @@ pub(super) async fn plan(a: &Archive, mut target: Target, peers: &Path, out: &Pa
         target.through = Some(suffix.into());
         target.token = Some(token.into());
     }
+    let mut audited = Audited::default();
     let (r, record_digest) = if target.latest {
         let mut found = None;
         for entry in records.iter().rev() {
@@ -476,7 +520,7 @@ pub(super) async fn plan(a: &Archive, mut target: Target, peers: &Path, out: &Pa
             if r.token() != entry.token {
                 return Err("publication changed during latest search; retry".into());
             }
-            match Audited::default().certified(a, &r).await {
+            match audited.certified(a, &r).await {
                 Ok(_) => {
                     found = Some((r, hash));
                     break;
@@ -494,24 +538,7 @@ pub(super) async fn plan(a: &Archive, mut target: Target, peers: &Path, out: &Pa
         pair
     };
     verify_witness(a, &r).await?;
-    let slice = target
-        .before
-        .as_ref()
-        .or(target.through.as_ref())
-        .map(|text| {
-            let (group, index) = text.split_once('@').ok_or("expected group@index")?;
-            let i: u64 = index.parse().map_err(err)?;
-            let through = if target.before.is_some() {
-                i.checked_sub(1).ok_or("no position before index zero")?
-            } else {
-                i
-            };
-            Ok::<_, String>(Slice {
-                group: group.into(),
-                through,
-            })
-        })
-        .transpose()?;
+    let slice = requested_slice(&target, &r.groups)?;
     let peers: BTreeMap<u64, String> =
         serde_json::from_slice(&std::fs::read(peers).map_err(err)?).map_err(err)?;
     let build = |route| {
@@ -535,13 +562,8 @@ pub(super) async fn plan(a: &Archive, mut target: Target, peers: &Path, out: &Pa
         }
         Err(e) => return Err(e),
     };
-    let mut audited = Audited::default();
     let oldest = available_edge(a, records.iter(), &mut audited, &mut gaps).await;
     let latest = available_edge(a, records.iter().rev(), &mut audited, &mut gaps).await;
-    a.store
-        .write_plan(&plan.replacement.operation, &plan)
-        .await
-        .map_err(err)?;
     let locator = Locator {
         version: 1,
         generation: a.generation.clone(),
@@ -549,11 +571,6 @@ pub(super) async fn plan(a: &Archive, mut target: Target, peers: &Path, out: &Pa
         digest: digest(&plan)?,
     };
     let bytes = serde_json::to_vec_pretty(&locator).map_err(err)?;
-    let parent = out
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(err)?;
     temp.write_all(&bytes).map_err(err)?;
     temp.as_file().sync_all().map_err(err)?;
     temp.persist_noclobber(out).map_err(err)?;
@@ -561,6 +578,17 @@ pub(super) async fn plan(a: &Archive, mut target: Target, peers: &Path, out: &Pa
     std::fs::File::open(parent)
         .and_then(|f| f.sync_all())
         .map_err(err)?;
+    // Reserve the locator before publishing. An uncertain store response then
+    // leaves the operator the exact identity to verify.
+    a.store
+        .write_plan(&plan.replacement.operation, &plan)
+        .await
+        .map_err(|e| {
+            format!(
+                "could not confirm plan publication: {e}; verify the locator at {}",
+                out.display()
+            )
+        })?;
     print(
         json!({"requested":requested,"route":plan.projection.as_ref().map(|p| &p.route),"timings":timings,"resolved":resolved(&selected,plan.target.as_ref()),"gaps":gaps,"within_token":r.token(),"oldest":oldest,"latest":latest,"operation":plan.replacement.operation}),
     )
@@ -628,7 +656,8 @@ pub(super) async fn apply(a: &Archive, path: &Path, dest: Option<(u64, &Path)>) 
 /// Use the earliest possible observation to bound data loss. A clock rollback
 /// on the collector or an operator clock behind the observation cannot attest
 /// that the archive meets its freshness objective.
-fn coverage_age(start: u64, end: u64, uncertainty: u64, now: u64) -> Result<u64> {
+fn coverage_age(start: u64, end: u64, uncertainty: Option<u64>, now: u64) -> Result<u64> {
+    let uncertainty = uncertainty.ok_or("collector supplied no UTC clock error bound")?;
     if end < start || now < end.saturating_sub(uncertainty) {
         return Err("UTC clocks disagree with the recovery observation".into());
     }
@@ -682,7 +711,7 @@ pub(super) async fn status(
         Some(r) => match coverage_age(
             r.observed_from_ms,
             r.observed_to_ms,
-            r.clock_error_ms.unwrap_or(0),
+            r.clock_error_ms,
             inspected_at,
         ) {
             Ok(ms) => (Some(ms), None),
@@ -882,9 +911,14 @@ pub(super) async fn verify_witness(a: &Archive, r: &Record) -> Result<()> {
 fn utc_ms(s: &str) -> Result<u64> {
     let t = chrono::DateTime::parse_from_rfc3339(s)
         .map_err(|_| "use an RFC 3339 timestamp with Z or an explicit UTC offset")?;
-    if t.timestamp_subsec_nanos() >= 1_000_000_000
-        || !t.timestamp_subsec_nanos().is_multiple_of(1_000_000)
-    {
+    // Chrono discards digits beyond nanoseconds when parsing RFC 3339.
+    let extra_precision = s.split_once('.').is_some_and(|(_, tail)| {
+        tail.bytes()
+            .take_while(u8::is_ascii_digit)
+            .skip(3)
+            .any(|b| b != b'0')
+    });
+    if extra_precision || t.timestamp_subsec_nanos() >= 1_000_000_000 {
         return Err("unsupported leap second or sub-millisecond precision".into());
     }
     t.timestamp_millis()
@@ -919,8 +953,7 @@ mod tests {
             unreachable!()
         };
         let archive = Archive::open(&args).unwrap();
-        // The previous certificate checked coordinator rows only. A missing
-        // root exposes a skipped cross-protocol receipt drill.
+        // A coordinator-only certificate still requires a valid root image.
         let record: Record = serde_json::from_value(serde_json::json!({
             "version": 1, "slot": 0, "generation": args.generation,
             "observed_from_ms": 1, "observed_to_ms": 2, "groups": {}, "witness": {},
@@ -999,12 +1032,13 @@ mod tests {
 
     #[test]
     fn recovery_age_alarm_accounts_for_uncertainty_and_clock_rollback() {
-        assert_eq!(coverage_age(100, 110, 0, 130).unwrap(), 30);
-        assert_eq!(coverage_age(100, 110, 5, 130).unwrap(), 35);
-        assert_eq!(coverage_age(100, 110, 5, 105).unwrap(), 10);
-        assert!(coverage_age(100, 110, 5, 104).is_err());
-        assert!(coverage_age(110, 100, 0, 130).is_err());
-        assert!(coverage_age(100, 110, 0, 99).is_err());
+        assert!(coverage_age(100, 110, None, 130).is_err());
+        assert_eq!(coverage_age(100, 110, Some(0), 130).unwrap(), 30);
+        assert_eq!(coverage_age(100, 110, Some(5), 130).unwrap(), 35);
+        assert_eq!(coverage_age(100, 110, Some(5), 105).unwrap(), 10);
+        assert!(coverage_age(100, 110, Some(5), 104).is_err());
+        assert!(coverage_age(110, 100, Some(0), 130).is_err());
+        assert!(coverage_age(100, 110, Some(0), 99).is_err());
     }
 
     #[test]
@@ -1014,6 +1048,8 @@ mod tests {
             utc_ms("2026-10-25T02:30:00+01:00").unwrap()
         );
         assert_eq!(utc_ms("1970-01-01T00:00:00.001Z").unwrap(), 1);
+        assert!(utc_ms("1970-01-01T00:00:00.00100000001Z").is_err());
+        assert_eq!(utc_ms("1970-01-01T00:00:00.00100000000Z").unwrap(), 1);
         assert!(utc_ms("2026-10-25T02:30:00").is_err());
         assert!(utc_ms("2026-10-25T02:30:00.000001Z").is_err());
     }

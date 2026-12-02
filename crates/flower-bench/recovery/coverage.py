@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Remove real archive components after source loss and check CLI reachability."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -64,6 +65,42 @@ def exercise(server, guest, root):
     current_plan = root / "current.plan"
     fallback_plan = root / "fallback.plan"
     archive.run("plan", "--token", last, "--peers", peers, "--out", current_plan)
+    plans = archive.objects / "flower-recovery" / "v1" / "plan" / archive.generation
+    published_plans = set(plans.iterdir())
+    refused = rejected(archive.argv("plan", "--token", last, "--peers", peers, "--out", current_plan),
+                       archive.env, "occupied plan path")
+    assert "already exists" in refused and set(plans.iterdir()) == published_plans
+    shared = root / "race.plan"
+    def plan_shared(_):
+        return subprocess.run(archive.argv("plan", "--token", last, "--peers", peers, "--out", shared),
+                              env=archive.env, capture_output=True, text=True, timeout=30)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        contenders = list(pool.map(plan_shared, range(2)))
+    assert sum(c.returncode == 0 for c in contenders) == 1, contenders
+    assert len(set(plans.iterdir()) - published_plans) == 1
+    archive.run("verify", "--plan", shared)
+    beyond = sealed[-1]["positions"]["root"] + 1
+    refused = rejected(plan("--token", last, "--before", f"root@{beyond}"), archive.env,
+                       "unarchived entry")
+    assert "beyond the archived target" in refused and not receipt.exists()
+    alarm = subprocess.run(archive.argv("status", "--max-age-ms", "60000"),
+                           env=archive.env, capture_output=True, text=True, timeout=30)
+    summary = json.loads(alarm.stdout)
+    assert alarm.returncode and summary["rpo_exceeded"] and summary["age_ms"] is None
+    assert "clock error bound" in summary["age_error"]
+    publications = archive.objects / "flower-recovery" / "v1" / "global" / archive.generation
+    later = publications / f"{3:020}"
+    clean = later.read_bytes()
+    try:
+        later.write_bytes(clean[:-1])
+        repeated = archive.run("create", "--endpoint", source.url(0), "--point", sealed[0]["point"])
+        assert repeated["token"] == first
+        refused = rejected(archive.argv("create", "--endpoint", source.url(0),
+                                       "--point", secrets.token_hex(16)), archive.env,
+                           "new named point with an unreadable publication")
+        assert "cannot exclude an existing point" in refused
+    finally:
+        later.write_bytes(clean)
     intact = views[2].read_bytes()
     views[2].write_bytes(intact[:-1])
     status = archive.run("status")
@@ -113,7 +150,9 @@ def exercise(server, guest, root):
     receipt.unlink()
     rejected(plan("--token", middle), archive.env, "missing publication")
     assert not receipt.exists()
-    return {"changed_old_view_blocks_tick": True, "missing_old_view_blocks_tick": True,
+    return {"named_retry_across_unreadable_publication": True, "unknown_utc_bound_refused": True,
+            "future_entry_refused": True, "single_publication_for_shared_locator": True,
+            "changed_old_view_blocks_tick": True, "missing_old_view_blocks_tick": True,
             "latest_via_previous_base": 3, "sealed_routes_did_not_switch": True,
             "named_retry_survived_primary_loss": True, "timeline_reported_shorter_route": True,
             "both_routes_damaged_fallback": 2,

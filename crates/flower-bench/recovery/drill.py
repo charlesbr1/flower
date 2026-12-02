@@ -4,7 +4,6 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import http.client
 import json
-import os
 import socket
 from pathlib import Path
 import secrets

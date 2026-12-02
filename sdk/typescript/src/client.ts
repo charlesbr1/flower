@@ -7,6 +7,12 @@ import {
   transportError,
   type WriteResult,
 } from "./protocol.js";
+import {
+  credentialsUnavailable,
+  startWatch,
+  type WatchOptions,
+  type WatchSubscription,
+} from "./watch.js";
 
 /** JSON carried by the module's authorization hook. Omit credentials for anonymous calls. */
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
@@ -80,8 +86,13 @@ type Args<C extends Contract<C>, K extends Alias<C>> = {
   : never;
 
 export interface FlowerClient<Q extends Contract<Q>, M extends Contract<M>> {
-  /** Cancel pending requests and retire prepared intents when switching accounts. */
+  /** Cancel pending requests, clear watches and retire prepared intents when switching accounts. */
   invalidateIdentity(): void;
+  watch<K extends Alias<Q>>(
+    name: K,
+    args: NoInfer<Args<Q, K>>,
+    options: WatchOptions<Q[K]["result"], Q[K]["errors"]>,
+  ): WatchSubscription<Q[K]["result"]>;
   query<K extends Alias<Q>>(
     name: K,
     args: NoInfer<Args<Q, K>>,
@@ -160,13 +171,13 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
   // in the active identity only, and allow abandoned handles to be collected.
   let preparedBodies = new WeakMap<object, ReturnType<typeof body>>();
 
-  function replaceIdentity(encoded: string | undefined) {
+  function replaceIdentity(encoded: string | undefined, reason?: unknown) {
     const previous = identity;
     const next = new AbortController();
     identity = next;
     lastCredentials = encoded;
     preparedBodies = new WeakMap();
-    previous.abort();
+    previous.abort(reason);
     return next.signal;
   }
 
@@ -197,7 +208,7 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
       const owner = encoded === lastCredentials ? before : replaceIdentity(encoded);
       return { credential: snapshot, owner };
     } catch (cause) {
-      if (!before.aborted) invalidateIdentity();
+      if (!before.aborted) replaceIdentity(undefined, credentialsUnavailable);
       throw cause;
     }
   }
@@ -215,10 +226,13 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
     return { payload, owner };
   }
 
-  function post(path: "query" | "mutate", payload: string, signal?: AbortSignal) {
+  function post(path: "query" | "mutate" | "watch", payload: string, signal?: AbortSignal) {
     return request(new URL(`v1/${path}`, endpoint), {
       method: "POST",
-      headers: { "content-type": "application/json", accept: "application/json" },
+      headers: {
+        "content-type": "application/json",
+        accept: path === "watch" ? "text/event-stream" : "application/json",
+      },
       redirect: "error",
       body: payload,
       ...(signal && { signal }),
@@ -339,6 +353,27 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
 
   return {
     invalidateIdentity,
+    watch<K extends Alias<Q>>(
+      name: K,
+      args: NoInfer<Args<Q, K>>,
+      options: WatchOptions<Q[K]["result"], Q[K]["errors"]>,
+    ) {
+      if (options.signal?.aborted) return { latest: undefined, cancel() {} };
+      const { payload, owner } = body(name, args, { deltas: false });
+      let first = true;
+      return startWatch(
+        (signal) => {
+          // The first request already captured its credentials. Never continue a
+          // subscription in a new identity, even after a disconnected interval.
+          if (!first) currentCredentials();
+          first = false;
+          signal.throwIfAborted();
+          return post("watch", payload, signal);
+        },
+        owner,
+        options,
+      );
+    },
     async query<K extends Alias<Q>>(
       name: K,
       args: NoInfer<Args<Q, K>>,

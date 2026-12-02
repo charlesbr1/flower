@@ -26,3 +26,15 @@ export async function tipKitchen(app: ReturnType<typeof kitchen>) {
   if (!reply.ok) throw new Error(reply.error.message);
   return { state: "confirmed" as const, previousTips: before.value.tips, tips: reply.value };
 }
+
+export function watchKitchen(app: ReturnType<typeof kitchen>, displayTips: (tips: number) => void) {
+  const sub = app.watch("pizza.shop", ["garden", "store-0"], {
+    onSnapshot({ value }) {
+      displayTips(value.tips);
+    },
+    onError(error, reconnecting) {
+      console.error(error.message, { reconnecting });
+    },
+  });
+  return () => sub.cancel();
+}

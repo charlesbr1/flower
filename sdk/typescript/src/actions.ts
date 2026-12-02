@@ -195,7 +195,7 @@ export function createActionQueue<M extends Contract<M>>(
   let paused = false;
   let credentialGeneration = 0;
   let purgeGeneration = 0;
-  const admissions = new Map<string, Promise<StoredAction>>();
+  const admissions = new Map<string, Promise<void>>();
   let controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   let running: Promise<void> | undefined;
@@ -426,6 +426,21 @@ export function createActionQueue<M extends Contract<M>>(
     };
   }
 
+  // Reserve the lane before argument accessors can record another gesture.
+  // Even a failed reservation must leave its predecessor ahead of its successors.
+  function reserveLane(orderKey: string) {
+    const previous = admissions.get(orderKey);
+    let finish!: () => void;
+    const done = new Promise<void>((resolve) => {
+      finish = () => resolve(previous);
+    });
+    admissions.set(orderKey, done);
+    void done.then(() => {
+      if (admissions.get(orderKey) === done) admissions.delete(orderKey);
+    });
+    return { previous, finish };
+  }
+
   async function enqueue<K extends Alias<M>>(
     alias: K,
     args: NoInfer<Args<M, K>>,
@@ -434,36 +449,34 @@ export function createActionQueue<M extends Contract<M>>(
     readSession();
     const generation = purgeGeneration;
     const owner = () => generation === purgeGeneration && current();
-    const argsJson = freezeArgs(args);
-    const { intentId, orderKey, expectedRevision } = opts;
-    if (
-      expectedRevision !== undefined &&
-      (typeof expectedRevision !== "bigint" ||
-        expectedRevision < 0n ||
-        expectedRevision > 0xffffffffffffffffn)
-    )
-      throw new TypeError("Expected a u64 revision");
-    const input = {
-      scope,
-      id: crypto.randomUUID(),
-      alias,
-      argsJson,
-      contract,
-      ...(intentId !== undefined && { intentId }),
-      ...(orderKey !== undefined && { orderKey }),
-      ...(expectedRevision !== undefined && { precondition: expectedRevision.toString() }),
-    };
-    // Hashes can finish out of order. Serialize admission only behind gestures
-    // recorded on this queue for the same lane. Independent lanes can commit now.
-    const previous = orderKey === undefined ? undefined : admissions.get(orderKey);
-    const admission = Promise.all([
-      actionStore.probeScope(scope, owner),
-      intentDigest(frame(input)),
-      previous?.catch(() => undefined),
-    ]).then(([probe, digest]) => actionStore.enqueue({ ...input, digest }, owner, probe));
-    if (orderKey !== undefined) admissions.set(orderKey, admission);
+    const { orderKey } = opts;
+    const lane = orderKey === undefined ? undefined : reserveLane(orderKey);
     try {
-      const row = await admission;
+      const argsJson = freezeArgs(args);
+      const { intentId, expectedRevision } = opts;
+      if (
+        expectedRevision !== undefined &&
+        (typeof expectedRevision !== "bigint" ||
+          expectedRevision < 0n ||
+          expectedRevision > 0xffffffffffffffffn)
+      )
+        throw new TypeError("Expected a u64 revision");
+      const input = {
+        scope,
+        id: crypto.randomUUID(),
+        alias,
+        argsJson,
+        contract,
+        ...(intentId !== undefined && { intentId }),
+        ...(orderKey !== undefined && { orderKey }),
+        ...(expectedRevision !== undefined && { precondition: expectedRevision.toString() }),
+      };
+      const [probe, digest] = await Promise.all([
+        actionStore.probeScope(scope, owner),
+        intentDigest(frame(input)),
+        lane?.previous,
+      ]);
+      const row = await actionStore.enqueue({ ...input, digest }, owner, probe);
       readSession();
       changed();
       wake();
@@ -471,8 +484,7 @@ export function createActionQueue<M extends Contract<M>>(
       readSession();
       return value;
     } finally {
-      if (orderKey !== undefined && admissions.get(orderKey) === admission)
-        admissions.delete(orderKey);
+      lane?.finish();
     }
   }
 
@@ -637,16 +649,16 @@ export function createActionQueue<M extends Contract<M>>(
       });
       return;
     }
-    const denied = decision.state === "auth" || decision.reason === "access_denied";
+    const denied =
+      decision.state === "auth" ||
+      (decision.state === "verify" && decision.reason === "access_denied");
     const renewed = denied && generation !== credentialGeneration && credentials() !== undefined;
     const auth = denied && !renewed;
-    const retryWithNewLogin = renewed && decision.state === "auth";
-    if (retryWithNewLogin)
-      decision = { ...decision, state: "retry", reason: "credentials_renewed" };
-    const attempts = retryWithNewLogin ? 0 : started ? claim.attempts : row.attempts;
-    const nextAt = retryWithNewLogin
-      ? Date.now()
-      : delay(Math.max(1, attempts), decision.retryAfterMs ?? 0n);
+    // The superseded token's denial cannot speak for the new login. Keep any
+    // earlier uncertainty and the same f1, including on the renewed attempt.
+    if (renewed) decision = { ...decision, state: "retry", reason: "credentials_renewed" };
+    const attempts = renewed ? 0 : started ? claim.attempts : row.attempts;
+    const nextAt = renewed ? Date.now() : delay(Math.max(1, attempts), decision.retryAfterMs ?? 0n);
     const state = decision.state === "retry" && attempts >= budget ? "blocked" : decision.state;
     const waiting = state === "retry" || state === "auth";
     const definitive = state === "confirmed" || state === "rejected";
@@ -764,10 +776,12 @@ export function createActionQueue<M extends Contract<M>>(
         nextWake = Math.max(settledAny ? 0 : 250, Math.min(pollMs, firstDue - Date.now()));
     }
   }
-  function pump(): Promise<void> {
+  function pump(freshBatch = false): Promise<void> {
     if (paused || locked) return Promise.resolve();
     if (running) {
-      if (runningWorker?.aborted) {
+      if (freshBatch || runningWorker?.aborted) {
+        // The running batch may have read its rows before an explicitly
+        // resumed gesture was recorded. Coalesce callers onto the next pass.
         const owner = controller.signal;
         return running.then(() => (owner.aborted ? undefined : pump()));
       }
@@ -801,7 +815,7 @@ export function createActionQueue<M extends Contract<M>>(
   async function resume() {
     readSession();
     paused = false;
-    await pump();
+    await pump(true);
   }
   async function credentialsChanged() {
     const generation = ++credentialGeneration;

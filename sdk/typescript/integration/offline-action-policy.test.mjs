@@ -91,10 +91,24 @@ async function policyPage(t) {
             await window.answer.promise;
             return Response.json(
               { ok: false, code: "unauthorized", message: "old token" },
-              { status: 401 },
+              {
+                status: 401,
+                headers: window.retrySeconds ? { "retry-after": window.retrySeconds } : {},
+              },
             );
           }
           if (window.mode === "broken-mutation") return window.brokenReply();
+          if (window.mode === "guest-denial" && body.args.seq === 1)
+            return Response.json(
+              {
+                ok: false,
+                code: "access_denied",
+                message: "Parcel closed",
+                revision: 3,
+                position: 9,
+              },
+              { status: 422 },
+            );
           if (window.mode === "lost" || (window.mode === "lane" && body.args.seq === 1))
             throw new TypeError("secret-test-token");
           if (window.mode === "restore")
@@ -642,6 +656,72 @@ test("concurrent gestures keep invocation order within a lane while independent 
   assert.deepEqual(result, { independent: [3], ordered: true, sent: [3, 1, 2] });
 });
 
+test("argument getters cannot overtake their own gesture in the same lane", async (t) => {
+  const page = await policyPage(t);
+  const result = await page.evaluate(async () => {
+    const lane = { orderKey: "parcel" };
+    const held = holdDigest();
+    let nested;
+    const first = q.enqueue(
+      "deliver",
+      {
+        tag: "held-digest",
+        get seq() {
+          nested = q.enqueue("deliver", { seq: 2 }, lane);
+          return 1;
+        },
+      },
+      lane,
+    );
+    await held.entered;
+    const second = nested;
+    // A failing caller releases its successor only after the earlier gestures.
+    let rejected = false;
+    try {
+      await q.enqueue(
+        "deliver",
+        {
+          get seq() {
+            nested = q.enqueue("deliver", { seq: 3 }, lane);
+            throw new Error("Missing parcel");
+          },
+        },
+        lane,
+      );
+    } catch {
+      rejected = true;
+    }
+    held.release();
+    const [a, b, c] = await Promise.all([first, second, nested]);
+    for (let i = 0; i < 3; i++) await drain();
+    return [
+      a.sequence < b.sequence && b.sequence < c.sequence,
+      rejected,
+      calls.map((c) => c.args.seq),
+    ];
+  });
+  assert.deepEqual(result, [true, true, [1, 2, 3]]);
+});
+
+test("a decided guest refusal named access_denied leaves independent actions eligible", async (t) => {
+  const page = await policyPage(t);
+  const result = await page.evaluate(async () => {
+    window.mode = "guest-denial";
+    const first = await q.enqueue("deliver", { seq: 1 });
+    const second = await q.enqueue("deliver", { seq: 2 });
+    await drain();
+    const refused = await q.get("deliver", first.id);
+    const next = await q.get("deliver", second.id);
+    return [
+      refused.status,
+      refused.receipt.refusal.code,
+      next.status,
+      (await q.waiting())?.reason ?? null,
+    ];
+  });
+  assert.deepEqual(result, ["rejected", "access_denied", "confirmed", null]);
+});
+
 test("a purge in a second tab fences an earlier enqueue whose digest is still pending", async (t) => {
   const page = await policyPage(t);
   await page.evaluate(async () => {
@@ -793,6 +873,45 @@ test("an authorization refusal from the old token cannot put a renewed login bac
   assert.deepEqual(result, ["confirmed", "decided", ["secret-test-token", "renewed"], undefined]);
 });
 
+test("after a lost response, a denial from the retired token preserves the key and renewed delivery", async (t) => {
+  const page = await policyPage(t);
+  const result = await page.evaluate(async () => {
+    window.mode = "lost";
+    const saved = await q.enqueue("deliver", { seq: 1 });
+    await drain();
+    window.offset += 10_000;
+    window.mode = "late-denial";
+    window.retrySeconds = "30";
+    window.sent = Promise.withResolvers();
+    window.answer = Promise.withResolvers();
+    const replay = q.resume();
+    await sent.promise;
+    login.credentials = "renewed";
+    const renewal = q.credentialsChanged();
+    answer.resolve();
+    await Promise.all([renewal, replay]);
+    q.pause();
+    const pending = await q.get("deliver", saved.id);
+    const gate = await q.waiting();
+    const early = calls.length;
+    window.offset += 31_000;
+    window.mode = "duplicate";
+    await drain();
+    const done = await q.get("deliver", saved.id);
+    return [
+      pending.status,
+      pending.certainty,
+      gate?.reason,
+      early,
+      done.status,
+      done.metadata?.duplicate,
+      new Set(calls.map((c) => c.key)).size,
+      calls.at(-1).credential,
+    ];
+  });
+  assert.deepEqual(result, ["retry", "unknown", "retry_after", 2, "confirmed", true, 1, "renewed"]);
+});
+
 test("an explicit pause supersedes earlier renewal, and resume waits for the replacement worker", async (t) => {
   const page = await policyPage(t);
   const result = await page.evaluate(async () => {
@@ -816,6 +935,25 @@ test("an explicit pause supersedes earlier renewal, and resume waits for the rep
     return [afterPause, calls.length, (await q.get("deliver", row.id)).status];
   });
   assert.deepEqual(result, [0, 1, "confirmed"]);
+});
+
+test("an explicit resume includes a gesture admitted after an older batch was read", async (t) => {
+  const page = await policyPage(t);
+  const result = await page.evaluate(async () => {
+    window.mode = "held-probe";
+    window.sent = Promise.withResolvers();
+    window.answer = Promise.withResolvers();
+    const idle = q.resume();
+    await window.sent.promise;
+    const saved = await q.enqueue("deliver", { seq: 1 });
+    const delivery = q.resume();
+    window.mode = "ok";
+    window.answer.resolve();
+    await Promise.all([idle, delivery]);
+    q.pause();
+    return [(await q.get("deliver", saved.id)).status, calls.length];
+  });
+  assert.deepEqual(result, ["confirmed", 1]);
 });
 
 test("a transport wrapper cannot change the destination of later probes or mutations", async (t) => {

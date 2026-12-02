@@ -250,11 +250,8 @@ async fn replacement_deployment_quorums_exclude_other_restores_then_serve_after_
         .unwrap()
         .unwrap();
     assert!(!status.success());
-    assert!(
-        fs::read_to_string(confused.err)
-            .unwrap()
-            .contains("restore_origin")
-    );
+    let diagnostic = fs::read_to_string(confused.err).unwrap();
+    assert!(diagnostic.contains("restore_origin"), "{diagnostic}");
     swap();
     let mut one = start(0, &nodes[0]);
     let mut mixed = start(1, &wrong);

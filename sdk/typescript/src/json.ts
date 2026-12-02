@@ -1,3 +1,5 @@
+import { hasUnpairedSurrogate } from "./protocol.js";
+
 /** JSON carried by the module's authorization hook and call arguments. */
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 
@@ -16,4 +18,72 @@ export function parseSortedJson(text: string): Json {
     entries.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
     return Object.fromEntries(entries);
   });
+}
+
+// Plain records can come from another window or customize Symbol.toStringTag.
+// Ordinary data classes and explicit toJSON methods can also supply wire values.
+function isJsonRecord(value: object): boolean {
+  // JSON.stringify inserts a raw scalar without visiting its decoded value.
+  const isRaw = (JSON as JSON & { isRawJSON?: (v: unknown) => v is { rawJSON: string } }).isRawJSON;
+  if (isRaw?.(value)) {
+    const scalar: unknown = JSON.parse(value.rawJSON);
+    return (
+      !(typeof scalar === "string" && hasUnpairedSurrogate(scalar)) &&
+      !(typeof scalar === "number" && !Number.isFinite(scalar))
+    );
+  }
+  const prototype = Object.getPrototypeOf(value);
+  return (
+    prototype === null ||
+    Object.getPrototypeOf(prototype) === null ||
+    Object.prototype.toString.call(value) === "[object Object]"
+  );
+}
+
+// Reject inputs that JSON.stringify would silently replace or drop.
+// Optional members can be omitted. An explicit JSON null travels unchanged.
+export function serialize(value: unknown): string {
+  return JSON.stringify(value, (key, member: unknown) => {
+    if (
+      hasUnpairedSurrogate(key) ||
+      (typeof member === "string" && hasUnpairedSurrogate(member)) ||
+      member === undefined ||
+      typeof member === "function" ||
+      typeof member === "symbol" ||
+      (typeof member === "number" && !Number.isFinite(member)) ||
+      (member !== null &&
+        typeof member === "object" &&
+        !Array.isArray(member) &&
+        !isJsonRecord(member))
+    ) {
+      throw new TypeError(`Expected a JSON value at ${key || "the root"}`);
+    }
+    return member;
+  });
+}
+
+/** Preserve the actual JSON member context for toJSON("args") and retain raw number tokens. */
+export function freezeArgs(args: unknown): string {
+  return serialize({ args }).slice('{"args":'.length, -1);
+}
+
+/** Insert only previously validated JSON tokens. Credentials are captured afresh by the caller. */
+export function frozenMutationBody(
+  db: string,
+  module: string,
+  name: string,
+  argsWire: string,
+  key: string,
+  expectedRevision: string | null,
+  credentials: Json | undefined,
+): string {
+  const fields = serialize({
+    db,
+    module,
+    name,
+    idempotency_key: key,
+    ...(credentials !== undefined && { credentials }),
+  });
+  const revision = expectedRevision === null ? "" : `,"expected_revision":${expectedRevision}`;
+  return `${fields.slice(0, -1)},"args":${argsWire}${revision}}`;
 }

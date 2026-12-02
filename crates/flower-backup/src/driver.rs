@@ -681,6 +681,7 @@ impl Driver {
         let views = objects.len();
         let manifest = BackupManifest {
             version: MANIFEST_VERSION,
+            value_format: Some(flower_cluster::compat::compatibility().value_format),
             backup_id: backup_id.clone(),
             created_ms: now_ms(),
             covered_index: covered,
@@ -702,47 +703,6 @@ impl Driver {
             plaintext_bytes,
             ciphertext_bytes,
         })
-    }
-
-    /// Encode registered databases from one pinned group read. The caller
-    /// chooses the collection so distributed and historical retention are
-    /// independent even when both use the same group keystore.
-    async fn upload_views(
-        &self,
-        mut read: ReadTxn,
-        dbs: Vec<Vec<u8>>,
-        object_prefix: &str,
-        publication: &mut Publication<'_>,
-    ) -> Result<(Vec<ManifestObject>, u64, u64), BackupError> {
-        let mut objects = Vec::with_capacity(dbs.len());
-        let mut plaintext_bytes = 0u64;
-        let mut ciphertext_bytes = 0u64;
-        for db in dbs {
-            let (pinned, encoded) = tokio::task::spawn_blocking(move || {
-                let encoded = encode_snapshot_in(&read, &db);
-                (read, encoded)
-            })
-            .await
-            .map_err(|error| BackupError::Engine(error.to_string()))?;
-            read = pinned;
-            let (meta, payload) = encoded.map_err(BackupError::engine)?;
-            plaintext_bytes += payload.len() as u64;
-            let name = format!("{}/{}", object_prefix, new_id());
-            let uploaded = self.put_object(&name, true, &payload, publication).await?;
-            ciphertext_bytes += uploaded.stored;
-            objects.push(ManifestObject {
-                name,
-                db: meta.db,
-                revision: meta.revision,
-                applied_log: meta.applied_log,
-                incarnation: meta.incarnation,
-                key_version: uploaded.version,
-                plaintext_sha256: sha256(&payload).to_vec(),
-                compressed_len: uploaded.sealed_input,
-                ciphertext_len: uploaded.stored,
-            });
-        }
-        Ok((objects, plaintext_bytes, ciphertext_bytes))
     }
 
     /// Archive newly committed entries of the group's current history
@@ -995,15 +955,14 @@ impl Driver {
         let needed = chain.spans.into_iter().filter(|span| span.first <= index);
         let segments = self.download_segments(needed).await?;
         let views = self.download_views(&base, group_path).await?;
-        let mut engine = self.install_views(
+        let replay = self.install_views(
             group_path,
             views,
             base.expiry_clock,
             base.head,
             Some(base.incarnation),
+            |engine| self.replay_segments(engine, &segments, &base, |entry| entry.index > index),
         )?;
-        let replay =
-            self.replay_segments(&mut engine, &segments, &base, |entry| entry.index > index)?;
         Ok(IndexRestoreSummary {
             backup_id: base.backup_id,
             manifest: base_name,
@@ -1105,7 +1064,9 @@ impl Driver {
         manifest: &BackupManifest,
     ) -> Result<RestoreSummary, BackupError> {
         let views = self.download_views(manifest, group_path).await?;
-        self.install_views(group_path, views, manifest.expiry_clock, None, None)?;
+        self.install_views(group_path, views, manifest.expiry_clock, None, None, |_| {
+            Ok(())
+        })?;
         Ok(RestoreSummary {
             backup_id: manifest.backup_id.clone(),
             manifest: name.to_string(),
@@ -1160,19 +1121,21 @@ impl Driver {
         target_ms: u64,
     ) -> Result<PitrSummary, BackupError> {
         let views = self.download_views(&base, group_path).await?;
-        let mut engine = self.install_views(
+        let segments = self
+            .load_segments_after(base.incarnation, base.covered_index)
+            .await?;
+        let replay = self.install_views(
             group_path,
             views,
             base.expiry_clock,
             base.head,
             Some(base.incarnation),
+            |engine| {
+                self.replay_segments(engine, &segments, &base, |entry| {
+                    entry.proposed_ms > target_ms
+                })
+            },
         )?;
-        let segments = self
-            .load_segments_after(base.incarnation, base.covered_index)
-            .await?;
-        let replay = self.replay_segments(&mut engine, &segments, &base, |entry| {
-            entry.proposed_ms > target_ms
-        })?;
         Ok(PitrSummary {
             backup_id: base.backup_id,
             manifest: base_name,
@@ -2257,86 +2220,98 @@ impl Driver {
         StateMachine::incarnation(&engine).map_err(BackupError::engine)
     }
 
-    /// Install spooled views into a group file offline and return the
-    /// engine: apply each snapshot, read back one at a time, and
-    /// register its database, start a new
-    /// history (applied positions reset for a fresh ordering, no
-    /// incarnation until the new leader proposes one) with the expiry
-    /// clock seeded from the backup's, then reload runtimes and mark
-    /// replicated. Any existing group file is replaced, and a sibling
-    /// Raft log is removed: the restored node must re-bootstrap
-    /// membership before serving.
+    /// Build the recovered group beside the offline target. Install the views
+    /// one at a time, register their databases, and seed expiry from the
+    /// backup. Reload each runtime and finish any replay before replacing the
+    /// group and removing the old Raft log. The restored node must bootstrap
+    /// a new membership before serving.
     ///
     /// A restore that replays the archive (`replay`: the backed-up
     /// history's incarnation) keeps that history until replay ends it
     /// ([`Driver::replay_segments`]): its archived entries apply as its
     /// members applied them, scoped identities and sessions included,
     /// which a new history would refuse.
-    fn install_views(
+    fn install_views<T>(
         &self,
         group_path: &Path,
         views: Vec<SpooledView>,
         expiry_clock: u64,
         head: Option<Head>,
         replay: Option<u64>,
-    ) -> Result<Engine, BackupError> {
-        if group_path.exists() {
-            std::fs::remove_file(group_path).map_err(|error| BackupError::Io(error.to_string()))?;
-        }
-        if let Some(dir) = group_path.parent() {
-            let raft = dir.join("raft.redb");
-            if raft.exists() {
-                std::fs::remove_file(&raft).map_err(|error| BackupError::Io(error.to_string()))?;
-            }
-        }
-        let store = GroupStore::create(group_path).map_err(BackupError::engine)?;
+        finish: impl FnOnce(&mut Engine) -> Result<T, BackupError>,
+    ) -> Result<T, BackupError> {
+        let staging = tempfile::Builder::new()
+            .prefix(".flower-restore-")
+            .tempdir_in(restore_dir(group_path))
+            .map_err(io_error)?;
+        let ready = staging.path().join("group.redb");
+        let store = GroupStore::create(&ready).map_err(BackupError::engine)?;
         // The member that opens it checks what it was written under.
         store
             .claim_contract(flower_cluster::compat::storage_contract())
             .map_err(BackupError::engine)?
             .map_err(|_| BackupError::Refused("a new group file holds rows".to_string()))?;
-        if let Some(incarnation) = replay {
-            // Registering labels each database with it.
-            let txn = store.begin_write().map_err(BackupError::engine)?;
-            StateMachine::adopt_history(&txn, incarnation).map_err(BackupError::engine)?;
-            txn.commit().map_err(BackupError::engine)?;
-        }
-        let mut dbs = Vec::with_capacity(views.len());
-        for SpooledView { meta, mut file } in views {
-            let mut payload = Vec::new();
-            file.read_to_end(&mut payload).map_err(io_error)?;
-            apply_snapshot(&store, &meta, &payload).map_err(BackupError::engine)?;
-            StateMachine::register_database(&store, &meta.db).map_err(BackupError::engine)?;
-            dbs.push(meta.db);
-        }
-        // The fresh `$cluster` holds no incarnation (it never backs
-        // up) and no clock: positions and labels reset (a replayed
-        // history's labels at the end of replay), and receipts expire
-        // from the backup's clock rather than from zero. The head is
-        // the cut's, for replay; without replay, a new history's.
-        let txn = store.begin_write().map_err(BackupError::engine)?;
-        match replay {
-            Some(_) => StateMachine::restart_positions(&txn),
-            None => StateMachine::restart_history(&txn),
-        }
-        .map_err(BackupError::engine)?;
-        StateMachine::advance_expiry_clock(&txn, expiry_clock).map_err(BackupError::engine)?;
-        head.unwrap_or(Head::Entry(0))
-            .record(&txn)
-            .map_err(BackupError::engine)?;
-        txn.commit().map_err(BackupError::engine)?;
+        let dbs = Self::apply_views(&store, views, expiry_clock, head, replay)?;
         let mut engine = Engine::new(store);
         for db in &dbs {
             engine.set_replicated(db);
             self.reload_db(&mut engine, db)?;
         }
-        Ok(engine)
+        let result = finish(&mut engine)?;
+        drop(engine);
+        publish_restore(staging, &ready, group_path)?;
+        Ok(result)
     }
 
     /// Reload every deployed module's runtime from installed code.
     fn reload_db(&self, engine: &mut Engine, db: &[u8]) -> Result<(), BackupError> {
         reload_modules(&self.build_runtime, engine, db)
     }
+}
+
+fn restore_dir(group: &Path) -> &Path {
+    group
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+/// Publish a fully replayed, closed group. Park the old Raft log first so
+/// that a successful replacement cannot be reopened with the previous log.
+fn publish_restore(
+    staging: tempfile::TempDir,
+    ready: &Path,
+    group: &Path,
+) -> Result<(), BackupError> {
+    let raft = group.with_file_name("raft.redb");
+    let held = staging.path().join("previous-raft.redb");
+    let parked = match std::fs::symlink_metadata(&raft) {
+        Ok(metadata) if metadata.is_dir() => {
+            return Err(BackupError::Io(format!(
+                "expected a Raft file at {}",
+                raft.display()
+            )));
+        }
+        Ok(_) => {
+            std::fs::rename(&raft, &held).map_err(io_error)?;
+            true
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(io_error(error)),
+    };
+    if let Err(error) = std::fs::rename(ready, group) {
+        if parked && let Err(rollback) = std::fs::rename(&held, &raft) {
+            let _ = staging.keep();
+            return Err(BackupError::Io(format!(
+                "installing {} failed ({error}), restoring {} failed ({rollback}), previous log retained at {}",
+                group.display(),
+                raft.display(),
+                held.display(),
+            )));
+        }
+        return Err(io_error(error));
+    }
+    Ok(())
 }
 
 /// Reload every deployed module of `db` from its installed code, with
@@ -2481,6 +2456,47 @@ impl Driver {
         Ok(newest(self.list_manifests().await?))
     }
 
+    /// Restore the rows, history and replay position of an empty claimed group.
+    fn apply_views(
+        store: &GroupStore,
+        views: Vec<SpooledView>,
+        expiry_clock: u64,
+        head: Option<Head>,
+        replay: Option<u64>,
+    ) -> Result<Vec<Vec<u8>>, BackupError> {
+        if let Some(incarnation) = replay {
+            // Registering labels each database with it.
+            let txn = store.begin_write().map_err(BackupError::engine)?;
+            StateMachine::adopt_history(&txn, incarnation).map_err(BackupError::engine)?;
+            txn.commit().map_err(BackupError::engine)?;
+        }
+        let mut dbs = Vec::with_capacity(views.len());
+        for SpooledView { meta, mut file } in views {
+            let mut payload = Vec::new();
+            file.read_to_end(&mut payload).map_err(io_error)?;
+            apply_snapshot(store, &meta, &payload).map_err(BackupError::engine)?;
+            StateMachine::register_database(store, &meta.db).map_err(BackupError::engine)?;
+            dbs.push(meta.db);
+        }
+        // The fresh `$cluster` holds no incarnation (it never backs
+        // up) and no clock: positions and labels reset (a replayed
+        // history's labels at the end of replay), and receipts expire
+        // from the backup's clock rather than from zero. The head is
+        // the cut's, for replay; without replay, a new history's.
+        let txn = store.begin_write().map_err(BackupError::engine)?;
+        match replay {
+            Some(_) => StateMachine::restart_positions(&txn),
+            None => StateMachine::restart_history(&txn),
+        }
+        .map_err(BackupError::engine)?;
+        StateMachine::advance_expiry_clock(&txn, expiry_clock).map_err(BackupError::engine)?;
+        head.unwrap_or(Head::Entry(0))
+            .record(&txn)
+            .map_err(BackupError::engine)?;
+        txn.commit().map_err(BackupError::engine)?;
+        Ok(dbs)
+    }
+
     /// Download, open, decompress and verify every view in a manifest,
     /// spooling each payload to an unnamed temporary file beside
     /// `group_path` as its frames arrive: all are checked before a
@@ -2490,10 +2506,15 @@ impl Driver {
         manifest: &BackupManifest,
         group_path: &Path,
     ) -> Result<Vec<SpooledView>, BackupError> {
-        let dir = match group_path.parent() {
-            Some(dir) if !dir.as_os_str().is_empty() => dir,
-            _ => Path::new("."),
-        };
+        let local = flower_cluster::compat::compatibility().value_format;
+        if let Some(source) = manifest.value_format
+            && source != local
+        {
+            return Err(BackupError::Refused(format!(
+                "backup value format {source} does not match local value format {local}"
+            )));
+        }
+        let dir = restore_dir(group_path);
         let mut views = Vec::with_capacity(manifest.objects.len());
         for object in &manifest.objects {
             views.push(self.download_view(dir, object).await?);
@@ -2563,6 +2584,47 @@ impl Driver {
 
     fn publication(&self) -> Publication<'_> {
         Publication::new(self.store.as_ref(), &self.key)
+    }
+
+    /// Encode registered databases from one pinned group read. The caller
+    /// chooses the collection so distributed and historical retention are
+    /// independent even when both use the same group keystore.
+    async fn upload_views(
+        &self,
+        mut read: ReadTxn,
+        dbs: Vec<Vec<u8>>,
+        object_prefix: &str,
+        publication: &mut Publication<'_>,
+    ) -> Result<(Vec<ManifestObject>, u64, u64), BackupError> {
+        let mut objects = Vec::with_capacity(dbs.len());
+        let mut plaintext_bytes = 0u64;
+        let mut ciphertext_bytes = 0u64;
+        for db in dbs {
+            let (pinned, encoded) = tokio::task::spawn_blocking(move || {
+                let encoded = encode_snapshot_in(&read, &db);
+                (read, encoded)
+            })
+            .await
+            .map_err(|error| BackupError::Engine(error.to_string()))?;
+            read = pinned;
+            let (meta, payload) = encoded.map_err(BackupError::engine)?;
+            plaintext_bytes += payload.len() as u64;
+            let name = format!("{}/{}", object_prefix, new_id());
+            let uploaded = self.put_object(&name, true, &payload, publication).await?;
+            ciphertext_bytes += uploaded.stored;
+            objects.push(ManifestObject {
+                name,
+                db: meta.db,
+                revision: meta.revision,
+                applied_log: meta.applied_log,
+                incarnation: meta.incarnation,
+                key_version: uploaded.version,
+                plaintext_sha256: sha256(&payload).to_vec(),
+                compressed_len: uploaded.sealed_input,
+                ciphertext_len: uploaded.stored,
+            });
+        }
+        Ok((objects, plaintext_bytes, ciphertext_bytes))
     }
 
     /// Seal and upload an object, compressed first when `compress`, in

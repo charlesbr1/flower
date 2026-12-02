@@ -772,14 +772,23 @@ impl Host {
                 let call = options.call.clone();
                 let local = coordinator
                     .with_reader(move |reader| {
-                        reader
-                            .view()
-                            .map_err(NodeError::failure)?
+                        let view = reader.view().map_err(NodeError::failure)?;
+                        let Some(receipt) = view
                             .transaction_receipt(&first, &raw_key, &call)
-                            .map_err(NodeError::failure)
+                            .map_err(NodeError::failure)?
+                        else {
+                            return Ok(None);
+                        };
+                        // This row and authorization come from the same committed
+                        // read. Historical rows without coordinates use position zero.
+                        let (revision, position) = match receipt.committed {
+                            Some(c) => (c.revision, c.position),
+                            None => (view.revision(&first.db).map_err(NodeError::failure)?, 0),
+                        };
+                        Ok(Some((receipt.result, revision, position)))
                     })
                     .await?;
-                if let Some(local) = local {
+                if let Some((result, revision, position)) = local {
                     if record
                         .as_ref()
                         .and_then(|r| r.participants.first())
@@ -796,10 +805,7 @@ impl Host {
                     }
                     self.authorize_retry_steps(steps.iter().enumerate().skip(1), options, None)
                         .await?;
-                    let decided = crate::node::Decided::Replayed(local.result, local.committed);
-                    return coordinator
-                        .done_response(&steps[0].db, options, decided)
-                        .await;
+                    return crate::node::Node::outcome_response(result, revision, position, true);
                 }
             }
             if let Some(record) = record {

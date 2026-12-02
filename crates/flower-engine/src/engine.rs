@@ -1406,6 +1406,12 @@ fn rederive(
     Standing::Stands(certificate)
 }
 
+/// The outcome and committed position of a transaction receipt after reauthorization.
+pub struct TransactionReceipt {
+    pub result: HostResult<Value>,
+    pub committed: Option<Committed>,
+}
+
 /// One pinned snapshot plus the catalog committed for it, for callers
 /// that decide access and evaluate against exactly the same state: a
 /// watch hub reauthorizes every subscriber and refreshes their shared
@@ -1485,7 +1491,7 @@ impl ReadView {
         first: &MultiStep,
         key: &[u8],
         call: &CallOptions,
-    ) -> HostResult<Option<LiveReceipt>> {
+    ) -> HostResult<Option<TransactionReceipt>> {
         let now = call.timestamp_ms.unwrap_or_else(now_ms);
         let Some(receipt) = Engine::durable_receipt(&self.read, &first.db, key, now)? else {
             return Ok(None);
@@ -1494,7 +1500,10 @@ impl ReadView {
         if receipt_owner(principal.principal())? != receipt.owner {
             return Err(foreign_receipt());
         }
-        Ok(Some(receipt))
+        Ok(Some(TransactionReceipt {
+            result: receipt.result,
+            committed: receipt.committed,
+        }))
     }
 
     /// [`ReadView::authorize`], also returning the certificate of what
@@ -4883,15 +4892,15 @@ impl Hit {
 }
 
 /// A live durable unscoped receipt.
-pub struct LiveReceipt {
+struct LiveReceipt {
     /// Who produced it.
     owner: [u8; HASH_LEN],
     /// Its recorded outcome.
-    pub result: HostResult<Value>,
+    result: HostResult<Value>,
     /// Its expiry, or zero for none.
     expires_at: u64,
     /// Where the outcome committed, when the receipt records it.
-    pub committed: Option<Committed>,
+    committed: Option<Committed>,
 }
 
 /// The memory dedup key for an idempotency key: scoped by database, so

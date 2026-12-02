@@ -184,15 +184,19 @@ async fn refuses_foreign_log(mut process: Process) {
     panic!("process did not refuse the foreign log");
 }
 
-fn admin(http: &str, op: &[&str]) -> Output {
-    let output = Command::new(env!("CARGO_BIN_EXE_cargo-flower"))
+fn admin_output(http: &str, op: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_cargo-flower"))
         .arg(op[0])
         .args(["--endpoint", &format!("http://{http}")])
         .args(&op[1..])
         .env("FLOWER_ADMIN_TOKEN", "restore-test-token")
         .env("TOKIO_WORKER_THREADS", "2")
         .output()
-        .unwrap();
+        .unwrap()
+}
+
+fn admin(http: &str, op: &[&str]) -> Output {
+    let output = admin_output(http, op);
     assert!(
         output.status.success(),
         "{}",
@@ -237,8 +241,57 @@ async fn following(dir: &Path, http: &str) -> SyncClient {
     client
 }
 
+// Finalization leaves verified images available even if this platform cannot publish a member.
+fn assert_install_refused(parent: &Path, plan: &Replacement, images: &Path) {
+    let dest = parent.join("member-1");
+    let reason = format!(
+        "coordinated member installation is unsupported on {}",
+        std::env::consts::OS
+    );
+    assert!(
+        deployment::install(plan, images, 1, &dest)
+            .unwrap_err()
+            .contains(&reason)
+    );
+    assert!(
+        matches!(deployment::ReplayScratch::open(parent, plan, 1), Err(e) if e.contains(&reason))
+    );
+    for op in ["restore", "resume"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_cargo-flower"))
+            .current_dir(parent)
+            .args([
+                "recovery",
+                "--generation",
+                &"1".repeat(32),
+                "--backup-dir",
+                "unused",
+                "--keystore",
+                "unused",
+                "--kek-file",
+                "unused",
+                op,
+                "--plan",
+                "unused",
+                "--member",
+                "1",
+                "--dir",
+                "member-1",
+            ])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let diagnostic = String::from_utf8_lossy(&output.stderr);
+        assert!(diagnostic.contains(&reason), "{diagnostic}");
+    }
+    let entries = fs::read_dir(parent)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect::<Vec<_>>();
+    assert_eq!(entries, [images.file_name().unwrap()]);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn replacement_deployment_quorums_exclude_other_restores_then_serve_after_a_member_returns() {
+async fn finalized_images_obey_member_installation_and_quorum_requirements() {
     let tmp = tempfile::tempdir().unwrap();
     let sockets = (0..6)
         .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
@@ -251,6 +304,14 @@ async fn replacement_deployment_quorums_exclude_other_restores_then_serve_after_
     let directory = tmp.path().join("images");
     images(&plan, &directory);
     deployment::finalize(&plan, &directory).unwrap();
+    if !cfg!(any(
+        target_vendor = "apple",
+        target_os = "linux",
+        target_os = "android"
+    )) {
+        assert_install_refused(tmp.path(), &plan, &directory);
+        return;
+    }
     let nodes = (1..=3)
         .map(|id| {
             let dest = tmp.path().join(format!("member-{id}"));
@@ -284,11 +345,8 @@ async fn replacement_deployment_quorums_exclude_other_restores_then_serve_after_
         .unwrap()
         .unwrap();
     assert!(!status.success());
-    assert!(
-        fs::read_to_string(confused.err)
-            .unwrap()
-            .contains("restore_origin")
-    );
+    let diagnostic = fs::read_to_string(confused.err).unwrap();
+    assert!(diagnostic.contains("restore_origin"), "{diagnostic}");
     swap();
     let mut one = start(0, &nodes[0]);
     let mut mixed = start(1, &wrong);
@@ -333,8 +391,19 @@ async fn replacement_deployment_quorums_exclude_other_restores_then_serve_after_
         &addrs[4],
         &["partition", "create", "recoverable", "--group", "west"],
     );
-    // A group from the original point can be removed while member 1 is away.
-    admin(&addrs[4], &["group", "remove", "east"]);
+    // Retirement attests the protocol on every member of both groups.
+    // Partition placement can advance with a quorum while member 1 is away.
+    let remove = ["group", "remove", "east"];
+    let refused = admin_output(&addrs[4], &remove);
+    let diagnostic = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        !refused.status.success() && diagnostic.contains("cannot attest recovery protocol v2"),
+        "{diagnostic}"
+    );
+    let mut returning = start(0, &nodes[0]);
+    returning.listening().await;
+    admin(&addrs[4], &remove);
+    returning.kill().await;
     // Returning without any of its control files cannot turn even an intact
     // old voter into a node using the ordinary deployment's peer credential.
     for marker in [
@@ -493,6 +562,7 @@ async fn replacement_deployment_quorums_exclude_other_restores_then_serve_after_
     refuses_foreign_log(start(0, &dirs[0])).await;
 }
 
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn restore_resumes_a_founder_that_persisted_only_genesis() {
     use flower_cluster::host::{Host, HostSettings, RestoredDeployment, Transport};

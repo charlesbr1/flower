@@ -1,4 +1,5 @@
-import { createClient } from "@flower-local/browser";
+// ANCHOR: browser_client
+import { createClient, type OfflineScope } from "@flower-local/browser";
 import type { Mutations, Queries } from "./goblin-pizza.js";
 
 export function kitchen(endpoint: string, userToken: () => string) {
@@ -9,6 +10,8 @@ export function kitchen(endpoint: string, userToken: () => string) {
     credentials: () => ({ bearer: userToken() }),
   });
 }
+
+// ANCHOR_END: browser_client
 
 export async function tipKitchen(app: ReturnType<typeof kitchen>) {
   const shop: [string, string] = ["garden", "store-0"];
@@ -38,3 +41,40 @@ export function watchKitchen(app: ReturnType<typeof kitchen>, displayTips: (tips
   });
   return () => sub.cancel();
 }
+
+// ANCHOR: offline_shop
+export function watchShop(
+  app: ReturnType<typeof kitchen>,
+  scope: OfflineScope,
+  shop: [string, string],
+  panel: HTMLElement,
+  storageNotice: HTMLElement,
+) {
+  return app.watchOffline("pizza.shop", shop, {
+    scope,
+    version: "shop-v1",
+    onState(state) {
+      if (state.kind === "empty") {
+        panel.textContent = "No shop available.";
+        return;
+      }
+      const { name, tips } = state.snapshot.value;
+      const label = `${name} · ${tips} tips`;
+      panel.textContent =
+        state.kind === "cached"
+          ? `${label} · Last confirmed ${new Date(state.confirmedAt).toLocaleString()}`
+          : label;
+    },
+    onStorageError() {
+      storageNotice.textContent = "This view may be unavailable on your next visit.";
+    },
+  });
+}
+// ANCHOR_END: offline_shop
+
+// ANCHOR: leave_account
+export async function leaveAccount(app: ReturnType<typeof kitchen>, scope: OfflineScope) {
+  app.invalidateIdentity();
+  await app.invalidateOfflineScope(scope);
+}
+// ANCHOR_END: leave_account

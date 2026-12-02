@@ -4,14 +4,14 @@ Use the public HTTP aliases and wire types from your deployed Rust module in a b
 
 ## Install and generate a contract
 
-From this directory, run `npm ci && npm pack`. In your TypeScript application, install the resulting archive and generate the types from the manifest used for deployment:
+In a Flower checkout, run `npm ci && npm pack` in `sdk/typescript` to build the SDK archive. Install the Flower CLI with `cargo install --path crates/cargo-flower` from the repository root if needed. In your application, install the archive and generate the TypeScript contract from the manifest you deployed.
 
 ```sh
 npm install /path/to/flower-local-browser-0.3.0.tgz
 cargo flower contract typescript --manifest goblin-pizza.manifest.json --out goblin-pizza.ts
 ```
 
-With a bundler or browser import map, import the package as ESM. Use TypeScript 5.4 or newer with `strict` and `exactOptionalPropertyTypes`. For the authenticated `goblin-pizza` example:
+Import the ESM package through your bundler or browser import map. Use TypeScript 5.4 or newer with `strict` and `exactOptionalPropertyTypes`. This example uses the generated `goblin-pizza` contract and a `userToken(): string` function from the application's sign-in flow.
 
 ```ts
 import { createClient } from "@flower-local/browser";
@@ -30,7 +30,7 @@ const receipt = await tip.send();
 if (receipt.ok) console.log(receipt.value, receipt.revision, receipt.duplicate);
 ```
 
-`userToken()` comes from your application's sign-in flow. The provider synchronously returns the module's JSON credentials on each query and when preparing a mutation. Omit the provider for public methods. Use an absolute HTTP(S) endpoint on the application's origin. Flower does not send CORS headers. A reverse proxy mounted at `https://example.test/flower` receives requests at `/flower/v1/…`. Supply user credentials through the provider. `query`, `mutate` and `send` accept an optional `{ signal }`.
+The provider synchronously returns the module's current JSON credentials. The SDK reads it when starting a call or watch and checks it again on watch reconnect and prepared mutation delivery. Omit the provider for public methods. Use an absolute HTTP(S) endpoint on the application's origin because Flower does not send CORS headers. A reverse proxy mounted at `https://example.test/flower` receives requests at `/flower/v1/…`. The endpoint accepts a base path and rejects user info, queries and fragments. Pass an optional `{ signal }` to cancel a query or mutation delivery.
 
 ## Watch a query
 
@@ -50,11 +50,11 @@ subscription.cancel();
 
 Flower delivers full snapshots. The first snapshot on each connection has `reset: true`, so a view can replace its state after missed updates. Reconnects use increasing, cancellable delays and honor the server's retry hint. The server on this branch reports a leader transition as retryable. Older v1 servers can report `forward` with `retryable: false`. Reopen that subscription after election.
 
-An access refusal stops the subscription and clears its cached value. Call `app.invalidateIdentity()` synchronously when switching accounts or signing out, then open a watch for the new account. A credential change observed on another call or reconnect also clears watches from the old context. If reading the credentials throws, active watches clear their cached values and report `client_credentials_unavailable` once. Pass a `signal` or call `cancel()` to end a watch.
+An access refusal stops the subscription and clears its in-memory snapshot. Call `app.invalidateIdentity()` synchronously when switching accounts or signing out, then open a watch for the new account. A credential change observed on another call or reconnect also clears watches from the old context. If reading the credentials throws, active watches clear their cached values and report `client_credentials_unavailable` once. Pass a `signal` or call `cancel()` to end a watch.
 
 ## Keep a personal view offline
 
-Call `watchOffline` for each query the user should be able to reopen on this device. In this example, `app` is the typed kitchen client above. The sign-in flow supplies stable, opaque local IDs for the account and organization. The two DOM elements display the leaderboard and any storage issue.
+Opt in with `app.watchOffline` for each query the user should be able to reopen on this device. The sign-in flow supplies stable, nonempty local IDs for the account and, if applicable, the organization. Use opaque IDs that remain the same when transport credentials rotate. Here `panel` displays the leaderboard and `storageNotice` reports persistence problems.
 
 ```ts
 const scope = { account: session.localAccountId, organization: session.localOrganizationId };
@@ -63,21 +63,22 @@ const board = app.watchOffline("pizza.leaderboard", session.tenant, {
   version: "leaderboard-v1",
   onState(state) {
     if (state.kind === "empty") {
-      panel.textContent = "No saved leaderboard on this device.";
+      panel.textContent = "No leaderboard available.";
       return;
     }
     const names = state.snapshot.value.map((shop) => shop.name).join(", ") || "No shops";
     const when = new Date(state.confirmedAt).toLocaleString();
     panel.textContent = state.kind === "cached" ? `${names} · Last confirmed ${when}` : names;
   },
+  onError(error) {
+    if (error.code === "client_offline_view_changed") {
+      panel.textContent = "Reopen the leaderboard for the current account.";
+    }
+  },
   onStorageError() {
-    storageNotice.textContent = "Offline storage is unavailable.";
+    storageNotice.textContent = "This leaderboard may be unavailable on your next visit.";
   },
 });
-
-function closeBoard() {
-  board.cancel();
-}
 
 async function leaveAccount() {
   app.invalidateIdentity();
@@ -85,33 +86,59 @@ async function leaveAccount() {
 }
 ```
 
-| State | What the application can display |
+### Display the result
+
+| `onState` / `board.latest` | What it means |
 | --- | --- |
-| `empty` | No usable local value for this view, or the view has been invalidated. |
-| `cached` | The last known full snapshot, restored locally or retained after losing the stream. Its `confirmedAt` is the device time when that server snapshot arrived, in milliseconds since the Unix epoch. |
-| `confirmed` | The server's full result and its receipt time. An empty array or a valid `null` replaces everything previously shown. |
+| `empty` | No usable result for this view. This includes a first visit and a view cleared after an access refusal. |
+| `cached` | A full result restored from this device or retained after the stream disconnected. Show its last confirmation time. |
+| `confirmed` | Flower returned a complete result for this subscription. Replace the displayed value, including any removed rows or fields. An empty array and a valid `null` are results. |
 
-`subscription.latest` holds the most recent state and is `undefined` before the first state or after `cancel()`. The callback and `latest` share the same state object. Treat the snapshot and all nested values as read-only. Copy an array before sorting it for display. Restoring a saved value never overwrites a newer server result. Each accepted server snapshot replaces the entire previous value, including rows and fields whose visibility changed. IndexedDB preserves the snapshot metadata, including `bigint` counters. During a disconnection, the saved value reflects the permissions in force at its last confirmation. Flower supplies current permissions and results when the stream reconnects.
+Both populated states carry `snapshot` and `confirmedAt`. The timestamp is the device time when the SDK received the snapshot, in milliseconds since the Unix epoch. Restoring it preserves that timestamp and the exact `bigint` protocol counters. During a network outage the saved result reflects the permissions in force when Flower last returned it. Flower applies current permissions when it delivers the next result. A slow disk read cannot overwrite a fresh result.
 
-The view key includes the API origin and base path, database, module, account, optional organization, version, query alias and wire arguments. The network and the cache share the same base URL. `/a` and `/a/` share a view, while `/b` on the same origin has its own. On upgrade, the SDK discards older entries keyed only by origin because their mount is unknown. Views with a recorded mount stay available offline when their argument keys are unambiguous. Earlier SDK versions could round raw JSON numbers when identifying a view. A view whose arguments include a number therefore needs one online confirmation after upgrading. New numeric keys preserve the exact number sent to Flower. Object property order is immaterial. Array order matters. Keep tokens in the client's credentials provider. Choose views whose arguments and returned fields are appropriate to retain on the device. The SDK stores those arguments and results, and excludes transport credentials and headers. When a token rotates for the same account, reopen the subscription with the same scope to reuse its saved view. Change `version` whenever the deployed result shape or its meaning changes. Generated types are erased at runtime. The SDK ignores unreadable snapshot envelopes and trusts the application value within a valid envelope.
+`board.latest` is `undefined` before the first state and after `board.cancel()`. The callback and `latest` share the same object. Treat the snapshot as read-only, including nested values. For example, copy an array before sorting it for display.
 
-On sign-out or an account or organization switch, await `leaveAccount()` before starting a watch with the next identity and its scope. It clears every saved query and version for the old scope in this deployment, database and module. Invalidation removes the records and revokes their write permission in one transaction. Before deleting the view, the erasing tab writes a revocation stamp to Web Storage while it holds the IndexedDB write lock. Other tabs can check their generation even if the erasing tab closes immediately after the commit. Tabs recheck when a page returns from the browser’s back/forward cache. Generation checks protect delayed server diagnostics as well as snapshots.
+### Identify the view
 
-During startup, Web Locks order the new watch against erasures of its scope. The SDK keeps opaque digests of the last 64 coordinated erasures so an unrelated logout can leave the watch open. IndexedDB also tracks each erase and whether its writer could notify other tabs through Web Storage.
+The SDK keys each view by API origin and base path, database, module, account, optional organization, contract version, query alias and JSON arguments as sent. Mounts `/a` and `/a/` share a view. Mount `/b` on the same origin has its own. Object member order is immaterial. Array order and exact numeric tokens are significant.
 
-If the SDK cannot rule out a logout during startup, it emits `empty` and reports the terminal error `client_offline_view_changed`. Reopen the watch under the current identity. This can happen when a tab discovers an erase it could not observe, the retained history has a gap, or two tabs initialize a fresh browser profile at the same time.
+Choose arguments and result fields that your application can retain on the device. The SDK stores the arguments and full results. Transport credentials and headers stay outside the cache. When a token rotates for the same account, reopen with the same scope and version to reuse the saved result. Supply a nonempty `version` and change it when the result shape or its meaning changes. The SDK checks the stored snapshot envelope and relies on your application's version for the payload inside it. Use `watchOffline` to open a saved result. Ordinary `query` calls and mutations require a connection, even with previously used arguments.
 
-If the local credentials provider fails, the watch clears the screen and reports `client_credentials_unavailable` once. The saved result stays available when the same account reopens the view. HTTP 401 or 403 headers immediately clear the displayed view and start erasing its saved copy, even while the error body is still arriving. The watch delivers details from the body only after checking in IndexedDB that they still belong to this session. If the check fails because storage is unavailable, the view stays empty and the watch calls `onStorageError`. An authorization refusal inside the live stream also invalidates that view. Flower's `watch_scope_changed` signal for a changed principal invalidates the whole scope and stops the watch. Reopen under the new principal's local identity.
+### Close the view or change accounts
 
-The cache holds up to 64 complete results per application origin. When full, it evicts the oldest other result by confirmation time. Up to 512 distinct view keys can reserve space across scopes, including keys whose results have been evicted. Scope invalidation frees these slots. While a write is in flight, the SDK keeps the latest full snapshot waiting to be saved. Calling `board.cancel()` immediately stops callbacks. While the page remains open, the SDK can finish saving values it already received under the original identity and generation. A reset establishes a new baseline, even at a lower revision. An ordinary frame cannot cross from one identified history to another or between an identified stream and one that omits its history. Two streams that both omit history have no comparable revision numbers. Explicit resets from different histories have incomparable revisions, so the last reset committed to IndexedDB establishes the saved baseline.
+Call `board.cancel()` when leaving the component. This stops callbacks immediately and keeps the saved view for a future visit. While the page remains open, a snapshot already received can finish saving under its original account.
 
-Use `onStorageError` to indicate that a live result may be unavailable on the next visit, for example after a quota failure. If a new watch cannot open IndexedDB or read its pending deletion journal in Web Storage, it skips the disk cache and starts online. If a previously opened database becomes unavailable, an unchanged revocation stamp in Web Storage lets the SDK continue displaying live results. A page restored from the browser’s back/forward cache can resume a live watch under that same condition. An intervening invalidation on this origin can stop the subscription. A subscription that acquired a generation without a usable stamp can keep receiving updates and wait to display them until it can verify its generation again. When the reader cannot access IndexedDB and receives neither a Web Storage update nor a cross-tab notification, it cannot observe a logout performed in another tab. A watch opened with both stores unavailable can use its in-memory identity and available cross-tab notifications. Network errors use `onError(error, reconnecting)`.
+On sign-out or an account or organization switch, run `leaveAccount()` above **before opening the next account's views**. `invalidateIdentity()` synchronously retires this client's active requests and subscriptions. `await app.invalidateOfflineScope(scope)` removes every saved query and version for that scope in this deployment, database and module. If deletion rejects, retry it before switching. IndexedDB deletes the records and revokes older writers in one transaction. Other tabs check the revocation before delivering a delayed snapshot or error. BroadcastChannel and storage events prompt idle tabs to clear their screens. A tab that misses those notifications rechecks on its next delivery or when it returns from the browser's back/forward cache.
 
-A failed erase rejects `invalidateOfflineScope` or calls `onStorageError` for a server refusal. Retry the scope invalidation before switching accounts if it rejected. When Web Storage and Web Locks are available, the SDK can retain up to 64 pending deletion requests with their local view addresses. It retries matching erasures before reopening a saved view. An older pending erase with no generation information still clears its recorded target on upgrade. That view needs a new online confirmation. The SDK stores full results only in IndexedDB. New query results and immediate mutation outcomes require a connection. The optional action queue below can record a mutation while offline.
+### Handle refusals and interrupted watches
+
+| Event | Watch behavior and application action |
+| --- | --- |
+| Network interruption | A displayed result becomes `cached`. Use `onError(error, reconnecting)` to show whether the transport will retry. |
+| HTTP 401 or 403, or an authorization refusal in the stream | The SDK clears the view and starts erasing its saved result. HTTP headers trigger this immediately. A delayed error body can be discarded if the original account can no longer be verified. |
+| Flower reports `watch_scope_changed` for a changed principal | The watch stops and invalidates the whole old scope. Open a new subscription for the signed-in principal. |
+| Credentials become unavailable on an active watch | The watch clears the screen and reports `client_credentials_unavailable` once. When credentials recover, the same account can reopen its saved view. |
+| Startup reports `client_offline_view_changed` | The SDK emitted `empty` and stopped because it could not rule out a concurrent invalidation. Verify the current identity and open a fresh watch. |
+
+The initial `watchOffline(...)` call throws synchronously if the credentials provider fails before a subscription exists.
+
+When Web Locks and Web Storage are available, the SDK can distinguish unrelated logouts using a history of 64 coordinated erasures. A gap in that history, a previously unseen erasure, or two tabs initializing a fresh browser profile can require a fresh watch.
+
+### Storage limits, outages and upgrades
+
+IndexedDB holds up to **64 complete results per application origin**. Saving a new result at capacity evicts the oldest other result by confirmation time. Up to **512 distinct view keys** can reserve space across scopes, including keys whose results were evicted. Invalidating an unused scope frees its slots.
+
+While a write is in flight, the SDK keeps the latest complete snapshot waiting to be saved. A reset establishes a new baseline even at a lower revision. Ordinary frames from a different history cannot replace it. Two explicit resets from different histories have incomparable revisions, so the last committed reset supplies the saved baseline. Revisions from two streams without history identifiers are also incomparable.
+
+Use `onStorageError` to report a quota failure or inaccessible storage. A server-confirmed result can still be displayed if saving it fails. A new watch that cannot open IndexedDB or read the deletion journal skips the disk cache and starts online. If a previously accessible database goes away, a watch can continue showing live results while its Web Storage revocation stamp remains unchanged. If it has an earlier database generation but no usable stamp, it can wait to display further updates until the database can verify them. With both stores unavailable from startup, a watch relies on its in-memory identity and available cross-tab notifications. If no notification or storage change reaches it, it cannot observe another tab's logout.
+
+A failed server-triggered erase calls `onStorageError`. When Web Storage and Web Locks are available, the SDK can queue up to 64 pending deletions and retries matching ones before reopening a saved view. An explicit scope invalidation resolves only after the records have been deleted.
+
+Upgrades preserve compatible, unambiguous records. IndexedDB schema v3 views remain available in v4. Upgrading from v1 or v2 discards origin-only keys, whose API mount path is unknown. The old numeric key format could have rounded raw JSON numbers, so the upgrade also drops all keys from those schemas whose arguments contain a number. The affected views need one online confirmation to repopulate them. A pending deletion from an older SDK without generation information clears its recorded target when a matching storage operation replays it.
 
 ## Mutation outcomes and recovery
 
-For a single delivery, `await app.mutate("pizza.tip", { shop, amount: 3 })` includes the generated `idempotencyKey` in its result. To retain the intent before making a request, call `prepareMutation` as above. Pass `{ idempotencyKey: savedKey }` to use your own key. Each send rechecks the credential context before sending the captured arguments, credentials and key. Call `app.invalidateIdentity()` at sign-out or account switch. This releases saved mutation payloads, cancels pending requests and discards late responses from the previous identity. A write interrupted after dispatch returns its key with `execution: "unknown"`. Reconcile that write under its original account. Retrying an old handle then returns `client_identity_changed` with `execution: "not_started"` without sending it. If credentials rotate for the same account, prepare the original arguments with the original key after confirming that identity. Each delivery through this prepared handle is explicit.
+For a single delivery, `await app.mutate("pizza.tip", { shop, amount: 3 })` includes the generated `idempotencyKey` in its result. To retain the intent before making a request, call `prepareMutation` as above. Pass `{ idempotencyKey: savedKey }` to use your own key. Each send rechecks the credential context before sending the captured arguments, credentials and key. If reading a request option triggers an account switch, the SDK stops the old call before dispatch. A mutation keeps its idempotency key. Call `app.invalidateIdentity()` at sign-out or account switch. This releases saved mutation payloads, cancels pending requests and discards late responses from the previous identity. A write interrupted after dispatch returns its key with `execution: "unknown"`. Reconcile that write under its original account. Retrying an old handle then returns `client_identity_changed` with `execution: "not_started"` without sending it. If credentials rotate for the same account, prepare the original arguments with the original key after confirming that identity. Each delivery through a prepared handle is explicit.
 
 After an interrupted write, `!receipt.ok && receipt.error.execution === "unknown"` means the application can show **Confirmation pending**. Certainty describes each attempt. A later authorization refusal or an abort before dispatch leaves the first outcome pending until a receipt or reconciliation establishes what happened. Retain the prepared intent. Within the database's retry window, call `await tip.send()` to retrieve its recorded outcome. Use the optional durable queue below for automatic recovery across reloads. A prepared handle lives in memory and belongs to its original credential context. Flower can replay the outcome, including a recorded business failure, with `duplicate: true`.
 

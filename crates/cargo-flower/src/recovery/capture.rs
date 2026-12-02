@@ -131,17 +131,59 @@ async fn range(
     Ok(segments)
 }
 
-/// A coordinator emits begin before requests, prepares precede a commit
-/// decision, the decision precedes finishes, and the final acknowledgement
-/// follows them. Retried proposals can overstate dependencies, which defers
-/// the cut safely. Membership, moves and collection require a physical cut
-/// whenever they cross the survey.
-#[derive(Default)]
-struct Messages {
-    transactions: BTreeMap<String, Vec<(String, u8, bool)>>,
+#[derive(Clone, Copy, Default)]
+enum Origins<'a> {
+    #[default]
+    None,
+    One(&'a str),
+    Multiple,
 }
-impl Messages {
-    fn observe(&mut self, group: &str, write: &ClusterWrite, included: bool) -> Result<()> {
+
+impl<'a> Origins<'a> {
+    fn has_other(&self, group: &str) -> bool {
+        matches!(self, Self::Multiple) || matches!(self, Self::One(seen) if *seen != group)
+    }
+
+    fn add(&mut self, group: &'a str) {
+        if self.has_other(group) {
+            *self = Self::Multiple;
+        } else {
+            *self = Self::One(group);
+        }
+    }
+}
+
+/// A transaction cut cannot include a later phase on one group while excluding
+/// an earlier phase on another. Each phase needs only the first distinct origin
+/// and whether a second origin exists.
+#[derive(Default)]
+struct Phases<'a> {
+    included: [Origins<'a>; 5],
+    excluded: [Origins<'a>; 5],
+}
+
+impl<'a> Phases<'a> {
+    fn record(&mut self, group: &'a str, rank: usize, included: bool) -> bool {
+        let (others, here) = if included {
+            (&self.excluded[..rank], &mut self.included[rank])
+        } else {
+            (&self.included[rank + 1..], &mut self.excluded[rank])
+        };
+        if others.iter().any(|seen| seen.has_other(group)) {
+            return false;
+        }
+        here.add(group);
+        true
+    }
+}
+
+#[derive(Default)]
+struct Messages<'a> {
+    transactions: BTreeMap<String, Phases<'a>>,
+}
+
+impl<'a> Messages<'a> {
+    fn observe(&mut self, group: &'a str, write: &ClusterWrite, included: bool) -> Result<()> {
         use flower_engine::txn::TxnCommand;
         if let ClusterWrite::Batch { items, .. } = write {
             for item in items {
@@ -170,21 +212,15 @@ impl Messages {
                     }
                     _ => continue,
                 };
-                let edges = self.transactions.entry(id.clone()).or_default();
-                if edges.iter().any(|(other, phase, inside)| {
-                    other != group
-                        && ((included && !inside && *phase < rank)
-                            || (!included && *inside && rank < *phase))
-                }) {
+                if !self
+                    .transactions
+                    .entry(id.clone())
+                    .or_default()
+                    .record(group, rank, included)
+                {
                     return Err(format!(
                         "{group}: overlapping transaction dependency; retry"
                     ));
-                }
-                if !edges
-                    .iter()
-                    .any(|(g, phase, inside)| g == group && *phase == rank && *inside == included)
-                {
-                    edges.push((group.into(), rank, included));
                 }
             }
         }
@@ -192,7 +228,7 @@ impl Messages {
     }
 }
 
-fn needs_full_drill(
+fn needs_full_replay(
     write: &ClusterWrite,
     catalog: &flower_engine::catalog::Catalog,
     displaced: Option<&receipt::Displaced>,
@@ -205,7 +241,7 @@ fn needs_full_drill(
                 command: TxnCommand::Begin { record },
             } = i
             {
-                return receipt::requires_drill(record, catalog, displaced);
+                return receipt::requires_replay(record, catalog, displaced);
             }
             matches!(
                 i,
@@ -250,12 +286,12 @@ async fn route_versions(
 
 async fn collect(
     a: &Archive,
-    online: &Online,
+    client: &FlowerClient,
+    clock_error_ms: Option<u64>,
     previous: Option<&Record>,
     point: Option<String>,
 ) -> Result<Record> {
-    let client = client(&online.endpoint, online.admin_token.clone())?;
-    let root = probe(&client, "root").await?;
+    let root = probe(client, "root").await?;
     if let Some(old) = previous {
         follows(
             &old.groups
@@ -266,11 +302,10 @@ async fn collect(
         )?;
     }
     let groups = configured_groups(&root)?;
-    // Existing v1 records remain readable. The first new collector must
-    // attest every effective member before it uses an inherited v1 base.
+    // An inherited base needs a fleet attestation before its first fenced increment.
     if point.is_none() && previous.is_some_and(|r| !r.fenced_writers) {
         stream::iter(groups.keys())
-            .map(|name| live_probe(&client, name, true))
+            .map(|name| live_probe(client, name, true))
             .buffer_unordered(FANOUT)
             .try_collect::<Vec<_>>()
             .await?;
@@ -285,7 +320,7 @@ async fn collect(
             continue;
         }
         // A newly created group can have a different leader or deployment.
-        probe(&client, name).await?;
+        probe(client, name).await?;
         let v = client
             .recovery_base(name, &RequestOptions::default())
             .await
@@ -313,19 +348,19 @@ async fn collect(
                     .all(|(g, c)| groups.get(g) == Some(&c.target.group))
         });
     let start = now()?;
-    let low = sweep(&client, &groups).await?;
+    let low = sweep(client, &groups).await?;
     let low_done = now()?;
     // Give a quiet deployment a representable UTC interval even on loopback.
     // No leader, mutex or admission permit is held during the observation.
-    if let Some(error) = online.clock_error_ms {
+    if let Some(error) = clock_error_ms {
         tokio::time::sleep(Duration::from_millis(
             error.saturating_mul(2).saturating_add(4).min(100),
         ))
         .await;
     }
-    let mid = sweep(&client, &groups).await?;
+    let mid = sweep(client, &groups).await?;
     let high_start = now()?;
-    let high = sweep(&client, &groups).await?;
+    let high = sweep(client, &groups).await?;
     let end = now()?;
     for p in [&low["root"], &mid["root"], &high["root"]] {
         if configured_groups(p)? != groups {
@@ -340,9 +375,8 @@ async fn collect(
         || groups.keys().all(|g| mid[g].index == high[g].index);
     let mut witness = BTreeMap::new();
     let mut messages = Messages::default();
-    // Older collectors omitted a displaced receipt if root's unrelated
-    // proposal clock was ahead. Reconstruct once before extending that proof.
-    let mut full_drill = !common_anchor
+    // Incremental validation requires native retry bindings and ownership evidence.
+    let mut full_replay = !common_anchor
         || previous.is_none_or(|r| {
             !r.native_receipts_checked
                 || r.receipt_forms
@@ -362,8 +396,8 @@ async fn collect(
         if !m.learners.is_empty() {
             return Err(format!("{name}: learner membership unsupported"));
         }
-        let data = range(&client, m, c.target.index, m.index).await?;
-        let tail = range(&client, m, m.index, h.index).await?;
+        let data = range(client, m, c.target.index, m.index).await?;
+        let tail = range(client, m, m.index, h.index).await?;
         let proof: Vec<_> = data
             .iter()
             .filter(|s| s.last > l.index)
@@ -376,7 +410,7 @@ async fn collect(
                 .read_recovery_segment(seg)
                 .await
                 .map_err(|e| format!("{name}: {e}"))?;
-            full_drill |= seg.membership.iter().any(|&i| i <= m.index);
+            full_replay |= seg.membership.iter().any(|&i| i <= m.index);
             if moving > 1 && !at_boundary && seg.membership.iter().any(|&i| i > l.index) {
                 return Err(format!(
                     "{name}: membership changed during overlapping observations"
@@ -384,8 +418,8 @@ async fn collect(
             }
             for entry in decoded.entries {
                 let included = entry.index <= m.index;
-                if included && !full_drill {
-                    full_drill = needs_full_drill(&entry.write, catalog, displaced)
+                if included && !full_replay {
+                    full_replay = needs_full_replay(&entry.write, catalog, displaced)
                         || forms.observe(&entry.write)?;
                 }
                 if moving > 1 && !at_boundary && entry.index > l.index {
@@ -409,7 +443,7 @@ async fn collect(
             },
         );
     }
-    let stable_utc = online.clock_error_ms.and_then(|error| {
+    let stable_utc = clock_error_ms.and_then(|error| {
         if moving != 0 || !(start <= low_done && low_done <= high_start && high_start <= end) {
             return None;
         }
@@ -448,7 +482,7 @@ async fn collect(
                 let old = &prev.groups[g];
                 let link = async {
                     let mut segs =
-                        range(&client, &c.target, old.target.index, c.base.probe.index).await?;
+                        range(client, &c.target, old.target.index, c.base.probe.index).await?;
                     let driver = a.driver(&c.target.group)?;
                     for segment in &segs {
                         driver.read_recovery_segment(segment).await.map_err(err)?;
@@ -477,14 +511,16 @@ async fn collect(
     }
     let mut r = Record {
         version: 1,
-        slot: previous.map_or(1, |r| r.slot + 1),
+        slot: previous
+            .map_or(Some(1), |r| r.slot.checked_add(1))
+            .ok_or("recovery sequence exhausted")?,
         publication: new_id(),
         generation: a.generation.clone(),
         point,
         observed_from_ms: start,
         observed_to_ms: end,
         stable_utc,
-        clock_error_ms: online.clock_error_ms,
+        clock_error_ms,
         groups: components,
         witness,
         bridge,
@@ -503,13 +539,14 @@ async fn collect(
     }
     let predecessor = previous.filter(|_| common_anchor);
     let (version, inherited) = route_versions(a, &r.groups, predecessor).await?;
-    full_drill |= predecessor.and_then(|p| p.component_versions.as_ref()) != Some(&inherited);
-    if full_drill {
+    full_replay |= predecessor.and_then(|p| p.component_versions.as_ref()) != Some(&inherited);
+    if full_replay {
         let layout = select::validation_layout(&r)?;
         let dir = a.scratch()?;
         a.materialize(&r, &layout, dir.path()).await?;
-        r.displaced_receipts = receipt::displaced(dir.path())?;
-        r.receipt_forms = Some(receipt::Forms::from_images(dir.path(), &layout)?);
+        let (forms, displaced) = receipt::Forms::from_images(dir.path(), &layout)?;
+        r.receipt_forms = Some(forms);
+        r.displaced_receipts = displaced;
     } else if let Some(prev) = predecessor {
         // Authenticate the additions between the two store-version observations.
         for (name, c) in &r.groups {
@@ -531,12 +568,22 @@ pub(super) async fn publish(a: &Archive, online: &Online, point: Option<String>)
     for _ in 0..5 {
         let slots = a.store.slots().await.map_err(err)?;
         if point.is_some() {
+            let mut unreadable = None;
             for &slot in slots.iter().rev() {
-                let r = a.record(slot).await?;
-                if r.point == point {
-                    select::verify_publication(a, &r).await?;
-                    return Ok(r);
+                match a.record(slot).await {
+                    Ok(r) if r.point == point => {
+                        select::verify_publication(a, &r).await?;
+                        return Ok(r);
+                    }
+                    Ok(_) => (),
+                    Err(e) if unreadable.is_none() => {
+                        unreadable = Some(format!("slot {slot}: {e}"))
+                    }
+                    Err(_) => (),
                 }
+            }
+            if let Some(e) = unreadable {
+                return Err(format!("cannot exclude an existing point in {e}"));
             }
         }
         let previous = match slots.last() {
@@ -546,7 +593,15 @@ pub(super) async fn publish(a: &Archive, online: &Online, point: Option<String>)
         if previous.is_none() && point.is_none() {
             return Err("create an initial named point first".into());
         }
-        let record = collect(a, online, previous.as_ref(), point.clone()).await?;
+        let client = client(&online.endpoint, online.admin_token.clone())?;
+        let record = collect(
+            a,
+            &client,
+            online.clock_error_ms,
+            previous.as_ref(),
+            point.clone(),
+        )
+        .await?;
         if a.store.append(record.slot, &record).await.map_err(err)? {
             return Ok(record);
         }
@@ -564,11 +619,13 @@ pub(super) async fn watch(
     base_ms: u64,
 ) -> Result<()> {
     let mut previous: Option<Record> = None;
-    let mut last_base = None;
+    let cadence = Duration::from_millis(base_ms);
+    let mut next_base: Option<(std::time::Instant, Duration)> = None;
+    let client = client(&online.endpoint, online.admin_token.clone())?;
     loop {
         let attempt = async {
             if previous.is_none() {
-                last_base = None;
+                next_base = None;
                 let slots = a.store.slots().await.map_err(err)?;
                 for slot in slots.into_iter().rev() {
                     let r = a.record(slot).await?;
@@ -576,16 +633,21 @@ pub(super) async fn watch(
                         previous = Some(r.clone());
                     }
                     if r.point.is_some() {
-                        last_base = Some(r.observed_to_ms);
+                        next_base = now()?.checked_sub(r.observed_to_ms).map(|age| {
+                            (
+                                std::time::Instant::now(),
+                                cadence.saturating_sub(Duration::from_millis(age)),
+                            )
+                        });
                         break;
                     }
                 }
             }
-            let time = now()?;
-            let point = last_base
-                .is_none_or(|t| time.saturating_sub(t) >= base_ms)
+            let point = next_base
+                .is_none_or(|(start, delay)| start.elapsed() >= delay)
                 .then(new_id);
-            let record = collect(a, online, previous.as_ref(), point).await?;
+            let record =
+                collect(a, &client, online.clock_error_ms, previous.as_ref(), point).await?;
             if !a.store.append(record.slot, &record).await.map_err(err)? {
                 return Err("another collector published first".into());
             }
@@ -596,7 +658,7 @@ pub(super) async fn watch(
             Ok(r) => {
                 print(r.summary())?;
                 if r.point.is_some() {
-                    last_base = Some(r.observed_to_ms);
+                    next_base = Some((std::time::Instant::now(), cadence));
                 }
                 previous = Some(r);
             }
@@ -606,5 +668,42 @@ pub(super) async fn watch(
             }
         }
         tokio::select! { _=tokio::signal::ctrl_c()=>return Ok(()), _=tokio::time::sleep(Duration::from_millis(interval_ms))=>{}}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Phases;
+
+    #[test]
+    fn bounded_phase_tracking_matches_pairwise_dependencies() {
+        let mut events = Vec::new();
+        for group in ["root", "east", "west"] {
+            for rank in 0..5 {
+                for inside in [false, true] {
+                    events.push((group, rank, inside));
+                }
+            }
+        }
+        for a in &events {
+            for b in &events {
+                for c in &events {
+                    let schedule = [*a, *b, *c];
+                    let consistent = !schedule.iter().any(|(g, rank, inside)| {
+                        *inside
+                            && schedule.iter().any(|(other, before, included)| {
+                                !included && other != g && before < rank
+                            })
+                    });
+                    let mut phases = Phases::default();
+                    assert_eq!(
+                        schedule
+                            .into_iter()
+                            .all(|(g, rank, inside)| phases.record(g, rank, inside)),
+                        consistent
+                    );
+                }
+            }
+        }
     }
 }

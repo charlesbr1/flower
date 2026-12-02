@@ -1,6 +1,7 @@
 //! Operator commands for an independently sealed recovery stream.
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::Subcommand;
@@ -37,12 +38,10 @@ fn now() -> Result<u64> {
     .map_err(err)
 }
 fn digest<T: Serialize>(value: &T) -> Result<String> {
-    Ok(
-        flower_crypto::hash::sha256(&serde_json::to_vec(value).map_err(err)?)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect(),
-    )
+    let bytes = serde_json::to_vec(value).map_err(err)?;
+    Ok(flower_engine::hex::encode(&flower_crypto::hash::sha256(
+        &bytes,
+    )))
 }
 
 #[derive(clap::Args, Debug)]
@@ -198,7 +197,7 @@ struct Record {
     /// Keyed first databases whose previous coordinator still retains a reply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     displaced_receipts: Option<receipt::Displaced>,
-    /// The drill used coordinator-native retry bindings, independently of root's clock.
+    /// Native coordinator bindings establish retry identity independently of root's clock.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     native_receipts_checked: bool,
     /// All effective members attested the archive publication/retirement fence.
@@ -282,13 +281,29 @@ impl Record {
                 )
             })
             .collect();
-        json!({"pin":pin,"gaps_before":self.gaps_before,"base_indices":self.groups.iter().map(|(g,c)|(g,c.base.probe.index)).collect::<BTreeMap<_,_>>(),"previous_base_indices":self.bridge.as_ref().map(|v|v.iter().map(|(g,c)|(g,c.base.probe.index)).collect::<BTreeMap<_,_>>()),"token":self.token(),"point":self.point,"positions":self.positions(),"observed_ms":[self.observed_from_ms,self.observed_to_ms],"stable_utc_ms": self.stable_utc})
+        let bases = |groups: &BTreeMap<String, Component>| {
+            groups
+                .iter()
+                .map(|(name, c)| (name.clone(), c.base.probe.index))
+                .collect::<BTreeMap<_, _>>()
+        };
+        json!({
+            "token": self.token(),
+            "point": self.point,
+            "positions": self.positions(),
+            "base_indices": bases(&self.groups),
+            "previous_base_indices": self.bridge.as_ref().map(bases),
+            "observed_ms": [self.observed_from_ms, self.observed_to_ms],
+            "stable_utc_ms": self.stable_utc,
+            "gaps_before": self.gaps_before,
+            "pin": pin,
+        })
     }
 }
 
 struct Archive {
     scratch_dir: PathBuf,
-    location: BackupLocation,
+    objects: Arc<dyn object_store::ObjectStore>,
     keystore: PathBuf,
     kek: [u8; 32],
     store: RecoveryStore,
@@ -304,14 +319,14 @@ impl Archive {
         let kek = read_kek(&args.store.kek_file)?;
         let key = BackupKey::open(&args.store.keystore, kek).map_err(err)?;
         let objects = location.open_with_fsync(false, true)?;
-        let store = RecoveryStore::new(objects, key, &args.generation).map_err(err)?;
+        let store = RecoveryStore::new(objects.clone(), key, &args.generation).map_err(err)?;
         let scratch_dir = args.scratch_dir.clone().unwrap_or_else(std::env::temp_dir);
         if !scratch_dir.is_dir() {
             return Err("scratch volume must be an existing directory".into());
         }
         Ok(Self {
             scratch_dir,
-            location,
+            objects,
             keystore: args.store.keystore.clone(),
             kek,
             store,
@@ -327,29 +342,31 @@ impl Archive {
             .map_err(err)
     }
 
-    fn location_for(&self, g: &str) -> Result<(BackupLocation, PathBuf)> {
-        flower_cluster::group::validate_name(g)?;
-        if g == "root" {
-            return Ok((self.location.clone(), self.keystore.clone()));
+    fn keystore_for(&self, name: &str) -> Result<PathBuf> {
+        flower_cluster::group::validate_name(name)?;
+        if name == "root" {
+            return Ok(self.keystore.clone());
         }
         let mut path = self.keystore.clone().into_os_string();
-        path.push(format!(".{g}"));
-        Ok((
-            self.location.join(&format!("groups/{g}")),
-            PathBuf::from(path),
-        ))
+        path.push(format!(".{name}"));
+        Ok(PathBuf::from(path))
+    }
+
+    fn offline_driver(&self, name: &str, keystore: &Path) -> Result<Driver> {
+        let objects = if name == "root" {
+            self.objects.clone()
+        } else {
+            Arc::new(object_store::prefix::PrefixStore::new(
+                self.objects.clone(),
+                format!("groups/{name}"),
+            ))
+        };
+        Driver::offline(objects, keystore, self.kek, self.runtimes.clone()).map_err(err)
     }
 
     fn driver(&self, g: &GroupId) -> Result<Driver> {
         GroupId::new(&g.name, g.uid)?;
-        let (location, key) = self.location_for(&g.name)?;
-        Driver::offline(
-            location.open_with_fsync(false, true)?,
-            &key,
-            self.kek,
-            self.runtimes.clone(),
-        )
-        .map_err(err)
+        self.offline_driver(&g.name, &self.keystore_for(&g.name)?)
     }
 
     async fn record(&self, slot: u64) -> Result<Record> {
@@ -470,7 +487,7 @@ pub(super) async fn run(args: Args) -> Result<()> {
         }
         Op::Timeline { token, group } => transition::timeline(&a, &token, &group).await,
         Op::Rotate { group } => {
-            let (_, path) = a.location_for(&group)?;
+            let path = a.keystore_for(&group)?;
             let key = BackupKey::open(&path, a.kek).map_err(err)?;
             let previous = key.current().map_err(err)?;
             if previous == 0 {
@@ -489,17 +506,11 @@ pub(super) async fn run(args: Args) -> Result<()> {
                     "stop all archive writers and drain their object-store requests first".into(),
                 );
             }
-            let (loc, key) = a.location_for(&group)?;
+            let key = a.keystore_for(&group)?;
             if !key.is_file() {
                 return Err(format!("{group}: no existing backup keystore"));
             }
-            let driver = Driver::offline(
-                loc.open_with_fsync(false, true)?,
-                &key,
-                a.kek,
-                a.runtimes.clone(),
-            )
-            .map_err(err)?;
+            let driver = a.offline_driver(&group, &key)?;
             let reclaimed = driver
                 .reclaim_recovery_key_uses(version)
                 .await
@@ -507,19 +518,13 @@ pub(super) async fn run(args: Args) -> Result<()> {
             print(json!({"group": group, "version": version, "reclaimed_key_uses": reclaimed}))
         }
         Op::Reseal { group, budget } => {
-            let (loc, key) = a.location_for(&group)?;
+            let key = a.keystore_for(&group)?;
             if budget == 0 || !key.is_file() {
                 return Err(
                     "reseal requires an existing group keystore and a positive budget".into(),
                 );
             }
-            let driver = Driver::offline(
-                loc.open_with_fsync(false, true)?,
-                &key,
-                a.kek,
-                a.runtimes.clone(),
-            )
-            .map_err(err)?;
+            let driver = a.offline_driver(&group, &key)?;
             let result = driver.reencrypt(budget).await.map_err(err)?;
             print(
                 json!({"group":group,"moved_objects":result.moved_objects,"manifests":result.manifests,"segments":result.segments}),

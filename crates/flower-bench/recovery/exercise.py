@@ -1,0 +1,482 @@
+#!/usr/bin/env python3
+"""Exercise real Flower members and the external-transactions Rust guest over HTTP."""
+import argparse
+import contextlib
+import ctypes
+import hashlib
+import http.client
+import http.server
+import json
+import math
+import os
+from pathlib import Path
+import random
+import secrets
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import threading
+
+CLOCK = time.monotonic
+NANO = time.monotonic_ns
+MODULE = "bank"
+
+if not __debug__:
+    raise SystemExit("Run the recovery tests with Python assertions enabled")
+
+
+def until(label, action, timeout=30):
+    end = CLOCK() + timeout
+    last = None
+    while CLOCK() < end:
+        try:
+            result = action()
+            if result:
+                return result
+        except (OSError, RuntimeError, http.client.HTTPException) as error:
+            last = error
+        time.sleep(0.08)
+    raise RuntimeError(f"{label} timed out: {last}")
+
+
+def ports(n):
+    held = []
+    try:
+        # Keep all bound while selecting the set. Stay outside ephemeral ports.
+        for port in random.SystemRandom().sample(range(22000, 32000), 10000):
+            candidate = socket.socket()
+            try:
+                candidate.bind(("127.0.0.1", port))
+            except OSError:
+                candidate.close()
+                continue
+            held.append(candidate)
+            if len(held) == n:
+                return [s.getsockname()[1] for s in held]
+        raise RuntimeError("no test ports available")
+    finally:
+        for s in held:
+            s.close()
+
+
+def command(argv, env, timeout=120):
+    result = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=timeout)
+    if result.returncode:
+        raise RuntimeError(f"{argv[1]} exited {result.returncode}: {result.stderr[-2000:]}")
+    return result.stdout
+
+
+class Members:
+    def __init__(self, binary, root, size, serve_options=(), restored=False):
+        self.binary = str(binary)
+        self.root = root
+        self.root.mkdir()
+        selected = ports(2 * size)
+        self.http, self.raft = selected[:size], selected[size:]
+        self.options = [str(x) for x in serve_options]
+        self.env = dict(os.environ, FLOWER_ADMIN_TOKEN=secrets.token_hex(32),
+                        FLOWER_PEER_TOKEN=secrets.token_hex(32), RUST_LOG="warn")
+        self.children = {}
+        self.size = size
+        self.restored = restored
+
+    def url(self, i):
+        return f"http://127.0.0.1:{self.http[i]}"
+
+    def peers(self):
+        return {str(i + 1): f"127.0.0.1:{port}" for i, port in enumerate(self.raft)}
+
+    def directory(self, i):
+        return self.root / f"n{i + 1}"
+
+    def launch(self, i):
+        args = [self.binary, "serve", "--id", str(i + 1), "--dir", self.directory(i),
+                "--http", f"127.0.0.1:{self.http[i]}", "--raft", f"127.0.0.1:{self.raft[i]}",
+                *self.options]
+        if i == 0 and not self.restored:
+            for node, peer in self.peers().items():
+                args.extend(["--bootstrap", f"{node}={peer}"])
+        with (self.root / f"server-{i}.log").open("ab") as log:
+            self.children[i] = subprocess.Popen(args, stdin=subprocess.DEVNULL, env=self.env,
+                                                stdout=log, stderr=log)
+
+    def start(self):
+        for i in range(self.size):
+            self.launch(i)
+        def ready():
+            for i, child in self.children.items():
+                if child.poll() is not None:
+                    raise ValueError((self.root / f"server-{i}.log").read_text()[-2000:])
+                self.api("/health/ready", member=i)
+            return True
+        until("member readiness", ready, 45)
+        return self
+
+    def stop(self):
+        for child in self.children.values():
+            if child.poll() is None:
+                child.kill()
+        for child in self.children.values():
+            child.wait()
+        self.children.clear()
+
+    def api(self, path, body=None, member=0):
+        with contextlib.closing(http.client.HTTPConnection("127.0.0.1", self.http[member], timeout=10)) as conn:
+            conn.request("GET" if body is None else "POST", path,
+                         None if body is None else json.dumps(body),
+                         {"Content-Type": "application/json",
+                          "Authorization": "Bearer " + self.env["FLOWER_ADMIN_TOKEN"]})
+            response = conn.getresponse()
+            raw = response.read()
+            if response.status >= 300:
+                raise RuntimeError(f"{path} on member {member + 1}: {response.status} {raw[:500]!r}")
+            return json.loads(raw)
+
+    def create(self, groups, wasm):
+        # The second group's missing voter 1 exercises public forwarding and
+        # makes an accidentally re-founded all-member topology observable.
+        for i in range(groups):
+            group = f"g{i}"
+            voters = list(range(1, self.size + 1)) if i % 2 == 0 else list(range(2, self.size + 1))
+            self.api("/v1/admin/groups", {"operation": "create", "group": group,
+                     "members": voters, "op": f"create-{group}"})
+            for voter in voters:
+                def hosted():
+                    return any(x["name"] == group and x["status"] == "active" and
+                               x["hosted"] and x.get("leader")
+                               for x in self.api("/v1/admin/groups", member=voter - 1)["groups"])
+                until(f"active group {group} on {voter}", hosted)
+        for i in range(max(groups, 2)):
+            db = f"bank{i}"
+            if groups:
+                group = f"g{i % groups}"
+                self.api("/v1/admin/partitions", {"operation": "create", "group": group,
+                         "partition": db, "op": f"place-{db}"})
+                until(f"owner of {db}", lambda: any(
+                    x["name"] == db and x["owner"] == group and x["status"] == "active"
+                    for x in self.api("/v1/admin/partitions")["partitions"]))
+            until(f"deploy {db}", lambda: command([self.binary, "deploy", "--endpoint", self.url(0),
+                  "--db", db, "--module", MODULE, "--wasm", wasm], self.env) or True)
+
+    def applied(self, groups):
+        indices = {}
+        for group, member in [("root", 0), *((f"g{i}", i % 2) for i in range(groups))]:
+            raft = self.api(f"/v1/admin/raft?group={group}", member=member)["raft"]
+            indices[group] = raft["last_applied"]["index"]
+        return indices
+
+
+    def mutate(self, db, name, args, identity, member=0):
+        return self.api("/v1/mutate", {"db": db, "module": MODULE, "name": name, "args": args,
+                        "idempotency_key": identity}, member)
+
+    def query(self, db, name, args, member=0):
+        return self.api("/v1/query", {"db": db, "module": MODULE, "name": name, "args": args},
+                        member)["value"]
+
+    @staticmethod
+    def transfer_body(key, amount):
+        return {"idempotency_key": key, "steps": [
+            {"db": f"bank{i}", "module": MODULE, "method": "add",
+             "args": {"name": "balance", "by": delta}} for i, delta in enumerate([-amount, amount])
+        ]}
+
+    def transfer(self, key, amount, member=0):
+        return self.api("/v1/transaction", self.transfer_body(key, amount), member)
+
+    def transfer_lost_reply(self, key, amount):
+        # A one-call loopback relay drops a committed response between the
+        # server and the caller. Closing the caller socket before the server
+        # finishes could instead cancel an uncommitted transaction.
+        evidence = []
+        cluster = self
+        class Relay(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                evidence.append(cluster.api(self.path, body))
+                self.close_connection = True
+
+            def log_message(self, _format, *args):
+                pass
+
+        with http.server.HTTPServer(("127.0.0.1", 0), Relay) as relay:
+            thread = threading.Thread(target=relay.handle_request, daemon=True)
+            thread.start()
+            with contextlib.closing(http.client.HTTPConnection(*relay.server_address, timeout=15)) as conn:
+                conn.request("POST", "/v1/transaction", json.dumps(self.transfer_body(key, amount)))
+                try:
+                    conn.getresponse()
+                except http.client.RemoteDisconnected:
+                    pass
+                else:
+                    raise AssertionError("client received the response scheduled to be lost")
+            thread.join(15)
+        assert len(evidence) == 1 and not evidence[0].get("duplicate")
+        return evidence[0]
+
+    def watch(self, db, key, member=0):
+        """One new public watch, up to and including its initial snapshot."""
+        with contextlib.closing(http.client.HTTPConnection("127.0.0.1", self.http[member], timeout=5)) as conn:
+            conn.request("POST", "/v1/watch", json.dumps({
+                "db": db, "module": MODULE, "name": "counter", "args": key,
+            }), {"Content-Type": "application/json",
+                 "Authorization": "Bearer " + self.env["FLOWER_ADMIN_TOKEN"]})
+            response = conn.getresponse()
+            if response.status != 200:
+                raise RuntimeError(response.read(400))
+            for line in response:
+                if line.startswith(b"data:"):
+                    return json.loads(line[5:])["value"]
+            raise RuntimeError("watch ended before its initial snapshot")
+
+
+def summary(samples):
+    ordered = sorted(samples)
+    def percentile(p):
+        return round(ordered[math.ceil(p * len(ordered)) - 1] / 1e6, 3)
+    return dict(n=len(samples), p50_ms=percentile(.5), p95_ms=percentile(.95),
+                p99_ms=percentile(.99), max_ms=percentile(1))
+
+
+def timed(samples, name, fn):
+    start = NANO()
+    result = fn()
+    samples.setdefault(name, []).append(NANO() - start)
+    return result
+
+
+def bytes_below(directory):
+    return sum(f.stat().st_size for f in directory.rglob("*") if f.is_file())
+
+
+def process_sample(pids):
+    """Cumulative kernel CPU and disk counters, plus current process RSS."""
+    if sys.platform == "darwin":
+        class RUsageV2(ctypes.Structure):
+            _fields_ = [("uuid", ctypes.c_uint8 * 16),
+                        ("fields", ctypes.c_uint64 * 18)]
+
+        class Timebase(ctypes.Structure):
+            _fields_ = [("numer", ctypes.c_uint32), ("denom", ctypes.c_uint32)]
+
+        system = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        timebase = Timebase()
+        if system.mach_timebase_info(ctypes.byref(timebase)):
+            raise OSError("mach_timebase_info")
+        cpu = rss = read = written = 0
+        for pid in pids:
+            info = RUsageV2()
+            if system.proc_pid_rusage(pid, 2, ctypes.byref(info)):
+                raise OSError(f"proc_pid_rusage({pid})")
+            v = info.fields
+            cpu += (v[0] + v[1]) * timebase.numer / timebase.denom / 1e6
+            rss += v[6]
+            read += v[16]
+            written += v[17]
+        return dict(cpu_ms=cpu, rss_bytes=rss, disk_read_bytes=read, disk_write_bytes=written)
+    if sys.platform.startswith("linux"):
+        cpu = rss = read = written = 0
+        for pid in pids:
+            proc = Path("/proc") / str(pid)
+            fields = (proc / "stat").read_text().rsplit(")", 1)[1].split()
+            cpu += 1000 * (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+            rss += int(fields[21]) * os.sysconf("SC_PAGESIZE")
+            io = dict(item.split(": ") for item in (proc / "io").read_text().splitlines())
+            read += int(io["read_bytes"])
+            written += int(io["write_bytes"])
+        return dict(cpu_ms=cpu, rss_bytes=rss, disk_read_bytes=read, disk_write_bytes=written)
+    return {}
+
+
+def bench(args, root):
+    files = root / "legacy"
+    files.mkdir()
+    kek, keys = root / "kek", root / "keys"
+    kek.write_bytes(secrets.token_bytes(32))
+    store = ["--backup-dir", files, "--keystore", keys, "--kek-file", kek]
+    if args.archive_interval_ms:
+        from drill import Archive
+    opts = [*store, "--backup-archive-ms", "250"] if args.legacy_backup else []
+    cluster = Members(args.server, root / "members", 3 if args.groups else 1, opts)
+    result, samples, tx_times = {}, {}, []
+    archive = collector = None
+    try:
+        if args.archive_interval_ms:
+            archive = Archive(args.server, root, cluster.env)
+            cluster.options.extend(["--multi-group-recovery", "--backup-dir", str(archive.objects),
+                                    "--keystore", str(archive.key), "--kek-file", str(archive.kek),
+                                    "--backup-archive-ms", "250"])
+        cluster.start()
+        cluster.create(args.groups, args.guest)
+        if archive:
+            point = timed(samples, "initial_base", lambda: archive.run(
+                "create", "--endpoint", cluster.url(0), "--point", secrets.token_hex(16)))
+            result["initial_base_ms"] = summary(samples.pop("initial_base"))["p50_ms"]
+            result["initial_base_token"] = point["token"]
+            with (root / "collector.log").open("w") as log:
+                collector = subprocess.Popen(archive.argv("watch", "--endpoint", cluster.url(0),
+                        "--interval-ms", str(args.archive_interval_ms), "--base-ms", str(args.base_ms)),
+                        env=cluster.env, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+        saved_store = root / "store-unmounted"
+        outage_start = returned_at = None
+        before_outage = set()
+        groups = max(args.groups, 2)
+        pids = [child.pid for child in cluster.children.values()]
+        initial_indices = cluster.applied(args.groups)
+        initial = process_sample(pids)
+        peak_rss = initial.get("rss_bytes", 0)
+        late_ns = []
+        started = CLOCK()
+        for i in range(args.count):
+            if archive and args.storage_outage and i == args.count // 3:
+                before_outage = {r["token"] for r in archive.run("list")}
+                archive.objects.rename(saved_store)
+                archive.objects.touch()
+                outage_start = CLOCK()
+            if archive and args.storage_outage and i == 2 * args.count // 3:
+                archive.objects.unlink()
+                saved_store.rename(archive.objects)
+                returned_at = CLOCK()
+                result["store_outage_ms"] = (returned_at-outage_start)*1000
+                result["confirmed_transfers_during_outage"] = i - args.count // 3
+            due = started + i / args.rate
+            if (wait := due - CLOCK()) > 0:
+                time.sleep(wait)
+            late_ns.append(round(max(0, CLOCK() - due) * 1e9))
+            if i % 4 == 0:
+                peak_rss = max(peak_rss, process_sample(pids).get("rss_bytes", 0))
+            db = f"bank{i % groups}"
+            assert timed(samples, "rust_add", lambda: cluster.mutate(
+                db, "add", {"name": "local", "by": 1}, f"local-{i}"))["value"] == i // groups + 1
+            assert timed(samples, "fresh_query", lambda: cluster.query(
+                db, "counter", "local")) == i // groups + 1
+            tx = timed(samples, "transfer", lambda: cluster.transfer(f"wire-{i}", 1))
+            tx_times.append(CLOCK())
+            assert tx["value"] == [-i - 1, i + 1] and not tx.get("duplicate")
+            # Watch a hosted replica from its public endpoint.
+            if i % 4 == 0:
+                assert timed(samples, "watch_snapshot", lambda: cluster.watch(
+                    "bank0", "balance", 0)) == -i - 1
+        elapsed = CLOCK() - started
+        final = process_sample(pids)
+        if final:
+            result["server_resources"] = {
+                k: round(final[k] - initial[k], 3) for k in final if k != "rss_bytes"
+            }
+            result["server_resources"]["sampled_peak_rss_bytes"] = max(peak_rss, final["rss_bytes"])
+        result["offer_lateness"] = summary(late_ns)
+        final_indices = cluster.applied(args.groups)
+        result["applied_index_deltas"] = {g: final_indices[g] - n for g, n in initial_indices.items()}
+        assert cluster.transfer("wire-0", 1)["duplicate"] is True
+        assert [cluster.query(f"bank{i}", "counter", "balance") for i in range(2)] == [-args.count, args.count]
+        calls = sum(map(len, samples.values()))
+        result.update(useful_calls=calls, elapsed_s=round(elapsed, 4), calls_per_s=round(calls / elapsed, 2),
+                      latency={key: summary(value) for key, value in samples.items()})
+        if args.legacy_backup:
+            result["legacy_base"] = timed(samples, "legacy_base", lambda: cluster.api("/v1/admin/backup", {}))
+            result["legacy_base_ms"] = summary(samples["legacy_base"])["p50_ms"]
+            command([str(args.server), "backup", "list", *store], cluster.env)
+            if not args.groups:
+                restored = Members(args.server, root / "restored", 1)
+                try:
+                    timed(samples, "legacy_restore", lambda: command([str(args.server), "backup", "restore",
+                          *store, "--dir", restored.directory(0)], cluster.env))
+                    result["legacy_restore_ms"] = summary(samples["legacy_restore"])["p50_ms"]
+                    restored.start()
+                    assert restored.query("bank0", "counter", "balance") == -args.count
+                finally:
+                    restored.stop()
+            result["legacy_bytes"] = bytes_below(files)
+        if archive:
+            if returned_at is not None:
+                def progress():
+                    if collector.poll() is not None:
+                        raise ValueError(f"archive daemon exited during storage outage: {collector.returncode}")
+                    return {r["token"] for r in archive.run("list")} - before_outage
+                until("archive resumed after storage outage", progress)
+                result["catchup_checked_ms"] = (CLOCK()-returned_at)*1000
+            failure = CLOCK()
+            cluster.stop()
+            collector.terminate()
+            collector.wait(timeout=10)
+            status = archive.run("status")
+            result["coverage_status"] = status
+            result["archive_bytes"] = bytes_below(archive.objects)
+            destination = Members(args.server, root / "fresh", cluster.size, restored=True)
+            plan = root / "plan.json"
+            peers = root / "peers.json"
+            peers.write_text(json.dumps(destination.peers()))
+            try:
+                begin = CLOCK()
+                archive.run("plan", "--latest", "--peers", peers, "--out", plan)
+                result["plan_ms"] = (CLOCK() - begin) * 1000
+                begin = CLOCK()
+                archive.run("verify", "--plan", plan)
+                result["verify_ms"] = (CLOCK() - begin) * 1000
+                begin = CLOCK()
+                for i in range(destination.size):
+                    archive.run("restore", "--plan", plan, "--member", str(i+1),
+                                "--dir", destination.directory(i))
+                result["install_ms"] = (CLOCK() - begin) * 1000
+                begin = CLOCK()
+                destination.start()
+                result["bootstrap_ms"] = (CLOCK() - begin) * 1000
+                recovered = int(destination.query("bank1", "counter", "balance"))
+                assert 0 <= recovered <= args.count
+                assert destination.query("bank0", "counter", "balance") == -recovered
+                if recovered:
+                    assert destination.transfer(f"wire-{recovered-1}", 1)["duplicate"]
+                first = destination.transfer("first-new", 1)
+                assert first["value"] == [-recovered-1, recovered+1] and not first.get("duplicate")
+                result.update(end_to_end_rto_ms=(CLOCK()-failure)*1000,
+                              recovered_transfer_count=recovered,
+                              last_recovered_transfer=f"wire-{recovered-1}" if recovered else None,
+                              lost_confirmed_transfers=args.count-recovered,
+                              recovered_transfer_ack_age_ms=(failure-tx_times[recovered-1])*1000 if recovered else None)
+            finally:
+                destination.stop()
+        return result
+    finally:
+        if collector is not None and collector.poll() is None:
+            collector.kill()
+            collector.wait()
+        cluster.stop()
+
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--server", required=True, type=Path)
+    parser.add_argument("--guest", required=True, type=Path, help="external_transactions.wasm")
+    parser.add_argument("--out", type=Path)
+    parser.add_argument("--groups", type=int, default=2, choices=[0, 2, 8])
+    parser.add_argument("--count", type=int, default=100)
+    parser.add_argument("--rate", type=float, default=12, help="offered iterations per second")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--legacy-backup", action="store_true")
+    modes.add_argument("--archive-interval-ms", type=int, help="continuous checkpoint interval")
+    parser.add_argument("--storage-outage", action="store_true", help="unmount test archive for middle third of offered iterations")
+    parser.add_argument("--base-ms", type=int, default=3600000, help="full base cadence")
+    args = parser.parse_args()
+    if args.count < 1 or args.rate <= 0 or not math.isfinite(args.rate):
+        parser.error("count and rate must be positive")
+    if args.storage_outage and (not args.archive_interval_ms or args.count < 6):
+        parser.error("storage outage requires continuous mode and at least six iterations")
+    if args.archive_interval_ms is not None and (args.archive_interval_ms <= 0 or args.base_ms <= 0 or args.groups == 0):
+        parser.error("continuous archive requires positive intervals and at least two data groups")
+    args.server, args.guest = args.server.resolve(strict=True), args.guest.resolve(strict=True)
+    with tempfile.TemporaryDirectory(prefix="flower-recovery-") as tmp:
+        result = bench(args, Path(tmp))
+    result.update(archive_interval_ms=args.archive_interval_ms, server_sha256=hashlib.sha256(args.server.read_bytes()).hexdigest(),
+                  guest_sha256=hashlib.sha256(args.guest.read_bytes()).hexdigest(), groups=args.groups,
+                  legacy_backup=args.legacy_backup, iterations=args.count, offered_hz=args.rate)
+    report = json.dumps(result, indent=2)
+    if args.out:
+        args.out.write_text(report + "\n")
+    print(report)
+
+
+if __name__ == "__main__":
+    main()

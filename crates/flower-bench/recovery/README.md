@@ -1,0 +1,78 @@
+# Multi-group source-loss exercise
+
+Run from the repository root with Python 3.9+ and the Flower Rust toolchain.
+Both scripts create their own temporary directories, ephemeral loopback
+addresses and random credentials. The workspace's `external-transactions`
+Rust guest supplies additions, document writes, deletions and queries.
+
+```sh
+cargo build --locked --release -p cargo-flower
+cargo build --locked --release --target wasm32-unknown-unknown -p external-transactions
+server="${CARGO_TARGET_DIR:-target}/release/cargo-flower"
+guest="${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/release/external_transactions.wasm"
+python3 crates/flower-bench/recovery/drill.py --server "$server" --guest "$guest" --out drill.json
+```
+
+The drill starts a three-voter root, a three-voter data group and a data group
+on voters 2 and 3. Two clients race to publish one named point. A transfer
+debits 17 from 100 and credits 17 to the other group. A one-shot HTTP relay
+receives the server's reply and closes the client connection before delivering
+it. A document write and an accidental deletion follow. The exercise also
+moves the second partition, publishes its new placement, makes a second full
+base, then confirms a later transfer outside the requested cuts. The source
+processes are killed and their directories deleted before planning.
+
+Each target gets a fresh plan, addresses, identities and member processes.
+The operator verifies the archive, installs the plan and starts the cluster.
+Public calls inspect the root-only database, physical placement via the
+catalog, both balances and the exact affected document text. The retry has
+to return the two original balances with a duplicate indication. A distinct
+transfer must commit. The members are then stopped and restarted from disk,
+a voter is lost, and it rejoins after a new transfer. Elapsed times in the
+drill include deliberate failure injections, verification and consecutive
+restores of the same source loss. Use `--named-only` for the named milestone.
+
+## Fixed-work runs
+
+```sh
+python3 crates/flower-bench/recovery/exercise.py --server "$server" --guest "$guest" --groups 0 --count 36 --rate 12
+python3 crates/flower-bench/recovery/exercise.py --server "$server" --guest "$guest" --groups 0 --count 36 --rate 12 --legacy-backup
+python3 crates/flower-bench/recovery/exercise.py --server "$server" --guest "$guest" --groups 2 --count 36 --rate 12
+python3 crates/flower-bench/recovery/exercise.py --server "$server" --guest "$guest" --groups 2 --count 36 --rate 12 --legacy-backup
+```
+
+Zero data groups places two databases on a one-member root. Two or eight data
+groups share three server processes. Even-numbered groups have three voters.
+Odd-numbered groups have voters 2 and 3. Each group receives one guest and an
+equal share of the round-robin local additions. Every transfer uses the first
+two databases. One iteration sends one addition, one fresh read, one transfer
+and, every fourth iteration, establishes a watch through its first snapshot.
+Durability is Flower's default fsync policy. A fixed schedule, a serial client
+and measured dispatch lateness expose offered load the server cannot keep up
+with. Comparisons must keep iteration count, rate, guest hash, group layout
+and durability equal.
+
+`--legacy-backup` enables the existing per-group backup drivers with a 250 ms
+archive interval. The root base, and on the one-group run its offline restore
+and public follow-up read, are checked. `--archive-interval-ms 250` instead
+enables the explicit multi-group contract and runs a separate collector
+during the same writes. Set `--base-ms` for the coordinated base cadence.
+`--storage-outage` replaces the test store directory with a regular file for
+the middle third of offered operations, then returns the objects. The run
+requires the collector to make progress after storage returns.
+
+Each report includes the binary identities, operation counts, latency
+percentiles and useful calls per second. Kernel CPU, read/write I/O and
+sampled aggregate resident memory cover the workload window on macOS and
+Linux. The active run kills the source and checks the latest cut on independent
+members, verifies both sides of the last retained transfer and its retry,
+then times the first new publicly confirmed transfer from source failure.
+`recovered_transfer_ack_age_ms` is measured on the workload client's
+monotonic clock. `age_ms` in the archive status describes the collector's
+coverage independently. A sample with zero recovered transfers has no last
+transfer acknowledgement time.
+
+Run multiple alternating pairs on an idle machine with a machine-wide
+exclusive benchmark reservation. Preserve raw JSON (via `--out`), commands,
+compiler, both commit SHAs and load observations. Separate the SHA of the
+unchanged harness from that of the server binary supplied to it.

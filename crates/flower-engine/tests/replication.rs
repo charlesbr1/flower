@@ -679,3 +679,85 @@ fn legacy_content_only_f1_receipts_require_business_proof() {
     assert_eq!(applied(&engine, b"db"), 1);
     teardown(engine, path);
 }
+
+#[test]
+fn unscoped_cache_only_replays_the_outcome_in_the_current_receipt() {
+    let (mut engine, path) = setup("unscoped-cache");
+    let key = b"parcel";
+    let options = |subject: &str| MutationOptions {
+        idempotency_key: Some(key.to_vec()),
+        call: CallOptions {
+            principal: Some(flower_sdk::Principal::new(subject.into(), None, None).unwrap()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let alice = options("alice");
+    let karim = options("karim");
+    let args = put_args("parcel", 1.0);
+    let prepare = |engine: &mut Engine, name: &str, options: &MutationOptions| {
+        engine
+            .prepare_mutation(b"db", "app", name, &args, options)
+            .unwrap()
+    };
+
+    let first = unwrap_patch(prepare(&mut engine, "put", &alice));
+    let competing = unwrap_patch(prepare(&mut engine, "fail", &karim));
+    let committed = engine.apply_patch(&first.patch, 1).unwrap();
+    let losing = engine.apply_patch(&competing.patch, 2).unwrap();
+    assert_eq!(
+        losing.result.as_ref().unwrap_err().code,
+        "identity_conflict"
+    );
+
+    // The cluster delivers cache callbacks after apply. The second caller's
+    // refusal wrote no receipt of its own.
+    engine.cache_idempotency(b"db", key, &committed.result, u64::MAX);
+    engine.cache_idempotency(b"db", key, &losing.result, u64::MAX);
+    assert!(matches!(prepare(&mut engine, "put", &alice),
+        PrepareOutcome::Replayed(Ok(value), Some(stamp)) if value == s("put-ok") && stamp.position == 1
+    ));
+    assert!(matches!(prepare(&mut engine, "put", &karim),
+        PrepareOutcome::Done(Err(failure)) if failure.code == "identity_conflict"
+    ));
+
+    // Collection in the replicated table does not evict this member's cache.
+    let collect = |engine: &Engine| {
+        let write = engine.store().begin_write().unwrap();
+        assert!(
+            write
+                .delete_receipt(b"db", &flower_engine::retry::unscoped_identity_key(key))
+                .unwrap()
+        );
+        write.commit().unwrap();
+    };
+    collect(&engine);
+    let next = unwrap_patch(prepare(&mut engine, "fail", &alice));
+    assert_eq!(
+        engine
+            .apply_patch(&next.patch, 3)
+            .unwrap()
+            .result
+            .unwrap_err()
+            .code,
+        "BOOM"
+    );
+    // A follower's apply need never populate its local cache. Old memory
+    // cannot acquire the replacement's stamp even when the owner is the same.
+    assert!(matches!(prepare(&mut engine, "put", &alice),
+        PrepareOutcome::Replayed(Err(failure), Some(stamp)) if failure.code == "BOOM" && stamp.position == 3
+    ));
+    collect(&engine);
+    let new_owner = unwrap_patch(prepare(&mut engine, "put", &karim));
+    assert!(
+        engine
+            .apply_patch(&new_owner.patch, 4)
+            .unwrap()
+            .result
+            .is_ok()
+    );
+    assert!(matches!(prepare(&mut engine, "put", &karim),
+        PrepareOutcome::Replayed(Ok(_), Some(stamp)) if stamp.position == 4
+    ));
+    teardown(engine, path);
+}

@@ -95,7 +95,10 @@ test(
       return Number(r.value);
     }
     const output = [];
-    for (let pass = 0; pass < Number(process.env.BENCH_PASSES ?? 3); pass++) {
+    const first = Number(process.env.BENCH_FIRST_PASS ?? 1);
+    const passes = Number(process.env.BENCH_PASSES ?? 3);
+    assert.ok(Number.isInteger(first) && first >= 1 && Number.isInteger(passes) && passes >= 1);
+    for (let pass = first - 1; pass < first - 1 + passes; pass++) {
       const sizes = pass % 2 ? [1000, 100, 1] : [1, 100, 1000];
       for (const n of sizes)
         for (const fault of pass % 2 ? [true, false] : [false, true]) {

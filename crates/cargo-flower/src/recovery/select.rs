@@ -127,29 +127,39 @@ fn select<'a>(records: &'a [IndexEntry], target: &Target) -> Result<&'a IndexEnt
     }
     // Report the closest witnessed positions on both sides. A wall clock may
     // regress; a tie or a gap never silently picks an earlier full backup.
-    let before = records
-        .iter()
-        .filter(|r| r.observed_to_ms <= at)
-        .max_by_key(|r| r.observed_to_ms);
-    let after = records
-        .iter()
-        .filter(|r| r.observed_from_ms >= at)
-        .min_by_key(|r| r.observed_from_ms);
-    let inside: Vec<_> = records
-        .iter()
-        .filter(|r| r.observed_from_ms <= at && at <= r.observed_to_ms)
-        .map(IndexEntry::token)
-        .collect();
+    let mut before = None;
+    let mut after = None;
+    let mut inside = Vec::new();
+    let mut unbounded = 0;
+    for r in records {
+        let Some(error) = r.clock_error_ms else {
+            unbounded += 1;
+            continue;
+        };
+        let start = r.observed_from_ms.saturating_sub(error);
+        let end = r.observed_to_ms.saturating_add(error);
+        if end < at {
+            if before.is_none_or(|(time, _)| end >= time) {
+                before = Some((end, r.token()));
+            }
+        } else if start > at {
+            if after.is_none_or(|(time, _)| start < time) {
+                after = Some((start, r.token()));
+            }
+        } else {
+            inside.push(r.token());
+        }
+    }
     let reason = if regressed {
         "collector UTC bounds regressed"
-    } else if before.is_none() && inside.is_empty() || after.is_none() && inside.is_empty() {
+    } else if unbounded == 0 && inside.is_empty() && (before.is_none() || after.is_none()) {
         "outside the observed UTC window"
     } else {
         "ambiguous or unwitnessed instant"
     };
     Err(format!(
         "UTC millisecond {at}: {reason}; select --token explicitly: {}",
-        json!({"before":before.map(IndexEntry::token),"overlapping":inside,"after":after.map(IndexEntry::token),"oldest":records[0].token(),"latest":latest.token()})
+        json!({"before":before.map(|(_, token)| token),"overlapping":inside,"after":after.map(|(_, token)| token),"unbounded_observations":unbounded,"oldest":records[0].token(),"latest":latest.token()})
     ))
 }
 
@@ -1079,6 +1089,25 @@ mod tests {
         history[1].observed_from_ms = 119;
         history[1].clock_error_ms = Some(1);
         assert_eq!(select(&history, &at(135)).unwrap().slot, 2);
+    }
+
+    #[test]
+    fn ambiguous_utc_diagnostics_use_certified_clock_bounds() {
+        let mut history = [
+            observation(1, 50, 60, "previous"),
+            observation(2, 100, 110, "near"),
+            observation(3, 125, 130, "unknown"),
+            observation(4, 150, 155, "next"),
+        ];
+        history[1].clock_error_ms = Some(20);
+        history[2].clock_error_ms = None;
+        let failure = select(&history, &at(125)).err().unwrap();
+        let (_, candidates) = failure.rsplit_once("explicitly: ").unwrap();
+        let candidates: Value = serde_json::from_str(candidates).unwrap();
+        assert_eq!(candidates["before"], "token-1");
+        assert_eq!(candidates["overlapping"], json!(["token-2"]));
+        assert_eq!(candidates["after"], "token-4");
+        assert_eq!(candidates["unbounded_observations"], 1);
     }
 
     #[test]

@@ -23,3 +23,15 @@
 <pre><code class="language-typescript" data-include="../../sdk/typescript/test/example.ts#leave_account"></code></pre>
 
 <p>If erasure rejects, retry it before switching accounts. A confirmed access refusal clears the affected view. A server <code>watch_scope_changed</code> error clears the old scope. If an opening watch reports <code>client_offline_view_changed</code>, reopen it under the currently signed-in identity. When a token rotates for the same account, reuse its stable local scope.</p>
+
+<h2 id="pending-deliveries">Record an offline delivery</h2>
+<p>The <a href="../quickstart.html#compose-demo">Compose delivery demo</a> pairs a saved route with a durable action queue. Import <code>createActionQueue</code> from <code>@flower-local/browser/actions</code>. Present a delivery as pending once <code>enqueue</code> has persisted it. A receipt can confirm the delivery or report that the parcel was reassigned. If the response was lost and the SDK can no longer resolve the outcome safely, display the action for verification. The confirmed route continues to come from the watch.</p>
+<p>Lock the queue on logout and clear the account’s saved views. Retain the queue for the original account so it can resolve outstanding actions when it signs in again. The package exports the working example as <code>@flower-local/browser/examples/mark-delivered</code>.</p>
+
+<h2 id="sql-contracts">Watch joined rows and submit a bulk change</h2>
+<p>Generate the TypeScript contract from the deployed Rust manifest. Call <code>watch</code> on a <a href="sql.html#foreign-key-joins">joined query</a> such as <code>all_project_tasks</code>. A change in the parent project or its visibility can update a task’s projected fields even when the task itself is unchanged. For <a href="sql.html#writes">bounded set writes</a>, call the declared mutation and read the affected-row count in its receipt. A prepared mutation retains its idempotency key across retries.</p>
+<p>To run the example from the repository root, install the Rust prerequisites from the quickstart and run the commands below. Set <code>CHROME_BIN</code> to an installed Chrome executable or use Playwright’s Chromium as shown. The test compiles a consumer against both real manifests, runs it in a browser and checks its response when the server switches to a different history.</p>
+<pre><code class="language-bash">cd sdk/typescript
+npm ci
+npx --no-install playwright-core install chromium
+bash integration/run.sh --sql</code></pre>

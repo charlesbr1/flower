@@ -144,3 +144,37 @@ python3 crates/flower-bench/recovery/two_bases.py --server "$server" --guest "$g
 - `enospc.py` requires a disposable, mounted filesystem of at most 128 MiB. It fills that volume, checks the ENOSPC refusal, frees its own filler and boots the member from the same plan. See the operations guide for the disk-image commands.
 
 Each script accepts `--help`. The built guides describe the archive contract and show commands for offline planning and commissioning.
+
+## S3 source-loss drill
+
+The two-base drill can start an isolated S3 HTTP service on a random loopback port. The operator CLI and all three source processes use the same test bucket and URL prefix with per-group stores. After the source directories are destroyed, each selector runs offline planning and full verification, installs three replacements, retries the original transfer and commits a new one. The harness also lists root and both group prefixes over S3. Install Moto in a temporary Python environment for this mode.
+
+```sh
+uv venv --python 3.13 ../moto-env
+uv pip install --python ../moto-env/bin/python 'moto[server]==5.2.6'
+../moto-env/bin/python crates/flower-bench/recovery/two_bases.py --server "$server" --guest "$guest" --local-s3
+```
+
+Use the portable pair runner for the inactive workload. Supply release
+executables and the same Rust guest on both sides. A/A sets `candidate` to
+the baseline executable. A/B supplies the previously built candidate. The
+runner creates new result, log and host-sample files for each pass and refuses
+an existing result path. Each pair visits both server layouts with legacy
+backup off and on. Successive pairs alternate A/B and B/A. Use the same
+reservation file for any other heavy benchmark on this machine.
+
+```sh
+python3 crates/flower-bench/recovery/paired.py --baseline "$baseline" --candidate "$candidate" \
+  --guest "$guest" --out "$results" --label quietrepair --pairs 6 --quiet \
+  --lock /tmp/flower-chantier-4-5-bench.lock --reservation /tmp/flower-chantier4-bench-window
+```
+
+The example offers 12 iterations per second with 72 iterations per launch.
+The optional quiet filter polls the host and retains both rejected observations
+and their replacements. Each host record includes summed external CPU, the
+busiest other process and the CPU used by other Flower binaries and compilers.
+Process CPU is expressed as a percentage of one logical core. Launch waits
+for values below 170%, 40% and 4% respectively. A sampled total of 200% or
+other Flower/compiler CPU of 12% triggers a rerun, up to `--noise-retries`
+times. Retained observations crossing either threshold carry that flag in
+the host data.

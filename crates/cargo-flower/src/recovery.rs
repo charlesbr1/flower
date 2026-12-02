@@ -2,7 +2,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::Subcommand;
 use flower_backup::deployment::{self, GroupLayout, Replacement};
@@ -77,6 +77,20 @@ enum Op {
         online: Online,
         #[arg(long)]
         point: String,
+    },
+    /// Publish the next certified prefix vector using committed segments.
+    Tick {
+        #[command(flatten)]
+        online: Online,
+    },
+    /// Collect continuously, refreshing all bases at the specified cadence.
+    Watch {
+        #[command(flatten)]
+        online: Online,
+        #[arg(long, default_value_t = 1000)]
+        interval_ms: u64,
+        #[arg(long, default_value_t = 3600000)]
+        base_ms: u64,
     },
     List,
     /// Inspect archive coverage offline. Exit unsuccessfully on RPO breach.
@@ -293,6 +307,36 @@ pub(super) async fn run(args: Args) -> Result<()> {
                 return Err("point must be 32 lowercase hex digits".into());
             }
             print(capture::publish(&a, &online, Some(point)).await?.summary())
+        }
+        Op::Tick { online } => print(capture::publish(&a, &online, None).await?.summary()),
+        Op::Watch {
+            online,
+            interval_ms,
+            base_ms,
+        } => {
+            if interval_ms == 0 || base_ms == 0 {
+                return Err("intervals must be positive".into());
+            }
+            loop {
+                let latest_base = a
+                    .records()
+                    .await?
+                    .into_iter()
+                    .rev()
+                    .find(|r| r.point.is_some());
+                let point = if latest_base
+                    .is_none_or(|r| now().unwrap_or(0).saturating_sub(r.observed_to_ms) >= base_ms)
+                {
+                    Some(new_id())
+                } else {
+                    None
+                };
+                match capture::publish(&a, &online, point).await {
+                    Ok(r) => print(r.summary())?,
+                    Err(e) => eprintln!("coverage blocked: {e}"),
+                }
+                tokio::select! { _=tokio::signal::ctrl_c()=>return Ok(()), _=tokio::time::sleep(Duration::from_millis(interval_ms))=>{}}
+            }
         }
         Op::List => print(json!(
             a.records()

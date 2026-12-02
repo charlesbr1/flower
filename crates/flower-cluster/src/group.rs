@@ -63,6 +63,20 @@ impl GroupId {
         })
     }
 
+    /// Bind an installed group image to both the sealed operation and the
+    /// catalog identity. Root uses the operation origin for its opening record.
+    pub fn restore_origin(&self, deployment: [u8; 32]) -> [u8; 32] {
+        if self.is_root() {
+            return deployment;
+        }
+        let mut hash = flower_crypto::hash::Hasher::default();
+        hash.update(b"flower:restore:group:v1");
+        hash.update(&deployment);
+        hash.update(&self.uid.to_be_bytes());
+        hash.update(self.name.as_bytes());
+        hash.finish()
+    }
+
     /// Whether this is the bootstrap group.
     pub fn is_root(&self) -> bool {
         &*self.name == ROOT

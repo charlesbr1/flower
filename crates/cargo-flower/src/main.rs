@@ -3950,6 +3950,7 @@ async fn serve_node(mut args: ServeArgs) -> Result<(), String> {
                     .replacement
                     .groups
                     .iter()
+                    .filter(|g| g.voters.contains(&args.id))
                     .map(|g| g.group.clone())
                     .collect(),
                 founding,

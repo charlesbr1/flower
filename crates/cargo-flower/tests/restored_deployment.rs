@@ -168,7 +168,7 @@ fn admin(http: &str, op: &[&str]) -> Output {
 }
 
 fn device(http: &str, engine: Arc<tokio::sync::Mutex<Engine>>) -> SyncClient {
-    let transport = HttpTransport::new(&format!("http://{http}"), Duration::from_secs(15)).unwrap();
+    let transport = HttpTransport::new(format!("http://{http}"), Duration::from_secs(15)).unwrap();
     SyncClient::new(
         Arc::new(transport),
         Some(Credentials::token("restore-test-token")),
@@ -233,6 +233,29 @@ async fn replacement_deployment_quorums_exclude_other_restores_then_serve_after_
     deployment::install(&other, &other_images, 2, &wrong).unwrap();
     drop(sockets);
     let start = |i: usize, dir: &Path| Process::start(dir, i as u64 + 1, &addrs[i], &addrs[3 + i]);
+    // A group.id sidecar, plan marker and valid engine file from the same
+    // restore do not authorize exchanging two images between their groups.
+    let swap = || {
+        let root = wrong.join("group.redb");
+        let west = wrong.join("groups/west/group.redb");
+        let temp = wrong.join("swap");
+        fs::rename(&root, &temp).unwrap();
+        fs::rename(&west, &root).unwrap();
+        fs::rename(&temp, &west).unwrap();
+    };
+    swap();
+    let mut confused = start(1, &wrong);
+    let status = tokio::time::timeout(Duration::from_secs(30), confused.child.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!status.success());
+    assert!(
+        fs::read_to_string(confused.err)
+            .unwrap()
+            .contains("restore_origin")
+    );
+    swap();
     let mut one = start(0, &nodes[0]);
     let mut mixed = start(1, &wrong);
     tokio::join!(
@@ -304,6 +327,7 @@ async fn replacement_deployment_quorums_exclude_other_restores_then_serve_after_
     deployment::install(&plan, &directory, 1, &reinstalled).unwrap();
     let mut one = start(0, &reinstalled);
     one.listening().await;
+    let mut caught_up = false;
     for _ in 0..80 {
         let listed = String::from_utf8(admin(&addrs[3], &["partition"]).stdout).unwrap();
         let local = String::from_utf8(admin(&addrs[3], &["group"]).stdout).unwrap();
@@ -314,44 +338,78 @@ async fn replacement_deployment_quorums_exclude_other_restores_then_serve_after_
                     && line.contains("hosted=false")
             })
         {
-            one.kill().await;
-            let mut again = start(0, &reinstalled);
-            again.listening().await;
-            assert!(
-                String::from_utf8(admin(&addrs[3], &["partition"]).stdout)
-                    .unwrap()
-                    .contains("partition=recoverable")
-            );
-            again.kill().await;
-            two.kill().await;
-            three.kill().await;
-            let dirs = (1..=3)
-                .map(|id| {
-                    if id == 2 {
-                        return wrong.clone();
-                    }
-                    let dir = tmp.path().join(format!("other-{id}"));
-                    deployment::install(&other, &other_images, id, &dir).unwrap();
-                    dir
-                })
-                .collect::<Vec<_>>();
-            let mut a = start(0, &dirs[0]);
-            let mut b = start(1, &dirs[1]);
-            let mut c = start(2, &dirs[2]);
-            tokio::join!(a.listening(), b.listening(), c.listening());
-            let fresh = following(&tmp.path().join("new-device.redb"), &addrs[3]).await;
-            let new_history = fresh.incarnation().await.unwrap();
-            assert_ne!(old_history, new_history);
-            let error = old_device.sync_once(64).await.unwrap_err();
-            assert!(
-                matches!(error, FlowerError::HistoryChanged { local, remote }
-                if local == old_history && remote == new_history),
-                "{error:?}"
-            );
-            assert_eq!(old_device.position().await.unwrap(), old_position);
-            return;
+            caught_up = true;
+            break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    panic!("reinstalled member failed to follow the current catalog");
+    assert!(
+        caught_up,
+        "reinstalled member failed to follow the current catalog"
+    );
+    one.kill().await;
+    let mut again = start(0, &reinstalled);
+    again.listening().await;
+    assert!(
+        String::from_utf8(admin(&addrs[3], &["partition"]).stdout)
+            .unwrap()
+            .contains("partition=recoverable")
+    );
+    again.kill().await;
+    two.kill().await;
+    three.kill().await;
+    let dirs = (1..=3)
+        .map(|id| {
+            if id == 2 {
+                return wrong.clone();
+            }
+            let dir = tmp.path().join(format!("other-{id}"));
+            deployment::install(&other, &other_images, id, &dir).unwrap();
+            dir
+        })
+        .collect::<Vec<_>>();
+    #[cfg(unix)]
+    {
+        // A FIFO without a reader stalls each of the two real processes
+        // inside its final activation-marker write, leaving Raft available.
+        // Kill all three after exactly one member actually accepts HTTP.
+        for dir in &dirs[1..] {
+            assert!(
+                Command::new("mkfifo")
+                    .arg(dir.join("restore-opened.tmp"))
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let mut a = start(0, &dirs[0]);
+        let mut b = start(1, &dirs[1]);
+        let mut c = start(2, &dirs[2]);
+        a.listening().await;
+        assert!(dirs[0].join("restore-opened-v1").is_file());
+        assert!(
+            dirs[1..]
+                .iter()
+                .all(|d| !d.join("restore-opened-v1").exists())
+        );
+        assert!(b.child.try_wait().unwrap().is_none() && c.child.try_wait().unwrap().is_none());
+        tokio::join!(a.kill(), b.kill(), c.kill());
+        for dir in &dirs[1..] {
+            fs::remove_file(dir.join("restore-opened.tmp")).unwrap();
+        }
+    }
+    let mut a = start(0, &dirs[0]);
+    let mut b = start(1, &dirs[1]);
+    let mut c = start(2, &dirs[2]);
+    tokio::join!(a.listening(), b.listening(), c.listening());
+    let fresh = following(&tmp.path().join("new-device.redb"), &addrs[3]).await;
+    let new_history = fresh.incarnation().await.unwrap();
+    assert_ne!(old_history, new_history);
+    let error = old_device.sync_once(64).await.unwrap_err();
+    assert!(
+        matches!(error, FlowerError::HistoryChanged { local, remote }
+                if local == old_history && remote == new_history),
+        "{error:?}"
+    );
+    assert_eq!(old_device.position().await.unwrap(), old_position);
 }

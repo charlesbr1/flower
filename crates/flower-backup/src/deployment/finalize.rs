@@ -611,8 +611,14 @@ pub fn finalize(replacement: &Replacement, images: &Path) -> Result<(), String> 
         write
             .delete_meta(txn::TXN_DB, txn::RESTORE_OPEN)
             .map_err(err)?;
+        let group_origin =
+            flower_cluster::group::GroupId::new(&name, group.uid)?.restore_origin(origin);
         write
-            .set_meta(txn::TXN_DB, flower_cluster::group::RESTORE_ORIGIN, &origin)
+            .set_meta(
+                txn::TXN_DB,
+                flower_cluster::group::RESTORE_ORIGIN,
+                &group_origin,
+            )
             .map_err(err)?;
         StateMachine::restart_history(&write).map_err(err)?;
         Head::Entry(0).record(&write).map_err(err)?;

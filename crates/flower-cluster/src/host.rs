@@ -533,7 +533,7 @@ impl Host {
             self.restore
                 .as_ref()
                 .map(|plan| crate::group::ExpectedOrigin {
-                    digest: plan.digest,
+                    digest: group.restore_origin(plan.digest),
                     installed: plan.installed.contains(group),
                 }),
         )

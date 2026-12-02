@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use crate::driver::capture::RESTORE_THROUGH;
 use flower_cluster::statemachine::StateMachine;
 use flower_engine::batch::Head;
 use flower_engine::catalog::{
@@ -12,7 +13,11 @@ use flower_engine::catalog::{
 };
 use flower_engine::engine::Engine;
 use flower_engine::placement::{self, Placement, PlacementCommand};
-use flower_engine::storage::{GroupStore, meta};
+use flower_engine::storage::{
+    GroupStore, ReadTxn, SnapshotTable,
+    keys::{decode_record_suffix, encode_db},
+    meta,
+};
 use flower_engine::txn::{self, CoordinatorRecord, Decision, ParticipantCommit, TxnCommand};
 use flower_sdk::Failure;
 
@@ -23,6 +28,7 @@ struct Group {
     engine: Engine,
     next_position: u64,
     clock: u64,
+    source_index: u64,
 }
 type Groups = BTreeMap<String, Group>;
 
@@ -33,7 +39,12 @@ fn err<E: Into<Failure>>(e: E) -> String {
 
 impl Group {
     fn open(uid: u64, file: &Path) -> Result<Self, String> {
-        let engine = Engine::new(GroupStore::open(file).map_err(err)?);
+        let store = GroupStore::open(file).map_err(err)?;
+        let claimed = store
+            .claim_contract(flower_cluster::compat::storage_contract())
+            .map_err(err)?;
+        flower_cluster::compat::check_store(file, claimed)?;
+        let engine = Engine::new(store);
         let read = engine.store().begin_read().map_err(err)?;
         let mut next_position = 1;
         for db in StateMachine::replicated_databases_in(&read).map_err(err)? {
@@ -45,7 +56,9 @@ impl Group {
             );
         }
         let clock = StateMachine::expiry_clock_in(&read).map_err(err)?;
+        let source_index = read.meta_u64(txn::TXN_DB, RESTORE_THROUGH).map_err(err)?;
         Ok(Self {
+            source_index,
             uid,
             engine,
             next_position,
@@ -186,6 +199,25 @@ fn settle_transaction(
             ));
         }
         if reported {
+            if decision == Decision::Commit {
+                let proof = record
+                    .commits
+                    .iter()
+                    .find(|c| c.group == p.group)
+                    .ok_or_else(|| format!("missing finish position for {}", p.group))?;
+                if let Some(done) = &done {
+                    if done.position != proof.position || done.revisions != proof.revisions {
+                        return Err(format!("finish evidence disagrees for {}", p.group));
+                    }
+                } else if !proof.inherited
+                    && (proof.position == 0 || proof.position > group.source_index)
+                {
+                    return Err(format!(
+                        "participant {} has not reached its recorded finish",
+                        p.group
+                    ));
+                }
+            }
             // The one-hour tombstone window is shorter than the coordinator
             // receipt window. Its absence alone cannot invalidate that receipt.
             continue;
@@ -200,6 +232,7 @@ fn settle_transaction(
             .ok_or("missing finish tombstone")?;
         if decision == Decision::Commit {
             commits.push(ParticipantCommit {
+                inherited: false,
                 group: p.group.clone(),
                 position: tombstone.position,
                 revisions: tombstone.revisions,
@@ -226,6 +259,21 @@ fn settle_partition(groups: &Groups, p: &PartitionEntry) -> Result<(), String> {
             .get(name)
             .ok_or_else(|| format!("partition {} references unknown group {name}", p.name))
     };
+    if p.status == PartitionStatus::Retired {
+        // The last owner may already have left the deployment or its name
+        // may denote a new group. No retained group may serve this name.
+        for image in groups.values() {
+            if let Some(held) = image.placement(&p.name)?
+                && !matches!(held, Placement::Retired { .. })
+            {
+                return Err(format!(
+                    "retired partition {} is still present in an active image",
+                    p.name
+                ));
+            }
+        }
+        return Ok(());
+    }
     let owner = group(&p.owner)?;
     if let Some(m) = &p.movement {
         let source = group(&m.source)?;
@@ -294,10 +342,6 @@ fn settle_partition(groups: &Groups, p: &PartitionEntry) -> Result<(), String> {
                 p.epoch, p.name
             ));
         }
-        PartitionStatus::Retired if !matches!(owner.placement(&p.name)?, Some(Placement::Retired { epoch, .. }) if epoch == p.epoch) =>
-        {
-            return Err(format!("invalid retired placement for {}", p.name));
-        }
         _ => {}
     }
     for (name, other) in groups {
@@ -319,6 +363,170 @@ fn settle_partition(groups: &Groups, p: &PartitionEntry) -> Result<(), String> {
     Ok(())
 }
 
+/// Page the control database separately from its payload databases. A page
+/// of eight records bounds resident prepared patch bodies; the coordinator
+/// for a tombstone may be on any retained group.
+fn visit_controls(
+    read: &ReadTxn,
+    mut visit: impl FnMut(&[u8], &[u8]) -> Result<(), String>,
+) -> Result<(), String> {
+    let scope = encode_db(txn::TXN_DB).map_err(err)?;
+    let mut after = None;
+    loop {
+        let page = read
+            .scan_db_raw_page(SnapshotTable::Meta, txn::TXN_DB, after.as_deref(), 8)
+            .map_err(err)?;
+        let Some((last, _)) = page.last() else {
+            return Ok(());
+        };
+        after = Some(last.clone());
+        for (key, value) in page {
+            let name = decode_record_suffix(&key, scope.len()).map_err(err)?;
+            visit(&name, &value)?;
+        }
+    }
+}
+
+fn lookup(groups: &Groups, coord: &str, id: &str) -> Result<Option<CoordinatorRecord>, String> {
+    let Some(group) = groups.get(coord) else {
+        return Ok(None);
+    };
+    let read = group.engine.store().begin_read().map_err(err)?;
+    txn::coordinator(&read, id).map_err(err)
+}
+
+fn check_controls(groups: &Groups, name: &str) -> Result<(), String> {
+    let group = &groups[name];
+    let read = group.engine.store().begin_read().map_err(err)?;
+    visit_controls(&read, |key, value| {
+        if let Some(stored_key) = key.strip_prefix(b"txn_key\0") {
+            let txid =
+                std::str::from_utf8(value).map_err(|_| "invalid retry receipt transaction ID")?;
+            if txn::coordinator(&read, txid)
+                .map_err(err)?
+                .is_none_or(|r| r.key.as_deref().map(str::as_bytes) != Some(stored_key))
+            {
+                return Err(format!(
+                    "group {name} has a retry key without its matching decision record"
+                ));
+            }
+        }
+        if let Some(id) = key.strip_prefix(b"txn_prep\0") {
+            let p: txn::PreparedRecord =
+                serde_json::from_slice(value).map_err(|_| "invalid prepared record")?;
+            if id != p.id.as_bytes()
+                || lookup(groups, &p.coordinator, &p.id)?.is_none_or(|r| {
+                    !r.participants
+                        .iter()
+                        .any(|part| part.group == name && part.uid == group.uid)
+                })
+            {
+                return Err(format!(
+                    "group {name} has a preparation outside its coordinator cut"
+                ));
+            }
+            for db in &p.dbs {
+                if txn::read_lock_holder(&read, db.db.as_bytes())
+                    .map_err(err)?
+                    .as_deref()
+                    != Some(&p.id)
+                {
+                    return Err(format!(
+                        "group {name} has a prepared database without its lock"
+                    ));
+                }
+            }
+        }
+        if let Some(id) = key.strip_prefix(b"txn_done\0") {
+            let id = std::str::from_utf8(id).map_err(|_| "invalid tombstone ID")?;
+            let done: txn::Tombstone =
+                serde_json::from_slice(value).map_err(|_| "invalid tombstone")?;
+            let mut found = false;
+            for coord in groups.keys() {
+                if let Some(r) = lookup(groups, coord, id)? {
+                    if found
+                        || r.decision != Some(done.decision)
+                        || !r
+                            .participants
+                            .iter()
+                            .any(|p| p.group == name && p.uid == group.uid)
+                    {
+                        return Err(format!("group {name} has contradictory finish evidence"));
+                    }
+                    found = true;
+                }
+            }
+            if !found {
+                return Err(format!(
+                    "group {name} has a finish outside its coordinator cut"
+                ));
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Bind complete replies to their first logical database, independently of
+/// where the restored catalog routes it or how many groups the steps now use.
+/// Only root holds the redundant index, inside its private control database.
+fn index_replies(groups: &Groups) -> Result<(), String> {
+    use flower_cluster::txn::{restored_receipt_key, restored_until};
+    let root = &groups["root"];
+    let write = root.engine.store().begin_write().map_err(err)?;
+    let mut latest = 0;
+    for (name, group) in groups {
+        let read = group.engine.store().begin_read().map_err(err)?;
+        visit_controls(&read, |row, value| {
+            let from_index = row.starts_with(txn::RESTORED_RECEIPTS);
+            if !from_index && !row.starts_with(b"txn_coord\0") {
+                return Ok(());
+            }
+            let receipt: CoordinatorRecord =
+                serde_json::from_slice(value).map_err(|_| "invalid restore receipt")?;
+            if !receipt.complete {
+                return Err("cannot index an undecided receipt".into());
+            }
+            let Some(key) = &receipt.key else {
+                return Ok(());
+            };
+            let first = receipt
+                .participants
+                .iter()
+                .flat_map(|p| &p.dbs)
+                .find(|d| d.steps.contains(&0))
+                .ok_or("restore receipt lacks first database")?;
+            let key = flower_engine::hex::decode(key).ok_or("invalid restore caller key")?;
+            let address = restored_receipt_key(first.db.as_bytes(), &key);
+            if from_index && (name != "root" || row != address.as_slice()) {
+                return Err("misplaced restore receipt".into());
+            }
+            let until = restored_until(&receipt);
+            if until <= root.clock {
+                if from_index {
+                    write.delete_meta(txn::TXN_DB, &address).map_err(err)?;
+                }
+                return Ok(());
+            }
+            if let Some(old) = write.meta(txn::TXN_DB, &address).map_err(err)? {
+                let known: CoordinatorRecord =
+                    serde_json::from_slice(&old).map_err(|_| "invalid indexed receipt")?;
+                if known.id != receipt.id && restored_until(&known) > root.clock {
+                    return Err(
+                        "caller key identifies two retained outcomes for the same database".into(),
+                    );
+                }
+            }
+            latest = latest.max(until);
+            write.set_meta(txn::TXN_DB, &address, value).map_err(err)?;
+            Ok(())
+        })?;
+    }
+    write
+        .set_meta_u64(txn::TXN_DB, txn::RESTORED_UNTIL, latest)
+        .map_err(err)?;
+    write.commit().map_err(err)
+}
+
 /// Finalize private images reconstructed to a proven consistent cut. Deliver
 /// exactly the decision at that cut, clear prepared locks and normalize move
 /// ownership. Open fresh Raft histories only after all checks have succeeded.
@@ -337,64 +545,41 @@ pub fn finalize(replacement: &Replacement, images: &Path) -> Result<(), String> 
         Catalog::read(&groups["root"].engine.store().begin_read().map_err(err)?).map_err(err)?;
     validate_catalog(replacement, &catalog)?;
     let names = groups.keys().cloned().collect::<Vec<_>>();
-    let mut records = BTreeMap::new();
     for name in &names {
-        let read = groups[name].engine.store().begin_read().map_err(err)?;
-        for rec in txn::coordinators(&read).map_err(err)? {
-            if records
-                .insert(rec.id.clone(), (name.clone(), rec))
-                .is_some()
-            {
-                return Err("ambiguous transaction coordinator".into());
-            }
-        }
+        check_controls(&groups, name)?;
     }
-    for name in &names {
-        let group = &groups[name];
-        let read = group.engine.store().begin_read().map_err(err)?;
-        for prep in txn::prepared_records(&read).map_err(err)? {
-            if records.get(&prep.id).is_none_or(|(coord, rec)| {
-                coord != &prep.coordinator
-                    || !rec
-                        .participants
-                        .iter()
-                        .any(|p| &p.group == name && p.uid == group.uid)
-            }) {
-                return Err(format!(
-                    "group {name} has a preparation outside its coordinator cut"
-                ));
-            }
-            for db in &prep.dbs {
-                if txn::read_lock_holder(&read, db.db.as_bytes())
-                    .map_err(err)?
-                    .as_deref()
-                    != Some(&prep.id)
+    for name in names {
+        let read = groups[&name].engine.store().begin_read().map_err(err)?;
+        visit_controls(&read, |key, value| {
+            if let Some(id) = key.strip_prefix(b"txn_coord\0") {
+                let rec: CoordinatorRecord =
+                    serde_json::from_slice(value).map_err(|_| "invalid coordinator record")?;
+                if rec.id.as_bytes() != id {
+                    return Err("coordinator record ID mismatch".into());
+                }
+                if let Some(key) = &rec.key
+                    && txn::by_key(&read, key)
+                        .map_err(err)?
+                        .is_none_or(|r| r.id != rec.id)
                 {
                     return Err(format!(
-                        "group {name} has a prepared database without its lock"
+                        "group {name} is missing the retry key for a decision"
                     ));
                 }
+                for other in groups.keys().filter(|other| *other != &name) {
+                    if lookup(&groups, other, &rec.id)?.is_some() {
+                        return Err("ambiguous transaction coordinator".into());
+                    }
+                }
+                settle_transaction(&mut groups, &name, &rec)?;
             }
-        }
-        for (row, _) in read
-            .scan_meta_prefix(txn::TXN_DB, b"txn_done\0")
-            .map_err(err)?
-        {
-            let id = std::str::from_utf8(&row[b"txn_done\0".len()..])
-                .map_err(|_| "invalid tombstone ID")?;
-            if !records.contains_key(id) {
-                return Err(format!(
-                    "group {name} has a finish outside its coordinator cut"
-                ));
-            }
-        }
-    }
-    for (coordinator, record) in records.values() {
-        settle_transaction(&mut groups, coordinator, record)?;
+            Ok(())
+        })?;
     }
     for p in catalog.partitions.values() {
         settle_partition(&groups, p)?;
     }
+    index_replies(&groups)?;
     for (name, group) in groups {
         let read = group.engine.store().begin_read().map_err(err)?;
         for db in StateMachine::replicated_databases_in(&read).map_err(err)? {
@@ -412,9 +597,23 @@ pub fn finalize(replacement: &Replacement, images: &Path) -> Result<(), String> 
             }
         }
         let write = group.engine.store().begin_write().map_err(err)?;
+        visit_controls(&read, |key, _| {
+            if let Some(id) = key.strip_prefix(b"txn_coord\0") {
+                let id = std::str::from_utf8(id).map_err(|_| "invalid inherited receipt ID")?;
+                txn::inherit_receipt(&write, id).map_err(err)?;
+            }
+            Ok(())
+        })?;
+        write
+            .delete_meta(txn::TXN_DB, RESTORE_THROUGH)
+            .map_err(err)?;
         StateMachine::restart_history(&write).map_err(err)?;
         Head::Entry(0).record(&write).map_err(err)?;
         write.commit().map_err(err)?;
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "finalize_tests.rs"]
+mod tests;

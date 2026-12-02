@@ -68,6 +68,25 @@ pub const KEEP_TOMBSTONES: Duration = Duration::from_secs(60 * 60);
 /// Most history rows one collection deletes.
 const COLLECT_PAGE: usize = 1024;
 
+/// Local root control key of a restored two-phase receipt, independent of
+/// subsequent partition placement and the transaction's current route.
+pub fn restored_receipt_key(db: &[u8], key: &[u8]) -> Vec<u8> {
+    let mut hash = flower_crypto::hash::Hasher::default();
+    hash.update(&(db.len() as u64).to_be_bytes());
+    hash.update(db);
+    hash.update(key);
+    let mut address = flower_engine::txn::RESTORED_RECEIPTS.to_vec();
+    address.extend_from_slice(&hash.finish());
+    address
+}
+
+/// A completed coordinator receipt remains available for the source window.
+pub fn restored_until(r: &CoordinatorRecord) -> u64 {
+    r.completed_ms
+        .unwrap_or(0)
+        .saturating_add(KEEP_RECORDS.as_millis() as u64)
+}
+
 /// One step on the wire to a participant.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StepWire {
@@ -243,6 +262,8 @@ pub struct PrepareRequest {
 /// What one group asks another about a transaction.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum TxnRequest {
+    /// Reauthorize a duplicate against the current owner without executing it.
+    AuthorizeRestored { step: StepWire, options: CallWire },
     /// Prepare these steps (to a participant).
     Prepare(Box<PrepareRequest>),
     /// Apply the decision (to a participant).
@@ -310,6 +331,20 @@ pub(crate) async fn answer(
         Ok(ControlAnswer::Applied(value.encode()?))
     };
     match request {
+        TxnRequest::AuthorizeRestored { step, options } => {
+            node.forward_unless_leading()?;
+            node.read_barrier().await?;
+            let step = step.step()?;
+            let call = options.call_options()?;
+            node.with_reader(move |reader| {
+                let view = reader.view().map_err(NodeError::failure)?;
+                view.authorize(&step.db, &step.module, &step.method, &step.args, &call)
+                    .map_err(NodeError::failure)?;
+                Ok(())
+            })
+            .await?;
+            Ok(ControlAnswer::Applied("null".into()))
+        }
         TxnRequest::Prepare(request) => applied(node.prepare_txn(*request).await?),
         TxnRequest::Finish { id, decision } => applied(node.finish_txn(&id, decision).await?),
         TxnRequest::Participant { id } => {
@@ -465,6 +500,89 @@ impl Host {
         Ok(Some(Plan { participants }))
     }
 
+    /// Root's restored receipt index is immutable and already present in all
+    /// replacement images. A miss costs one local lookup on a restored host
+    /// only while its historical keys can still be replayed.
+    async fn restored_transaction(
+        &self,
+        steps: &[MultiStep],
+        options: &MutationOptions,
+        key: &[u8],
+    ) -> Result<Option<WriteResponse>, NodeError> {
+        let address = restored_receipt_key(&steps[0].db, key);
+        let receipt = self
+            .root()
+            .with_reader(move |reader| {
+                let read = reader.store().begin_read().map_err(NodeError::engine)?;
+                let bytes = read
+                    .meta(flower_engine::txn::TXN_DB, &address)
+                    .map_err(NodeError::engine)?;
+                bytes
+                    .map(|b| {
+                        serde_json::from_slice::<CoordinatorRecord>(&b)
+                            .map_err(|e| NodeError::coded("restore_receipt", e))
+                    })
+                    .transpose()
+            })
+            .await?;
+        let Some(record) = receipt.filter(|r| now_ms() < restored_until(r)) else {
+            return Ok(None);
+        };
+        let mut named = vec![None; steps.len()];
+        for p in &record.participants {
+            for db in &p.dbs {
+                for &i in &db.steps {
+                    if i >= named.len() || named[i].replace(db.db.as_bytes()).is_some() {
+                        return Err(NodeError::coded(
+                            "idempotency_mismatch",
+                            "transaction key belongs to a different step list",
+                        ));
+                    }
+                }
+            }
+        }
+        if record.steps != steps.len()
+            || steps
+                .iter()
+                .zip(named)
+                .any(|(s, db)| Some(s.db.as_slice()) != db)
+        {
+            return Err(NodeError::coded(
+                "idempotency_mismatch",
+                "transaction key belongs to different databases",
+            ));
+        }
+        for (index, step) in steps.iter().enumerate() {
+            let db = String::from_utf8_lossy(&step.db);
+            let owner = self
+                .route(&db)
+                .ok_or_else(|| NodeError::coded("partition", "missing owner during retry"))?
+                .group;
+            let step = StepWire {
+                index,
+                db: db.into_owned(),
+                module: step.module.clone(),
+                method: step.method.clone(),
+                args: render(&step.args)?,
+            };
+            if let ControlAnswer::Refused { code, message, .. } = self
+                .txn_request(
+                    &owner,
+                    TxnRequest::AuthorizeRestored {
+                        step,
+                        options: CallWire::of(&options.call)?,
+                    },
+                )
+                .await?
+            {
+                return Err(NodeError::coded(&code, message));
+            }
+        }
+        let mut response = answer_of(&record)?;
+        response.duplicate = true;
+        Ok(Some(response))
+    }
+
     /// Run a multi-database transaction from this host. Steps that all
     /// live in one group commit as one entry there; steps across groups
     /// commit by two-phase commit coordinated by the first step's group,
@@ -476,6 +594,15 @@ impl Host {
     ) -> Result<WriteResponse, NodeError> {
         // Linear, before any writer or hook sees the list.
         flower_engine::engine::check_transaction_steps(steps).map_err(NodeError::failure)?;
+        if let Some(until) = self.restored_receipts_until
+            && let Some(key) = &options.idempotency_key
+            && options.retry.is_none()
+            && options.expected_revision.is_none()
+            && now_ms() < until
+            && let Some(answer) = self.restored_transaction(steps, options, key).await?
+        {
+            return Ok(answer);
+        }
         let Some(plan) = self.plan(steps)? else {
             let group = match steps.first() {
                 Some(step) => self
@@ -750,6 +877,7 @@ impl Host {
                         && done.decision == Decision::Commit
                     {
                         commits.push(ParticipantCommit {
+                            inherited: false,
                             group: name.clone(),
                             position: done.position,
                             revisions: done.revisions,

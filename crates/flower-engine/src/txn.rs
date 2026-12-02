@@ -63,10 +63,23 @@ const DONE_PREFIX: &[u8] = b"txn_done\x00";
 /// image. The name spans coordinator receipts, their ordinary key index,
 /// participant preparations and already applied decisions.
 pub fn is_recovery_row(name: &[u8]) -> bool {
-    [COORD_PREFIX, KEY_PREFIX, PREP_PREFIX, DONE_PREFIX]
-        .iter()
-        .any(|prefix| name.starts_with(prefix))
+    [
+        COORD_PREFIX,
+        KEY_PREFIX,
+        PREP_PREFIX,
+        DONE_PREFIX,
+        RESTORED_RECEIPTS,
+    ]
+    .iter()
+    .any(|prefix| name.starts_with(prefix))
 }
+
+/// Recovery-only receipt index in root's private control database. Every
+/// replacement member hosts root. Its keys bind first database and caller key;
+/// receipts never enter transferable business rows or the public API.
+pub const RESTORED_RECEIPTS: &[u8] = b"restore_receipt_v1\0";
+/// Last expiry of this restore's immutable index.
+pub const RESTORED_UNTIL: &[u8] = b"restore_receipts_until_v1";
 
 /// One database a participant group holds for a transaction.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -186,6 +199,11 @@ pub struct Tombstone {
 /// answered, and answered again on a retry.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct ParticipantCommit {
+    /// The position belongs to an earlier Raft history. Its effects are
+    /// part of this history's restored origin; keep the original position
+    /// and revisions verbatim when returning the caller's retry receipt.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inherited: bool,
     /// The group.
     pub group: String,
     /// The log position of its finish, in its own log.
@@ -455,6 +473,27 @@ pub fn tombstone(read: &ReadTxn, id: &str) -> Result<Option<Tombstone>> {
     read.meta(TXN_DB, &key(DONE_PREFIX, id))?
         .map(|bytes| decode(&bytes))
         .transpose()
+}
+
+/// Transfer the provenance of a completed receipt to a fresh Raft history.
+/// Its retry result must still report the original commit positions after a
+/// subsequent backup and restore, even when participant tombstones expired.
+pub fn inherit_receipt(write: &WriteTxn, id: &str) -> Result<()> {
+    let row = key(COORD_PREFIX, id);
+    let bytes = write
+        .meta(TXN_DB, &row)?
+        .ok_or_else(|| Error::corrupt("missing transaction receipt"))?;
+    let mut record: CoordinatorRecord = decode(&bytes)?;
+    if !record.complete {
+        return Err(Error::corrupt("cannot inherit an unfinished decision"));
+    }
+    if record.commits.iter().any(|c| !c.inherited) {
+        for c in &mut record.commits {
+            c.inherited = true;
+        }
+        put(write, &row, &record)?;
+    }
+    Ok(())
 }
 
 /// Every coordinator record the group keeps, in ID order.

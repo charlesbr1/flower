@@ -3941,7 +3941,7 @@ async fn serve_node(mut args: ServeArgs) -> Result<(), String> {
         drive: true,
         leader_placement: args.leader_placement == "on",
     };
-    let host = Host::open_with_duties(
+    let mut host = Host::open_with_duties(
         args.id,
         &args.dir,
         runtimes,
@@ -3979,6 +3979,9 @@ async fn serve_node(mut args: ServeArgs) -> Result<(), String> {
         }
     }
     drop(root);
+    if replacement.is_some() {
+        host.enable_restored_receipts().map_err(|e| e.to_string())?;
+    }
     let host = Arc::new(host);
     if founding && let Some(marker) = &replacement {
         marker.bootstrap(&host).await?;

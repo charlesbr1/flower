@@ -186,6 +186,7 @@ pub struct Host {
     admission: Admission,
     settings: HostSettings,
     groups: RwLock<BTreeMap<Arc<str>, Hosted>>,
+    pub(crate) restored_receipts_until: Option<u64>,
     /// Restore bootstrap serves peers before permitting group duties.
     duties_enabled: std::sync::atomic::AtomicBool,
     /// Serializes opening and closing groups.
@@ -247,6 +248,7 @@ impl Host {
             admission: Admission::new(settings.admission.clone()),
             settings,
             groups: RwLock::new(BTreeMap::new()),
+            restored_receipts_until: None,
             duties_enabled: std::sync::atomic::AtomicBool::new(duties_enabled),
             changing: AsyncMutex::new(()),
             events,
@@ -262,6 +264,33 @@ impl Host {
         host.open_group(GroupId::root()).await?;
         host.refresh_catalog()?;
         Ok(host)
+    }
+
+    /// Enable the immutable index on an installed replacement generation.
+    /// Missing metadata refuses traffic until a wiped root has caught up.
+    pub fn enable_restored_receipts(&mut self) -> Result<(), NodeError> {
+        use flower_engine::txn::{RESTORED_UNTIL, TXN_DB};
+        let root = self.root();
+        let read = root
+            .reader()
+            .store()
+            .begin_read()
+            .map_err(NodeError::engine)?;
+        if read
+            .meta(TXN_DB, RESTORED_UNTIL)
+            .map_err(NodeError::engine)?
+            .is_none()
+        {
+            return Err(NodeError::coded(
+                "restore_receipt",
+                "replacement root lacks its restore receipt index",
+            ));
+        }
+        let until = read
+            .meta_u64(TXN_DB, RESTORED_UNTIL)
+            .map_err(NodeError::engine)?;
+        self.restored_receipts_until = (until > 0).then_some(until);
+        Ok(())
     }
 
     /// This process's node ID.

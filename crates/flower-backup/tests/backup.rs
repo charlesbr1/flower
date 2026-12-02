@@ -22,30 +22,9 @@ use flower_engine::engine::Engine;
 use flower_engine::storage::GroupStore;
 use flower_engine::storage::meta;
 use futures::TryStreamExt;
-use object_store::ObjectStoreExt;
 use object_store::memory::InMemory;
 use object_store::path::Path as ObjPath;
-
-/// Open and initialize a single voting member with this suite's runtime.
-async fn single_node(
-    dir: &std::path::Path,
-    registry: &flower_cluster::network::Registry,
-) -> flower_cluster::node::Node {
-    use flower_cluster::network::InProcessFactory;
-    use flower_cluster::node::Node;
-    let node = Node::open(
-        1,
-        &dir.join("n1"),
-        Arc::new(openraft::Config::default()),
-        InProcessFactory::new(registry.clone()),
-        Arc::new(TestFactory),
-    )
-    .await
-    .unwrap();
-    registry.register(1, node.raft().clone());
-    node.initialize(BTreeSet::from([1])).await.unwrap();
-    node
-}
+use object_store::{ObjectStore, ObjectStoreExt};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn backup_restore_roundtrip() {
@@ -387,6 +366,8 @@ struct Hooked {
     fail_puts: std::sync::Mutex<Vec<String>>,
     /// A name prefix whose next put waits for `resume`.
     pause_put: std::sync::Mutex<Option<String>>,
+    /// One object read paused before opening, until maintenance finishes.
+    pause_get: std::sync::Mutex<Option<String>>,
     /// Signalled when the paused put is reached.
     paused: tokio::sync::Notify,
     /// Lets the paused put proceed.
@@ -508,6 +489,16 @@ impl object_store::ObjectStore for Hooked {
         location: &ObjPath,
         options: object_store::GetOptions,
     ) -> object_store::Result<object_store::GetResult> {
+        let pause = self
+            .pause_get
+            .lock()
+            .unwrap()
+            .take_if(|prefix| location.as_ref().starts_with(prefix.as_str()))
+            .is_some();
+        if pause {
+            self.paused.notify_one();
+            self.resume.notified().await;
+        }
         self.inner.get_opts(location, options).await
     }
 
@@ -670,20 +661,6 @@ async fn run_continuous_stops_when_shutdown_sender_drops() {
         .expect("run_continuous kept looping after its shutdown sender dropped")
         .unwrap()
         .unwrap();
-}
-
-struct TestFactory;
-
-impl flower_cluster::statemachine::RuntimeFactory for TestFactory {
-    fn build(
-        &self,
-        _db: &[u8],
-        _module: &str,
-        _wasm: &[u8],
-        _manifest: &flower_sdk::Value,
-    ) -> Result<Box<dyn flower_engine::runtime::Runtime>, String> {
-        Ok(runtime())
-    }
 }
 
 /// One node's Raft log plus copies of its group file taken as the
@@ -2628,4 +2605,173 @@ async fn distributed_capture_preserves_control_and_replays_bound_archive_after_p
             .is_err()
     );
     assert!(!path.exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn distributed_capture_faults_leave_prior_targets_and_refuse_unbound_legacy_segments() {
+    use flower_backup::driver::capture::RecoveryRange;
+    use flower_cluster::group::GroupId;
+    use flower_cluster::statemachine::CLUSTER_DB;
+    use openraft::storage::RaftLogStorage;
+    let history = History::record(&[&[("a", "first")], &[("b", "next")]]).await;
+    let mut logs = history.logs();
+    let store = Arc::new(Hooked::default());
+    let root = GroupId::root();
+    {
+        let captured = GroupStore::open(&history.phases[0].0).unwrap();
+        let write = captured.begin_write().unwrap();
+        write
+            .set_meta(CLUSTER_DB, b"txn_key\0receipt", b"id")
+            .unwrap();
+        write.commit().unwrap();
+    }
+    let base = history.driver_over(0, store.clone(), &logs);
+    let sealed = base.capture_recovery_base(&root).await.unwrap();
+    for kind in ["control", "view", "base"] {
+        store.fail_next_put(&format!("flower-recovery/v1/{kind}/"));
+        assert!(base.capture_recovery_base(&root).await.is_err(), "{kind}");
+        base.verify_recovery_base(&sealed).await.unwrap();
+        let list: Vec<_> = store
+            .list(Some(&ObjPath::from("flower-recovery/v1/base")))
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(list.len(), 1);
+    }
+    let driver = history.driver_over(1, store.clone(), &logs);
+    let range = RecoveryRange {
+        group: root.clone(),
+        incarnation: history.incarnation,
+        after: sealed.probe.index,
+        through: history.applied(1),
+    };
+    store.fail_next_put("flower-recovery/v1/segment/");
+    assert!(driver.capture_recovery_range(&root, &range).await.is_err());
+    // Simulate a down-level leader: the single-group archive is valid, but
+    // signs no group identity. Once Raft lets go of those entries, global
+    // reach stays at the last proved prefix until the next complete base.
+    driver.archive_now().await.unwrap();
+    logs.purge(log_id_at(&logs, range.through)).await.unwrap();
+    let err = driver
+        .capture_recovery_range(&root, &range)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("predates authenticated"), "{err}");
+    driver.verify_recovery_base(&sealed).await.unwrap();
+    let next = driver.capture_recovery_base(&root).await.unwrap();
+    assert_eq!(next.probe.index, range.through);
+    driver.verify_recovery_base(&next).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn distributed_base_upload_stall_does_not_suspend_new_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = flower_cluster::network::Registry::new();
+    let node = single_node(dir.path(), &registry).await;
+    wait_until("leader elected", || node.status().leader == Some(1)).await;
+    node.establish_incarnation().await.unwrap();
+    node.deploy(b"db", "app", [7; 32], b"wasm", &manifest())
+        .await
+        .unwrap();
+    let storage = Arc::new(Hooked::default());
+    let driver = Arc::new(
+        Driver::new(
+            storage.clone(),
+            &dir.path().join("escrow"),
+            [8; 32],
+            node.engine().clone(),
+            node.logs().clone(),
+            builder(),
+        )
+        .unwrap(),
+    );
+    storage.pause_next_put("flower-recovery/v1/view/");
+    let capture = tokio::spawn({
+        let driver = driver.clone();
+        async move {
+            driver
+                .capture_recovery_base(&flower_cluster::group::GroupId::root())
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), storage.paused.notified())
+        .await
+        .unwrap();
+    let wrote = tokio::time::timeout(
+        Duration::from_secs(5),
+        node.mutate(
+            b"db",
+            "app",
+            "put",
+            &obj(vec![("key", s(&k("after-pin"))), ("title", s("arrived"))]),
+            &Default::default(),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(!capture.is_finished());
+    storage.resume.notify_one();
+    let base = capture.await.unwrap().unwrap();
+    assert!(base.probe.index < wrote.position);
+    assert!(base.pin_hold_ns > 0);
+    driver.verify_recovery_base(&base).await.unwrap();
+    drop(driver);
+    node.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn distributed_restore_survives_expiration_of_its_historical_cut() {
+    use flower_cluster::group::GroupId;
+    let history = History::record(&[&[("a", "first")], &[("b", "next")]]).await;
+    let logs = history.logs();
+    let store = Arc::new(Hooked::default());
+    let first = history.driver_over(0, store.clone(), &logs);
+    let expired = first.backup_now().await.unwrap();
+    let base = first.capture_recovery_base(&GroupId::root()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    history
+        .driver_over(1, store.clone(), &logs)
+        .backup_now()
+        .await
+        .unwrap();
+
+    let offline =
+        Arc::new(Driver::offline(store.clone(), &history.keystore(), kek(), builder()).unwrap());
+    *store.pause_get.lock().unwrap() = Some("flower-recovery/v1/view/".into());
+    let path = history.target("pinned");
+    let restore = tokio::spawn({
+        let offline = offline.clone();
+        let path = path.clone();
+        async move {
+            offline
+                .restore_recovery_group(&path, &base, &[], base.probe.index)
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), store.paused.notified())
+        .await
+        .unwrap();
+    let summary = offline
+        .enforce_retention(Duration::ZERO, Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(summary.deleted_manifests, 1);
+    offline.gc_orphans_older_than(Duration::ZERO).await.unwrap();
+    assert!(matches!(
+        store.head(&ObjPath::from(expired.manifest)).await,
+        Err(object_store::Error::NotFound { .. })
+    ));
+    assert!(!path.exists());
+    store.resume.notify_one();
+    restore.await.unwrap().unwrap();
+    let restored = GroupStore::open(&path).unwrap();
+    assert_eq!(
+        restored
+            .begin_read()
+            .unwrap()
+            .meta_u64(b"db", meta::REVISION)
+            .unwrap(),
+        1
+    );
 }

@@ -338,3 +338,109 @@ async fn s3_urls_configure_from_the_environment() {
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn s3_distributed_point_survives_source_loss_and_wrong_key() {
+    use flower_backup::driver::capture::RecoveryRange;
+    use flower_backup::recovery_store::RecoveryStore;
+    use flower_cluster::group::GroupId;
+    use flower_cluster::network::Registry;
+    let dir = tempfile::tempdir().unwrap();
+    let endpoint = serve_s3(&dir.path().join("bucket-root")).await;
+    let objects =
+        Driver::s3_with_endpoint(BUCKET, REGION, ACCESS_KEY, SECRET_KEY, &endpoint, true).unwrap();
+    let root = GroupId::root();
+    let registry = Registry::new();
+    let source = single_node(dir.path(), &registry).await;
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while source.establish_incarnation().await.unwrap() == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let keystore = dir.path().join("escrow.keystore");
+    let online = Driver::new(
+        objects.clone(),
+        &keystore,
+        kek(),
+        source.engine().clone(),
+        source.logs().clone(),
+        builder(),
+    )
+    .unwrap();
+    source
+        .deploy(b"db", "app", [9; 32], b"wasm", &manifest())
+        .await
+        .unwrap();
+    let base = online.capture_recovery_base(&root).await.unwrap();
+    source
+        .mutate(
+            b"db",
+            "app",
+            "put",
+            &obj(vec![("key", s(&k("after-base"))), ("title", s("keep"))]),
+            &Default::default(),
+        )
+        .await
+        .unwrap();
+    let target = online.recovery_probe(&root).await.unwrap();
+    let refs = online
+        .capture_recovery_range(
+            &root,
+            &RecoveryRange {
+                group: root.clone(),
+                incarnation: target.incarnation,
+                after: base.probe.index,
+                through: target.index,
+            },
+        )
+        .await
+        .unwrap();
+    let saved = (base.clone(), refs.clone());
+    let store = RecoveryStore::new(
+        objects.clone(),
+        BackupKey::open(&keystore, kek()).unwrap(),
+        &"e".repeat(32),
+    )
+    .unwrap();
+    assert!(store.append(0, &saved).await.unwrap());
+    assert!(!store.append(0, &saved).await.unwrap());
+    drop(online);
+    source.shutdown().await.unwrap();
+    drop(registry);
+    std::fs::remove_dir_all(dir.path().join("n1")).unwrap();
+
+    let (base, refs) = store
+        .read::<(
+            flower_backup::driver::capture::RecoveryBase,
+            Vec<flower_backup::driver::capture::RecoverySegment>,
+        )>(0)
+        .await
+        .unwrap();
+    assert_eq!((base.clone(), refs.clone()), saved);
+    let absent = Driver::offline(
+        objects.clone(),
+        &dir.path().join("other.keystore"),
+        [8; 32],
+        builder(),
+    )
+    .unwrap();
+    assert!(absent.verify_recovery_base(&base).await.is_err());
+    let offline = Driver::offline(objects, &keystore, kek(), builder()).unwrap();
+    offline.verify_recovery_base(&base).await.unwrap();
+    let path = dir.path().join("restored.redb");
+    offline
+        .restore_recovery_group(&path, &base, &refs, target.index)
+        .await
+        .unwrap();
+    let group = GroupStore::open(&path).unwrap();
+    assert_eq!(
+        group
+            .begin_read()
+            .unwrap()
+            .meta_u64(b"db", meta::REVISION)
+            .unwrap(),
+        1
+    );
+}

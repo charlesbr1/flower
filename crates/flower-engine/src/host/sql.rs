@@ -2,6 +2,8 @@ use super::*;
 use crate::access::{Folded, Rows};
 use crate::storage::SQL_ENTRY_OVERHEAD;
 
+mod write;
+
 struct SqlInput {
     rows: BTreeMap<Vec<u8>, Vec<u8>>,
     bytes: usize,
@@ -37,6 +39,57 @@ fn scan_failure() -> OpError {
         "SQL input candidate or byte budget exceeded",
     )
     .into()
+}
+
+// Keep the allocation within the same ceiling as the encoded bytes.
+fn append_json_fragment(out: &mut Vec<u8>, part: &str, limit: usize) {
+    let end = out.len() + part.len();
+    debug_assert!(end <= limit);
+    if end > out.capacity() {
+        let capacity = out.capacity().saturating_mul(2).max(8).max(end).min(limit);
+        out.reserve_exact(capacity - out.len());
+    }
+    out.extend_from_slice(part.as_bytes());
+}
+
+fn encode_selector(value: &Value, limit: usize) -> OpResult<Vec<u8>> {
+    let mut out = Vec::new();
+    value
+        .write_canonical_json(&mut |part| {
+            if part.len() > limit - out.len() {
+                return Err(scan_failure().failure);
+            }
+            append_json_fragment(&mut out, part, limit);
+            Ok(())
+        })
+        .map_err(|error| {
+            if error.code == flower_sql::SQL_BUDGET {
+                OpError::from(error)
+            } else {
+                Error::corrupt(format!("cannot render canonical JSON: {}", error.message)).into()
+            }
+        })?;
+    Ok(out)
+}
+
+/// An index component has a four-byte length prefix. Stop formatting at the
+/// first excess byte, before allocating or debiting the rest of the component.
+pub(crate) fn bounded_index_part(
+    value: &Value,
+    remaining: usize,
+    charge: impl FnOnce(usize) -> OpResult<()>,
+) -> OpResult<Vec<u8>> {
+    let rendered = match remaining.checked_sub(4) {
+        Some(limit) => encode_selector(value, limit),
+        None => Err(scan_failure()),
+    };
+    let spent = match &rendered {
+        Ok(part) => 4 + part.len(),
+        Err(error) if error.failure.code == flower_sql::SQL_BUDGET => remaining.saturating_add(1),
+        Err(_) => return rendered,
+    };
+    charge(spent)?;
+    rendered
 }
 
 // SQL equality treats both signs of zero alike, including in stored JSON objects.
@@ -90,9 +143,9 @@ fn render_selector(value: &Value, bits: Option<&mut usize>, bytes: usize) -> OpR
         if !crate::json::key_fits(&variant, bytes) {
             return Err(scan_failure());
         }
-        return Ok(render(&variant)?);
+        return encode_selector(&variant, bytes);
     }
-    Ok(render(value)?)
+    encode_selector(value, bytes)
 }
 
 impl Host<'_> {
@@ -216,47 +269,14 @@ impl Host<'_> {
         let collection = self.collection_id(&module, name)?;
         let budget = plan.budget();
         let bytes = plan.input_bytes_limit(params)?.min(budget.work as usize);
-        let input = match access {
-            flower_sql::Access::CollectionScan => {
-                self.sql_scan(collection, budget.candidates as usize, bytes)
-            }
-            flower_sql::Access::PrimaryKey(key) => {
-                self.sql_key(collection, key, budget.candidates as usize, bytes)
-            }
-            flower_sql::Access::IndexEquality { index, components } => {
-                let (index, arity) = self.index_id(&module, name, index)?;
-                if arity != components.len() {
-                    return Err(fail(flower_sql::SQL_INVALID, "SQL index arity changed").into());
-                }
-                self.sql_index(
-                    collection,
-                    index,
-                    &components,
-                    budget.candidates as usize,
-                    bytes,
-                )
-            }
-            flower_sql::Access::Empty => Ok(SqlInput {
-                rows: BTreeMap::new(),
-                bytes: 0,
-            }),
+        let input = self.sql_input(&module, name, collection, access, budget, bytes);
+        // Joining has not yet started when its bounded driving input fails.
+        let charge = if plan.join().is_some() {
+            (bytes as u64).min(self.session.fuel_left())
+        } else {
+            budget.work.into()
         };
-        let input = match input {
-            Ok(input) => input,
-            Err(error) => {
-                // A failed scan may have decoded part of its input. At this
-                // stage a JOIN has spent work only on its left source.
-                if error.failure.code == flower_sql::SQL_BUDGET {
-                    let charge = if plan.join().is_some() {
-                        (bytes as u64).min(self.session.fuel_left())
-                    } else {
-                        budget.work.into()
-                    };
-                    self.session.spend(charge)?;
-                }
-                return Err(error);
-            }
-        };
+        let input = self.charge_failed_sql_input(input, charge)?;
         if let Some(join) = plan.join() {
             return self.execute_sql_join(plan, join, params, &module, input);
         }
@@ -285,6 +305,61 @@ impl Host<'_> {
         // SQL's work ceiling is in addition to the invocation's shared fuel.
         self.session.spend(evaluator.work().into())?;
         Ok(Value::Array(outcome?))
+    }
+
+    fn sql_input(
+        &mut self,
+        module: &str,
+        name: &str,
+        collection: u32,
+        access: flower_sql::Access<'_>,
+        budget: flower_sdk::SqlBudget,
+        bytes: usize,
+    ) -> OpResult<SqlInput> {
+        match access {
+            flower_sql::Access::CollectionScan => {
+                self.sql_scan(collection, budget.candidates as usize, bytes)
+            }
+            flower_sql::Access::PrimaryKey(key) => {
+                self.sql_key(collection, key, budget.candidates as usize, bytes)
+            }
+            flower_sql::Access::IndexEquality { index, components } => {
+                let (index, arity) = self.index_id(module, name, index)?;
+                if arity != components.len() {
+                    return Err(fail(flower_sql::SQL_INVALID, "SQL index arity changed").into());
+                }
+                self.sql_index(
+                    collection,
+                    index,
+                    &components,
+                    budget.candidates as usize,
+                    bytes,
+                )
+            }
+            flower_sql::Access::Empty => Ok(SqlInput {
+                rows: BTreeMap::new(),
+                bytes: 0,
+            }),
+        }
+    }
+
+    fn charge_failed_sql_input(
+        &mut self,
+        input: OpResult<SqlInput>,
+        work: u64,
+    ) -> OpResult<SqlInput> {
+        match input {
+            Ok(input) => Ok(input),
+            Err(error) => {
+                // A failed scan may already have decoded a prefix of its input.
+                // Charge its work ceiling so catching the failure cannot evade
+                // the invocation's shared fuel through repeated partial scans.
+                if error.failure.code == flower_sql::SQL_BUDGET {
+                    self.session.spend(work)?;
+                }
+                Err(error)
+            }
+        }
     }
 
     fn execute_sql_join(
@@ -439,6 +514,11 @@ impl Host<'_> {
             .ok_or_else(scan_failure)
     }
 
+    fn sql_point_budget(&mut self, bytes: usize) -> OpResult<usize> {
+        self.session.spend(1)?;
+        Ok(bytes.min(self.session.fuel_left().min(usize::MAX as u64) as usize))
+    }
+
     fn sql_point(
         &mut self,
         collection: u32,
@@ -465,8 +545,7 @@ impl Host<'_> {
     ) -> OpResult<SqlInput> {
         let zeros = zero_count(key);
         if zeros == 0 {
-            self.session.spend(1)?;
-            let bytes = bytes.min(self.session.fuel_left().min(usize::MAX as u64) as usize);
+            let bytes = self.sql_point_budget(bytes)?;
             let key_bytes = bytes
                 .checked_sub(SQL_ENTRY_OVERHEAD)
                 .ok_or_else(scan_failure)?;

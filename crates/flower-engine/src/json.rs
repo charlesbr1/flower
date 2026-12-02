@@ -71,6 +71,22 @@ pub fn canonicalize(text: &[u8]) -> Result<Vec<u8>> {
         .map_err(|failure| Error::corrupt(format!("cannot canonicalize JSON: {}", failure.message)))
 }
 
+/// Whether the linked JSON decoder round-trips the engine's canonical
+/// floats. Cargo can unify serde_json features across otherwise separate crates.
+pub fn numbers_roundtrip() -> bool {
+    static ROUNDTRIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ROUNDTRIP.get_or_init(|| {
+        match canonicalize(b"1.9999999999999998")
+            .expect("valid numeric storage-format probe")
+            .as_slice()
+        {
+            b"2" => false,
+            b"1.9999999999999998" => true,
+            other => panic!("unrecognized numeric storage format: {other:?}"),
+        }
+    })
+}
+
 /// Render a value to canonical JSON bytes.
 pub fn render(value: &Value) -> Result<Vec<u8>> {
     value
@@ -236,6 +252,42 @@ mod tests {
             canonicalize(b"{\"b\":1,\"a\":2}").unwrap(),
             b"{\"a\":2,\"b\":1}"
         );
+    }
+
+    #[test]
+    fn signed_zeros_have_distinct_storage_keys_and_index_components() {
+        let field = ["rank".to_string()];
+        for (text, json) in [
+            (b"0".as_slice(), br#"{"rank":0}"#.as_slice()),
+            (b"-0", br#"{"rank":-0}"#),
+        ] {
+            assert_eq!(parse_value(text).unwrap(), Value::Number(0.0));
+            assert_eq!(canonicalize_key(text).unwrap().unwrap(), text);
+            assert_eq!(
+                crate::host::index_components(json, &field)
+                    .unwrap()
+                    .unwrap(),
+                [text]
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_fractional_primary_key_can_decode_as_a_nonzero_integer() {
+        // Set validates the key after canonicalization and decoding.
+        let key = canonicalize_key(b"1.9999999999999996170").unwrap().unwrap();
+        let other = canonicalize_key(b"2").unwrap().unwrap();
+        assert_ne!(key, other);
+        let decoded = parse_value(&key).unwrap();
+        match key.as_slice() {
+            b"1.9999999999999998" => {
+                assert_eq!(decoded, parse_value(&other).unwrap());
+                assert!(flower_sdk::schema::v::int().build().is(&decoded));
+            }
+            // With serde_json/float_roundtrip the fractional key stays distinct.
+            b"1.9999999999999996" => assert_eq!(decoded, Value::Number(1.9999999999999996)),
+            _ => panic!("unexpected physical key {key:?}"),
+        }
     }
 
     #[test]

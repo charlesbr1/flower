@@ -602,7 +602,7 @@ impl Audited {
     }
     async fn certified(&mut self, a: &Archive, r: &Record) -> Result<()> {
         self.record(a, r).await?;
-        if r.component_versions.is_none() {
+        if r.component_versions.is_none() || !r.native_receipts_checked {
             validate(a, r).await?;
         }
         Ok(())
@@ -698,6 +698,47 @@ fn utc_ms(s: &str) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn a_legacy_component_certificate_cannot_skip_receipt_validation() {
+        use clap::Parser;
+        let temp = tempfile::tempdir().unwrap();
+        let kek = temp.path().join("kek");
+        std::fs::write(&kek, [7; 32]).unwrap();
+        let cli = crate::Cli::try_parse_from([
+            "cargo-flower",
+            "recovery",
+            "--backup-dir",
+            temp.path().to_str().unwrap(),
+            "--kek-file",
+            kek.to_str().unwrap(),
+            "--keystore",
+            temp.path().join("keys").to_str().unwrap(),
+            "--generation",
+            "11111111111111111111111111111111",
+            "status",
+        ])
+        .unwrap();
+        let crate::Command::Recovery(args) = cli.command else {
+            unreachable!()
+        };
+        let archive = Archive::open(&args).unwrap();
+        // An older record may vouch for object versions without ever checking
+        // native receipt provenance. A missing root exposes a skipped full drill.
+        let record: Record = serde_json::from_value(serde_json::json!({
+            "version": 1, "slot": 0, "generation": args.generation,
+            "observed_from_ms": 1, "observed_to_ms": 2, "groups": {}, "witness": {},
+            "component_versions": "previously-verified-components",
+        }))
+        .unwrap();
+        assert_eq!(
+            Audited::default()
+                .certified(&archive, &record)
+                .await
+                .unwrap_err(),
+            "missing root"
+        );
+    }
+
     fn observation(slot: u64, from: u64, to: u64, cut: &str) -> IndexEntry {
         IndexEntry {
             slot,

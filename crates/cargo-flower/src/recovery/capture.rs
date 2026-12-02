@@ -305,7 +305,9 @@ async fn collect(
         || groups.keys().all(|g| mid[g].index == high[g].index);
     let mut witness = BTreeMap::new();
     let mut messages = Messages::default();
-    let mut full_drill = !common_anchor;
+    // Older collectors omitted a displaced receipt if root's unrelated
+    // proposal clock was ahead. Reconstruct once before extending that proof.
+    let mut full_drill = !common_anchor || previous.is_none_or(|r| !r.native_receipts_checked);
     let catalog = mid["root"].catalog.as_ref().ok_or("missing root catalog")?;
     let displaced = previous.and_then(|r| r.displaced_receipts.as_ref());
     for (name, c) in &mut components {
@@ -440,6 +442,7 @@ async fn collect(
         witness,
         bridge,
         displaced_receipts: displaced.cloned(),
+        native_receipts_checked: true,
         component_versions: None,
         gaps_before,
     };

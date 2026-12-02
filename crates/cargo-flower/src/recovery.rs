@@ -187,6 +187,9 @@ struct Record {
     /// Keyed first databases whose previous coordinator still retains a reply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     displaced_receipts: Option<receipt::Displaced>,
+    /// The drill used coordinator-native retry bindings, independently of root's clock.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    native_receipts_checked: bool,
     /// Store-version digest after authenticating the complete replay route.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     component_versions: Option<String>,

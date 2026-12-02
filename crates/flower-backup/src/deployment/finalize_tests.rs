@@ -479,17 +479,9 @@ fn retry_receipt_survives_tombstone_collection_and_a_second_restore() {
     }
 }
 
-#[test]
-fn expired_inherited_receipt_does_not_remove_a_new_outcome_for_the_same_key() {
-    use flower_cluster::txn::{KEEP_RECORDS, restored_receipt_key};
-
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path();
-    let (plan, root, mut east) = fixture(dir);
-    place(&root, &east, "east", "b");
-    StateMachine::register_database(root.engine.store(), b"a").unwrap();
-    let mut record = CoordinatorRecord {
-        id: "original".into(),
+fn east_keyed_record(id: &str) -> CoordinatorRecord {
+    CoordinatorRecord {
+        id: id.into(),
         key: Some("fe".into()),
         participants: [("east", 42, "b", 1), ("root", 0, "a", 0)]
             .into_iter()
@@ -516,7 +508,19 @@ fn expired_inherited_receipt_does_not_remove_a_new_outcome_for_the_same_key() {
         created_ms: 0,
         decided_ms: None,
         completed_ms: None,
-    };
+    }
+}
+
+#[test]
+fn expired_inherited_receipt_does_not_remove_a_new_outcome_for_the_same_key() {
+    use flower_cluster::txn::{KEEP_RECORDS, restored_receipt_key};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let (plan, root, mut east) = fixture(dir);
+    place(&root, &east, "east", "b");
+    StateMachine::register_database(root.engine.store(), b"a").unwrap();
+    let mut record = east_keyed_record("original");
     east.deliver(TxnCommand::Begin {
         record: Box::new(record.clone()),
     })
@@ -581,4 +585,46 @@ fn expired_inherited_receipt_does_not_remove_a_new_outcome_for_the_same_key() {
     assert_eq!(reply.id, "reused");
     assert_eq!(reply.reason.as_deref(), Some("new refusal"));
     assert_eq!(reply.completed_ms, Some(now));
+}
+
+#[test]
+fn an_unrelated_root_clock_cannot_expire_the_east_coordinators_only_receipt() {
+    use flower_cluster::txn::{KEEP_RECORDS, restored_receipt_key, restored_until};
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let (plan, root, mut east) = fixture(dir);
+    place(&root, &east, "east", "b");
+    StateMachine::register_database(root.engine.store(), b"a").unwrap();
+
+    let east_time = 100;
+    for (group, clock) in [
+        (&east, east_time),
+        (&root, east_time + 2 * KEEP_RECORDS.as_millis() as u64),
+    ] {
+        let write = group.engine.store().begin_write().unwrap();
+        StateMachine::advance_expiry_clock(&write, clock).unwrap();
+        write.commit().unwrap();
+    }
+    east.clock = east_time;
+    east.deliver(TxnCommand::Begin {
+        record: Box::new(east_keyed_record("held")),
+    })
+    .unwrap();
+    drop((root, east));
+
+    finalize(&plan, dir).unwrap();
+    let root = GroupStore::open(dir.join(GROUP_FILE)).unwrap();
+    let read = root.begin_read().unwrap();
+    let address = restored_receipt_key(b"b", &[0xfe]);
+    let bytes = read
+        .meta(txn::TXN_DB, &address)
+        .unwrap()
+        .expect("root must retain the east receipt");
+    let reply: CoordinatorRecord = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(reply.id, "held");
+    assert_eq!(reply.completed_ms, Some(east_time));
+    assert_eq!(
+        read.meta_u64(txn::TXN_DB, txn::RESTORED_UNTIL).unwrap(),
+        restored_until(&reply)
+    );
 }

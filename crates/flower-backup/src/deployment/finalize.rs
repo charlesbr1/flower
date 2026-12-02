@@ -486,7 +486,7 @@ fn index_replies(groups: &Groups) -> Result<(), String> {
             if !receipt.complete {
                 return Err("cannot index an undecided receipt".into());
             }
-            let Some(key) = &receipt.key else {
+            let Some(caller_key) = receipt.key.as_deref() else {
                 return Ok(());
             };
             let first = receipt
@@ -495,32 +495,44 @@ fn index_replies(groups: &Groups) -> Result<(), String> {
                 .flat_map(|p| &p.dbs)
                 .find(|d| d.steps.contains(&0))
                 .ok_or("restore receipt lacks first database")?;
-            let key = flower_engine::hex::decode(key).ok_or("invalid restore caller key")?;
+            let key = flower_engine::hex::decode(caller_key).ok_or("invalid restore caller key")?;
             let address = restored_receipt_key(first.db.as_bytes(), &key);
-            if from_index && (name != "root" || row != address.as_slice()) {
-                return Err("misplaced restore receipt".into());
-            }
-            let until = restored_until(&receipt);
-            if until <= root.clock {
-                // The pinned root read can still see an expired inherited row
-                // after another coordinator indexed a newer use of this key.
-                if from_index
-                    && write.meta(txn::TXN_DB, &address).map_err(err)?.as_deref() == Some(value)
-                {
-                    write.delete_meta(txn::TXN_DB, &address).map_err(err)?;
+            // This is a conservative fast-path bound. The public lookup checks
+            // the individual receipt's own deadline, including after a long restore.
+            latest = latest.max(restored_until(&receipt));
+            if from_index {
+                if name != "root" || row != address.as_slice() {
+                    return Err("misplaced restore receipt".into());
                 }
+                // Root's inherited row is already in the write transaction.
+                // Its pinned pre-write value must never overwrite a newer native reply.
                 return Ok(());
             }
             if let Some(old) = write.meta(txn::TXN_DB, &address).map_err(err)? {
                 let known: CoordinatorRecord =
                     serde_json::from_slice(&old).map_err(|_| "invalid indexed receipt")?;
-                if known.id != receipt.id && restored_until(&known) > root.clock {
-                    return Err(
-                        "caller key identifies two retained outcomes for the same database".into(),
-                    );
+                if known.id != receipt.id {
+                    // A distinct native outcome can supersede an inherited one
+                    // only at the same coordinator, after its old record was
+                    // collected and the replicated key now resolves to the new ID.
+                    // Independent groups' proposal clocks prove no such order.
+                    let same_coordinator = known
+                        .participants
+                        .first()
+                        .is_some_and(|p| p.group == *name && p.uid == group.uid);
+                    if !same_coordinator
+                        || txn::coordinator(&read, &known.id).map_err(err)?.is_some()
+                        || !txn::by_key(&read, caller_key)
+                            .map_err(err)?
+                            .is_some_and(|r| r.id == receipt.id)
+                    {
+                        return Err(
+                            "caller key identifies two retained outcomes for the same database"
+                                .into(),
+                        );
+                    }
                 }
             }
-            latest = latest.max(until);
             write.set_meta(txn::TXN_DB, &address, value).map_err(err)?;
             Ok(())
         })?;

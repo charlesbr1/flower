@@ -580,7 +580,11 @@ export function createActionQueue<M extends Contract<M>>(
     if (auth || decision.retryAfterMs) {
       await actionStore.setGate(
         scope,
-        { reason: auth ? "authorization_wait" : "retry_after", nextAt: until, failures: 1 },
+        {
+          reason: decision.retryAfterMs ? "retry_after" : "authorization_wait",
+          nextAt: until,
+          failures: 1,
+        },
         active,
       );
     }
@@ -650,13 +654,20 @@ export function createActionQueue<M extends Contract<M>>(
     if (!active()) return;
     lastProbe = Date.now();
     await actionStore.remember(scope, identity, active);
-    if (gate) await actionStore.setGate(scope, undefined, active);
+    if (gate) await actionStore.setGate(scope, undefined, active, gate);
+    let settledAny = false;
     for (const row of rows) {
-      if (!active() || (await send(row, identity, worker))) return;
+      if (!active()) return;
+      const hold = await send(row, identity, worker);
+      if (hold) return;
+      if (hold === false) settledAny = true;
     }
     if (rows.length) {
       const firstDue = await actionStore.nextDue(scope);
-      if (firstDue !== undefined) nextWake = Math.max(0, Math.min(pollMs, firstDue - Date.now()));
+      // Another tab can hold every dispatch slot. Avoid a tight claim loop
+      // when ready work exists but this worker made no progress.
+      if (firstDue !== undefined)
+        nextWake = Math.max(settledAny ? 0 : 250, Math.min(pollMs, firstDue - Date.now()));
     }
   }
   function pump(): Promise<void> {
@@ -695,7 +706,8 @@ export function createActionQueue<M extends Contract<M>>(
   async function credentialsChanged() {
     readSession();
     const gate = await actionStore.gate(scope);
-    if (gate?.reason === "authorization_wait") await actionStore.setGate(scope, undefined, current);
+    if (gate?.reason === "authorization_wait")
+      await actionStore.setGate(scope, undefined, current, gate);
     const rows = await actionStore.authPage(scope, batch);
     for (const row of rows)
       await change(row, {

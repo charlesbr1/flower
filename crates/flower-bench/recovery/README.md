@@ -104,3 +104,32 @@ Run multiple alternating pairs on an idle machine with a machine-wide
 exclusive benchmark reservation. Preserve raw JSON (via `--out`), commands,
 compiler, both commit SHAs and load observations. Separate the SHA of the
 unchanged harness from that of the server binary supplied to it.
+
+The measured continuous runs used 48 iterations. These commands exercise
+the same two layouts, seal cadence, store outage, full-base overlap and
+saturation rates as the release measurement:
+
+```sh
+for groups in 2 8; do
+  for rate in 4 12 40; do
+    python3 crates/flower-bench/recovery/exercise.py --server "$server" --guest "$guest" \
+      --groups "$groups" --count 48 --rate "$rate" --archive-interval-ms 250
+  done
+  python3 crates/flower-bench/recovery/exercise.py --server "$server" --guest "$guest" \
+    --groups "$groups" --count 48 --rate 12 --capture-idle
+  python3 crates/flower-bench/recovery/exercise.py --server "$server" --guest "$guest" \
+    --groups "$groups" --count 48 --rate 12 --capture-idle --online-base
+done
+python3 crates/flower-bench/recovery/exercise.py --server "$server" --guest "$guest" \
+  --groups 2 --count 48 --rate 12 --archive-interval-ms 250 --storage-outage
+python3 crates/flower-bench/recovery/exercise.py --server "$server" --guest "$guest" \
+  --groups 2 --count 48 --rate 12 --archive-interval-ms 1000
+```
+
+The acceptance variant below starts from a second full base with no
+intervening operator tick. It restores to both sides of the destructive
+entry using the preceding base and the bridge covered by the new seal.
+
+```sh
+python3 crates/flower-bench/recovery/two_bases.py --server "$server" --guest "$guest"
+```

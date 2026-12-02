@@ -465,12 +465,12 @@ export function startOfflineWatch<T, E>(
     onSnapshot(snapshot) {
       if (!active || refused || streamEnded) return;
       // Preserve the last accepted ordering even if the next put fails or
-      // IndexedDB is disabled. Resets can still establish a lower revision.
+      // IndexedDB is disabled. A reset may still switch to another history.
       if (superseded(snapshot, order)) return;
       rememberOrder(snapshot);
       received = true;
       connected = true;
-      // A coalesced reset still authorizes a lower revision for the next full value.
+      // A coalesced reset still authorizes a history change for the next full value.
       if (snapshot.reset) baseline++;
       resetBaseline ||= snapshot.reset;
       pending = { snapshot, confirmedAt: Date.now() };

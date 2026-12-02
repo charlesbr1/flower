@@ -1,5 +1,5 @@
 import { normalizeEndpoint } from "./endpoint.js";
-import { type Json, parseSortedJson } from "./json.js";
+import { type Json, parseSortedJson, serialize } from "./json.js";
 import { type OfflineScope, scopeKey, viewKey } from "./offline-key.js";
 import {
   invalidateOfflineScope,
@@ -11,12 +11,12 @@ import {
   type CallError,
   type CallResult,
   decodeCall,
-  hasUnpairedSurrogate,
   invalidResponse,
   transportError,
   type WriteResult,
 } from "./protocol.js";
 import {
+  credentialsChanged,
   credentialsUnavailable,
   startWatch,
   type WatchOptions,
@@ -124,48 +124,6 @@ export interface FlowerClient<Q extends Contract<Q>, M extends Contract<M>> {
   ): PreparedMutation<M[K]["result"], M[K]["errors"]>;
 }
 
-// Plain records can come from another window or customize Symbol.toStringTag.
-// Ordinary data classes and explicit toJSON methods can also supply wire values.
-function isJsonRecord(value: object): boolean {
-  // JSON.stringify inserts a raw scalar without visiting its decoded value.
-  const isRaw = (JSON as JSON & { isRawJSON?: (v: unknown) => v is { rawJSON: string } }).isRawJSON;
-  if (isRaw?.(value)) {
-    const scalar: unknown = JSON.parse(value.rawJSON);
-    return (
-      !(typeof scalar === "string" && hasUnpairedSurrogate(scalar)) &&
-      !(typeof scalar === "number" && !Number.isFinite(scalar))
-    );
-  }
-  const prototype = Object.getPrototypeOf(value);
-  return (
-    prototype === null ||
-    Object.getPrototypeOf(prototype) === null ||
-    Object.prototype.toString.call(value) === "[object Object]"
-  );
-}
-
-// Reject inputs that JSON.stringify would silently replace or drop.
-// Optional members can be omitted. An explicit JSON null travels unchanged.
-function serialize(value: unknown): string {
-  return JSON.stringify(value, (key, member: unknown) => {
-    if (
-      hasUnpairedSurrogate(key) ||
-      (typeof member === "string" && hasUnpairedSurrogate(member)) ||
-      member === undefined ||
-      typeof member === "function" ||
-      typeof member === "symbol" ||
-      (typeof member === "number" && !Number.isFinite(member)) ||
-      (member !== null &&
-        typeof member === "object" &&
-        !Array.isArray(member) &&
-        !isJsonRecord(member))
-    ) {
-      throw new TypeError(`Expected a JSON value at ${key || "the root"}`);
-    }
-    return member;
-  });
-}
-
 function newKey(): string {
   return Array.from(crypto.getRandomValues(new Uint8Array(16)), (n) =>
     n.toString(16).padStart(2, "0"),
@@ -210,8 +168,9 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
         provided === undefined ? undefined : parseSortedJson(serialize(provided));
       // A provider or toJSON hook can sign out while producing its snapshot.
       if (before.aborted) return { credential: snapshot, owner: before };
-      const encoded = JSON.stringify(snapshot);
-      const owner = encoded === lastCredentials ? before : replaceIdentity(encoded);
+      const encoded = snapshot === undefined ? undefined : serialize(snapshot);
+      const owner =
+        encoded === lastCredentials ? before : replaceIdentity(encoded, credentialsChanged);
       return { credential: snapshot, owner };
     } catch (cause) {
       if (!before.aborted) replaceIdentity(undefined, credentialsUnavailable);

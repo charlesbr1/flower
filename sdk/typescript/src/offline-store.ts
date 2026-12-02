@@ -553,14 +553,10 @@ export function superseded(
   previous: { history?: SnapshotOrder["history"]; revision?: bigint },
   resetBaseline = false,
 ): boolean {
+  if (previous.history === undefined) return false;
+  if (!sameHistory(snapshot.history, previous.history)) return !snapshot.reset && !resetBaseline;
   return (
-    !snapshot.reset &&
-    !resetBaseline &&
-    previous.history !== undefined &&
-    (!sameHistory(snapshot.history, previous.history) ||
-      (!!snapshot.history &&
-        previous.revision !== undefined &&
-        snapshot.revision < previous.revision))
+    !!snapshot.history && previous.revision !== undefined && snapshot.revision < previous.revision
   );
 }
 
@@ -656,13 +652,13 @@ export const offlineStore = {
   save<T>(lease: ViewLease, view: StoredView<T>, resetBaseline = false): Promise<boolean> {
     return transaction([LEASES, VIEWS], "readwrite", async (tx) => {
       const previous = await requireCurrent(tx, lease);
-      const { history = null, revision, reset } = view.snapshot;
+      const { history = null, revision } = view.snapshot;
       const key = address(lease);
       const views = tx.objectStore(VIEWS);
       let baseline: Pick<LeaseRecord, "history" | "revision"> = previous;
-      if (!reset && !resetBaseline && previous.history === undefined) {
+      if (previous.history === undefined) {
         // Older leases did not always record a baseline. Recover it from the
-        // full snapshot on the first ordinary write to such a view.
+        // full snapshot before comparing even the first frame of a connection.
         const cached = storedView(await result(views.get(key)))?.snapshot;
         if (cached) baseline = { history: cached.history ?? null, revision: cached.revision };
       }

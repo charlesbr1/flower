@@ -135,7 +135,7 @@ test(
       otherScopeValid: true,
     });
 
-    // Both connections have valid leases. A late ordinary snapshot in the
+    // Both connections have valid leases. A late first snapshot in the
     // same history must not replace a higher confirmed revision on disk.
     async function save(page, revision, incarnation, reset, resetBaseline = false) {
       return page.evaluate(
@@ -162,10 +162,11 @@ test(
       );
     }
     const high = 18446744073709551615n;
+    assert.deepEqual(await save(b, 11n, "7", true), [true, 11n]);
+    assert.deepEqual(await save(a, 10n, "7", true), [false, 11n]);
     assert.deepEqual(await save(b, high, "7", true), [true, high]);
     assert.deepEqual(await save(a, high - 1n, "7", false), [false, high]);
-    assert.deepEqual(await save(a, 3n, "7", false, true), [true, 3n]);
-    assert.deepEqual(await save(a, 2n, "7", true), [true, 2n]);
+    assert.deepEqual(await save(a, 3n, "7", false, true), [false, high]);
     assert.deepEqual(await save(b, 1n, "8", true), [true, 1n]);
     // The old tab wakes after the other tab's reset. Even a numerically higher
     // ordinary frame from the retired history cannot restore its rows.
@@ -783,7 +784,9 @@ test(
         ]) {
           const id = [seed.scope, seed.key];
           tx.objectStore("leases").add({ generation: seed.generation }, id);
-          tx.objectStore("views").add(saved(label), id);
+          const entry = saved(label);
+          if (seed === mount) entry.snapshot.history = { group: "north", incarnation: "1" };
+          tx.objectStore("views").add(entry, id);
         }
         tx.oncomplete = resolve;
         tx.onabort = () => reject(tx.error);
@@ -839,6 +842,14 @@ test(
           history: { group: "other", incarnation: "1" },
         },
       }));
+      const oldResetRejected = !(await offlineStore.save(mount, {
+        ...legacy,
+        snapshot: {
+          ...legacy.snapshot,
+          revision: 0n,
+          history: { group: "north", incarnation: "1" },
+        },
+      }));
       // With a full v1 journal, the next failed erase still has room. The
       // pending denial for a valid prefix must survive exactly as originally recorded.
       const unrelated = currentScope("/b/");
@@ -882,6 +893,7 @@ test(
         safeRoot,
         prefixErased,
         oldBaselineProtected,
+        oldResetRejected,
       };
     });
     assert.deepEqual(observed, {
@@ -898,6 +910,7 @@ test(
       safeRoot: "current root",
       prefixErased: true,
       oldBaselineProtected: true,
+      oldResetRejected: true,
     });
   },
 );

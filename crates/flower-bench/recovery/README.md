@@ -205,6 +205,12 @@ python3 crates/flower-bench/recovery/replay_cost.py --server "$server" --guest "
 
 ## Source-loss validation
 
+To check a source restored from inconsistent voter backups, the following drill rolls one data group back behind its archived writes. A new named base must refuse the regression and keep the latest certified point.
+
+```sh
+python3 crates/flower-bench/recovery/volume_rollback.py --server "$server" --guest "$guest"
+```
+
 The [release review](results/review.md) and its [machine-readable results](results/review.json) record the current recovery paths, fault exercises and public API receipts.
 
 The source-loss drill deletes the source directories and restores the selected cut into three fresh member processes. The two-base exercise reads both account balances separately through the public API. The lost-reply retry returns the original receipt and leaves both balances at 83 and 17. A new transfer changes them to 81 and 19. The audit entry is present on both sides of the deletion. The document query returns its original contents before the deletion and null once the deletion is included.

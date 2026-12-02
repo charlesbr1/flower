@@ -1,7 +1,7 @@
 # Multi-group source-loss exercise
 
 Run from the repository root with Python 3.9+ and the Flower Rust toolchain.
-Both scripts create their own temporary directories, ephemeral loopback
+The drills create their own temporary directories, ephemeral loopback
 addresses and random credentials. The workspace's `external-transactions`
 Rust guest supplies additions, document writes, deletions and queries.
 
@@ -133,3 +133,14 @@ entry using the preceding base and the bridge covered by the new seal.
 ```sh
 python3 crates/flower-bench/recovery/two_bases.py --server "$server" --guest "$guest"
 ```
+
+## Target and failure exercises
+
+- `two_bases.py` creates two full bases around a transfer, a legitimate document write and a deletion. With no intervening manual tick, it uses the second publication's previous-base route to restore both sides of the deletion on separate three-member replacements.
+- `transitions.py` restores the prefixes immediately before and through a durable 2PC decision and a partition cutover. It checks balances, routing, epoch, retry and a fresh transfer.
+- `lifecycle.py` restores before, during and after a data group's lifetime.
+- `rotation.py` plans by RFC 3339 civil time, verifies a sealed plan after rotation and bounded resealing, and resumes an install.
+- `coverage.py` removes or truncates components in its test archive. Supply `--legacy-server` to check a fleet with a voter still running the reference binary.
+- `enospc.py` requires a disposable, mounted filesystem of at most 128 MiB. It fills that volume, checks the ENOSPC refusal, frees its own filler and boots the member from the same plan. See the operations guide for the disk-image commands.
+
+Each script accepts `--help`. The built guides describe the archive contract and show commands for offline planning and commissioning.

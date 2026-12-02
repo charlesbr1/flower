@@ -33,6 +33,7 @@ const NAV = [
       ["guides/workers.html", "Worker queues", "Native workers with flower-worker: lines, chained claims, idle jobs and drain deadlines."],
       ["guides/deployments.html", "Deployments", "Building, planning, staging and activating modules, bindings and removal."],
       ["guides/backups.html", "Backups and restore", "Continuous encrypted backup to object storage and point-in-time restore."],
+      ["guides/recovery-contract.html", "Multi-group recovery contract", "Certified Raft prefixes, transaction decisions, ownership changes and UTC targets."],
       ["guides/operations.html", "Operating a cluster", "Serving nodes, membership, health, metrics, overload and the admin dashboard."],
       ["guides/testing.html", "Testing applications", "Running guest code natively against the real engine, and mocking the client transport."],
     ],

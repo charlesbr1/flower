@@ -2621,6 +2621,70 @@ async fn distributed_capture_preserves_control_and_replays_bound_archive_after_p
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn distributed_segment_contents_remain_pinned_across_retries_and_earlier_formats() {
+    use flower_backup::driver::capture::{MAX_RANGE_INDEXES, RecoveryRange};
+    use flower_cluster::group::GroupId;
+    use openraft::storage::RaftLogStorage;
+    let history = History::record(&[&[("a", "base")], &[("b", "next")]]).await;
+    let mut logs = history.logs();
+    let store = Arc::new(InMemory::new());
+    let root = GroupId::root();
+    let driver = history
+        .driver(1, &store, &logs)
+        .with_recovery_group(root.clone());
+    let range = RecoveryRange {
+        group: root.clone(),
+        incarnation: history.incarnation,
+        after: history.applied(0),
+        through: history.applied(1),
+    };
+    let oversized = RecoveryRange {
+        through: range.after + MAX_RANGE_INDEXES + 1,
+        ..range.clone()
+    };
+    assert!(
+        driver
+            .capture_recovery_range(&root, &oversized)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("one request covers at most")
+    );
+    let refs = driver.capture_recovery_range(&root, &range).await.unwrap();
+    let reference = &refs[0];
+    let (parent, name) = reference.object.rsplit_once('/').unwrap();
+    assert_eq!(name, flower_engine::hex::encode(&reference.sha256));
+    let published = ObjPath::from(reference.object.as_str());
+    logs.purge(log_id_at(&logs, range.through)).await.unwrap();
+    let other = ObjPath::from(format!("{parent}/{}", "00".repeat(32)));
+    store.copy(&published, &other).await.unwrap();
+    assert!(
+        driver
+            .capture_recovery_range(&root, &range)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("multiple stored candidates")
+    );
+    driver.read_recovery_segment(reference).await.unwrap();
+    store.delete(&other).await.unwrap();
+    // Simulate the original v1 range name and its pinned plaintext.
+    let legacy = format!(
+        "flower-recovery/v1/segment/{:016x}/{:020}-{:020}",
+        reference.incarnation, reference.first, reference.last
+    );
+    store
+        .copy(&published, &ObjPath::from(legacy.as_str()))
+        .await
+        .unwrap();
+    store.delete(&published).await.unwrap();
+    let old = driver.capture_recovery_range(&root, &range).await.unwrap();
+    assert_eq!(old[0].object, legacy);
+    assert_eq!(old[0].sha256, reference.sha256);
+    driver.read_recovery_segment(&old[0]).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn distributed_capture_faults_leave_prior_targets_and_refuse_unbound_legacy_segments() {
     use flower_backup::driver::capture::RecoveryRange;
     use flower_cluster::group::GroupId;

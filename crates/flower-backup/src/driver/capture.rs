@@ -35,6 +35,9 @@ pub const RESTORE_THROUGH: &[u8] = b"restore_through_v1";
 const VERSION: u32 = 1;
 const CONTROL_PAGE_ROWS: usize = 32;
 const SEGMENT_INDEXES: u64 = 32;
+/// Maximum number of Raft positions one admin archive request can cover.
+/// Catch up across larger gaps by requesting successive bounded ranges.
+pub const MAX_RANGE_INDEXES: u64 = 8192;
 
 /// One linearizable observation, including the actual applied membership.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,6 +144,46 @@ struct Segment {
     incarnation: u64,
     membership: Vec<u64>,
     segment: LogSegment,
+}
+
+impl Segment {
+    fn from_entries(
+        group: &GroupId,
+        incarnation: u64,
+        first: u64,
+        last: u64,
+        entries: Vec<openraft::Entry<flower_cluster::types::TypeConfig>>,
+    ) -> Self {
+        let membership: Vec<_> = entries
+            .iter()
+            .filter(|e| matches!(e.payload, EntryPayload::Membership(_)))
+            .map(|e| e.log_id.index)
+            .collect();
+        let entries = entries
+            .into_iter()
+            .filter_map(|entry| match entry.payload {
+                EntryPayload::Normal(write) => Some(SegmentEntry {
+                    index: entry.log_id.index,
+                    proposed_ms: write.proposed_ms(),
+                    write,
+                }),
+                EntryPayload::Blank | EntryPayload::Membership(_) => None,
+            })
+            .collect();
+        let segment = LogSegment {
+            version: SEGMENT_VERSION,
+            first_index: first,
+            last_index: last,
+            entries,
+        };
+        Self {
+            version: VERSION,
+            group: group.clone(),
+            incarnation,
+            membership,
+            segment,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -353,10 +396,18 @@ impl Driver {
         group: &GroupId,
         range: &RecoveryRange,
     ) -> Result<Vec<RecoverySegment>, BackupError> {
+        let length = range
+            .through
+            .checked_sub(range.after)
+            .ok_or_else(|| refused("reversed capture range"))?;
+        if length > MAX_RANGE_INDEXES {
+            return Err(refused(format!(
+                "{group}: one request covers at most {MAX_RANGE_INDEXES} Raft positions"
+            )));
+        }
         let observed = self.recovery_probe(group).await?;
         if group != &range.group
             || observed.incarnation != range.incarnation
-            || range.after > range.through
             || range.through > observed.index
         {
             return Err(refused(format!(
@@ -367,6 +418,7 @@ impl Driver {
             .logs
             .as_ref()
             .ok_or_else(|| refused("missing source log"))?;
+        let history = format!("{RECOVERY_PREFIX}/segment/{:016x}", range.incarnation);
         let mut after = range.after;
         let mut refs = Vec::new();
         while after < range.through {
@@ -375,10 +427,8 @@ impl Driver {
             let end = last
                 .checked_add(1)
                 .ok_or_else(|| refused("log position overflow"))?;
-            let object = format!(
-                "{RECOVERY_PREFIX}/segment/{:016x}/{first:020}-{last:020}",
-                range.incarnation
-            );
+            let span = format!("{first:020}-{last:020}");
+            let family = format!("{history}/content/{span}");
             let entries = logs
                 .read_retained(first, end)
                 .map_err(|e| BackupError::Store(e.to_string()))?;
@@ -387,67 +437,79 @@ impl Driver {
                     .iter()
                     .zip(first..=last)
                     .all(|(entry, index)| entry.log_id.index == index);
-            let bytes = if dense {
-                let membership: Vec<_> = entries
-                    .iter()
-                    .filter(|e| matches!(e.payload, EntryPayload::Membership(_)))
-                    .map(|e| e.log_id.index)
-                    .collect();
-                let entries = entries
-                    .into_iter()
-                    .filter_map(|entry| match entry.payload {
-                        EntryPayload::Normal(write) => Some(SegmentEntry {
-                            index: entry.log_id.index,
-                            proposed_ms: write.proposed_ms(),
-                            write,
-                        }),
-                        EntryPayload::Blank | EntryPayload::Membership(_) => None,
-                    })
-                    .collect();
-                let segment = LogSegment {
-                    version: SEGMENT_VERSION,
-                    first_index: first,
-                    last_index: last,
-                    entries,
-                };
-                let bytes = encode_json(&Segment {
-                    version: VERSION,
-                    group: group.clone(),
-                    incarnation: range.incarnation,
-                    membership,
-                    segment,
-                })?;
-                self.put_object(&object, true, &bytes).await?;
-                bytes
+            let cached = if dense {
+                None
             } else {
-                match self.get_object(&object, true).await {
-                    Err(BackupError::NotFound(_)) => {
-                        let rebuilt = self
-                            .recovery_slice_from_archive(group, range.incarnation, first, last)
-                            .await?;
-                        let bytes = encode_json(&rebuilt)?;
-                        self.put_object(&object, true, &bytes).await?;
-                        bytes
-                    }
-                    result => result?,
-                }
+                self.cached_recovery_segment(&family, &format!("{history}/{span}"))
+                    .await?
             };
-            let envelope: Segment = serde_json::from_slice(&bytes).map_err(format)?;
-            let membership = envelope.membership;
+            let (cached_name, bytes, envelope) = if let Some((name, bytes)) = cached {
+                let envelope = serde_json::from_slice(&bytes).map_err(format)?;
+                (Some(name), bytes, envelope)
+            } else {
+                let envelope = if dense {
+                    Segment::from_entries(group, range.incarnation, first, last, entries)
+                } else {
+                    self.recovery_slice_from_archive(group, range.incarnation, first, last)
+                        .await?
+                };
+                let bytes = encode_json(&envelope)?;
+                (None, bytes, envelope)
+            };
+            let digest = sha256(&bytes);
+            let content_name = format!("{family}/{}", flower_engine::hex::encode(&digest));
+            let new_object = cached_name.is_none();
+            if let Some(name) = &cached_name
+                && name.starts_with(&family)
+                && *name != content_name
+            {
+                return Err(format(format!(
+                    "{group}: recovery content digest mismatch for {name}"
+                )));
+            }
+            let object = cached_name.unwrap_or(content_name);
             let reference = RecoverySegment {
                 group: group.clone(),
                 incarnation: range.incarnation,
                 first,
                 last,
-                membership,
+                membership: envelope.membership.clone(),
                 object,
-                sha256: sha256(&bytes),
+                sha256: digest,
             };
-            Self::decode_recovery_segment(&reference, &bytes)?;
+            Self::validate_recovery_segment(&reference, envelope)?;
+            if new_object {
+                self.put_object(&reference.object, true, &bytes).await?;
+            }
             refs.push(reference);
             after = last;
         }
         Ok(refs)
+    }
+
+    /// Reuse an already durable segment after Raft releases the interval.
+    /// More than one plaintext for the same history span requires an exact
+    /// existing plan or a fresh base. Legacy unqualified names stay readable.
+    async fn cached_recovery_segment(
+        &self,
+        family: &str,
+        legacy: &str,
+    ) -> Result<Option<(String, Vec<u8>)>, BackupError> {
+        let objects = self.list(family).await?;
+        let name = match objects.as_slice() {
+            [] => legacy,
+            [name] => name,
+            _ => {
+                return Err(refused(format!(
+                    "multiple stored candidates for {family}; create a new base"
+                )));
+            }
+        };
+        match self.get_object(name, true).await {
+            Ok(bytes) => Ok(Some((name.to_owned(), bytes))),
+            Err(BackupError::NotFound(_)) if objects.is_empty() => Ok(None),
+            Err(error) => Err(error.component(name)),
+        }
     }
 
     async fn recovery_slice_from_archive(
@@ -527,13 +589,30 @@ impl Driver {
         reference: &RecoverySegment,
         bytes: &[u8],
     ) -> Result<LogSegment, BackupError> {
+        if sha256(bytes) != reference.sha256 {
+            return Err(format(format!(
+                "invalid recovery segment {}",
+                reference.object
+            )));
+        }
         let envelope: Segment = serde_json::from_slice(bytes).map_err(format)?;
+        Self::validate_recovery_segment(reference, envelope)
+    }
+
+    fn validate_recovery_segment(
+        reference: &RecoverySegment,
+        envelope: Segment,
+    ) -> Result<LogSegment, BackupError> {
         let segment = envelope.segment;
-        if sha256(bytes) != reference.sha256
-            || envelope.version != VERSION
+        if envelope.version != VERSION
             || envelope.group != reference.group
             || envelope.incarnation != reference.incarnation
             || envelope.membership != reference.membership
+            || envelope
+                .membership
+                .iter()
+                .any(|i| !(reference.first..=reference.last).contains(i))
+            || envelope.membership.windows(2).any(|w| w[0] >= w[1])
             || segment.version != SEGMENT_VERSION
             || segment.first_index != reference.first
             || segment.last_index != reference.last

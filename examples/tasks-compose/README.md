@@ -1,6 +1,6 @@
 # Flower tasks demo
 
-Download `flower-tasks-demo.tar.gz` from the [Flower release](https://github.com/ipsomachina/flower/releases) you want to try. Extract it and run:
+Extract the supplied `flower-tasks-demo.tar.gz`. If it came with a local server image, load that image with `docker load -i <image-archive>` and set `FLOWER_IMAGE` to the tag printed by Docker. A release bundle with a published versioned image uses that image by default. From the extracted directory, run:
 
 ```sh
 cd flower-tasks-demo
@@ -16,9 +16,9 @@ Open <http://127.0.0.1:8080> in two tabs. Wait for **Live** in both, add a task 
 3. Use a second, online browser window to open **Affectations** at `/dispatch.html`. Assign the parcel to **Karim**. Reconnect Alice's tab. Flower rejects her pending delivery because it checks the current assignment.
 4. Choose **Karim** and mark the parcel delivered. Flower confirms it and removes the parcel from Karim's route. Use **Affectations** to reassign the parcel and repeat.
 
-Alice and Karim are intentionally selectable identities for this loopback demo. Changing profile erases the departing profile’s saved views and actions. Each person can use a separate browser profile to keep their history. The service worker caches the route page and SDK assets. Flower responses and operator credentials stay outside that cache. The operator credential stays inside the private Docker services.
+Alice and Karim are intentionally selectable identities for this loopback demo. Switching profiles clears the outgoing profile’s saved views and locks its action journal. Returning to that profile reopens its journal, including pending and decided actions. The service worker caches the route page and SDK assets. Flower responses stay outside that cache. The operator credential stays inside the private Docker services.
 
-The browser uses the [TypeScript SDK delivery screen](https://github.com/charlesbr1/flower/blob/244d837/sdk/typescript/src/mark-delivered.ts) and its [Rust routes module](https://github.com/charlesbr1/flower/blob/244d837/sdk/typescript/integration/routes/src/lib.rs). The developer [multi-group recovery exercise](https://github.com/charlesbr1/flower/blob/90ac8b9/crates/flower-bench/recovery/README.md) runs separate Raft groups and restores them after simulated source loss.
+In the extracted archive, `reference/mark-delivered.ts` and `reference/routes.rs` are the source of the delivery screen and its Rust guest. `reference/browser-sdk.md` describes the SDK. In the source repository, these live under `sdk/typescript/src`, `sdk/typescript/integration/routes/src` and `sdk/typescript/README.md`. To exercise multi-group disaster recovery in a source checkout, follow `crates/flower-bench/recovery/README.md`. That exercise starts independent Raft groups and restores them after simulated source loss.
 
 The demo requires Docker with Compose v2 or newer and a modern browser. The same archive runs on Linux containers on Intel/AMD x86-64 and ARM64, including Apple Silicon. Docker selects the native Flower and Caddy images automatically. Set `FLOWER_DEMO_PORT` to choose another local port. Only the web service is published on loopback. It forwards task calls and subscriptions to a private, single-node Flower server.
 

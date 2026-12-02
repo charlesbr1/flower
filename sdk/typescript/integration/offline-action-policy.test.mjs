@@ -96,12 +96,32 @@ test("uninitialized database keeps a never-sent action; a partition move can acc
   const page = await policyPage(t);
   const a = await page.evaluate(async () => {
     window.identity.initialized = false;
+    const start = Date.now();
     const queued = await q.enqueue("deliver", { seq: 0 });
     await drain();
     const held = await q.get("deliver", queued.id);
-    return { reason: held.reason, certainty: held.certainty, sends: calls.length };
+    const gate = await q.waiting();
+    const seen = await new Promise((resolve) => {
+      const stop = q.observeWaiting((value) => {
+        stop();
+        resolve(value);
+      });
+    });
+    return {
+      reason: held.reason,
+      certainty: held.certainty,
+      sends: calls.length,
+      wait: seen.reason,
+      matches: seen.nextAt === gate.nextAt && gate.failures === 1 && gate.nextAt >= start,
+    };
   });
-  assert.deepEqual(a, { reason: "awaiting-retry-identity", certainty: "never-sent", sends: 0 });
+  assert.deepEqual(a, {
+    reason: "awaiting-retry-identity",
+    certainty: "never-sent",
+    sends: 0,
+    wait: "retry_identity_uninitialized",
+    matches: true,
+  });
   const result = await page.evaluate(async () => {
     window.offset += 120000;
     window.identity.initialized = true;
@@ -358,5 +378,53 @@ test("enqueue freezes wire getters once before yielding; null is valid and an ap
     sends: 2,
     failed: ["confirmed", "decided", "application_decode_failed", 13n],
     confirmed: null,
+  });
+});
+
+test("session abort during initial scope capture fences reads and sends; decoder selection uses own aliases", async (t) => {
+  const page = await policyPage(t);
+  const result = await page.evaluate(async () => {
+    const { createActionQueue } = await import("/sdk/actions.js");
+    const controller = new AbortController();
+    const session = {
+      get account() {
+        controller.abort();
+        return "alice";
+      },
+      credentials: "secret-test-token",
+    };
+    let fenced = false,
+      callsAfterLogout = 0;
+    try {
+      const old = createActionQueue({
+        endpoint: location.origin,
+        db: "d",
+        module: "m",
+        contract: "v1",
+        signal: controller.signal,
+        session: () => session,
+        fetch: async () => {
+          callsAfterLogout++;
+          throw new Error("after_logout");
+        },
+      });
+      await old.enqueue("deliver", {});
+      await old.resume();
+      old.lock();
+    } catch (error) {
+      fenced = error.message === "action_session_locked";
+    }
+    window.openQueue("v1", {});
+    const alias = "toString";
+    const row = await q.enqueue(alias, { seq: 1 });
+    await drain();
+    const decision = await q.get(alias, row.id);
+    return { fenced, callsAfterLogout, confirmed: decision.receipt.value, status: decision.status };
+  });
+  assert.deepEqual(result, {
+    fenced: true,
+    callsAfterLogout: 0,
+    confirmed: null,
+    status: "confirmed",
   });
 });

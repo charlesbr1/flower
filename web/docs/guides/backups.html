@@ -1,7 +1,9 @@
 <h1>Backups and restore</h1>
 <p class="lede">Every member can archive the log continuously into an encrypted backup store — an S3 bucket or a directory. Restore offline to the latest backup, to a named backup, to an exact log position, or to a point in time.</p>
 
-<h2 id="how-it-works">How it works</h2>
+<p>For an application with several Raft groups, enable <a href="#distributed">coordinated recovery</a> to recover the root catalog, both sides of transactions and partition ownership from a single target. The <a href="operations.html#recover-deployment">replacement cluster procedure</a> starts from archives, escrowed keys and new member addresses after total source loss.</p>
+
+<h2 id="how-it-works">How a group backs up its own history</h2>
 
 <ul>
   <li>The group's leader periodically takes a <strong>base</strong> (a full snapshot) and continuously <strong>archives</strong> the log entries applied after it, in segments. A restore loads a base and replays archived entries.</li>

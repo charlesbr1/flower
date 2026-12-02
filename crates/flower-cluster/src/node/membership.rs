@@ -248,6 +248,41 @@ impl Node {
                 "a joint membership change is in progress: finish its target voter set first",
             ));
         }
+        let v2 = self.member_desk().requires_recovery_v2()
+            || self
+                .with_reader(|reader| {
+                    let read = reader.store().begin_read().map_err(NodeError::engine)?;
+                    Ok(read
+                        .meta_u64(
+                            flower_engine::txn::TXN_DB,
+                            flower_engine::batch::RECOVERY_PROTOCOL_FLOOR,
+                        )
+                        .map_err(NodeError::engine)?
+                        >= 2)
+                })
+                .await?;
+        let compatible = |id, peer: &PeerInfo| {
+            if v2 && (id != peer.id || !peer.recovery_v2) {
+                return Err(refused(format!(
+                    "node {id} cannot join or remain a learner of this group: recovery protocol v2 is required"
+                )));
+            }
+            Ok(())
+        };
+        if v2 && change.retain {
+            for (id, addr) in initial
+                .nodes
+                .iter()
+                .filter(|(id, _)| !change.members.contains_key(id))
+            {
+                let peer = self
+                    .peers
+                    .info(*id, addr, PROBE_TIMEOUT)
+                    .await
+                    .map_err(refused)?;
+                compatible(*id, &peer)?;
+            }
+        }
         for (id, addr) in &change.members {
             if let Some(previous) = initial.nodes.get(id)
                 && previous != addr
@@ -280,6 +315,7 @@ impl Node {
                     peer.id
                 )));
             }
+            compatible(*id, &peer)?;
             if !compatibility().compatible_with(&peer.compatibility) {
                 return Err(refused(format!(
                     "node {id} runs contract {} (build {}), this member {} (build {}): \

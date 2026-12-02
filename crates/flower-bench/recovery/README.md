@@ -144,7 +144,7 @@ With `--wait-for-collection`, the exercise waits 65 seconds after the deletion w
 - `transitions.py` restores the prefixes immediately before and through a durable 2PC decision and a partition cutover. It checks balances, routing, epoch, retry and a fresh transfer.
 - `lifecycle.py` restores before, during and after a data group's lifetime.
 - `rotation.py` plans by RFC 3339 civil time, verifies a sealed plan after rotation and bounded resealing, and resumes an install.
-- `coverage.py` removes or truncates components in its test archive. Supply `--legacy-server` to check a fleet with a voter still running the reference binary.
+- `coverage.py` removes or truncates components in its test archive. Supply `--legacy-server` for a voter predating recovery, or `--v1-server` for a fleet with an active protocol v1 writer (delivered revision `11a77b7`). The latter creates a signed v1 generation, refuses its first new increment on the old leader and with the old voter under a new leader, then extends it after upgrading the final voter. Add `--mixed-only` to run just these selected upgrade scenarios.
 - `enospc.py` requires a disposable, mounted filesystem of at most 128 MiB. It fills that volume, checks the ENOSPC refusal, frees its own filler and boots the member from the same plan. See the operations guide for the disk-image commands.
 
 Each script accepts `--help`. The built guides describe the archive contract and show commands for offline planning and commissioning.

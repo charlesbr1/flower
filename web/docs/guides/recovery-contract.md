@@ -1,0 +1,19 @@
+# Multi-group recovery contract, version 1
+
+Reference revision `5d36f1dde0d599d875c77dbecb558f7f3f9554a7`.
+
+An exact recovery token identifies applied, inclusive Raft prefixes, one per live group, in one deployment history. A batch occupies one position. Root's incarnation identifies the source deployment. A random generation identifies its archive stream. A new restore operation gets its own random identity even when it uses the same token. A retry of that operation reuses its sealed plan. A named point is a durable name for a token.
+
+## Ordering decision
+
+A propagated commit time would require durable lower bounds across changes of leader, fencing outstanding timestamp grants and propagating causal time through every inter-group message. A group isolated from a timestamp service would eventually have to wait. Reserving numbers before commit leaves unresolved holes. Independent proposal timestamps also run backwards across elections. Neither their minimum nor the largest uploaded index from each group proves a consistent cut.
+
+The chosen protocol leaves the write path alone. The collector reads each leader linearly three times. All first observations finish before the middle collection starts, all middle observations finish before the last collection starts. For each group the authenticated log from first to last brackets every middle observation. Use the middle vector when at most one group's index advanced during the bracket: every other group was constant when that group's middle read linearized. This certifies a real point even in the middle of a distributed decision. Otherwise accept the vector when every change in every bracket is group-local. A protocol receive cannot then cross a missing send. Catalog, placement, membership and 2PC operations count as protocol changes. Collection can wait and retry when interacting groups change concurrently. No admission lock needs releasing if the collector dies. Uploading pinned base views can precede this short observation window. A silent group proves progress by answering the same quorum read; loss of that quorum blocks publication. Local writes continue on groups that retain their quorums.
+
+The second rule gives a transactionally consistent vector. Concurrent observations of independent groups need not reproduce the order a client established by reading one group and then writing another. The collector never assigns a physical UTC instant to such a vector. `scripts/recovery-cut-model.py` enumerates sample, send, receive and independent-write interleavings. It checks that every announced cut containing a receive also contains its send.
+
+## Authority, recovery and civil time
+
+A commit decision at the transaction's coordinator makes all prepared effects effective. Before the decision, discard the preparation and its lock; after it, deliver the decision once to outstanding participants. The ordinary idempotence receipt belongs to the logical outcome. Session identities and positions tied to the old history expire. Ownership changes when root commits the cutover to Activating. A provisional copy confers no authority. The restored catalog's UID, epoch and owner must agree with the materialized data before traffic opens.
+
+UTC inputs are Unix milliseconds. The collector records observation intervals independently of leader proposal clocks. Equality, overlapping intervals, clock regression, and unobserved gaps can admit several boundaries. In those cases return the usable tokens and require an explicit choice. Coverage is a set of certified targets; a range bounded by two tokens does not imply every intermediate wall-clock millisecond is known. The operator can inspect the included per-group position against a recorded mutation. Every component, including predecessor segments after a base, must authenticate before activation.

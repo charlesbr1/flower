@@ -58,6 +58,13 @@ pub struct RecoveryProbe {
 pub struct RecoveryBase {
     /// Exact position and identity of the pinned view.
     pub probe: RecoveryProbe,
+    /// Wall time waiting to acquire the source engine mutex, nanoseconds.
+    #[serde(default)]
+    pub pin_wait_ns: u64,
+    /// Wall time from acquiring the mutex through dropping it after the
+    /// read view is pinned, nanoseconds. Transfer happens after this window.
+    #[serde(default)]
+    pub pin_hold_ns: u64,
     /// Name of the immutable sealed manifest.
     pub manifest: String,
     /// SHA-256 of the plaintext manifest.
@@ -206,19 +213,25 @@ impl Driver {
             .is_some_and(|own| Arc::ptr_eq(own, engine))
     }
 
-    async fn pin_recovery_read(&self) -> Result<ReadTxn, BackupError> {
+    async fn pin_recovery_read(&self) -> Result<(ReadTxn, u64, u64), BackupError> {
         let engine = self
             .engine
             .as_ref()
             .ok_or_else(|| refused("offline driver cannot capture"))?;
+        let start = std::time::Instant::now();
         let engine = engine.lock().await;
-        engine.store().begin_read().map_err(BackupError::engine)
+        let acquired = std::time::Instant::now();
+        let read = engine.store().begin_read().map_err(BackupError::engine)?;
+        drop(engine);
+        let held = acquired.elapsed();
+        let ns = |d: std::time::Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
+        Ok((read, ns(acquired - start), ns(held)))
     }
 
     /// Probe after the caller fences this group's leader. This also proves
     /// progress for groups with no new proposals.
     pub async fn recovery_probe(&self, group: &GroupId) -> Result<RecoveryProbe, BackupError> {
-        probe(group, &self.pin_recovery_read().await?)
+        probe(group, &self.pin_recovery_read().await?.0)
     }
 
     /// Capture the Raft prefix and membership, database snapshots, and
@@ -227,7 +240,7 @@ impl Driver {
         &self,
         group: &GroupId,
     ) -> Result<RecoveryBase, BackupError> {
-        let read = self.pin_recovery_read().await?;
+        let (read, pin_wait_ns, pin_hold_ns) = self.pin_recovery_read().await?;
         let probe = probe(group, &read)?;
         let dbs = StateMachine::replicated_databases_in(&read).map_err(BackupError::engine)?;
         let expiry_clock = StateMachine::expiry_clock_in(&read).map_err(BackupError::engine)?;
@@ -257,6 +270,8 @@ impl Driver {
         self.put_sealed(&manifest, &bytes).await?;
         Ok(RecoveryBase {
             probe,
+            pin_wait_ns,
+            pin_hold_ns,
             manifest,
             sha256: sha256(&bytes),
         })

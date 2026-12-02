@@ -113,7 +113,9 @@ function isJsonRecord(value: object): boolean {
 // Reject inputs that JSON.stringify would silently replace or drop.
 // Optional members can be omitted. An explicit JSON null travels unchanged.
 function serialize(value: unknown): string {
-  return JSON.stringify(value, (key, member: unknown) => {
+  const rawJSON = (JSON as JSON & { rawJSON?: (text: string) => unknown }).rawJSON;
+  let markedNegativeZero = false;
+  const wire = JSON.stringify(value, (key, member: unknown) => {
     if (
       hasUnpairedSurrogate(key) ||
       (typeof member === "string" && hasUnpairedSurrogate(member)) ||
@@ -128,8 +130,16 @@ function serialize(value: unknown): string {
     ) {
       throw new TypeError(`Expected a JSON value at ${key || "the root"}`);
     }
+    if (Object.is(member, -0)) {
+      if (rawJSON) return rawJSON("-0");
+      // A lone surrogate cannot occur in a validated key or string value.
+      // Use its quoted JSON token as a placeholder on older Fetch runtimes.
+      markedNegativeZero = true;
+      return "\ud800";
+    }
     return member;
   });
+  return markedNegativeZero ? wire.replaceAll('"\\ud800"', "-0") : wire;
 }
 
 function newKey(): string {
@@ -193,7 +203,7 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
             });
       // A provider or toJSON hook can sign out while producing its snapshot.
       if (before.aborted) return { credential: snapshot, owner: before };
-      const encoded = JSON.stringify(snapshot);
+      const encoded = snapshot === undefined ? undefined : serialize(snapshot);
       const owner = encoded === lastCredentials ? before : replaceIdentity(encoded);
       return { credential: snapshot, owner };
     } catch (cause) {

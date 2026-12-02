@@ -207,6 +207,33 @@ fn needs_full_drill(write: &ClusterWrite) -> bool {
     }
 }
 
+/// Compare identities for the actual dependencies of this publication. Under an
+/// unchanged topology the previous route is a prefix of each new group route,
+/// so a single inventory also verifies the preceding publication's commitment.
+async fn route_versions(
+    a: &Archive,
+    groups: &BTreeMap<String, Component>,
+    previous: Option<&Record>,
+) -> Result<(String, String)> {
+    let mut current = BTreeMap::new();
+    let mut prefix = BTreeMap::new();
+    for (name, c) in groups {
+        let driver = a.driver(&c.target.group)?;
+        let mut objects = driver
+            .recovery_fingerprints(&c.base, &c.segments)
+            .await
+            .map_err(|e| format!("{name}: {e}"))?;
+        current.insert(name, digest(&objects)?);
+        if let Some(old) = previous.and_then(|r| r.groups.get(name)) {
+            for seg in c.segments.iter().skip(old.segments.len()) {
+                objects.remove(&seg.object);
+            }
+            prefix.insert(name, digest(&objects)?);
+        }
+    }
+    Ok((digest(&current)?, digest(&prefix)?))
+}
+
 async fn collect(
     a: &Archive,
     online: &Online,
@@ -350,22 +377,33 @@ async fn collect(
     });
     let mut gaps_before = BTreeMap::new();
     let mut bridge = None;
-    if point.is_some()
-        && let Some(prev) = previous
-    {
+    if let Some(prev) = previous {
+        for (g, old) in &prev.groups {
+            match components.get(g) {
+                None => {
+                    gaps_before.insert(g.clone(), "group retired between observations".into());
+                }
+                Some(c)
+                    if c.target.group != old.target.group
+                        || c.target.incarnation != old.target.incarnation =>
+                {
+                    gaps_before.insert(
+                        g.clone(),
+                        "group identity changed between observations".into(),
+                    );
+                }
+                _ => {}
+            }
+        }
+        for g in components.keys().filter(|g| !prev.groups.contains_key(*g)) {
+            gaps_before.insert(g.clone(), "group created between observations".into());
+        }
         // Preserve the tail between the last survey and each newly pinned
         // full base. A genuine old gap must not invalidate the new base.
-        if prev.groups.len() == components.len() {
+        if point.is_some() && gaps_before.is_empty() {
             let mut older = BTreeMap::new();
             for (g, c) in &components {
-                let Some(old) = prev.groups.get(g) else {
-                    continue;
-                };
-                if old.target.group != c.target.group
-                    || old.target.incarnation != c.target.incarnation
-                {
-                    continue;
-                }
+                let old = &prev.groups[g];
                 let link = async {
                     let mut segs =
                         range(&client, &c.target, old.target.index, c.base.probe.index).await?;
@@ -395,7 +433,7 @@ async fn collect(
             }
         }
     }
-    let r = Record {
+    let mut r = Record {
         version: 1,
         slot: previous.map_or(1, |r| r.slot + 1),
         publication: new_id(),
@@ -408,16 +446,36 @@ async fn collect(
         groups: components,
         witness,
         bridge,
+        component_versions: None,
         gaps_before,
     };
-    // The base and runtime contracts have already passed a full drill.
-    // On the regular incremental path, every new byte and protocol edge
-    // above has authenticated; no old view needs downloading again.
+    if let Some(route) = &r.bridge
+        && let Err(reason) = select::verify_components(a, route).await
+    {
+        r.gaps_before.insert("previous_route".into(), reason);
+        r.bridge = None;
+    }
+    let predecessor = previous.filter(|_| common_anchor);
+    let (version, inherited) = route_versions(a, &r.groups, predecessor).await?;
+    full_drill |= predecessor.and_then(|p| p.component_versions.as_ref()) != Some(&inherited);
     if full_drill {
         let layout = select::validation_layout(&r)?;
         let dir = a.scratch()?;
         a.materialize(&r, &layout, dir.path()).await?;
+    } else if let Some(prev) = predecessor {
+        // Authenticate the additions between the two store-version observations.
+        for (name, c) in &r.groups {
+            let driver = a.driver(&c.target.group)?;
+            for seg in &c.segments[prev.groups[name].segments.len()..] {
+                driver.read_recovery_segment(seg).await.map_err(err)?;
+            }
+        }
     }
+    select::verify_witness(a, &r).await?;
+    if route_versions(a, &r.groups, None).await?.0 != version {
+        return Err("archive objects changed during certification; retry".into());
+    }
+    r.component_versions = Some(version);
     Ok(r)
 }
 
@@ -428,6 +486,8 @@ pub(super) async fn publish(a: &Archive, online: &Online, point: Option<String>)
             for &slot in slots.iter().rev() {
                 let r = a.record(slot).await?;
                 if r.point == point {
+                    select::verify_components(a, &r.groups).await?;
+                    select::verify_witness(a, &r).await?;
                     return Ok(r);
                 }
             }

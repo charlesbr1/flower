@@ -183,6 +183,9 @@ struct Record {
     clock_error_ms: Option<u64>,
     groups: BTreeMap<String, Component>,
     witness: BTreeMap<String, Witness>,
+    /// Store-version digest after authenticating the complete replay route.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    component_versions: Option<String>,
     /// Independent recipe through the preceding full base, across this rotation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     bridge: Option<BTreeMap<String, Component>>,
@@ -293,10 +296,21 @@ impl Archive {
 
     async fn record(&self, slot: u64) -> Result<Record> {
         let r: Record = self.store.read(slot).await.map_err(err)?;
+        self.check_record(slot, &r)?;
+        Ok(r)
+    }
+
+    fn check_record(&self, slot: u64, r: &Record) -> Result<()> {
         if r.version != 1 || r.generation != self.generation || r.slot != slot {
             return Err(format!("invalid recovery record in slot {slot}"));
         }
-        Ok(r)
+        Ok(())
+    }
+
+    async fn bound_record(&self, slot: u64) -> Result<(Record, String)> {
+        let (r, hash) = self.store.read_bound(slot).await.map_err(err)?;
+        self.check_record(slot, &r)?;
+        Ok((r, hash))
     }
 
     async fn summaries(&self) -> Result<Vec<Value>> {

@@ -2,10 +2,13 @@
 """Remove real archive components after source loss and check CLI reachability."""
 import argparse
 import json
+import os
 from pathlib import Path
 import secrets
 import shutil
 import tempfile
+import subprocess
+import time
 
 from drill import Archive, rejected
 from exercise import Members, until
@@ -30,6 +33,25 @@ def exercise(server, guest, root):
             created = set(view_dir.glob("*")) - previous
             assert created
             views.append(next(iter(created)))
+        # A warm collector may authenticate the old bytes once and then use
+        # version checks, but cannot extend a broken base. Use the same
+        # length for the first corruption so a length check cannot pass it.
+        old = views[-1].read_bytes()
+        damaged = bytearray(old)
+        damaged[len(old) // 2] ^= 1
+        views[-1].write_bytes(damaged)
+        source.mutate("bank0", "add", {"name": "balance", "by": 1}, "after-corruption")
+        detail = rejected(archive.argv("tick", "--endpoint", source.url(0)), archive.env,
+                          "advanced coverage after an existing object changed")
+        assert views[-1].name in detail, detail
+        views[-1].unlink()
+        detail = rejected(archive.argv("tick", "--endpoint", source.url(0)), archive.env,
+                          "advanced coverage after an inherited view disappeared")
+        assert views[-1].name in detail, detail
+        slots = archive.objects / "flower-recovery" / "v1" / "global" / archive.generation
+        assert len(list(slots.iterdir())) == 3
+        views[-1].write_bytes(old)
+
     finally:
         source.stop()
     shutil.rmtree(source.root)
@@ -64,8 +86,50 @@ def exercise(server, guest, root):
     receipt.unlink()
     rejected(plan("--token", middle), archive.env, "missing publication")
     assert not receipt.exists()
-    return {"truncated_view": "detected", "latest_fallback": 2,
+    return {"changed_old_view_blocks_tick": True, "missing_old_view_blocks_tick": True,
+            "truncated_view": "detected", "latest_fallback": 2,
             "missing_publication": 2, "independent_points_available": [1, 3]}
+
+
+def warm_collector(server, guest, root):
+    root.mkdir()
+    source = Members(server, root / "source", 1)
+    archive = Archive(server, root, source.env)
+    source.options += ["--multi-group-recovery", "--backup-dir", archive.objects,
+                       "--keystore", archive.key, "--kek-file", archive.kek]
+    global_dir = archive.objects / "flower-recovery" / "v1" / "global" / archive.generation
+    views = archive.objects / "flower-recovery" / "v1" / "view"
+    watcher = None
+    with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors:
+        try:
+            source.start()
+            source.create(0, guest)
+            point = archive.run("create", "--endpoint", source.url(0), "--point", secrets.token_hex(16))
+            watcher = subprocess.Popen(archive.argv("watch", "--endpoint", source.url(0),
+                                       "--interval-ms", "1200"), stdout=output, stderr=errors, env=archive.env)
+            until("first healthy incremental target", lambda: len(list(global_dir.iterdir())) >= 2)
+            view = next(views.iterdir())
+            healthy = view.read_bytes()
+            # Flip a byte while preserving the original object length.
+            view.write_bytes(bytes([healthy[0] ^ 1]) + healthy[1:])
+            source.mutate("bank0", "add", {"name": "balance", "by": 1}, "while-corrupt")
+            def reported():
+                # Read through a separate file descriptor to keep the child's
+                # shared file offset at the end on append.
+                return view.name.encode() in os.pread(errors.fileno(), 65536, 0)
+            until("warm collector reports changed old view", reported)
+            n = len(list(global_dir.iterdir()))
+            time.sleep(2.5)
+            assert len(list(global_dir.iterdir())) == n and watcher.poll() is None
+            view.write_bytes(healthy)
+            until("same collector catches up", lambda: len(list(global_dir.iterdir())) > n)
+            assert archive.run("status")["latest"]["positions"]["root"] > point["positions"]["root"]
+            return {"blocked": True, "resumed_same_process": True}
+        finally:
+            if watcher is not None:
+                watcher.kill()
+                watcher.wait()
+            source.stop()
 
 
 def mixed_rollout(server, legacy, guest, root):
@@ -121,6 +185,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="flower-coverage-") as tmp:
         server, guest = args.server.resolve(strict=True), args.guest.resolve(strict=True)
         result = exercise(server, guest, Path(tmp))
+        result["warm_collector"] = warm_collector(server, guest, Path(tmp) / "warm")
         if args.legacy_server:
             result["mixed_rollout"] = mixed_rollout(server, args.legacy_server.resolve(strict=True),
                                                    guest, Path(tmp) / "rollout")

@@ -281,13 +281,16 @@ pub(super) async fn plan(a: &Archive, mut target: Target, peers: &Path, out: &Pa
         target.through = Some(suffix.into());
         target.token = Some(token.into());
     }
-    let r = if target.latest {
+    let (r, record_digest) = if target.latest {
         let mut found = None;
         for entry in records.iter().rev() {
-            let r = a.record(entry.slot).await?;
+            let (r, hash) = a.bound_record(entry.slot).await?;
+            if r.token() != entry.token {
+                return Err("publication changed during latest search; retry".into());
+            }
             match validate(a, &r).await {
                 Ok(()) => {
-                    found = Some(r);
+                    found = Some((r, hash));
                     break;
                 }
                 Err(e) => gaps.push(format!("{}: {e}", r.token())),
@@ -296,7 +299,11 @@ pub(super) async fn plan(a: &Archive, mut target: Target, peers: &Path, out: &Pa
         found.ok_or_else(|| format!("no recoverable target: {}", gaps.join(", ")))?
     } else {
         let entry = select(&records, &target).map_err(|e| format!("{e}; archive gaps {gaps:?}"))?;
-        a.record(entry.slot).await?
+        let pair = a.bound_record(entry.slot).await?;
+        if pair.0.token() != entry.token {
+            return Err("publication changed during target selection; retry".into());
+        }
+        pair
     };
     verify_witness(a, &r).await?;
     let slice = target
@@ -324,7 +331,6 @@ pub(super) async fn plan(a: &Archive, mut target: Target, peers: &Path, out: &Pa
     let peers: BTreeMap<u64, String> =
         serde_json::from_slice(&std::fs::read(peers).map_err(err)?).map_err(err)?;
     let operation = new_id();
-    let record_digest = a.store.record_digest(r.slot).await.map_err(err)?;
     let binding = digest(&(&record_digest, &slice, &peers, &operation))?;
     let replacement = layout(&selected, peers, operation, binding)?;
     let plan = Plan {
@@ -391,8 +397,8 @@ pub(super) async fn apply(a: &Archive, path: &Path, dest: Option<(u64, &Path)>) 
     if plan.version != 1 || plan.generation != a.generation {
         return Err("foreign restore plan".into());
     }
-    let mut r = a.record(plan.slot).await?;
-    if plan.record_digest != a.store.record_digest(r.slot).await.map_err(err)? {
+    let (mut r, record_digest) = a.bound_record(plan.slot).await?;
+    if plan.record_digest != record_digest {
         return Err("global manifest changed since planning".into());
     }
     verify_witness(a, &r).await?;
@@ -433,6 +439,9 @@ pub(super) async fn status(
         let checked = async {
             let r = a.record(slot).await?;
             audited.record(a, &r).await?;
+            if r.component_versions.is_none() {
+                validate(a, &r).await?;
+            }
             Ok::<_, String>(r)
         }
         .await;
@@ -601,7 +610,14 @@ impl Audited {
         Ok(())
     }
 }
-async fn verify_witness(a: &Archive, r: &Record) -> Result<()> {
+pub(super) async fn verify_components(
+    a: &Archive,
+    groups: &BTreeMap<String, Component>,
+) -> Result<()> {
+    Audited::default().components(a, groups).await
+}
+
+pub(super) async fn verify_witness(a: &Archive, r: &Record) -> Result<()> {
     Audited::default().witness(a, r).await
 }
 

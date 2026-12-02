@@ -41,6 +41,7 @@ def capture(server, guest, root):
               "--db", "seasonal", "--module", "bank", "--wasm", guest], source.env) or True)
         source.mutate("seasonal", "add", {"name": "retained", "by": 9}, "fund-seasonal")
         active = until("new group included in a tick", lambda: archive.run("tick", *online))
+        assert "created" in active["gaps_before"]["temporary"]
         uid = group(source)["uid"]
         source.api("/v1/admin/partitions", {"operation": "retire", "partition": "seasonal",
                                             "op": "seasonal-retire"})
@@ -48,6 +49,7 @@ def capture(server, guest, root):
               "operation": "remove", "group": "temporary", "op": "temporary-remove"}))
         until("replica closed", lambda: group(source).get("hosted") is False)
         after = until("retired group excluded", lambda: archive.run("tick", *online))
+        assert "retired" in after["gaps_before"]["temporary"]
     finally:
         source.stop()
     shutil.rmtree(source.root)

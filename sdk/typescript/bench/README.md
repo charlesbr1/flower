@@ -1,6 +1,8 @@
 # Browser action queue measurements
 
-Reference commit `024da0bedff710a6148a13ec0f31b9fe7278ed43`. Installed candidate archive SHA-256 `8f34465fa1f0a23e9e0df7f5018614b3d2ae503a6c18f883cf1ec4a654ced7f2`. Measured on 2 December 2026 on an Apple M4 with 10 CPU cores, 16 GiB RAM and macOS 27.0.1. Node 24.20.0, npm 11.19.0, Chrome 158.0.8127.89 and Rust 1.99.1. Timed runs were run successively on the same host. The server used the local debug CLI and deployed release Wasm. Values cover this host, browser and loopback deployment.
+Reference commit `024da0bedff710a6148a13ec0f31b9fe7278ed43`. Measured candidate commit `1da028433b6dbde9081857af3cfce79cf4f28ae4`. Its installed archive had SHA-256 `8f34465fa1f0a23e9e0df7f5018614b3d2ae503a6c18f883cf1ec4a654ced7f2`. Measured on 2 December 2026 on an Apple M4 with 10 CPU cores, 16 GiB RAM and macOS 27.0.1. Node 24.20.0, npm 11.19.0, Chrome 158.0.8127.89 and Rust 1.99.1. Timed runs were run successively on the same host. The server used the local debug CLI and deployed release Wasm. Values cover this host, browser and loopback deployment.
+
+The measurements below predate the post-review journal, authorization and receipt fixes.
 
 ## Ordinary SDK entry point
 
@@ -13,7 +15,7 @@ Two independent series of ten alternating BASE/candidate pairs use the installed
 | watch | 0.0310 [0.0309–0.0315] | 0.0315 [0.0309–0.0316] |
 | watchOffline | 0.9187 [0.9019–1.0819] | 1.0500 [0.8844–1.0862] |
 
-The ordinary entry fetched 13 modules and 115,522 uncompressed bytes at BASE, and 13 modules and 98,679 bytes on this branch. JavaScript builds omit source comments and the generated TypeScript declarations retain API documentation. The full compressed npm archives were 40,809 and 54,509 bytes respectively, including the optional queue, example and documentation.
+The ordinary entry fetched 13 modules and 115,522 uncompressed bytes at BASE, and 13 modules and 98,679 bytes on the measured candidate. JavaScript builds omit source comments and the generated TypeScript declarations retain API documentation. The full compressed npm archives were 40,809 and 54,509 bytes respectively, including the optional queue, example and documentation.
 
 All import counters were zero. Across the existing operations the counters matched BASE on every pass, including the existing view store, 931 timeouts and 45 channels. Both had zero retention calls and opened no action journal. Importing the optional entry without constructing a queue also left the counters unchanged.
 

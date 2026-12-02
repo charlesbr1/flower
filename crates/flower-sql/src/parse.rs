@@ -160,6 +160,12 @@ struct Parser {
     nodes: usize,
 }
 impl Parser {
+    // Syntax errors use the parser cursor. Restore it to an expression's
+    // opening token when its qualifier is checked after parsing the path.
+    fn at_token<T>(&mut self, token: usize, result: Result<T>) -> Result<T> {
+        result.inspect_err(|_| self.at = token)
+    }
+
     fn word(&mut self, word: &str) -> bool {
         if matches!(self.tokens.get(self.at), Some(Token::Word(w)) if w.eq_ignore_ascii_case(word))
         {
@@ -233,18 +239,24 @@ impl Parser {
         if left == right {
             return Err(invalid("JOIN source names or aliases must be distinct"));
         }
+        let names = JoinNames {
+            left,
+            right: &right,
+        };
         self.need("ON")?;
-        let a = self.expr()?;
+        let a_start = self.at;
+        let a = self.expr(None)?;
+        let (a_right, a_field) = self.at_token(a_start, names.join_field(&a))?;
         if self.tokens.get(self.at) != Some(&Token::Op(Compare::Eq)) {
             return Err(invalid("JOIN ON requires equality"));
         }
         self.at += 1;
-        let b = self.expr()?;
-        let (a_source, a_field) = join_field(&a)?;
-        let (b_source, b_field) = join_field(&b)?;
-        let foreign_key = if a_source == left && b_source == right && b_field == "_key" {
+        let b_start = self.at;
+        let b = self.expr(None)?;
+        let (b_right, b_field) = self.at_token(b_start, names.join_field(&b))?;
+        let foreign_key = if !a_right && b_right && b_field == "_key" {
             a_field
-        } else if b_source == left && a_source == right && a_field == "_key" {
+        } else if a_right && !b_right && a_field == "_key" {
             b_field
         } else {
             return Err(invalid(
@@ -261,7 +273,7 @@ impl Parser {
         )))
     }
 
-    fn expr(&mut self) -> Result<Expr> {
+    fn expr(&mut self, names: Option<JoinNames<'_>>) -> Result<Expr> {
         if self.symbol(':') {
             return Ok(Expr::Param(self.ident()?));
         }
@@ -289,6 +301,7 @@ impl Parser {
             }
             _ => {}
         }
+        let start = self.at;
         let mut path = vec![Part::Field(self.ident()?)];
         loop {
             if self.symbol('.') {
@@ -310,9 +323,18 @@ impl Parser {
                 return Err(invalid("SQL path exceeds depth 32"));
             }
         }
-        Ok(Expr::Path(path))
+        let mut expr = Expr::Path(path);
+        if let Some(names) = names {
+            self.at_token(start, names.resolve(&mut expr))?;
+        }
+        Ok(expr)
     }
-    fn predicate(&mut self, depth: usize, precedence: u8) -> Result<Predicate> {
+    fn predicate(
+        &mut self,
+        depth: usize,
+        precedence: u8,
+        names: Option<JoinNames<'_>>,
+    ) -> Result<Predicate> {
         self.nodes += 1;
         if depth > 32 || self.nodes > 128 {
             return Err(invalid(
@@ -320,15 +342,15 @@ impl Parser {
             ));
         }
         let mut left = if self.word("NOT") {
-            Predicate::Not(Box::new(self.predicate(depth + 1, 3)?))
+            Predicate::Not(Box::new(self.predicate(depth + 1, 3, names)?))
         } else if self.symbol('(') {
-            let p = self.predicate(depth + 1, 0)?;
+            let p = self.predicate(depth + 1, 0, names)?;
             if !self.symbol(')') {
                 return Err(invalid("expected )"));
             }
             p
         } else {
-            let left = self.expr()?;
+            let left = self.expr(names)?;
             if self.word("IS") {
                 let not = self.word("NOT");
                 self.need("NULL")?;
@@ -338,14 +360,20 @@ impl Parser {
                     return Err(invalid("expected comparison or IS NULL"));
                 };
                 self.at += 1;
-                Predicate::Compare(left, op, self.expr()?)
+                Predicate::Compare(left, op, self.expr(names)?)
             }
         };
         loop {
             if precedence < 2 && self.word("AND") {
-                left = Predicate::And(Box::new(left), Box::new(self.predicate(depth + 1, 2)?));
+                left = Predicate::And(
+                    Box::new(left),
+                    Box::new(self.predicate(depth + 1, 2, names)?),
+                );
             } else if precedence < 1 && self.word("OR") {
-                left = Predicate::Or(Box::new(left), Box::new(self.predicate(depth + 1, 1)?));
+                left = Predicate::Or(
+                    Box::new(left),
+                    Box::new(self.predicate(depth + 1, 1, names)?),
+                );
             } else {
                 break;
             }
@@ -358,51 +386,51 @@ impl Parser {
     }
 }
 
-fn join_field(expr: &Expr) -> Result<(&str, &str)> {
-    if let Expr::Path(path) = expr
-        && let [Part::Field(source), Part::Field(field)] = path.as_slice()
-    {
-        return Ok((source, field));
-    }
-    Err(invalid(
-        "JOIN ON requires two source-qualified, top-level fields",
-    ))
+#[derive(Clone, Copy)]
+struct JoinNames<'a> {
+    left: &'a str,
+    right: &'a str,
 }
 
-fn resolve(expr: &mut Expr, left: &str, right: &str) -> Result<()> {
-    let Expr::Path(path) = expr else {
-        return Ok(());
-    };
-    let [Part::Field(source), Part::Field(_), ..] = path.as_slice() else {
-        return Err(invalid(
-            "JOIN fields must be qualified by a source name or alias",
-        ));
-    };
-    let on_right = source == right;
-    if !on_right && source != left {
-        return Err(invalid(alloc::format!(
-            "unknown JOIN source qualifier `{source}`"
-        )));
+impl JoinNames<'_> {
+    fn on_right(self, source: &str) -> Result<bool> {
+        if source == self.right {
+            Ok(true)
+        } else if source == self.left {
+            Ok(false)
+        } else {
+            Err(invalid(alloc::format!(
+                "unknown JOIN source qualifier `{source}`"
+            )))
+        }
     }
-    path.remove(0);
-    if on_right {
-        *expr = Expr::RightPath(core::mem::take(path));
-    }
-    Ok(())
-}
 
-fn resolve_predicate(pred: &mut Predicate, left: &str, right: &str) -> Result<()> {
-    match pred {
-        Predicate::And(a, b) | Predicate::Or(a, b) => {
-            resolve_predicate(a, left, right)?;
-            resolve_predicate(b, left, right)
+    fn join_field(self, expr: &Expr) -> Result<(bool, &str)> {
+        if let Expr::Path(path) = expr
+            && let [Part::Field(source), Part::Field(field)] = path.as_slice()
+        {
+            return Ok((self.on_right(source)?, field));
         }
-        Predicate::Not(p) => resolve_predicate(p, left, right),
-        Predicate::IsNull(expr, _) => resolve(expr, left, right),
-        Predicate::Compare(a, _, b) => {
-            resolve(a, left, right)?;
-            resolve(b, left, right)
+        Err(invalid(
+            "JOIN ON requires two source-qualified, top-level fields",
+        ))
+    }
+
+    fn resolve(self, expr: &mut Expr) -> Result<()> {
+        let Expr::Path(path) = expr else {
+            return Ok(());
+        };
+        let [Part::Field(source), Part::Field(_), ..] = path.as_slice() else {
+            return Err(invalid(
+                "JOIN fields must be qualified by a source name or alias",
+            ));
+        };
+        let on_right = self.on_right(source)?;
+        path.remove(0);
+        if on_right {
+            *expr = Expr::RightPath(core::mem::take(path));
         }
+        Ok(())
     }
 }
 
@@ -431,10 +459,13 @@ pub(crate) fn parse(sql: &str) -> Result<Ast> {
         p.need("SELECT")?;
         let star = p.symbol('*');
         let mut projection = Vec::new();
+        // SELECT precedes FROM, so its qualifiers are resolved after parsing the sources.
+        let mut projection_starts = [0; 64];
         let mut names = BTreeSet::new();
         if !star {
             loop {
-                let expr = p.expr()?;
+                let start = p.at;
+                let expr = p.expr(None)?;
                 let name = if p.word("AS") {
                     p.ident()?
                 } else {
@@ -449,10 +480,11 @@ pub(crate) fn parse(sql: &str) -> Result<Ast> {
                 if !names.insert(name.clone()) {
                     return Err(invalid("duplicate projected column"));
                 }
-                projection.push((name, expr));
-                if projection.len() > 64 {
+                if projection.len() == projection_starts.len() {
                     return Err(invalid("at most 64 projected columns"));
                 }
+                projection_starts[projection.len()] = start;
+                projection.push((name, expr));
                 if !p.symbol(',') {
                     break;
                 }
@@ -462,8 +494,20 @@ pub(crate) fn parse(sql: &str) -> Result<Ast> {
         let collection = p.ident()?;
         let left_alias = p.alias()?;
         let join = p.join(&collection, left_alias.as_deref())?;
-        let mut predicate = if p.word("WHERE") {
-            Some(p.predicate(0, 0)?)
+        let sources = join.as_ref().map(|(_, right)| JoinNames {
+            left: left_alias.as_deref().unwrap_or(&collection),
+            right,
+        });
+        if let Some(names) = sources {
+            if star {
+                return Err(invalid("JOIN requires an explicit projection"));
+            }
+            for (start, (_, expr)) in projection_starts.iter().zip(&mut projection) {
+                p.at_token(*start, names.resolve(expr))?;
+            }
+        }
+        let predicate = if p.word("WHERE") {
+            Some(p.predicate(0, 0, sources)?)
         } else {
             None
         };
@@ -471,7 +515,7 @@ pub(crate) fn parse(sql: &str) -> Result<Ast> {
         if p.word("ORDER") {
             p.need("BY")?;
             loop {
-                let expr = p.expr()?;
+                let expr = p.expr(sources)?;
                 let desc = p.word("DESC");
                 if !desc {
                     p.word("ASC");
@@ -486,25 +530,8 @@ pub(crate) fn parse(sql: &str) -> Result<Ast> {
             }
         }
         p.need("LIMIT")?;
-        let limit = p.expr()?;
-        let join = if let Some((join, right)) = join {
-            if star {
-                return Err(invalid("JOIN requires an explicit projection"));
-            }
-            let left = left_alias.as_deref().unwrap_or(&collection);
-            for (_, expr) in &mut projection {
-                resolve(expr, left, &right)?;
-            }
-            if let Some(pred) = &mut predicate {
-                resolve_predicate(pred, left, &right)?;
-            }
-            for (expr, _) in &mut order {
-                resolve(expr, left, &right)?;
-            }
-            Some(Box::new(join))
-        } else {
-            None
-        };
+        let limit = p.expr(None)?;
+        let join = join.map(|(source, _)| Box::new(source));
         Ok(Ast {
             collection,
             join,
@@ -552,7 +579,7 @@ pub(crate) fn parse_write(sql: &str) -> Result<WriteAst> {
         p.need("WHERE")?;
         Ok(WriteAst {
             collection,
-            predicate: p.predicate(0, 0)?,
+            predicate: p.predicate(0, 0, None)?,
             action,
         })
     })
@@ -573,7 +600,7 @@ impl Parser {
                 return Err(invalid("expected = after a top-level stored field"));
             }
             self.at += 1;
-            let rhs = self.expr()?;
+            let rhs = self.expr(None)?;
             if !matches!(rhs, Expr::Param(_) | Expr::Literal(_)) {
                 return Err(invalid("SET requires a named parameter or a literal"));
             }

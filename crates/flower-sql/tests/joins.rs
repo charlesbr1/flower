@@ -621,3 +621,44 @@ fn unmatched_rows_consume_the_candidate_and_intermediate_budgets_before_limit() 
         );
     }
 }
+
+#[test]
+fn unknown_join_qualifier_reports_its_own_utf8_token_span() {
+    let source = "FROM tasks AS t LEFT JOIN projects AS p ON t.project = p._key";
+    for (projection, source, tail) in [
+        ("'é bogus.id' AS text, t.bogus, bogus.id", source, ""),
+        (
+            "'é bogus.id' AS text, t.bogus",
+            source,
+            "WHERE :bogus = t.bogus AND bogus.id = p._key",
+        ),
+        (
+            "'é bogus.id' AS text, t.bogus",
+            source,
+            "WHERE t.bogus IS NULL ORDER BY p.name, bogus.id",
+        ),
+        (
+            "'é bogus.id' AS text, t.bogus",
+            "FROM tasks AS t INNER JOIN projects AS p ON t.project = bogus.id",
+            "",
+        ),
+    ] {
+        let sql = format!("SELECT {projection} {source} {tail} LIMIT 1");
+        let error = named_sources(&sql).unwrap_err();
+        assert_eq!(error.code, SQL_INVALID);
+        assert!(
+            error
+                .message
+                .contains("unknown JOIN source qualifier `bogus`"),
+            "{error:?}"
+        );
+        let start = sql.rfind("bogus.id").unwrap();
+        let details = error.details.as_ref().unwrap().as_object().unwrap();
+        assert_eq!(details["start_byte"], Value::Number(start as f64), "{sql}");
+        assert_eq!(
+            details["end_byte"],
+            Value::Number((start + "bogus".len()) as f64),
+            "{sql}"
+        );
+    }
+}

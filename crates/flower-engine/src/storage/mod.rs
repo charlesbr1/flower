@@ -42,6 +42,9 @@ use keys::{
 use overlay::{Layered, Recorded, Rows};
 pub use overlay::{Overlay, ReadSet, Write};
 
+/// Per-entry byte allowance for SQL buffers and point lookups, including misses.
+pub(crate) const SQL_ENTRY_OVERHEAD: usize = 128;
+
 const META: TableDefinition<&'static [u8], &'static [u8]> = TableDefinition::new("meta");
 const INTERN_ID: TableDefinition<&'static [u8], &'static [u8]> = TableDefinition::new("intern_id");
 const INTERN_NAME: TableDefinition<&'static [u8], &'static [u8]> =
@@ -843,7 +846,7 @@ impl ReadTxn {
                 used = used
                     .saturating_add(key.len())
                     .saturating_add(size)
-                    .saturating_add(128);
+                    .saturating_add(SQL_ENTRY_OVERHEAD);
                 if used > bytes {
                     exhausted = true;
                     return Ok(false);
@@ -1007,7 +1010,12 @@ impl ReadTxn {
             let mut keys = Vec::new();
             let mut used = 0usize;
             let walk = table.walk(&scope, end.as_deref(), false, &mut |full, _| {
-                used = used.saturating_add(full.len()).saturating_add(128);
+                if !full.starts_with(&scope) {
+                    return Ok(false);
+                }
+                used = used
+                    .saturating_add(full.len())
+                    .saturating_add(SQL_ENTRY_OVERHEAD);
                 if keys.len() >= limit || used > bytes {
                     // The error path records the bucket range. A normal stop
                     // would copy the oversized key into the read certificate.

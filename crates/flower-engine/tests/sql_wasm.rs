@@ -1,4 +1,4 @@
-#[path = "../../../examples/sql-queries/test-support.rs"]
+#[path = "fixtures/sql_example.rs"]
 mod example;
 
 use flower_engine::{

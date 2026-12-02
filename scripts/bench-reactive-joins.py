@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
-"""Alternate two pinned reactive_join_bench release executables on one host.
+r"""Compare two release builds of the reactive join benchmark.
 
-Build each checkout with the same Rust toolchain, locked dependencies and this
-benchmark source. For upstream BASE, copy only the benchmark into its tests.
+Use the same toolchain and benchmark source, with separate Cargo target
+directories. Copy the benchmark into checkouts that lack it.
     cargo test --release --locked -p flower-server --test reactive_join_bench --no-run
-    python3 scripts/bench-reactive-joins.py --a /path/base --b /path/inner \
+    python3 scripts/bench-reactive-joins.py --a /path/old --b /path/new \
         --method-b joined --output comparison.jsonl
-The JSONL contains individual request timings, configuration, per-process CPU
-and high-water RSS (including setup), and pre-run machine load. Outputs are
-created exclusively so a failed run and its diagnostic can be inspected.
+The JSONL records request timings, configuration, process CPU and peak RSS
+including setup, and pre-run machine load.
 """
 import argparse
 import datetime
@@ -42,8 +41,6 @@ def run(output, case, width, pair, arm, binary, method, config):
                   (line.strip().split(None, 1) for line in processes.splitlines() if line.strip())),
                  reverse=True)[:5]
     start = time.monotonic()
-    # wait4 supplies this child's own maximum RSS and CPU, including the
-    # fixture. No polling, sampler thread or subprocess runs during the trial.
     with tempfile.TemporaryFile() as log:
         command = [binary, "--ignored", "--exact", case, "--nocapture", "--test-threads", "1"]
         if sys.platform == "darwin":

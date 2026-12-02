@@ -373,6 +373,20 @@ fn manifest_error(what: &str) -> Error {
     Error::Manifest(format!("invalid manifest: {what}"))
 }
 
+fn sql_manifest_error(plan: &str, failure: flower_sdk::Failure) -> Error {
+    let message = failure.message;
+    if let Some(details) = failure.details.as_ref().and_then(Value::as_object)
+        && let (Some(Value::Number(start)), Some(Value::Number(end))) =
+            (details.get("start_byte"), details.get("end_byte"))
+    {
+        manifest_error(&format!(
+            "SQL `{plan}`: {message} (UTF-8 bytes {start}..{end})"
+        ))
+    } else {
+        manifest_error(&format!("SQL `{plan}`: {message}"))
+    }
+}
+
 fn get<'a>(map: &'a std::collections::BTreeMap<String, Value>, key: &str) -> Result<&'a Value> {
     map.get(key)
         .ok_or_else(|| manifest_error(&format!("missing member `{key}`")))
@@ -680,7 +694,7 @@ pub fn load_module(manifest: &Value) -> Result<ModuleDef> {
             } else {
                 flower_sql::named_sources(statement)
             }
-            .map_err(|e| manifest_error(&format!("SQL `{name}`: {}", e.message)))?;
+            .map_err(|e| sql_manifest_error(&name, e))?;
             let source = module
                 .collection(&collection)
                 .ok_or_else(|| manifest_error("SQL source must be a declared local collection"))?;
@@ -698,8 +712,7 @@ pub fn load_module(manifest: &Value) -> Result<ModuleDef> {
                 })
                 .collect::<Vec<_>>();
             let params = load_schema(get(def, "params")?)?;
-            let bind_error =
-                |e: flower_sdk::Failure| manifest_error(&format!("SQL `{name}`: {}", e.message));
+            let bind_error = |e: flower_sdk::Failure| sql_manifest_error(&name, e);
             if writing {
                 if def.contains_key("row")
                     || !matches!(def.get("allow_scan"), None | Some(Value::Bool(false)))

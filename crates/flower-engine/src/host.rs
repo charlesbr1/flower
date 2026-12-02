@@ -2579,8 +2579,10 @@ pub(crate) fn index_parts<E: From<Error>>(
     capacity: usize,
     mut encode: impl FnMut(&Value) -> Result<Vec<u8>, E>,
 ) -> Result<Option<Vec<Vec<u8>>>, E> {
-    let Value::Object(map) = value else {
-        return Err(Error::corrupt("indexed row is not an object").into());
+    let map = match value {
+        Value::Object(map) => map,
+        Value::Null => return Ok(None),
+        _ => return Err(Error::corrupt("indexed row is not an object").into()),
     };
     let mut components = Vec::with_capacity(capacity);
     for field in fields {

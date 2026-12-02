@@ -210,7 +210,7 @@ pub fn compatibility() -> &'static Compatibility {
         // receipt and snapshot-backed queue/timer conflicts are precise.
         // Replicas must agree on indexed write selection, execution limits,
         // statement rollback, foreign-key actions and INNER/LEFT JOIN semantics.
-        state_machine: 0x5712,
+        state_machine: 0x5713,
         snapshot_format: SYNC_SNAPSHOT_VERSION,
         // 2: `$queue` rows split into ready (scope, priority, turn,
         // due), waiting, claimed, dead and completed classes under a
@@ -295,8 +295,8 @@ mod tests {
     #[test]
     fn join_manifests_require_homogeneous_members_and_a_fresh_store() {
         let current = compatibility();
-        assert_eq!(current.state_machine, 0x5712);
-        for older in [12, 13, 14, 15, 0x5706, 0x5711] {
+        assert_eq!(current.state_machine, 0x5713);
+        for older in [12, 13, 14, 15, 16, 17, 0x5706, 0x5711, 0x5712] {
             let previous = Compatibility {
                 state_machine: older,
                 ..current.clone()

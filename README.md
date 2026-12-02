@@ -8,8 +8,10 @@ devices follow as synced replicas with offline intent queues.
 
 See `spec.md` for the architecture and API specification.
 
-Bounded SQL reads are available through typed named plans and scoped SDK
-endpoints. Mutations can execute a deployment-bound indexed UPDATE or DELETE with a
+Typed, read-only SQL plans support reactive `INNER JOIN` and `LEFT JOIN` from
+a declared foreign key to a local collection's primary key. Scoped SDK
+endpoints accept single-collection SQL through ordinary module queries.
+Mutations can execute a deployment-bound indexed UPDATE or DELETE with a
 `SqlWrite` handle.
 See [SQL semantics and limits](SQL.md) and the
 [read example](examples/sql-queries/src/lib.rs) and [task mutations](web/docs/examples/snippets/src/collections.rs).

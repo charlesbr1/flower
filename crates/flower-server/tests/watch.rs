@@ -4,7 +4,7 @@
 //! JSON Patch deltas against the value they hold.
 
 mod fixtures;
-#[path = "../../../examples/sql-queries/test-support.rs"]
+#[path = "fixtures/sql_example.rs"]
 mod sql_example;
 
 use fixtures::{field, hc, obj, s};
@@ -573,9 +573,7 @@ async fn sse_streams_carry_identities_and_patches_when_asked() {
     assert!(patched_text.contains("\"base\":"), "{patched_text}");
 }
 
-/// A real Rust/Wasm module, independent SSE subscriptions under two authorities
-/// and consensus-backed mutations. A separate owner's view witnesses the
-/// unrelated commit before the relevant parent can be renamed.
+/// A separate owner's subscription witnesses the unrelated commit before the shared parent is renamed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn foreign_key_joins_follow_parents_and_rights() {
     use base64::Engine as _;

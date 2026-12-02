@@ -1,5 +1,6 @@
-//! Bounded SQL reads and named set writes. Named plans are parsed and bound at
-//! deployment. Evaluation sees only policy-filtered rows supplied by the host.
+//! Bounded SQL reads, named foreign-key joins and indexed set writes. Named plans
+//! bind at deployment. Scoped endpoints bind single-collection reads at request time.
+//! Evaluation sees only policy-filtered rows supplied by the host.
 //! All scans, expression work and retained bytes have explicit ceilings.
 
 #![no_std]
@@ -412,7 +413,7 @@ impl Plan {
         Ok(plan)
     }
 
-    /// The collection scanned by this plan.
+    /// The driving collection for this plan.
     pub fn collection(&self) -> &str {
         &self.ast.collection
     }
@@ -430,10 +431,17 @@ impl Plan {
     pub fn explain(&self) -> Value {
         let mut result = BTreeMap::new();
         result.insert("version".into(), Value::Number(2.0));
-        let (name, dependencies, bound, probes) = match &self.access {
-            access::Path::Scan => ("bounded_collection_scan", "whole_collection", false, 0),
-            access::Path::Key(_) => ("primary_key_lookup", "record", true, 1),
-            access::Path::Index { name, fields, .. } => {
+        let (name, dependencies, bound, probes, index_seeks) = match &self.access {
+            access::Path::Scan => ("bounded_collection_scan", "whole_collection", None, 0, 0),
+            access::Path::Key(selector) => {
+                let maximum = self.max_selector_probes(core::slice::from_ref(selector));
+                ("primary_key_lookup", "record", Some(maximum), maximum, 0)
+            }
+            access::Path::Index {
+                name,
+                fields,
+                values,
+            } => {
                 result.insert("index".into(), Value::String(name.clone()));
                 result.insert(
                     "equality_fields".into(),
@@ -442,14 +450,17 @@ impl Plan {
                 (
                     "index_equality",
                     "index_bucket_and_records",
-                    false,
+                    None,
                     self.budget.candidates,
+                    self.max_selector_probes(values),
                 )
             }
         };
         result.insert("access".into(), Value::String(name.into()));
         let right_probes = if let Some(join) = self.join() {
-            let maximum = if bound { 1 } else { self.budget.candidates };
+            let maximum = bound
+                .unwrap_or(self.budget.candidates)
+                .min(self.budget.candidates);
             let details = BTreeMap::from([
                 (
                     "kind".into(),
@@ -488,33 +499,26 @@ impl Plan {
         );
         result.insert(
             "candidate_bound".into(),
-            if bound {
-                Value::Number(1.0)
-            } else {
-                Value::Null
-            },
+            bound.map_or(Value::Null, |n| Value::Number(n.into())),
         );
         result.insert(
             "collection".into(),
             Value::String(self.ast.collection.clone()),
         );
-        result.insert("input_bound_proven".into(), Value::Bool(bound));
+        result.insert("input_bound_proven".into(), Value::Bool(bound.is_some()));
         result.insert(
             "max_candidates".into(),
             Value::Number(self.budget.candidates.into()),
         );
         result.insert(
             "overflow_probe".into(),
-            Value::Number(if bound { 0.0 } else { 1.0 }),
-        );
-        result.insert(
-            "max_index_seeks".into(),
-            Value::Number(if matches!(self.access, access::Path::Index { .. }) {
-                1.0
-            } else {
+            Value::Number(if bound.is_some_and(|n| n <= self.budget.candidates) {
                 0.0
+            } else {
+                1.0
             }),
         );
+        result.insert("max_index_seeks".into(), Value::Number(index_seeks.into()));
         result.insert("max_bytes".into(), Value::Number(self.budget.bytes.into()));
         result.insert("max_work".into(), Value::Number(self.budget.work.into()));
         result.insert(
@@ -646,6 +650,16 @@ impl Plan {
                 }
                 Ok((schema, absent, nullable_parent))
             }
+        }
+    }
+
+    // A null-typed operand supplies no comparison type for previously stored values.
+    fn comparison_schema(&self, a: &Expr, b: &Expr) -> Result<Schema> {
+        let schema = self.expr_schema(a)?.0;
+        if inner(schema) == Schema::Null {
+            Ok(self.expr_schema(b)?.0)
+        } else {
+            Ok(schema)
         }
     }
 
@@ -972,32 +986,17 @@ impl<S> Evaluator<'_, S> {
                     {
                         let cost = weight(a_value).saturating_add(weight(b_value));
                         self.spend(cost)?;
-                        let schema = inner(self.plan.expr_schema(a)?.0);
-                        let schema = if schema == Schema::Null {
-                            self.plan.expr_schema(b)?.0
-                        } else {
-                            schema
-                        };
-                        let order = compare(a_value, b_value, schema);
+                        let schema = self.plan.comparison_schema(a, b)?;
+                        let order = || compare(a_value, b_value, schema);
                         let yes = match op {
-                            parse::Compare::Eq => {
-                                if ordered(schema) {
-                                    order? == Ordering::Equal
-                                } else {
-                                    a_value == b_value
-                                }
-                            }
-                            parse::Compare::Ne => {
-                                if ordered(schema) {
-                                    order? != Ordering::Equal
-                                } else {
-                                    a_value != b_value
-                                }
-                            }
-                            parse::Compare::Lt => order? == Ordering::Less,
-                            parse::Compare::Le => order? != Ordering::Greater,
-                            parse::Compare::Gt => order? == Ordering::Greater,
-                            parse::Compare::Ge => order? != Ordering::Less,
+                            parse::Compare::Eq if !ordered(schema) => a_value == b_value,
+                            parse::Compare::Ne if !ordered(schema) => a_value != b_value,
+                            parse::Compare::Eq => order()? == Ordering::Equal,
+                            parse::Compare::Ne => order()? != Ordering::Equal,
+                            parse::Compare::Lt => order()? == Ordering::Less,
+                            parse::Compare::Le => order()? != Ordering::Greater,
+                            parse::Compare::Gt => order()? == Ordering::Greater,
+                            parse::Compare::Ge => order()? != Ordering::Less,
                         };
                         if yes { Truth::True } else { Truth::False }
                     }
@@ -1153,9 +1152,9 @@ impl<S> Evaluator<'_, S> {
             }
         }
         let order = compare(&a.key, &b.key, self.plan.key)?;
-        if order == Ordering::Equal && a.key != b.key {
-            // Legacy decimal strings can include leading zeros. Distinct
-            // stored keys with equal logical values still need a total order.
+        if order == Ordering::Equal {
+            // Leading decimal zeros and signed numeric zeros can identify
+            // distinct stored keys even when their logical values compare equal.
             return Ok(a.key.canonical_json()?.cmp(&b.key.canonical_json()?));
         }
         Ok(order)

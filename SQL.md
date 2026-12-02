@@ -265,8 +265,9 @@ cargo flower sql-explain --manifest .flower/sql-queries.manifest.json --plan ord
 
 `EXPLAIN` version 2 reports the selected path, index name/equality fields,
 logical sort, dependency scope and probe ceilings without showing parameter or
-sort values. `input_bound_proven: true` and `candidate_bound: 1` describe a point
-lookup; index equality buckets and scans report no cardinality proof. Explaining
+sort values. Primary-key access reports `input_bound_proven: true` and a
+`candidate_bound` of one for a String key. A numeric or tuple key can have
+several physical encodings. Equality buckets and scans have no proven candidate bound. Explaining
 a plan does not read collection rows.
 
 ## Named foreign-key joins
@@ -326,7 +327,10 @@ Declare the statement as `SqlQuery<TaskFilter, ProjectTask>`, register it with
   Reaching a resource ceiling fails the entire evaluation.
 - The byte and work ceilings include parent data and probes, per-entry
   allowances, policy reads and intermediate results. They apply before output
-  truncation. Exhaustion fails the call. EXPLAIN keeps the left access and
+  truncation. A JOIN checks that a policy lookup key fits, including JSON
+  escaping and tuple framing, before retaining its address. If the key fits
+  but the stored row exceeds the budget, the certificate still observes the
+  row, so reducing its size can repair the result. EXPLAIN keeps the left access and
   adds `join` with the operator, collection, foreign key, primary-key access,
   dependency scope and maximum distinct keys and record probes. These are
   upper bounds calculated without reading the data. Record-probe counts describe
@@ -335,7 +339,10 @@ Declare the statement as `SqlQuery<TaskFilter, ProjectTask>`, register it with
 - The certificate records the driving access, the right keys it probes and
   policy reads. Renaming a parent therefore refreshes the watch even without a
   write to a task. An unrelated project leaves a precise certificate valid.
-  Certificate overflow uses Flower's existing broad invalidation.
+  Above 4,096 dependencies the watch uses broad database invalidation. It
+  still responds to clocks and managed-key changes observed by the query or
+  its policies. If a derived value remains unexplored, either event can wake
+  the watch. A watch that read only ordinary records keeps its original clock schedule.
 - Request-time endpoints accept single-collection statements only, including
   EXPLAIN. Chained joins, secondary-key targets and cross-module joins are
   outside this dialect.
@@ -383,12 +390,12 @@ The planner extracts field/literal or field/parameter equality from required
 does not select an access path. Every candidate still passes the full predicate
 after redaction, and sorting/limiting stays in logical value order.
 
-1. For SELECT, a whole-key equality selects a point lookup by encoded key.
-   Scalar strings/enums, booleans and numbers qualify,
+1. A whole-key equality selects primary-key access when the planner can
+   enumerate the stored encodings. Scalar strings/enums, booleans and numbers qualify,
    as do tuples of those types. Decimal keys, including decimal tuple elements,
    keep the scan path because distinct strings such as `"07"` and `"7"` compare
-   equal numerically. A staged replacement/deletion takes precedence over the
-   committed row, so a point read observes at most one candidate.
+   equal numerically. Each physical key yields at most one candidate. A staged
+   replacement or deletion takes precedence over its committed row.
 2. A legacy secondary index qualifies only when **every** component has a
    required equality, with string/enum, boolean or numeric logical types.
    Decimal and JSON components are excluded. NULL equality parameters yield an
@@ -405,11 +412,24 @@ after redaction, and sorting/limiting stays in logical value order.
    SQL considers indexes with at most 64 components. Otherwise it selects the
    explicit bounded scan, or rejects deployment for `require_index()`.
 
+Flower stores numeric `-0` and `0` with different bytes. SQL treats them as
+equal and probes both forms in primary keys and equality indexes. With two zero
+components it probes four combinations. The probes share the same budgets and
+record dependencies even for empty buckets or missing keys. String foreign
+keys still take one probe per distinct parent. A schema change can leave older
+records in place. Equality lookups account for zeros inside stored JSON arrays
+and objects when the selector can match historical data. EXPLAIN uses the plan
+ceilings if the parameter contract leaves the number of zeros unbounded. If
+the current field type is NULL and the parameter is decimal, the comparison
+uses the parameter's numeric semantics. Old values such as `"07"` and `"7"`
+can both match. This predicate needs a bounded scan or an index selected by
+another required condition.
+
 Nonunique equality buckets can be arbitrarily large. Their physical committed
 and staged entries must fit the candidate cap before any row/predicate is
-filtered. A single index seek and at most one record probe per admitted candidate
-are sufficient; `EXPLAIN` reports both ceilings. Exhaustion fails rather than
-changing access paths at runtime. Newly deployed indexes are backfilled before
+filtered. `EXPLAIN` reports the maximum index seeks and record probes.
+Exhaustion fails the evaluation. The engine keeps the planned access path.
+Newly deployed indexes are backfilled before
 the new plan activates. Removing an index rebinds/revalidates plans and fails
 deployment if it would leave a required indexed plan without a safe path.
 
@@ -433,8 +453,9 @@ logical comparisons, including for `_key` and deterministic ties:
   sort values share that position. `_key ASC` breaks all remaining ties, including
   when an explicit sort uses descending order. Without `ORDER BY`, keys sort in
   logical ascending order, independent of storage scan order.
-  If distinct stored decimal keys have equal numeric values (e.g. legacy `"07"`
-  and `"7"`), their canonical JSON bytes break the remaining tie.
+  When distinct stored keys compare equal, their canonical JSON bytes break
+  the remaining tie. Examples include numeric `-0` and `0`, tuples containing
+  them, and legacy decimal strings `"07"` and `"7"`.
 - JSON objects and arrays permit equality where their contracts match, but have
   no SQL order. Ordered tuple keys must have ordered element types.
 
@@ -488,10 +509,15 @@ order.
   One additional non-decoding probe detects overflow. Ceilings are conservative:
   a staged replacement counts alongside its committed version. The host reserves
   the declared candidate count from shared fuel, including on failed scans.
-  Index buckets reserve twice that count plus one for their entry/record probes;
-  a point lookup reserves one and uses the overlay before the committed record.
+  An indexed equality reserves twice that count for entry/record probes, plus
+  one seek per physical bucket. Each primary-key probe costs one unit and
+  checks the overlay before the committed record.
 - **Bytes** bound decoded scan payloads and per-row framing allowances, plus
-  parameter, projected-row, key and sort payloads. Stored expansion lengths are
+  parameter, projected-row, key and sort payloads. Primary keys and index
+  components must fit after canonical JSON escaping, before the host encodes
+  them. A selector too large to probe creates no dependency on that address.
+  A probed record whose value is too large still creates a dependency.
+  Stored expansion lengths are
   checked before decompression, and staged lengths before copying. This is a
   logical retained-byte budget, not an exact allocator/RSS measurement; row and
   expression ceilings also bound object/container overhead. Defaults are never
@@ -501,18 +527,21 @@ order.
   projection input and fallible sorting. Work shares the invocation's remaining
   fuel, including failures. Input reads are restricted by remaining work/fuel
   before decompression. Sorting stops when its budget is exhausted. Host
-  policies retain their own existing fuel and dependency accounting.
-  An input-gathering budget failure conservatively charges the plan's full work
-  ceiling: a partially decoded scan cannot be retried for free by catching it.
+  policies also charge shared invocation fuel. A single-source input-gathering
+  failure charges the plan's full work ceiling. A JOIN that fails while
+  gathering its left input charges the bounded input allowance up to the
+  remaining fuel. A rejected JOIN expression charges at most the SQL work
+  ceiling. The guest can catch `SQL_BUDGET` and use its remaining fuel. Actual
+  exhaustion of the invocation's fuel still terminates the call.
 - Maximum declarations are 10,000 candidates, 64MiB and 10,000,000 work units.
   `SQL_BUDGET` fails the statement without returning partial rows. Invalid
   syntax or binding in a named plan rejects deployment with `invalid_manifest`.
   At a request-time endpoint these failures use `SQL_INVALID`. Parameter
   contract failures use `INVALID_ARGUMENT`.
 
-Full scans record a whole-collection dependency. Point lookups record the exact
-key, including absence. Equality reads record the whole index bucket plus every
-record probed: entering/leaving the bucket invalidates the result, and so does a
+Full scans record a whole-collection dependency. Primary-key reads observe
+each physical key probed, including absence. Equality reads record each
+probed index bucket and record. Entering or leaving a bucket invalidates the result, as does a
 change to a non-indexed projected/predicate field. Other buckets do not invalidate
 it unless a policy lookup observes them. Dependencies are registered before reads,
 so cached budget failures repair when relevant data changes. A selector whose
@@ -532,8 +561,8 @@ rebinds named plans at deployment.
 
 Read plans use host operation 35 and scoped endpoints use operation 36. Bounded
 writes use operation `0x57`. The standalone write contract is `0x5706` and
-the standalone JOIN contract is 15. The combined build requires state-machine
-contract `0x5712` and Raft wire version 7. Peers must agree on their contract. To upgrade a store
+the standalone JOIN contract is 17. The combined build requires state-machine
+contract `0x5713` and Raft wire version 7. Peers must agree on their contract. To upgrade a store
 with a different contract, back it up and restore into a fresh directory.
 
 The member and backup `value_format` identifies the JSON decoder that produced

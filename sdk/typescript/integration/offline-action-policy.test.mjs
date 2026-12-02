@@ -170,6 +170,7 @@ test("replaced history requires a new gesture; changing contracts never re-arms 
     window.offset += 600000;
     await drain();
     const after = await q.get("deliver", c.id);
+    const decided = await q.get("deliver", b.id);
     return {
       refused: [refused.status, refused.reason, refused.certainty],
       stopped,
@@ -177,6 +178,13 @@ test("replaced history requires a new gesture; changing contracts never re-arms 
       newHistory: calls[1].key.startsWith("f1:3000000000000003:"),
       before: before.certainty,
       after: [after.status, after.reason, after.certainty],
+      decided: [
+        decided.status,
+        decided.reason,
+        decided.certainty,
+        Boolean(decided.receipt),
+        String(decided.metadata.position),
+      ],
       sends: calls.length,
     };
   });
@@ -187,6 +195,7 @@ test("replaced history requires a new gesture; changing contracts never re-arms 
     newHistory: true,
     before: "unknown",
     after: ["blocked", "contract_changed", "unknown"],
+    decided: ["confirmed", "contract_changed", "decided", false, "13"],
     sends: 3,
   });
 });

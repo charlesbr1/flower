@@ -283,7 +283,11 @@ export function createActionQueue<M extends Contract<M>>(
     if (row.contract !== contract)
       return {
         ...base,
-        status: "blocked",
+        status:
+          row.certainty === "decided" || row.status === "cancelled" || row.status === "retired"
+            ? row.status
+            : "blocked",
+        ...(row.receipt?.metadata && { metadata: row.receipt.metadata }),
         reason: row.version === 0 ? row.reason : "contract_changed",
       };
     const r = row.receipt;

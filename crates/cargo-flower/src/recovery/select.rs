@@ -602,7 +602,8 @@ impl Audited {
     }
     async fn certified(&mut self, a: &Archive, r: &Record) -> Result<()> {
         self.record(a, r).await?;
-        if r.component_versions.is_none() || !r.native_receipts_checked {
+        if r.component_versions.is_none() || !r.native_receipts_checked || r.receipt_forms.is_none()
+        {
             validate(a, r).await?;
         }
         Ok(())
@@ -722,12 +723,13 @@ mod tests {
             unreachable!()
         };
         let archive = Archive::open(&args).unwrap();
-        // An older record may vouch for object versions without ever checking
-        // native receipt provenance. A missing root exposes a skipped full drill.
+        // The previous certificate checked coordinator rows only. A missing
+        // root exposes a skipped cross-protocol receipt drill.
         let record: Record = serde_json::from_value(serde_json::json!({
             "version": 1, "slot": 0, "generation": args.generation,
             "observed_from_ms": 1, "observed_to_ms": 2, "groups": {}, "witness": {},
             "component_versions": "previously-verified-components",
+            "native_receipts_checked": true,
         }))
         .unwrap();
         assert_eq!(

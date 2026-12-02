@@ -307,9 +307,13 @@ async fn collect(
     let mut messages = Messages::default();
     // Older collectors omitted a displaced receipt if root's unrelated
     // proposal clock was ahead. Reconstruct once before extending that proof.
-    let mut full_drill = !common_anchor || previous.is_none_or(|r| !r.native_receipts_checked);
+    let mut full_drill = !common_anchor
+        || previous.is_none_or(|r| !r.native_receipts_checked || r.receipt_forms.is_none());
     let catalog = mid["root"].catalog.as_ref().ok_or("missing root catalog")?;
     let displaced = previous.and_then(|r| r.displaced_receipts.as_ref());
+    let mut forms = previous
+        .and_then(|r| r.receipt_forms.clone())
+        .unwrap_or_default();
     for (name, c) in &mut components {
         let (l, m, h) = (&low[name], &mid[name], &high[name]);
         follows(&c.target, l)?;
@@ -340,7 +344,10 @@ async fn collect(
             }
             for entry in decoded.entries {
                 let included = entry.index <= m.index;
-                full_drill |= included && needs_full_drill(&entry.write, catalog, displaced);
+                if included && !full_drill {
+                    full_drill = needs_full_drill(&entry.write, catalog, displaced)
+                        || forms.observe(&entry.write)?;
+                }
                 if moving > 1 && !at_boundary && entry.index > l.index {
                     messages.observe(name, &entry.write, included)?;
                 }
@@ -443,6 +450,7 @@ async fn collect(
         bridge,
         displaced_receipts: displaced.cloned(),
         native_receipts_checked: true,
+        receipt_forms: Some(forms),
         component_versions: None,
         gaps_before,
     };
@@ -460,6 +468,7 @@ async fn collect(
         let dir = a.scratch()?;
         a.materialize(&r, &layout, dir.path()).await?;
         r.displaced_receipts = receipt::displaced(dir.path())?;
+        r.receipt_forms = Some(receipt::Forms::from_images(dir.path(), &layout)?);
     } else if let Some(prev) = predecessor {
         // Authenticate the additions between the two store-version observations.
         for (name, c) in &r.groups {

@@ -469,7 +469,7 @@ fn check_controls(groups: &Groups, name: &str) -> Result<(), String> {
 /// Bind complete replies to their first logical database, independently of
 /// where the restored catalog routes it or how many groups the steps now use.
 /// Only root holds the redundant index, inside its private control database.
-fn index_replies(groups: &Groups) -> Result<(), String> {
+fn index_replies(groups: &Groups, catalog: &Catalog) -> Result<(), String> {
     use flower_cluster::txn::{restored_receipt_key, restored_until};
     let root = &groups["root"];
     let write = root.engine.store().begin_write().map_err(err)?;
@@ -497,6 +497,28 @@ fn index_replies(groups: &Groups) -> Result<(), String> {
                 .ok_or("restore receipt lacks first database")?;
             let key = flower_engine::hex::decode(caller_key).ok_or("invalid restore caller key")?;
             let address = restored_receipt_key(first.db.as_bytes(), &key);
+            // Local multi-database transactions retain the ordinary caller
+            // key in their first business database. A source may have accepted
+            // two outcomes across a route change. Independent proposal clocks
+            // cannot prove that a retained local reply and 2PC reply are disjoint.
+            let placement = catalog.partitions.get(&first.db);
+            let owner = placement.map_or("root", |p| p.owner.as_str());
+            if !placement.is_some_and(|p| p.status == PartitionStatus::Retired)
+                && let Some(owner) = groups.get(owner)
+            {
+                let read = owner.engine.store().begin_read().map_err(err)?;
+                let identity = flower_engine::retry::unscoped_identity_key(&key);
+                if let Some(bytes) = read
+                    .get_receipt(first.db.as_bytes(), &identity)
+                    .map_err(err)?
+                    && flower_engine::retry::Receipt::decode(&bytes)
+                        .map_err(err)?
+                        .result
+                        .is_some()
+                {
+                    return Err("caller key identifies retained local and distributed outcomes for the same database".into());
+                }
+            }
             // This is a conservative fast-path bound. The public lookup checks
             // the individual receipt's own deadline, including after a long restore.
             latest = latest.max(restored_until(&receipt));
@@ -595,7 +617,7 @@ pub fn finalize(replacement: &Replacement, images: &Path) -> Result<(), String> 
     for p in catalog.partitions.values() {
         settle_partition(&groups, p)?;
     }
-    index_replies(&groups)?;
+    index_replies(&groups, &catalog)?;
     let origin = replacement.origin()?;
     for (name, group) in groups {
         let read = group.engine.store().begin_read().map_err(err)?;

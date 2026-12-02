@@ -1,4 +1,4 @@
-use flower_backup::driver::capture::RecoveryRange;
+use flower_backup::driver::capture::{MAX_RANGE_INDEXES, RecoveryRange};
 use flower_cluster::types::ClusterWrite;
 use flower_engine::batch::BatchItem;
 use futures::{StreamExt, TryStreamExt, stream};
@@ -93,25 +93,38 @@ async fn range(
     after: u64,
     to: u64,
 ) -> Result<Vec<RecoverySegment>> {
-    if after == to {
-        return Ok(Vec::new());
+    if after > to {
+        return Err(format!("{}: reversed archive range {after}..{to}", p.group));
     }
-    let request = RecoveryRange {
-        group: p.group.clone(),
-        incarnation: p.incarnation,
-        after,
-        through: to,
-    };
-    let v = client
-        .recovery_archive(&p.group.name, json!(request), &RequestOptions::default())
-        .await
-        .map_err(|e| format!("{} [{after},{to}]: {e}", p.group))?;
-    let segs: Vec<RecoverySegment> = serde_json::from_value(v).map_err(err)?;
-    chain(p, after, to, &segs)?;
-    if segs.last().map(|s| s.last) != Some(to) {
-        return Err("unexpected archive range".into());
+    let mut next = after;
+    let mut segments = Vec::new();
+    while next < to {
+        let through = to.min(next.saturating_add(MAX_RANGE_INDEXES));
+        let request = RecoveryRange {
+            group: p.group.clone(),
+            incarnation: p.incarnation,
+            after: next,
+            through,
+        };
+        let v = client
+            .recovery_archive(&p.group.name, json!(request), &RequestOptions::default())
+            .await
+            .map_err(|e| format!("{} [{next},{through}]: {e}", p.group))?;
+        let batch: Vec<RecoverySegment> = serde_json::from_value(v).map_err(err)?;
+        chain(p, next, through, &batch)?;
+        if batch.last().map(|s| s.last) != Some(through) {
+            return Err("unexpected archive range".into());
+        }
+        segments.extend(batch);
+        if segments.len() > (1 << 16) {
+            return Err(format!(
+                "{}: archive interval exceeds 65536 segment references; create a new base",
+                p.group
+            ));
+        }
+        next = through;
     }
-    Ok(segs)
+    Ok(segments)
 }
 
 /// A coordinator emits begin before requests, prepares precede a commit
@@ -163,7 +176,12 @@ impl Messages {
                         "{group}: overlapping transaction dependency; retry"
                     ));
                 }
-                edges.push((group.into(), rank, included));
+                if !edges
+                    .iter()
+                    .any(|(g, phase, inside)| g == group && *phase == rank && *inside == included)
+                {
+                    edges.push((group.into(), rank, included));
+                }
             }
         }
         Ok(())
@@ -330,6 +348,53 @@ async fn collect(
         let to = high_start.checked_sub(error)?.checked_sub(1)?;
         (from <= to).then_some((from, to))
     });
+    let mut gaps_before = BTreeMap::new();
+    let mut bridge = None;
+    if point.is_some()
+        && let Some(prev) = previous
+    {
+        // Preserve the tail between the last survey and each newly pinned
+        // full base. A genuine old gap must not invalidate the new base.
+        if prev.groups.len() == components.len() {
+            let mut older = BTreeMap::new();
+            for (g, c) in &components {
+                let Some(old) = prev.groups.get(g) else {
+                    continue;
+                };
+                if old.target.group != c.target.group
+                    || old.target.incarnation != c.target.incarnation
+                {
+                    continue;
+                }
+                let link = async {
+                    let mut segs =
+                        range(&client, &c.target, old.target.index, c.base.probe.index).await?;
+                    let driver = a.driver(&c.target.group)?;
+                    for segment in &segs {
+                        driver.read_recovery_segment(segment).await.map_err(err)?;
+                    }
+                    let mut route = old.clone();
+                    route.segments.append(&mut segs);
+                    route.segments.extend_from_slice(&c.segments);
+                    route.floor = Some(old.target.index);
+                    route.target = c.target.clone();
+                    Ok::<_, String>(route)
+                }
+                .await;
+                match link {
+                    Ok(route) => {
+                        older.insert(g.clone(), route);
+                    }
+                    Err(e) => {
+                        gaps_before.insert(g.clone(), e);
+                    }
+                }
+            }
+            if older.len() == components.len() {
+                bridge = Some(older);
+            }
+        }
+    }
     let r = Record {
         version: 1,
         slot: previous.map_or(1, |r| r.slot + 1),
@@ -342,6 +407,8 @@ async fn collect(
         clock_error_ms: online.clock_error_ms,
         groups: components,
         witness,
+        bridge,
+        gaps_before,
     };
     // The base and runtime contracts have already passed a full drill.
     // On the regular incremental path, every new byte and protocol edge

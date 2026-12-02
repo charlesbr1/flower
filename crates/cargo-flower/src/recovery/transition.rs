@@ -126,7 +126,12 @@ pub(super) async fn timeline(a: &Archive, token: &str, g: &str) -> Result<()> {
     if r.token() != token {
         return Err("foreign recovery token".into());
     }
-    let c = r.groups.get(g).ok_or("group absent from target")?;
+    let c = r
+        .bridge
+        .as_ref()
+        .and_then(|route| route.get(g))
+        .or_else(|| r.groups.get(g))
+        .ok_or("group absent from target")?;
     let list = events(a, c, c.base.probe.index)
         .await?
         .into_iter()

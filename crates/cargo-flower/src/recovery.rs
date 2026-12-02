@@ -183,6 +183,11 @@ struct Record {
     clock_error_ms: Option<u64>,
     groups: BTreeMap<String, Component>,
     witness: BTreeMap<String, Witness>,
+    /// Independent recipe through the preceding full base, across this rotation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bridge: Option<BTreeMap<String, Component>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    gaps_before: BTreeMap<String, String>,
 }
 
 impl Component {
@@ -216,7 +221,7 @@ impl Record {
                 )
             })
             .collect();
-        json!({"pin":pin,"token":self.token(),"point":self.point,"positions":self.positions(),"observed_ms":[self.observed_from_ms,self.observed_to_ms],"stable_utc_ms": self.stable_utc})
+        json!({"pin":pin,"gaps_before":self.gaps_before,"base_indices":self.groups.iter().map(|(g,c)|(g,c.base.probe.index)).collect::<BTreeMap<_,_>>(),"previous_base_indices":self.bridge.as_ref().map(|v|v.iter().map(|(g,c)|(g,c.base.probe.index)).collect::<BTreeMap<_,_>>()),"token":self.token(),"point":self.point,"positions":self.positions(),"observed_ms":[self.observed_from_ms,self.observed_to_ms],"stable_utc_ms": self.stable_utc})
     }
 }
 
@@ -294,10 +299,10 @@ impl Archive {
         Ok(r)
     }
 
-    async fn records(&self) -> Result<Vec<Record>> {
+    async fn summaries(&self) -> Result<Vec<Value>> {
         let mut records = Vec::new();
         for slot in self.store.slots().await.map_err(err)? {
-            records.push(self.record(slot).await?);
+            records.push(self.record(slot).await?.summary());
         }
         Ok(records)
     }
@@ -419,13 +424,7 @@ pub(super) async fn run(args: Args) -> Result<()> {
                 json!({"group":group,"moved_objects":result.moved_objects,"manifests":result.manifests,"segments":result.segments}),
             )
         }
-        Op::List => print(json!(
-            a.records()
-                .await?
-                .iter()
-                .map(Record::summary)
-                .collect::<Vec<_>>()
-        )),
+        Op::List => print(json!(a.summaries().await?)),
         Op::Status {
             max_age_ms,
             endpoint,

@@ -31,7 +31,40 @@ pub(super) struct Slice {
     pub(super) through: u64,
 }
 
-fn select<'a>(records: &'a [Record], target: &Target) -> Result<&'a Record> {
+/// Keep only the UTC bracket and a commitment to the target vector while
+/// scanning history. Catalogs, segments and recovery proofs remain on disk.
+struct IndexEntry {
+    slot: u64,
+    token: String,
+    point: Option<String>,
+    observed_from_ms: u64,
+    observed_to_ms: u64,
+    stable_utc: Option<(u64, u64)>,
+    clock_error_ms: Option<u64>,
+    cut: String,
+}
+
+impl IndexEntry {
+    fn new(record: Record) -> Result<Self> {
+        let targets: Vec<_> = record.groups.iter().map(|(g, c)| (g, &c.target)).collect();
+        Ok(Self {
+            cut: digest(&targets)?,
+            token: record.token(),
+            slot: record.slot,
+            point: record.point,
+            observed_from_ms: record.observed_from_ms,
+            observed_to_ms: record.observed_to_ms,
+            stable_utc: record.stable_utc,
+            clock_error_ms: record.clock_error_ms,
+        })
+    }
+
+    fn token(&self) -> &str {
+        &self.token
+    }
+}
+
+fn select<'a>(records: &'a [IndexEntry], target: &Target) -> Result<&'a IndexEntry> {
     let latest = records.last().ok_or("no published recovery targets")?;
     if target.latest {
         return Ok(latest);
@@ -39,7 +72,7 @@ fn select<'a>(records: &'a [Record], target: &Target) -> Result<&'a Record> {
     if let Some(token) = &target.token {
         return records
             .iter()
-            .find(|r| &r.token() == token)
+            .find(|r| r.token() == token)
             .ok_or_else(|| format!("unavailable recovery token {token}"));
     }
     if let Some(point) = &target.point {
@@ -61,7 +94,7 @@ fn select<'a>(records: &'a [Record], target: &Target) -> Result<&'a Record> {
     }
     for pair in records.windows(2) {
         let (p, r) = (&pair[0], &pair[1]);
-        if p.slot.checked_add(1) != Some(r.slot) || !same_cut(p, r) {
+        if p.slot.checked_add(1) != Some(r.slot) || p.cut != r.cut {
             continue;
         }
         if let (Some(a), Some(b)) = (p.clock_error_ms, r.clock_error_ms)
@@ -84,9 +117,9 @@ fn select<'a>(records: &'a [Record], target: &Target) -> Result<&'a Record> {
     }
     if let Some(&first) = exact.first()
         && !regressed
-        && exact.iter().all(|r| same_cut(r, first))
+        && exact.iter().all(|r| r.cut == first.cut)
         && records.iter().all(|r| {
-            same_cut(r, first)
+            r.cut == first.cut
                 || r.clock_error_ms.is_none_or(|error| {
                     at < r.observed_from_ms.saturating_sub(error)
                         || at > r.observed_to_ms.saturating_add(error)
@@ -108,7 +141,7 @@ fn select<'a>(records: &'a [Record], target: &Target) -> Result<&'a Record> {
     let inside: Vec<_> = records
         .iter()
         .filter(|r| r.observed_from_ms <= at && at <= r.observed_to_ms)
-        .map(Record::token)
+        .map(IndexEntry::token)
         .collect();
     let reason = if regressed {
         "collector UTC bounds regressed"
@@ -119,15 +152,8 @@ fn select<'a>(records: &'a [Record], target: &Target) -> Result<&'a Record> {
     };
     Err(format!(
         "UTC millisecond {at}: {reason}; select --token explicitly: {}",
-        json!({"before":before.map(Record::token),"overlapping":inside,"after":after.map(Record::token),"oldest":records[0].token(),"latest":latest.token()})
+        json!({"before":before.map(IndexEntry::token),"overlapping":inside,"after":after.map(IndexEntry::token),"oldest":records[0].token(),"latest":latest.token()})
     ))
-}
-
-fn same_cut(a: &Record, b: &Record) -> bool {
-    a.groups.len() == b.groups.len()
-        && a.groups
-            .iter()
-            .all(|(g, c)| b.groups.get(g).is_some_and(|d| d.target == c.target))
 }
 
 fn layout(
@@ -173,6 +199,24 @@ pub(super) fn validation_layout(r: &Record) -> Result<Replacement> {
 }
 
 async fn project(a: &Archive, r: &mut Record, s: &Slice) -> Result<()> {
+    match project_base(a, r, s).await {
+        Ok(()) => Ok(()),
+        Err(first) => {
+            if let Some(alternate) = r.bridge.take() {
+                r.groups = alternate;
+                project_base(a, r, s)
+                    .await
+                    .map_err(|e| format!("primary route: {first}; previous base: {e}"))
+            } else if !r.gaps_before.is_empty() {
+                Err(format!("{first}; gap before base: {:?}", r.gaps_before))
+            } else {
+                Err(first)
+            }
+        }
+    }
+}
+
+async fn project_base(a: &Archive, r: &mut Record, s: &Slice) -> Result<()> {
     let c = r
         .groups
         .get_mut(&s.group)
@@ -225,7 +269,7 @@ pub(super) async fn plan(a: &Archive, mut target: Target, peers: &Path, out: &Pa
     let mut gaps = Vec::new();
     for slot in a.store.slots().await.map_err(err)? {
         match a.record(slot).await {
-            Ok(r) => records.push(r),
+            Ok(r) => records.push(IndexEntry::new(r)?),
             Err(e) => gaps.push(format!("slot {slot}: {e}")),
         }
     }
@@ -239,8 +283,9 @@ pub(super) async fn plan(a: &Archive, mut target: Target, peers: &Path, out: &Pa
     }
     let r = if target.latest {
         let mut found = None;
-        for r in records.iter().rev() {
-            match validate(a, r).await {
+        for entry in records.iter().rev() {
+            let r = a.record(entry.slot).await?;
+            match validate(a, &r).await {
                 Ok(()) => {
                     found = Some(r);
                     break;
@@ -250,9 +295,10 @@ pub(super) async fn plan(a: &Archive, mut target: Target, peers: &Path, out: &Pa
         }
         found.ok_or_else(|| format!("no recoverable target: {}", gaps.join(", ")))?
     } else {
-        select(&records, &target).map_err(|e| format!("{e}; archive gaps {gaps:?}"))?
+        let entry = select(&records, &target).map_err(|e| format!("{e}; archive gaps {gaps:?}"))?;
+        a.record(entry.slot).await?
     };
-    verify_witness(a, r).await?;
+    verify_witness(a, &r).await?;
     let slice = target
         .before
         .as_ref()
@@ -392,6 +438,14 @@ pub(super) async fn status(
         .await;
         match checked {
             Ok(r) => {
+                if !r.gaps_before.is_empty() {
+                    gaps.push(json!({"before_slot":slot,"groups":r.gaps_before}));
+                }
+                if let Some(bridge) = &r.bridge
+                    && let Err(e) = audited.components(a, bridge).await
+                {
+                    gaps.push(json!({"before_slot":slot,"reason":e}));
+                }
                 admissible.push(r.token());
                 last = Some(r);
             }
@@ -484,7 +538,15 @@ impl Audited {
         Ok(())
     }
     async fn record(&mut self, a: &Archive, r: &Record) -> Result<()> {
-        for c in r.groups.values() {
+        self.components(a, &r.groups).await?;
+        self.witness(a, r).await
+    }
+    async fn components(
+        &mut self,
+        a: &Archive,
+        groups: &BTreeMap<String, Component>,
+    ) -> Result<()> {
+        for c in groups.values() {
             let driver = a.driver(&c.target.group)?;
             let hash = digest(&("base", &c.base))?;
             if !self.verified.contains(&hash) {
@@ -505,7 +567,7 @@ impl Audited {
                 self.segment(&driver, seg).await?;
             }
         }
-        self.witness(a, r).await
+        Ok(())
     }
     async fn witness(&mut self, a: &Archive, r: &Record) -> Result<()> {
         for (g, c) in &r.groups {
@@ -546,7 +608,9 @@ async fn verify_witness(a: &Archive, r: &Record) -> Result<()> {
 fn utc_ms(s: &str) -> Result<u64> {
     let t = chrono::DateTime::parse_from_rfc3339(s)
         .map_err(|_| "use an RFC 3339 timestamp with Z or an explicit UTC offset")?;
-    if t.timestamp_subsec_nanos() >= 1_000_000_000 || t.timestamp_subsec_nanos() % 1_000_000 != 0 {
+    if t.timestamp_subsec_nanos() >= 1_000_000_000
+        || !t.timestamp_subsec_nanos().is_multiple_of(1_000_000)
+    {
         return Err("unsupported leap second or sub-millisecond precision".into());
     }
     t.timestamp_millis()
@@ -557,6 +621,50 @@ fn utc_ms(s: &str) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn observation(slot: u64, from: u64, to: u64, cut: &str) -> IndexEntry {
+        IndexEntry {
+            slot,
+            token: format!("token-{slot}"),
+            point: None,
+            observed_from_ms: from,
+            observed_to_ms: to,
+            stable_utc: None,
+            clock_error_ms: Some(0),
+            cut: cut.to_owned(),
+        }
+    }
+
+    fn at(ms: u64) -> Target {
+        Target {
+            point: None,
+            token: None,
+            latest: false,
+            at_ms: Some(ms),
+            at_utc: None,
+            before: None,
+            through: None,
+        }
+    }
+
+    #[test]
+    fn unchanged_prefix_bounds_a_quiet_interval_only_across_consecutive_slots() {
+        let mut history = [observation(1, 10, 12, "one"), observation(2, 20, 25, "one")];
+        assert_eq!(select(&history, &at(15)).unwrap().slot, 2);
+        history[1].slot = 3;
+        assert!(select(&history, &at(15)).is_err());
+    }
+
+    #[test]
+    fn uncertain_equal_and_regressing_observations_require_an_exact_token() {
+        let mut history = [observation(1, 10, 20, "one"), observation(2, 20, 25, "two")];
+        history[0].stable_utc = Some((11, 20));
+        assert_eq!(select(&history, &at(15)).unwrap().slot, 1);
+        assert!(select(&history, &at(20)).is_err());
+        history[1].observed_from_ms = 9;
+        history[1].observed_to_ms = 10;
+        assert!(select(&history, &at(15)).is_err());
+    }
+
     #[test]
     fn exact_civil_time() {
         assert_eq!(

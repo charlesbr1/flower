@@ -1,5 +1,5 @@
 """Exhaustive oracle for the v1 multi-group cut witness (Python 3)."""
-from itertools import permutations, product
+from itertools import combinations, permutations, product
 
 
 def explore():
@@ -26,14 +26,9 @@ def explore():
     return certified, rejected
 
 
-if __name__ == '__main__':
-    print('certified=%d deferred=%d' % explore())
-
-
 def transactions():
     # Two independent transactions cross in opposite directions. A decision
     # follows both prepares; a finish follows its coordinator's decision.
-    from itertools import combinations
     traces = 0
     for first in combinations(range(8), 4):
         ranks = [0, 0]
@@ -62,4 +57,5 @@ def transactions():
 
 
 if __name__ == '__main__':
+    print('certified=%d deferred=%d' % explore())
     print('certified concurrent transaction schedules=%d' % transactions())

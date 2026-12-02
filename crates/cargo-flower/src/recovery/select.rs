@@ -1,6 +1,6 @@
 use super::*;
 use flower_engine::catalog::PartitionStatus;
-use std::io::Write;
+use std::io::{Read, Write};
 
 #[derive(clap::Args, Debug, Serialize)]
 #[command(group(clap::ArgGroup::new("target").args(["point","token","latest","at_ms","at_utc"]).required(true)))]
@@ -480,6 +480,48 @@ fn requested_slice(target: &Target, groups: &BTreeMap<String, Component>) -> Res
         .transpose()
 }
 
+fn read_document(path: &Path) -> Result<Vec<u8>> {
+    const LIMIT: u64 = 16 << 20;
+    let meta = std::fs::metadata(path).map_err(err)?;
+    if !meta.is_file() || meta.len() > LIMIT {
+        return Err(format!(
+            "{}: expected a regular file of at most 16 MiB",
+            path.display()
+        ));
+    }
+    let file = std::fs::File::open(path).map_err(err)?;
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(LIMIT + 1).read_to_end(&mut bytes).map_err(err)?;
+    if bytes.len() as u64 > LIMIT {
+        return Err(format!(
+            "{}: document exceeded 16 MiB while reading",
+            path.display()
+        ));
+    }
+    Ok(bytes)
+}
+
+fn parse_peers(bytes: &[u8]) -> Result<BTreeMap<u64, String>> {
+    let value = flower_crypto::jwt::parse_json(bytes)
+        .map_err(|e| format!("invalid peers JSON: {}", e.root_cause()))?;
+    let Value::Object(entries) = value else {
+        return Err("expected a peer map".into());
+    };
+    let mut peers = BTreeMap::new();
+    for (name, value) in entries {
+        let id = name
+            .parse::<u64>()
+            .map_err(|_| format!("invalid peer ID {name}"))?;
+        let Value::String(addr) = value else {
+            return Err(format!("peer {id}: expected a socket address"));
+        };
+        if peers.insert(id, addr).is_some() {
+            return Err(format!("duplicate peer ID {id}"));
+        }
+    }
+    Ok(peers)
+}
+
 pub(super) async fn plan(a: &Archive, mut target: Target, peers: &Path, out: &Path) -> Result<()> {
     match out.symlink_metadata() {
         Ok(_) => return Err(format!("{}: plan output already exists", out.display())),
@@ -490,6 +532,7 @@ pub(super) async fn plan(a: &Archive, mut target: Target, peers: &Path, out: &Pa
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
+    let peers = parse_peers(&read_document(peers)?)?;
     let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(err)?;
     let mut records = Vec::new();
     let mut gaps = Vec::new();
@@ -539,8 +582,6 @@ pub(super) async fn plan(a: &Archive, mut target: Target, peers: &Path, out: &Pa
     };
     verify_witness(a, &r).await?;
     let slice = requested_slice(&target, &r.groups)?;
-    let peers: BTreeMap<u64, String> =
-        serde_json::from_slice(&std::fs::read(peers).map_err(err)?).map_err(err)?;
     let build = |route| {
         prepare(
             a,
@@ -595,10 +636,7 @@ pub(super) async fn plan(a: &Archive, mut target: Target, peers: &Path, out: &Pa
 }
 
 pub(super) async fn apply(a: &Archive, path: &Path, dest: Option<(u64, &Path)>) -> Result<()> {
-    if std::fs::metadata(path).map_err(err)?.len() > 16 << 20 {
-        return Err("oversized plan".into());
-    }
-    let bytes = std::fs::read(path).map_err(err)?;
+    let bytes = read_document(path)?;
     let plan: Plan = if bytes.starts_with(flower_crypto::aead::STREAM_MAGIC) {
         let key = BackupKey::open(&a.keystore, a.kek).map_err(err)?;
         serde_json::from_slice(&key.open_sealed(&bytes).map_err(err)?).map_err(err)?
@@ -1039,6 +1077,31 @@ mod tests {
         assert!(coverage_age(100, 110, Some(5), 104).is_err());
         assert!(coverage_age(110, 100, Some(0), 130).is_err());
         assert!(coverage_age(100, 110, Some(0), 99).is_err());
+    }
+
+    #[test]
+    fn operator_documents_are_bounded_regular_files() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(read_document(dir.path()).is_err());
+        let path = dir.path().join("peers.json");
+        std::fs::write(&path, b"{}").unwrap();
+        assert_eq!(read_document(&path).unwrap(), b"{}");
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len((16 << 20) + 1)
+            .unwrap();
+        assert!(read_document(&path).is_err());
+    }
+
+    #[test]
+    fn peer_map_requires_one_address_per_logical_member() {
+        assert_eq!(
+            parse_peers(br#"{"2":"127.0.0.1:8123"}"#).unwrap()[&2],
+            "127.0.0.1:8123"
+        );
+        assert!(parse_peers(br#"{"2":"a","2":"b"}"#).is_err());
+        assert!(parse_peers(br#"{"2":"a","02":"b"}"#).is_err());
+        assert!(parse_peers(br#"{"2":1}"#).is_err());
     }
 
     #[test]

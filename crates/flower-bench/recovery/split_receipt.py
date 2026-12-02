@@ -169,7 +169,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--server", required=True, type=Path)
     parser.add_argument("--guest", required=True, type=Path)
-    parser.add_argument("--legacy-server", type=Path, help="Pre-fix source, e.g. revision 11a77b7")
+    parser.add_argument("--legacy-server", type=Path, help="Recovery protocol v1 source for the upgrade scenarios")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="flower-split-receipt-") as tmp:
         for legacy in [None] + ([args.legacy_server.resolve()] if args.legacy_server else []):

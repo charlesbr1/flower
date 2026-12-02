@@ -95,8 +95,8 @@ impl<T> Displaced<T> {
     }
 }
 
-/// An initially empty map needs no undo buffer: truncating its tail just
-/// removes each affected key, even when the statement wrote one key twice.
+/// Initially empty overlays need no saved values. Rollback removes every
+/// key touched by the statement, including keys written more than once.
 pub(crate) struct WriteUndo {
     records: Option<Displaced<Option<Vec<u8>>>>,
     indexes: Option<Displaced<bool>>,
@@ -134,7 +134,7 @@ pub struct Deletion {
     pub permanent: bool,
 }
 
-/// Keep the public deletion event and the historical journal footprint stable.
+/// Deletion event with SQL origin flags packed into the event's padding.
 #[derive(Clone, Debug)]
 struct StagedDeletion {
     collection: u32,
@@ -705,9 +705,8 @@ impl Staged {
         }
     }
 
-    // The statement staged only records, index entries and deletion events.
-    // Reuse its journal keys to restore just those overlay entries. Replaying a
-    // potentially much larger prefix of unrelated guest writes is unbounded.
+    // Restore only the statement's entries. The enclosing mutation may
+    // already contain an arbitrarily large journal.
     fn truncate_statement(&mut self, point: &Savepoint, mut undo: WriteUndo) {
         for op in self.journal.drain(point.journal..).rev() {
             match op {
@@ -1299,8 +1298,7 @@ mod tests {
 
         session.push_savepoint();
         let mut undo = session.staged.write_undo();
-        // The first two keys are fresh in both nonempty maps. A successful
-        // statement ending here would not have allocated either undo buffer.
+        // Fresh keys in nonempty maps must leave both undo buffers unallocated.
         for key in [2, 3] {
             undo.record(session.staged.replace_record(1, vec![key], None));
             undo.index(

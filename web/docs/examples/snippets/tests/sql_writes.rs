@@ -1,4 +1,4 @@
-//! Exercise the guide's task schema, typed write and secondary indexes in Wasm.
+//! Indexed task writes and replication through the Wasm host.
 use doc_snippets::collections::{
     DueBetweenArgs, Priority, Project, PutProjectArgs, PutTaskArgs, ReassignTasksArgs,
     RemoveTasksArgs, Task,
@@ -11,8 +11,6 @@ use flower_engine::{
 use flower_sdk::{FlowerType, Value};
 use std::path::Path;
 
-// A follower receives only the validated journal. Its runtime is used for
-// queries and admission of a retried request after the journal is applied.
 fn replicate(
     engines: &mut [Engine; 2],
     position: &mut u64,
@@ -62,9 +60,9 @@ fn task_write_example_runs_in_wasm() {
     );
     let wasm =
         std::fs::read(target.join("wasm32-unknown-unknown/release/doc_snippets.wasm")).unwrap();
-    let paths = ["leader", "follower"]
-        .map(|role| target.join(format!("example-{role}-{}.redb", std::process::id())));
-    let mut engines = paths.each_ref().map(|db| {
+    let stores = tempfile::tempdir().unwrap();
+    let mut engines = ["leader", "follower"].map(|role| {
+        let db = stores.path().join(role);
         let mut runtime = WasmBackend::new().unwrap();
         runtime.register("app", &wasm).unwrap();
         let manifest = runtime.manifest("app").unwrap();
@@ -208,10 +206,6 @@ fn task_write_example_runs_in_wasm() {
         assert_eq!(u32::decode(count).unwrap(), 2);
         assert_eq!((receipt.position, receipt.revision), (position, revision));
         assert_eq!(engine.reader().revision(b"db").unwrap(), revision);
-    }
-    drop(engines);
-    for db in paths {
-        std::fs::remove_file(db).unwrap();
     }
 }
 

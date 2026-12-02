@@ -14,17 +14,14 @@ use crate::{
     payload_size, validate_budget,
 };
 
-/// Collection named by a syntactically valid write. Read-only entry points
-/// deliberately use the SELECT parser instead.
+/// Return the target collection of a syntactically valid UPDATE or DELETE.
 pub fn write_collection(statement: &str) -> Result<String> {
     Ok(parse::parse_write(statement)?.collection)
 }
 
-// A deployment can narrow collection schemas without rewriting historical
-// rows. Only the bound argument contract proves what a selector may contain.
-// Numeric secondary components are rendered from the decoded row, but signed
-// zeros have different bytes. Physical primary keys undergo another JSON
-// decode on read; even a nonzero integer may have a fractional key alias.
+// Redeployment can narrow schemas without rewriting old rows. Use the
+// parameter type to exclude signed zero from numeric indexes. Numeric
+// primary keys can also round during decoding and alias a different key.
 fn exact_parameter(schema: Schema, primary: bool) -> bool {
     match crate::inner(schema) {
         number @ (Schema::Int { .. } | Schema::Number { .. }) => {
@@ -186,7 +183,7 @@ impl WritePlan {
         Ok(())
     }
 
-    /// The host dispatches by the bound operation, never by caller-supplied SQL.
+    /// The operation bound at deployment.
     pub fn operation(&self) -> WriteOperation {
         match self.action {
             WriteAction::Update(_) => WriteOperation::Update,
@@ -202,11 +199,6 @@ impl WritePlan {
     /// Limits on input candidates, logical bytes and work.
     pub fn budget(&self) -> SqlBudget {
         self.filter.budget()
-    }
-
-    /// Maximum number of directly targeted rows. Overflow fails the whole statement.
-    pub fn targets(&self) -> u32 {
-        self.targets
     }
 
     /// Validate parameters and resolve an exact primary key or index bucket.
@@ -323,20 +315,9 @@ impl WriteSelector<'_> {
         self.charge_staged_bytes(payload_size(key).saturating_add(128))
     }
 
-    /// Bound the temporary post-image and staging work before cloning any
-    /// assignment values. Reusing the same parameter for several fields costs
-    /// its full size for every assignment, on every target.
-    pub fn charge_update(&mut self, row: &Value, assignments: &[(&str, &Value)]) -> Result<()> {
-        self.charge_update_with_credit(row, assignments).map(|_| ())
-    }
-
-    /// Charge the post-image and return its logical encoding credit, excluding
-    /// entry overhead. The encoder only charges bytes beyond this credit.
-    pub fn charge_update_with_credit(
-        &mut self,
-        row: &Value,
-        assignments: &[(&str, &Value)],
-    ) -> Result<usize> {
+    /// Reserve the original row and each assignment before cloning them.
+    /// Return the bytes available to encode the new record, excluding entry overhead.
+    pub fn charge_update(&mut self, row: &Value, assignments: &[(&str, &Value)]) -> Result<usize> {
         let start = self.filter.bytes;
         self.charge_staged_bytes(payload_size(row).saturating_add(128))?;
         for (name, value) in assignments {
@@ -362,11 +343,6 @@ impl WriteSelector<'_> {
         let bytes = (self.filter.plan.budget.bytes as usize).saturating_sub(self.filter.bytes);
         let work = self.filter.work_limit.saturating_sub(self.filter.work());
         bytes.min(work as usize)
-    }
-
-    /// Reserve logical bytes for staged index keys and each encoded component.
-    pub fn charge_index_bytes(&mut self, bytes: usize) -> Result<()> {
-        self.charge_staged_bytes(bytes)
     }
 
     /// Work spent, including failed predicates or reservation attempts.

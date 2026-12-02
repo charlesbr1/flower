@@ -202,8 +202,7 @@ impl Rows for Layered<'_> {
     }
 }
 
-/// Keep only the next overlay entry buffered. A bounded visitor must be
-/// able to stop us before a large equality bucket is copied or traversed.
+/// Merge lazily so the visitor can stop before the rest of a bucket is read.
 fn walk_merged<'a>(
     base: &dyn Rows,
     staged: impl Iterator<Item = (&'a [u8], Option<&'a [u8]>)>,
@@ -579,8 +578,7 @@ mod tests {
             } else {
                 b"a".as_slice()
             };
-            // A second pull from the overlay would panic, even if a merger
-            // merely allocated a buffer and never passed it to the visitor.
+            // Detect read-ahead even when the visitor sees only one item.
             let staged = std::iter::once((key, Some(b"first".as_slice())))
                 .chain(std::iter::from_fn(|| panic!("read past a stopped walk")));
             let mut visits = 0;

@@ -300,7 +300,7 @@ pub struct ModuleDef {
     pub queues: Vec<crate::work_queue::QueueDecl>,
     /// Named SQL plans, rebound against local collection schemas at deployment.
     pub sql: HashMap<String, flower_sql::Plan>,
-    /// Module-local, indexed writes. Shared plans stay immutable across invocations.
+    /// Named write plans bound to this module's collections.
     pub sql_writes: HashMap<String, Arc<flower_sql::WritePlan>>,
 }
 
@@ -673,8 +673,8 @@ pub fn load_module(manifest: &Value) -> Result<ModuleDef> {
                 Some(Value::String(kind)) if kind == "write" => true,
                 _ => return Err(manifest_error("unknown SQL declaration kind")),
             };
-            // Keeping writes in the existing SQL declaration list makes older
-            // loaders reject their statement during deployment.
+            // The shared SQL declaration list lets older loaders reject
+            // unsupported writes at deployment.
             let collection = if writing {
                 flower_sql::write_collection(statement)
             } else {

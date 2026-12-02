@@ -171,8 +171,7 @@ mod tests {
 
     #[test]
     fn legacy_fractional_primary_key_can_decode_as_a_nonzero_integer() {
-        // op_set normalizes the caller's text, then validates the decoded
-        // physical key. With the production codec both keys fit an int schema.
+        // Set validates the key after canonicalization and decoding.
         let key = canonicalize_key(b"1.9999999999999996170").unwrap().unwrap();
         let other = canonicalize_key(b"2").unwrap().unwrap();
         assert_ne!(key, other);
@@ -182,8 +181,7 @@ mod tests {
                 assert_eq!(decoded, parse_value(&other).unwrap());
                 assert!(flower_sdk::schema::v::int().build().is(&decoded));
             }
-            // Workspace builds may unify serde_json's float_roundtrip feature
-            // through flower-bench. Keep the same deployment proof in both.
+            // With serde_json/float_roundtrip the fractional key stays distinct.
             b"1.9999999999999996" => assert_eq!(decoded, Value::Number(1.9999999999999996)),
             _ => panic!("unexpected physical key {key:?}"),
         }

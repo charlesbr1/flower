@@ -39,16 +39,19 @@ pub struct Package {
 /// A build target of a package.
 #[derive(Debug, Deserialize)]
 pub struct Target {
-    // Library kinds reflect crate types, whereas an example that emits a
-    // cdylib has kind "example" and is not built by Cargo's --lib.
     pub kind: Vec<String>,
+}
+
+impl Target {
+    // Cargo's --lib excludes examples, even those with crate-type = ["cdylib"].
+    fn is_cdylib(&self) -> bool {
+        self.kind.iter().any(|kind| kind == "cdylib")
+    }
 }
 
 impl Package {
     fn guest(&self) -> bool {
-        self.targets
-            .iter()
-            .any(|target| target.kind.iter().any(|kind| kind == "cdylib"))
+        self.targets.iter().any(Target::is_cdylib)
     }
 }
 
@@ -103,7 +106,7 @@ pub fn discover_artifact(messages: impl BufRead, package: &Package) -> Result<Pa
         let Some(target) = message.target else {
             continue;
         };
-        if !target.kind.iter().any(|kind| kind == "cdylib") {
+        if !target.is_cdylib() {
             continue;
         }
         paths.extend(message.filenames.into_iter().filter(|path| {
@@ -150,13 +153,12 @@ fn cargo() -> Command {
     Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
 }
 
-/// Keep the lock file in place: unlinking it lets a new caller lock a
-/// different inode while an earlier waiter still holds the old file open.
-fn lock_file(directory: &Path, name: &str) -> Result<std::fs::File, String> {
-    std::fs::create_dir_all(directory)
+/// Keep the lock file in place so every waiter locks the same inode.
+fn lock_file(directory: &Path, name: &str) -> Result<fs::File, String> {
+    fs::create_dir_all(directory)
         .map_err(|error| format!("creating {}: {error}", directory.display()))?;
     let path = directory.join(name);
-    let lock = std::fs::File::options()
+    let lock = fs::File::options()
         .read(true)
         .write(true)
         .create(true)
@@ -195,10 +197,8 @@ impl Build {
         let metadata: Metadata = serde_json::from_slice(&output.stdout)
             .map_err(|error| format!("decoding cargo metadata: {error}"))?;
         let package = select_package(&metadata, self.package.as_deref())?;
-        // A cdylib's Cargo filename is its library name. Two packages can
-        // share that name, and a fresh build can report the other one's Wasm
-        // even when the builds run sequentially. Isolate that namespace
-        // under Cargo's configured target and intermediate directories.
+        // Cargo names a cdylib after its library. Give each package its own
+        // build directories so another package with that name cannot replace it.
         let build_root = metadata
             .build_directory
             .as_deref()
@@ -214,8 +214,7 @@ impl Build {
         }
         let namespace = Path::new("flower-build").join(hex(&identity.finalize()));
         let target = metadata.target_directory.join(&namespace);
-        // Feature variants share the final filename. Hold this lock through
-        // copying, including after Cargo releases its own build lock.
+        // Feature variants share a filename. Keep it locked through the copy.
         let _build_lock = lock_file(&target, ".lock")?;
         let mut command = cargo();
         command
@@ -532,8 +531,7 @@ pub fn describe_bindings(manifest: &serde_json::Value) -> String {
     }
 }
 
-/// Preserve the existing file's write-access check and mode, including
-/// when it is also linked from elsewhere. Only the staged inode is written.
+/// Check access and preserve the destination's mode without writing through its links.
 fn stage_output(path: &Path, destination: &Path, contents: &[u8]) -> io::Result<()> {
     let mut file = fs::File::create(path)?;
     match fs::metadata(destination) {
@@ -554,9 +552,8 @@ fn stage_output(path: &Path, destination: &Path, contents: &[u8]) -> io::Result<
     file.sync_all()
 }
 
-/// Publish only fully written files. Keep the previous manifest on the
-/// same filesystem until the Wasm rename succeeds. The caller holds the
-/// output lock, so rollback cannot overwrite another Flower publication.
+/// Hold the output lock while publishing both files so a failed Wasm rename
+/// can restore the previous manifest.
 fn publish_outputs(
     staged: tempfile::TempDir,
     wasm_path: &Path,

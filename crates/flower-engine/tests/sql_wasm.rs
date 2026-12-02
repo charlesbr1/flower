@@ -6,8 +6,7 @@ use flower_engine::{
 };
 use flower_sdk::Value;
 
-// A release qualification can replay this entire test with a previously
-// built guest. The normal suite builds the current SDK example.
+// The artifact override exercises older guests against the current host.
 fn read_example() -> Vec<u8> {
     if let Some(artifact) = std::env::var_os("FLOWER_TEST_SQL_READ_WASM") {
         return std::fs::read(artifact).expect("prebuilt sql-queries Wasm");

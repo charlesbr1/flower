@@ -1073,9 +1073,8 @@ fn rounds(host: &mut Host, write: Option<&WriteTxn>) -> OpResult<()> {
         if let Some(write) = write {
             apply_slice(host, write, applied, len)?;
         }
-        // A hook can restore an earlier image under different references or
-        // remove the same row twice. Settle every new journal slice. Triggers
-        // and deletion hooks keep their own firing and delivery state.
+        // A hook can restore an earlier image or delete the same row again.
+        // Each new journal slice needs its own reference checks.
         let (fresh, fresh_index) = gather_slice(&host.session.staged, applied, len)?;
         applied = len;
         round += 1;
@@ -1150,8 +1149,8 @@ fn gather_slice(
     from: usize,
     to: usize,
 ) -> OpResult<(Vec<RecordChange>, Vec<IndexChange>)> {
-    // A trigger can observe what an earlier trigger wrote. Emit changes in
-    // journal order, using the sets only for membership, never for iteration.
+    // Triggers can observe earlier triggers' writes. Preserve first-touch
+    // journal order when deduplicating changes.
     let mut keys = HashSet::new();
     let mut entries = HashSet::new();
     let mut records = Vec::new();
@@ -1216,8 +1215,8 @@ fn settle_pending(host: &mut Host) -> OpResult<()> {
     Ok(())
 }
 
-/// A guest may catch the ABI error inside a successful trigger or retention
-/// callback. Poison still aborts before another callback or publication.
+/// A callback can return success after catching a host error. Check for
+/// poison before running another callback or committing.
 fn finish_commit_callback(
     host: &mut Host,
     outcome: OpResult<Result<Value, CallFailure>>,

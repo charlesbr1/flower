@@ -1,6 +1,4 @@
-//! SQL DELETE pays for referring keys and images at commit, including later
-//! generations of a cascade. The same data remains removable by a pre-existing
-//! Rust mutation with its original execution budget.
+//! Compare fuel accounting for SQL and ordinary Rust deletes across a cascade.
 extern crate alloc;
 
 use flower_engine::{

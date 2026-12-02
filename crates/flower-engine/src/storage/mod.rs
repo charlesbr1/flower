@@ -886,8 +886,36 @@ impl ReadTxn {
         })
     }
 
-    /// Stream just keys for metered foreign-key actions. The callback decides
-    /// when to stop and charges each key before decoding or retaining it.
+    /// Tombstones cost work even though the merged visitor skips them. An
+    /// oversized speculative range must be retried on materialized state,
+    /// even if the caller catches the budget error.
+    fn admit_overlay_range(
+        &self,
+        which: SnapshotTable,
+        lower: &[u8],
+        upper: Option<&[u8]>,
+        limit: usize,
+    ) -> bool {
+        if let Source::Overlay(_, overlay) = &self.source
+            && self.reads.is_some()
+        {
+            let entries = overlay.table(which);
+            let upper = upper.map_or(Bound::Unbounded, Bound::Excluded);
+            if entries.len() > limit
+                && entries
+                    .range::<[u8], _>((Bound::Included(lower), upper))
+                    .nth(limit)
+                    .is_some()
+            {
+                self.record_untracked();
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Visit foreign-key entries by key. Each visitor charges a key before
+    /// decoding or retaining it.
     pub(crate) fn visit_fk_keys(
         &self,
         which: SnapshotTable,
@@ -896,22 +924,8 @@ impl ReadTxn {
         overlay_limit: usize,
         mut visit: impl FnMut(&[u8]) -> Result<bool>,
     ) -> Result<()> {
-        // Hidden overlay tombstones cost a walk too. A provisional refusal
-        // forces re-preparation on the materialized state.
-        if let Source::Overlay(_, overlay) = &self.source
-            && self.reads.is_some()
-        {
-            let entries = overlay.table(which);
-            let upper = upper.map_or(Bound::Unbounded, Bound::Excluded);
-            if entries.len() > overlay_limit
-                && entries
-                    .range::<[u8], _>((Bound::Included(lower), upper))
-                    .nth(overlay_limit)
-                    .is_some()
-            {
-                self.record_untracked();
-                return Err(Error::Budget);
-            }
+        if !self.admit_overlay_range(which, lower, upper, overlay_limit) {
+            return Err(Error::Budget);
         }
         with_table!(self, which, |table| table.walk(
             lower,
@@ -935,9 +949,8 @@ impl ReadTxn {
         if let Source::Overlay(_, overlay) = &self.source
             && self.reads.is_some()
         {
-            // The first live overlay row, or an earlier base row, ends this
-            // probe. Counting the whole remaining collection on each length
-            // seek could revisit an unrelated live tail quadratically.
+            // Count tombstones only up to the first live overlay key. Each
+            // occupied length triggers a new probe.
             let end = upper.map_or(Bound::Unbounded, Bound::Excluded);
             let mut hidden = overlay
                 .table(which)
@@ -987,24 +1000,8 @@ impl ReadTxn {
     ) -> Result<Option<Vec<Vec<u8>>>> {
         let scope = index_prefix(db, index, components)?;
         let end = prefix_end(&scope);
-        // A speculative overlay can contain arbitrarily many deletions
-        // invisible to the merged-row visitor. Stop after limit + 1 physical
-        // entries and retry on the materialized state. Invalidate the read set
-        // even if the guest catches this provisional budget failure.
-        if let Source::Overlay(_, overlay) = &self.source
-            && self.reads.is_some()
-        {
-            let entries = overlay.table(SnapshotTable::IndexEntries);
-            let upper = end.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
-            if entries.len() > limit
-                && entries
-                    .range::<[u8], _>((Bound::Included(scope.as_slice()), upper))
-                    .nth(limit)
-                    .is_some()
-            {
-                self.record_untracked();
-                return Ok(None);
-            }
+        if !self.admit_overlay_range(SnapshotTable::IndexEntries, &scope, end.as_deref(), limit) {
+            return Ok(None);
         }
         with_table!(self, SnapshotTable::IndexEntries, |table| {
             let mut keys = Vec::new();
@@ -1012,9 +1009,8 @@ impl ReadTxn {
             let walk = table.walk(&scope, end.as_deref(), false, &mut |full, _| {
                 used = used.saturating_add(full.len()).saturating_add(128);
                 if keys.len() >= limit || used > bytes {
-                    // A normal early stop records the entire stopping key.
-                    // Refuse via the error path so the certificate covers the
-                    // small bucket range without copying the oversized key.
+                    // The error path records the bucket range. A normal stop
+                    // would copy the oversized key into the read certificate.
                     return Err(Error::Budget);
                 }
                 keys.push(decode_record_suffix(full, scope.len())?);

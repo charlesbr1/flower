@@ -209,9 +209,8 @@ pub(crate) fn can_contain_number(schema: flower_sdk::schema::Schema) -> bool {
     }
 }
 
-/// Some stored floats change by one ULP on each decode/re-encode cycle.
-/// Carry over untouched fields verbatim so assigning another column cannot
-/// change their values, indexes or policy visibility.
+/// Copy untouched fields as raw JSON so a float retains its stored value
+/// and index key across updates.
 pub(crate) fn patch_wire_fields<'a>(
     stored: &[u8],
     assignments: impl IntoIterator<Item = (&'a str, &'a Value)>,
@@ -414,8 +413,7 @@ impl<'a> Host<'a> {
     }
 
     fn route(&mut self, op: u8, input: &[u8]) -> OpResult<Payload> {
-        // The write opcode accepts caller-provided parameters even if the
-        // plan name or envelope is invalid. Meter decoding before allocating.
+        // Charge write arguments before decoding, including malformed calls.
         let fuel = if op == HostOp::SqlWrite as u8 {
             FUEL_OP.saturating_add(input.len() as u64)
         } else {
@@ -1596,8 +1594,7 @@ impl<'a> Host<'a> {
         new: Option<&[u8]>,
     ) -> OpResult<()> {
         let old = self.read_record(collection, key)?;
-        // Decode one frame at a time: an ordinary set need not retain both
-        // full records just to extract their index components.
+        // Decode one image at a time to bound peak memory for ordinary writes.
         self.maintain_indexes_from(
             module,
             def,

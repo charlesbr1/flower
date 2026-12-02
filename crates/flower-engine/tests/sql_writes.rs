@@ -431,7 +431,7 @@ fn denial_after_the_first_target_rolls_back_only_the_statement() {
     for key in ["before", "after"] {
         assert_eq!(f.read("marker", id(key)), Value::from("outside"));
     }
-    // Both index journals must have rolled back too.
+    // Check both the old and new index buckets after rollback.
     assert_eq!(
         f.exec("move", group(Some("dest"))).unwrap(),
         Value::Number(0.0)
@@ -603,9 +603,7 @@ fn query_contexts_can_only_explain_even_when_nested_inside_a_mutation() {
         flower_sql::SQL_INVALID
     );
     assert!(f.exec("move", id("bad")).is_err());
-    // The calling module must have declared the plan itself. A method
-    // using the same raw opcode and plan name cannot borrow another module's
-    // deployment, even while executing a genuine mutation.
+    // The same opcode and plan name in another module must fail.
     static OTHER: flower_sdk::App = flower_sdk::App::new(&[&app::EXEC]);
     let other = NativeRuntime::new(&OTHER);
     f.engine
@@ -682,8 +680,7 @@ fn index_rendering_stops_at_the_statement_ceiling_before_exhausting_outer_fuel()
 #[test]
 fn replicated_effect_bound_accepts_exact_size_and_rejects_one_byte_over() {
     use flower_engine::{engine::PrepareOutcome, patch};
-    // The effect ceiling configures a whole server process. Isolate it from
-    // other concurrently running tests and preserve the ordinary default.
+    // Set the process-wide effect ceiling in a child test process.
     const CHILD: &str = "FLOWER_TEST_SQL_WRITE_EFFECTS";
     let name = "replicated_effect_bound_accepts_exact_size_and_rejects_one_byte_over";
     if std::env::var_os(CHILD).is_none() {

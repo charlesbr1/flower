@@ -107,7 +107,7 @@ pub enum HostOp {
     Sql = 35,
     /// Bind and execute/explain request-time SQL through a declared endpoint.
     SqlDynamic = 36,
-    /// Named, deployment-bound set write. 0x57 is its stable one-byte ABI tag.
+    /// Execute or explain a named, deployment-bound SQL write.
     SqlWrite = 0x57,
 }
 

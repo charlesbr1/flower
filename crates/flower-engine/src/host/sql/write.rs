@@ -1,5 +1,4 @@
-//! Bound SQL writes share the SQL reader's bounded probes and the mutation
-//! lane's ordinary admission, indexes, savepoints and commit-time effects.
+//! Named SQL writes freeze their targets before staging any changes.
 
 use super::*;
 use flower_sdk::schema::Schema;
@@ -14,7 +13,7 @@ struct Target {
 impl Host<'_> {
     pub(in crate::host) fn op_sql_write(&mut self, args: Value) -> OpResult<Value> {
         let args = expect_array(args, 3, "SQL write takes [plan, params, explain]")?;
-        let name = expect_str(&args[0], "SQL write plan")?;
+        let plan_name = expect_str(&args[0], "SQL write plan")?;
         let Value::Bool(explain) = args[2] else {
             return Err(fail(flower_sql::SQL_INVALID, "SQL explain must be boolean").into());
         };
@@ -25,7 +24,7 @@ impl Host<'_> {
         let plan = self
             .descriptors
             .get(&module)
-            .and_then(|module| module.sql_writes.get(name))
+            .and_then(|module| module.sql_writes.get(plan_name))
             .cloned()
             .ok_or_else(|| {
                 fail(
@@ -37,14 +36,10 @@ impl Host<'_> {
             return Ok(plan.explain());
         }
         let name = plan.collection();
-        self.check_read(&module, name, false)?;
-        self.check_write_target(&module, name)?;
         self.policy
             .allow_write(self.session.principal.as_ref(), &module, name)?;
         let params = &args[1];
         let budget = plan.budget();
-        // route charged the actual argument bytes before decoding; rejecting
-        // a small invalid argument need not consume a large plan's ceiling.
         let access = plan.access(params)?;
         if matches!(access, flower_sql::Access::CollectionScan) {
             return Err(fail(
@@ -78,8 +73,7 @@ impl Host<'_> {
                     _ => false,
                 };
             let mut targets = Vec::new();
-            // The input is ordered by canonical primary key. Finish testing
-            // every WHERE on the same overlay, before admission or staging.
+            // Select against one overlay, in canonical primary-key order.
             for (key, stored) in input.rows {
                 let parsed_key = parse_value(&key)?;
                 let row = parse_value(&stored)?;
@@ -111,10 +105,8 @@ impl Host<'_> {
                 let previous = parse_value(&target.stored)?;
                 let json = match plan.operation() {
                     WriteOperation::Update => {
-                        // An index can still contain keys admitted by a former
-                        // module version. A unitary set checks today's schema.
-                        // A decoded string already proves the unconstrained
-                        // string contract without allocating a validation path.
+                        // Indexed keys may predate the active schema. A decoded
+                        // string already satisfies an unconstrained string key.
                         if !matches!(
                             (&def.key_schema, &target.parsed_key),
                             (
@@ -128,7 +120,7 @@ impl Host<'_> {
                         ) {
                             Self::validate_record_key(def, &target.parsed_key)?;
                         }
-                        let credit = selector.charge_update_with_credit(&previous, &assignments)?;
+                        let credit = selector.charge_update(&previous, &assignments)?;
                         let next = assigned_value(previous.clone(), &assignments)?;
                         if let Some(policy) = guard.as_deref() {
                             self.admit_assignments(
@@ -162,8 +154,7 @@ impl Host<'_> {
                                 Some(&previous),
                             )?
                         {
-                            // This row was visible to the frozen selection. A
-                            // subsequent admission failure must abort the batch.
+                            // A denied row in the frozen selection aborts the batch.
                             return Err(fail(
                                 codes::ACCESS_DENIED,
                                 "access policy denies this delete",
@@ -174,9 +165,8 @@ impl Host<'_> {
                     }
                 };
                 if !def.indexes.is_empty() {
-                    // Index the stored representation just as a unitary set
-                    // does. The storage decoder and the ABI need not round an
-                    // arbitrary binary floating-point value in the same way.
+                    // Derive index keys from stored JSON. Decoding it can
+                    // round a float differently from the value in the ABI.
                     let indexed = json.as_deref().map(parse_value).transpose()?;
                     self.maintain_indexes_from(
                         &module,
@@ -185,11 +175,10 @@ impl Host<'_> {
                         Some(&previous),
                         indexed.as_ref(),
                         |image, fields| {
-                            // Even one secondary index can repeat a large component.
-                            selector.charge_index_bytes(target.key.len().saturating_add(128))?;
+                            selector.charge_staged_bytes(target.key.len().saturating_add(128))?;
                             index_parts(image, fields, fields.len().min(8), |value| {
                                 bounded_index_part(value, selector.remaining_staged_bytes(), |n| {
-                                    Ok(selector.charge_index_bytes(n)?)
+                                    Ok(selector.charge_staged_bytes(n)?)
                                 })
                             })
                         },
@@ -214,8 +203,7 @@ impl Host<'_> {
             }
             Ok(Value::Number(count as f64))
         })();
-        // Roll back even when final accounting exhausts invocation fuel.
-        // pop_savepoint restores staged effects; work and observed reads stay.
+        // Final fuel exhaustion also rolls back the statement's staged effects.
         let outcome = self
             .session
             .spend(selector.work().into())
@@ -236,9 +224,8 @@ fn assigned_value(mut previous: Value, assignments: &[(&str, &Value)]) -> OpResu
     Ok(previous)
 }
 
-/// Render directly into the staging buffer. charge_update already reserved
-/// the logical image. Charge only the part that grows beyond it on the wire,
-/// before retaining each fragment (escaped strings and expanded floats).
+/// Charge encoded bytes beyond the reserved logical image before appending
+/// each fragment. Escaping a string or formatting a float can expand it.
 fn encode_update(
     next: &Value,
     assignments: &[(&str, &Value)],

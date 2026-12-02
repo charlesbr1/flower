@@ -1068,8 +1068,8 @@ impl Folded {
         Ok(next)
     }
 
-    /// Check the final stored image. Explicit writes to a field must be
-    /// authorized even when its hidden value coincides with the assignment.
+    /// Check row and field rules on the post-image. Forced fields require
+    /// write access even when their values match the stored row.
     #[allow(clippy::too_many_arguments)]
     fn authorize_put(
         &self,
@@ -1295,9 +1295,8 @@ impl<'a> Host<'a> {
         })
     }
 
-    /// Admit a SQL UPDATE whose post-image already retains every unassigned
-    /// field, including ones hidden from the predicate. Every named target
-    /// field requires write access; guessing a hidden value cannot bypass it.
+    /// UPDATE retains unassigned fields. Check every named assignment so
+    /// guessing a hidden value cannot bypass its write rule.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn admit_assignments(
         &mut self,

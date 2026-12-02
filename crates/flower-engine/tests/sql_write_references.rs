@@ -85,8 +85,7 @@ mod app {
     #[collection(name = "audit", key = String, value = Value)]
     pub struct Audit;
 
-    // As in the SDK retention fixture, the hook archives the exact removed
-    // image. Two registrations let us distinguish direct and cascaded deletes.
+    // Archive direct and cascaded deletes under their source collections.
     fn keep(ctx: &mut Ctx<'_, '_>, deletion: &DeletedRow) -> Result<()> {
         let id = String::decode(deletion.key.clone())?;
         if deletion.collection == "children" && id == "restored" {
@@ -248,7 +247,7 @@ mod app {
             },
         )?;
         if hold {
-            // The final commit must still enforce the unsuccessful hook.
+            // Final settlement must retry the rejected retention hook.
             let error = settle(ctx).unwrap_err();
             assert_eq!(error.code, "retention_blocked");
             return Ok(false);
@@ -424,8 +423,8 @@ fn aborted_settlement_preserves_pending_deletion_hooks() {
         panic!("expected successful nested rollback to prepare");
     };
     assert_eq!(prepared.outcome.unwrap(), Value::Bool(true));
-    // A durable participant also fences the branch read only by the nested
-    // call which was rolled back, and the original index selection.
+    // A prepared participant must guard the rolled-back call's reads and
+    // the original index bucket against concurrent writes.
     use flower_engine::{
         engine::MultiStep,
         storage::{

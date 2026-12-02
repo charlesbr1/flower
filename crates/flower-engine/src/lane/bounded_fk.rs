@@ -1,6 +1,5 @@
-//! Meter the physical fanout of a bounded SQL deletion at commit time. The
-//! direct target ceiling belongs to the statement; descendants instead share
-//! the remaining invocation fuel. Every retained key costs at least 128 units.
+//! Charge foreign-key actions after a bounded DELETE to the invocation's
+//! remaining fuel. The statement's target limit applies only to direct rows.
 use super::*;
 use crate::storage::{SnapshotTable, keys::*};
 
@@ -35,8 +34,8 @@ pub(super) struct Origins {
 }
 
 impl Origins {
-    /// Index only bounded removals, once per FK round, and only when an
-    /// incoming reference exists. Ordinary-only transactions allocate nothing.
+    /// Track the latest origin of each deleted key. Consume each new journal
+    /// entry once, when an incoming reference needs its origin.
     pub(super) fn contains(&mut self, host: &mut Host, id: u32, key: &[u8]) -> OpResult<bool> {
         if !host.session.staged.has_bounded_deletion() {
             return Ok(false);
@@ -63,8 +62,7 @@ impl Origins {
     }
 }
 
-/// Like ordinary index maintenance, use the stored JSON representation. Charge
-/// every retained component while assembling even a single composite entry.
+/// Build index components from stored JSON and charge each one before staging.
 pub(super) fn stage_indexes(
     host: &mut Host,
     module: &str,
@@ -100,8 +98,8 @@ pub(super) fn stage_indexes(
     outcome
 }
 
-/// A caught outer failure still consumes completed work. On exhaustion spend
-/// all remaining fuel and fail fatally, as for any other invocation work.
+/// Charge completed work on success or failure. A storage walk that exceeds
+/// its allowance consumes the remaining fuel and aborts the invocation.
 pub(super) fn metered<T>(
     host: &mut Host<'_>,
     f: impl FnOnce(&Host<'_>, &mut Work) -> OpResult<T>,
@@ -188,9 +186,8 @@ pub(super) fn index_entries(
         .collect())
 }
 
-/// Collect only matching key bytes, never fetch a child's document merely to
-/// find its key. Length-prefixed record encoding requires one seek per occupied
-/// length. A cursor probing the next length does not retain the probed row.
+/// Find matching child keys with one seek per occupied key length. Read
+/// only the length prefix when locating the next group.
 pub(super) fn key_prefix(
     host: &Host<'_>,
     work: &mut Work,

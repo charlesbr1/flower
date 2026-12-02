@@ -1,5 +1,5 @@
-//! One benchmark contract shared by each set operation. Candidate membership is
-//! immutable during a sample. Preparation diagnostics are outside the timer.
+//! Compare SQL and Rust writes on the same target rows. Collect allocation and
+//! read diagnostics outside the timed samples.
 use crate::{allocations, support};
 use flower_engine::{
     engine::{CallOptions, Engine, MultiStep, MutationOptions, PrepareOutcome},
@@ -32,9 +32,7 @@ fn diagnostic(
         panic!("expected prepared patch")
     };
     let patch = decode_patch(&prepared.patch).unwrap();
-    // The distributed participant read recorder exposes physical table lookups
-    // and ranges. It uses the same method on a fresh snapshot; deduplicated
-    // lookups count distinct rows, not repeated calls to the same storage key.
+    // Measure the method's distinct row lookups and index ranges on a fresh snapshot.
     let step = MultiStep {
         db: b"db".to_vec(),
         module: "app".into(),
@@ -121,9 +119,7 @@ pub fn isolated(op: &Operation) {
             rust_patch, sql_patch,
             "same result and byte-identical committed effects"
         );
-        // A prepare-only series exposes CPU differences below the durable
-        // commit floor. Neither prepare publishes, so all samples see the same
-        // original state and the same index bucket.
+        // Time preparation on an unchanged index bucket before measuring commits.
         let mut prep = [Vec::new(), Vec::new()];
         for sample in 0..rounds + 5 {
             for index in [sample % 2, 1 - sample % 2] {

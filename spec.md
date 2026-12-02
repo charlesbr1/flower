@@ -291,7 +291,7 @@ The direct runtime dependencies are:
 
 The client supports the Wasm bundle/admin deployment path; the server hashes artifacts with `content_identity` when the deploy omits an identity.
 
-Native-client development dependencies are the server, cluster, engine and SDK path crates plus `openraft`, `async-trait`, `tempfile`, Tokio `net`, and `hyper`, `hyper-util`, `http-body-util` and `tokio-rustls` for a local TLS and HTTP/2 test server (with the peer-TLS test certificates copied under `tests/fixtures/tls`). They are test/build scope, not extra guest capabilities.
+Native-client tests use the server, cluster, engine and SDK path crates. Transport tests use Hyper and Tokio Rustls for the local HTTP/2 server. The conformance helper uses `rcgen` and `tempfile` to issue short-lived localhost certificates for each test.
 
 #### `flower-worker` 0.1.0: native queue workers
 
@@ -301,7 +301,7 @@ The crate runs `run_queue_worker` over any `QueueClient` (`FlowerClient` impleme
 
 #### `cargo-flower` 0.1.0: operator tooling and serving
 
-Direct dependencies are path `flower-server`, `flower-client`, `flower-cluster`, `flower-engine`, `flower-sdk`, `flower-crypto` and `flower-backup`, plus `clap` `4` with `derive,env`, `openraft` `0.9`, `serde` `1` (derive, for Cargo's JSON messages), `serde_json` `1`, `sha2` `0.10` (artifact digests) and Tokio `1` with `rt-multi-thread,macros,signal`. `tempfile` and Tokio `process,io-util,time` are development dependencies for subprocess tests.
+Direct dependencies are path `flower-server`, `flower-client`, `flower-cluster`, `flower-engine`, `flower-sdk`, `flower-crypto` and `flower-backup`, plus `clap` `4` with `derive,env`, `openraft` `0.9`, `serde` `1` (derive, for Cargo's JSON messages), `serde_json` `1`, `sha2` `0.10` (artifact digests) and Tokio `1` with `rt-multi-thread,macros,signal`. The CLI uses `tempfile` to stage build artifacts before publishing them. Subprocess tests also enable Tokio process and I/O support.
 
 Contract inspection, diffs, `build` and `plan` link the engine core (and its wasmtime backend) and need no operating cluster. Serving links the server and cluster crates. The tool reports string errors to stderr with a nonzero exit; there is no `anyhow` dependency.
 
@@ -729,9 +729,16 @@ complete results at one pinned snapshot, including staged writes; it has no
 pagination or value-ordered index ranges. `explain(ctx)` and offline
 `cargo flower sql-explain --manifest FILE --plan NAME` expose the plan and its
 configured limits, distinguishing the proven one-row point bound from bounded
-nonunique equality buckets. Host operation 35 and decimal schemas were introduced
-in state machine contract 10. The member and backup value format identifies the
-JSON number decoder used for stored indexes (4 for default, 5 for float_roundtrip).
+nonunique equality buckets. Named reads use host operation 35. The member and
+backup value format identifies the JSON number decoder used for stored indexes
+(4 for default, 5 for float_roundtrip).
+
+Named `SqlWrite<Params>` plans use host operation `0x57`. A mutation can
+UPDATE or DELETE rows selected by exact primary-key or complete index equality.
+The host freezes visible targets before staging changes. A successful statement
+returns the number of direct targets, and a recoverable failure rolls back the
+statement's writes. Bounded writes require state-machine contract `0x5706`.
+
 See [SQL.md](SQL.md) for exact semantics, compatibility and deferred features.
 
 ### One declaration per operation

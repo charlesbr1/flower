@@ -208,18 +208,8 @@ pub fn compatibility() -> &'static Compatibility {
         // read footprints; managed X25519 shared handles scoped to each invocation.
         // 12: participant footprints certify cached derived sources;
         // receipt and snapshot-backed queue/timer conflicts are precise.
-        // 0x5701: module-local indexed UPDATE plans. This branch uses a
-        // distinct contract for its SQL-write ABI (0x57); independently
-        // developed SQL extensions must negotiate a combined contract.
-        // 0x5702: indexed DELETE plans use the same local write ABI.
-        // 0x5703: stricter exact-write proofs, bounded rollback and fuel
-        // accounting, and fatal errors take precedence over a guest failure.
-        // 0x5704: unambiguous bounded write selectors, post-image pattern
-        // checks, and transactional settlement of triggers and retention.
-        // 0x5705: historical selector types, encoded UPDATE byte ceilings,
-        // and foreign-key validation on every new settlement round.
-        // 0x5706: identical numeric FK lookups in both directions, stable SET NULL
-        // images, bounded index encoding and symmetric nullable comparisons.
+        // Replicas must agree on indexed write selection, execution limits,
+        // statement rollback and commit-time foreign-key actions.
         state_machine: 0x5706,
         snapshot_format: SYNC_SNAPSHOT_VERSION,
         // 2: `$queue` rows split into ready (scope, priority, turn,
@@ -232,10 +222,8 @@ pub fn compatibility() -> &'static Compatibility {
         // (`flower_engine::storage::codec::OutcomeTime`) behind a flag.
         // 4: the time follows the code identity with no flag, and the
         // decoder refuses format 3's flag as corrupt.
-        // Cargo can unify serde_json's float_roundtrip feature through another
-        // dependency. Identical record bytes can then produce different
-        // numeric index keys. Identify the decoder actually linked into the
-        // engine, even when the final application selected the feature.
+        // Cargo feature unification can change how serde_json rounds indexed
+        // numbers. The value format identifies the decoder linked into the engine.
         value_format: if flower_engine::json::numbers_roundtrip() {
             5
         } else {

@@ -62,6 +62,20 @@ impl Node {
         command: TxnCommand,
         first: Option<(Vec<u8>, u64)>,
     ) -> Result<Result<Value, Failure>, NodeError> {
+        if matches!(command, TxnCommand::DrainReceipts { .. }) {
+            return Err(NodeError::coded(
+                "receipt_drain",
+                "use a v2 host to coordinate group removal",
+            ));
+        }
+        self.propose_txn(command, first).await
+    }
+
+    pub(super) async fn propose_txn(
+        &self,
+        command: TxnCommand,
+        first: Option<(Vec<u8>, u64)>,
+    ) -> Result<Result<Value, Failure>, NodeError> {
         self.check_storage()?;
         self.forward_unless_leading()?;
         let queued = self

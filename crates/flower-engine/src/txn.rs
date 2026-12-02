@@ -57,22 +57,26 @@ pub const TXN_PLACEMENT: &str = "transaction_placement";
 const COORD_PREFIX: &[u8] = b"txn_coord\x00";
 const KEY_PREFIX: &[u8] = b"txn_key\x00";
 const PREP_PREFIX: &[u8] = b"txn_prep\x00";
+/// The last root reservation processed here. A successful seal rejects any
+/// subsequent start/prepare, including a request sent by a stale router.
+pub const RECEIPT_DRAIN_ROW: &[u8] = b"txn_receipt_drain_v1";
 const DONE_PREFIX: &[u8] = b"txn_done\x00";
 
 /// Whether a metadata row belongs to the v1 distributed-recovery transaction
 /// image. The name spans coordinator receipts, their ordinary key index,
 /// participant preparations and already applied decisions.
 pub fn is_recovery_row(name: &[u8]) -> bool {
-    [
-        COORD_PREFIX,
-        KEY_PREFIX,
-        PREP_PREFIX,
-        DONE_PREFIX,
-        RESTORED_RECEIPTS,
-        RESTORED_RECEIPT_FLOORS,
-    ]
-    .iter()
-    .any(|prefix| name.starts_with(prefix))
+    name == RECEIPT_DRAIN_ROW
+        || [
+            COORD_PREFIX,
+            KEY_PREFIX,
+            PREP_PREFIX,
+            DONE_PREFIX,
+            RESTORED_RECEIPTS,
+            RESTORED_RECEIPT_FLOORS,
+        ]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
 }
 
 /// Recovery-only receipt index in root's private control database. Every
@@ -220,10 +224,60 @@ pub struct ParticipantCommit {
     pub revisions: Vec<(String, u64)>,
 }
 
+/// Result of an empty-coordinator check at a particular group log entry.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct DrainOutcome {
+    pub uid: u64,
+    pub revision: u64,
+    pub position: u64,
+    pub refusal: Option<String>,
+}
+
+fn receipt_drain_refusal(read: &ReadTxn) -> Result<Option<&'static str>> {
+    use crate::storage::{
+        SnapshotTable,
+        keys::{decode_record_suffix, encode_db},
+    };
+    let scope = encode_db(TXN_DB)?;
+    let mut after = None;
+    loop {
+        let page = read.scan_db_raw_page(SnapshotTable::Meta, TXN_DB, after.as_deref(), 8)?;
+        let Some((last, _)) = page.last() else {
+            return Ok(None);
+        };
+        after = Some(last.clone());
+        for (row, value) in page {
+            let name = decode_record_suffix(&row, scope.len())?;
+            if name.starts_with(KEY_PREFIX) {
+                return Ok(Some(
+                    "retained idempotency keys; wait for receipt collection",
+                ));
+            }
+            if name.starts_with(PREP_PREFIX) {
+                return Ok(Some("prepared transactions; wait for the resolver"));
+            }
+            if name.starts_with(COORD_PREFIX) {
+                let record: CoordinatorRecord = decode(&value)?;
+                if record.key.is_some() {
+                    return Ok(Some(
+                        "retained idempotency keys; wait for receipt collection",
+                    ));
+                }
+                if !record.complete {
+                    return Ok(Some("unfinished coordinator; wait for the resolver"));
+                }
+            }
+        }
+    }
+}
+
 /// A change to a group's transaction records.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(tag = "command", rename_all = "snake_case")]
 pub enum TxnCommand {
+    /// Seal starts in this group iff no key, unfinished coordinator or
+    /// preparation remains at this exact position. Refusals are replayable.
+    DrainReceipts { uid: u64, revision: u64 },
     /// Root records that each required group proved a live quorum in the
     /// replacement generation. No application write or external job precedes
     /// this commit, so a returning member can distinguish founding from rejoin.
@@ -570,7 +624,61 @@ impl crate::engine::Engine {
         let none = Finished::default();
         let refuse =
             |code: &str, message: String| Ok((Err(fail(code, message)), Finished::default()));
+        if matches!(
+            command,
+            TxnCommand::Begin { .. } | TxnCommand::Prepare { .. }
+        ) && let Some(bytes) = write
+            .meta(TXN_DB, RECEIPT_DRAIN_ROW)
+            .map_err(Failure::from)?
+            && decode::<DrainOutcome>(&bytes)
+                .map_err(Failure::from)?
+                .refusal
+                .is_none()
+        {
+            return refuse(TXN_PLACEMENT, "group sealed for removal".into());
+        }
         match command {
+            TxnCommand::DrainReceipts { uid, revision } => {
+                let previous = write
+                    .meta(TXN_DB, RECEIPT_DRAIN_ROW)
+                    .map_err(Failure::from)?
+                    .map(|bytes| decode::<DrainOutcome>(&bytes))
+                    .transpose()
+                    .map_err(Failure::from)?;
+                let outcome = match previous {
+                    Some(last) if last.uid == *uid && last.revision == *revision => last,
+                    Some(last)
+                        if last.uid != *uid
+                            || last.revision > *revision
+                            || last.refusal.is_none() =>
+                    {
+                        return refuse(
+                            TXN_PLACEMENT,
+                            "group drain belongs to a different reservation".into(),
+                        );
+                    }
+                    _ => {
+                        let outcome = DrainOutcome {
+                            uid: *uid,
+                            revision: *revision,
+                            position,
+                            refusal: receipt_drain_refusal(&staged.read())
+                                .map_err(Failure::from)?
+                                .map(str::to_owned),
+                        };
+                        put(write, RECEIPT_DRAIN_ROW, &outcome).map_err(Failure::from)?;
+                        outcome
+                    }
+                };
+                // Preserve all 64 bits when the control answer crosses a Flower Value.
+                Ok((
+                    Ok(Value::String(
+                        serde_json::to_string(&outcome)
+                            .map_err(|e| fail("receipt_drain", e.to_string()))?,
+                    )),
+                    none,
+                ))
+            }
             TxnCommand::OpenRestore { origin } => {
                 if write
                     .meta(TXN_DB, RESTORE_ORIGIN)

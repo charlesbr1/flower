@@ -138,6 +138,54 @@ fn validate_catalog(replacement: &Replacement, catalog: &Catalog) -> Result<(), 
     Ok(())
 }
 
+/// A tentative removal is rolled back when founding the replacement. Its
+/// group must still exist. A sealed group with no matching root reservation
+/// would be a cut through the middle of the wrong removal.
+fn validate_receipt_drains(groups: &Groups, catalog: &Catalog) -> Result<(), String> {
+    for entry in catalog.groups.values() {
+        let reservation = entry.receipt_drain.as_ref();
+        if let Some(proof) = reservation
+            && (proof.uid != entry.uid
+                || proof.revision == 0
+                || proof.revision > catalog.revision
+                || match entry.status {
+                    GroupStatus::Removed => !entry.receipt_drain_proven(),
+                    GroupStatus::Active => proof.terminal.is_some(),
+                    _ => true,
+                })
+        {
+            return Err(format!("invalid root receipt drain for {}", entry.name));
+        }
+        let Some(group) = groups.get(&entry.name) else {
+            continue;
+        };
+        let read = group.engine.store().begin_read().map_err(err)?;
+        let Some(bytes) = read
+            .meta(txn::TXN_DB, txn::RECEIPT_DRAIN_ROW)
+            .map_err(err)?
+        else {
+            continue;
+        };
+        let outcome: txn::DrainOutcome =
+            serde_json::from_slice(&bytes).map_err(|_| "invalid group receipt drain")?;
+        if outcome.uid != group.uid
+            || outcome.revision == 0
+            || outcome.revision > catalog.revision
+            || outcome.position == 0
+            || outcome.position > group.source_index
+            || (outcome.refusal.is_none()
+                && reservation.is_none_or(|r| r.revision != outcome.revision))
+            || reservation.is_some_and(|r| outcome.revision > r.revision)
+        {
+            return Err(format!(
+                "group {} receipt drain is outside the root reservation cut",
+                entry.name
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn settle_transaction(
     groups: &mut Groups,
     coordinator: &str,
@@ -613,6 +661,7 @@ pub fn finalize(replacement: &Replacement, images: &Path) -> Result<(), String> 
     let catalog =
         Catalog::read(&groups["root"].engine.store().begin_read().map_err(err)?).map_err(err)?;
     validate_catalog(replacement, &catalog)?;
+    validate_receipt_drains(&groups, &catalog)?;
     let names = groups.keys().cloned().collect::<Vec<_>>();
     for name in &names {
         check_controls(&groups, name)?;
@@ -680,6 +729,12 @@ pub fn finalize(replacement: &Replacement, images: &Path) -> Result<(), String> 
         write
             .delete_meta(txn::TXN_DB, txn::RESTORE_OPEN)
             .map_err(err)?;
+        write
+            .delete_meta(txn::TXN_DB, txn::RECEIPT_DRAIN_ROW)
+            .map_err(err)?;
+        if name == "root" {
+            catalog::reset_receipt_drains(&write, &catalog).map_err(err)?;
+        }
         let group_origin =
             flower_cluster::group::GroupId::new(&name, group.uid)?.restore_origin(origin);
         write

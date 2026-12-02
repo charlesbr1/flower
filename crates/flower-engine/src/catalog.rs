@@ -306,6 +306,17 @@ pub enum CatalogChange {
         /// The operation.
         op: String,
     },
+    /// Reserve an empty group's placement before its coordinator drain.
+    ReserveReceiptDrain { group: String, op: String },
+    /// Compare and release the reservation, or commit removal after a seal.
+    FinishReceiptDrain {
+        group: String,
+        op: String,
+        #[serde(with = "uid")]
+        uid: u64,
+        revision: u64,
+        terminal: Option<u64>,
+    },
     /// List a new partition owned by `group` at epoch 1.
     CreatePartition {
         /// Its name.
@@ -495,7 +506,22 @@ fn usable_group(write: &WriteTxn, name: &str) -> Result<bool> {
     if name == ROOT_GROUP {
         return Ok(true);
     }
-    Ok(read_group(write, name)?.is_some_and(|group| group.status == GroupStatus::Active))
+    Ok(read_group(write, name)?
+        .is_some_and(|group| group.status == GroupStatus::Active && group.receipt_drain.is_none()))
+}
+
+/// Discard unfinished removal reservations in new offline root history.
+pub fn reset_receipt_drains(write: &WriteTxn, catalog: &Catalog) -> Result<()> {
+    for active in catalog
+        .groups
+        .values()
+        .filter(|g| g.status == GroupStatus::Active && g.receipt_drain.is_some())
+    {
+        let mut group = active.clone();
+        group.receipt_drain = None;
+        put(write, &key(GROUP_PREFIX, &group.name), &group)?;
+    }
+    Ok(())
 }
 
 /// Whether `name` may name a partition: a database name, not empty,
@@ -604,7 +630,9 @@ fn step(write: &WriteTxn, change: &CatalogChange, now_ms: u64) -> Result<Step> {
                 GroupStatus::Removed => conflict(format!("group `{group}` was removed")),
             }
         }
-        CatalogChange::RemoveGroup { group, op } => {
+        CatalogChange::RemoveGroup { group, op }
+        | CatalogChange::ReserveReceiptDrain { group, op }
+        | CatalogChange::FinishReceiptDrain { group, op, .. } => {
             if group == ROOT_GROUP {
                 return conflict(format!("`{ROOT_GROUP}` is never removed"));
             }
@@ -631,6 +659,59 @@ fn step(write: &WriteTxn, change: &CatalogChange, now_ms: u64) -> Result<Step> {
                         partition.name
                     ));
                 }
+            }
+            match change {
+                CatalogChange::ReserveReceiptDrain { .. } => {
+                    if entry.status != GroupStatus::Active {
+                        return conflict(format!("group `{group}` is not active"));
+                    }
+                    if let Some(reserved) = &entry.receipt_drain {
+                        return if reserved.op == *op {
+                            Ok(Step::Replayed(to_value(&entry)))
+                        } else {
+                            conflict(format!(
+                                "resume removal of group `{group}` with operation `{}`",
+                                reserved.op
+                            ))
+                        };
+                    }
+                    entry.receipt_drain = Some(ReceiptDrain {
+                        uid: entry.uid,
+                        op: op.clone(),
+                        revision: write.meta_u64(CATALOG_DB, REVISION_ROW)? + 1,
+                        terminal: None,
+                    });
+                    put(write, &key(GROUP_PREFIX, group), &entry)?;
+                    return Ok(Step::Changed(to_value(&entry)));
+                }
+                CatalogChange::FinishReceiptDrain {
+                    uid,
+                    revision,
+                    terminal,
+                    ..
+                } => {
+                    let Some(reserved) = &mut entry.receipt_drain else {
+                        return conflict("no matching receipt drain reservation");
+                    };
+                    if reserved.uid != *uid
+                        || reserved.revision != *revision
+                        || reserved.op != *op
+                        || reserved.terminal.is_some()
+                        || terminal == &Some(0)
+                    {
+                        return conflict("receipt drain reservation changed");
+                    }
+                    if terminal.is_none() {
+                        entry.receipt_drain = None;
+                        put(write, &key(GROUP_PREFIX, group), &entry)?;
+                        return Ok(Step::Changed(to_value(&entry)));
+                    }
+                    reserved.terminal = *terminal;
+                }
+                _ if entry.receipt_drain.is_some() => {
+                    return conflict("group has a reserved receipt drain");
+                }
+                _ => {}
             }
             entry.status = GroupStatus::Removed;
             entry.op = op.clone();

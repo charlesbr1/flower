@@ -41,7 +41,7 @@ fn event(item: &BatchItem) -> Option<(Kind, &str)> {
             TxnCommand::Finish { id, .. } => (Kind::Finish, id),
             TxnCommand::Finished { id, .. } => (Kind::Finished, id),
             TxnCommand::Collect { .. } => (Kind::Collect, ""),
-            TxnCommand::OpenRestore { .. } => (Kind::Other, ""),
+            TxnCommand::OpenRestore { .. } | TxnCommand::DrainReceipts { .. } => (Kind::Other, ""),
         },
         BatchItem::Catalog { change } => match change {
             CatalogChange::AdvanceMove {

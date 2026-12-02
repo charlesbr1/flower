@@ -213,7 +213,7 @@ fn needs_full_drill(
                     | BatchItem::Placement { .. }
                     | BatchItem::Staging { .. }
                     | BatchItem::Txn {
-                        command: TxnCommand::Collect { .. }
+                        command: TxnCommand::Collect { .. } | TxnCommand::DrainReceipts { .. }
                     }
             )
         }),

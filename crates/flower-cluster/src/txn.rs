@@ -33,7 +33,9 @@
 //! exists). Participants never commit on their own.
 
 mod history;
+mod retirement;
 pub use history::previous_owners;
+pub use retirement::{Retirement, RetirementPhase};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, PoisonError, Weak};
@@ -288,10 +290,13 @@ pub enum TxnRequest {
         /// The transaction.
         id: String,
     },
-    /// The coordinator's record (to the coordinator).
+    /// The coordinator's record (to the coordinator). Older binaries see
+    /// the optional retirement envelope as a harmless lookup of an empty ID.
     Coordinator {
         /// The transaction.
         id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retirement: Option<Box<Retirement>>,
     },
     /// Look up a retained caller key at a previous owner of its first database.
     CoordinatorByKey { key: String },
@@ -419,7 +424,10 @@ pub(crate) async fn answer(
             node.forward_unless_leading()?;
             json(&node.participant_state(&id).await?)
         }
-        TxnRequest::Coordinator { id } => {
+        TxnRequest::Coordinator { id, retirement } => {
+            if let Some(request) = retirement {
+                return applied(node.apply_retirement(*request).await?);
+            }
             node.forward_unless_leading()?;
             json(&node.coordinator_record(&id).await?)
         }
@@ -1353,6 +1361,7 @@ impl Host {
                 &group,
                 TxnRequest::Coordinator {
                     id: record.id.clone(),
+                    retirement: None,
                 },
             )
             .await

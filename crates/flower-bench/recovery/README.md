@@ -72,7 +72,10 @@ and public follow-up read, are checked. `--archive-interval-ms 250` instead
 enables the explicit multi-group contract and runs a separate collector
 during the same writes. Use `--capture-idle` for exactly the same server
 configuration and fsync-enabled backup store with the collector stopped.
-Set `--base-ms` for the coordinated base cadence.
+Set `--base-ms` for the coordinated base cadence. To measure a full base
+under traffic, pass `--capture-idle --online-base`. The client launches a
+separate named capture one third of the way through the workload and
+counts writes acknowledged during its execution.
 `--storage-outage` replaces the test store directory with a regular file for
 the middle third of offered operations, then returns the objects. The run
 polls the archive until a new token covers every participant position of the
@@ -82,7 +85,7 @@ Each report includes the binary identities, operation counts, latency
 percentiles and useful calls per second. Public
 metrics from every hosting voter include writer batches and writes, cache and watch evaluations, quorum rounds, retention and purge work. The CPU, I/O and sampled aggregate resident memory cover the workload window on macOS and
 Linux. The verifier and installer use an isolated temporary directory for
-sampled scratch usage and report their own kernel RSS. Capture pin hold times
+sampled scratch usage, destination staging and kernel RSS. Capture pin hold times
 measure time holding the per-group engine mutex to pin a read view. Offline
 phase timings break down validation, transfer from the object store,
 installation and replay. The active run kills the source and checks the latest cut on independent
@@ -91,7 +94,11 @@ then times the first new publicly confirmed transfer from source failure.
 `recovered_transfer_ack_age_ms` is measured on the workload client's
 monotonic clock. `age_ms` in the archive status describes the collector's
 coverage independently. A sample with zero recovered transfers has no last
-transfer acknowledgement time.
+transfer acknowledgement time. The later
+`last_recovered_write` and `lost_confirmed_write_ids` fields inspect each
+local counter on the restored cluster, independently of transaction balance.
+`sampled_unarchived_entries` compares the last sampled live applied index
+with the recovered vector per group, measured in Raft entries.
 
 Run multiple alternating pairs on an idle machine with a machine-wide
 exclusive benchmark reservation. Preserve raw JSON (via `--out`), commands,

@@ -325,7 +325,7 @@ def bench(args, root):
         from drill import Archive
     opts = [*store, "--backup-archive-ms", "250"] if args.legacy_backup else []
     cluster = Members(args.server, root / "members", 3 if args.groups else 1, opts)
-    result, samples, tx_times = {}, {}, []
+    result, samples, tx_times, add_times = {}, {}, [], []
     archive = collector = None
     try:
         if args.archive_interval_ms or args.capture_idle:
@@ -352,6 +352,18 @@ def bench(args, root):
         caught_up_event = threading.Event()
         outage_positions = {}
         previous_transfer = None
+        online_point = {}
+        online_thread = None
+        def online_base():
+            online_point["start"] = CLOCK()
+            try:
+                online_point["capture"] = archive.run(
+                    "create", "--endpoint", cluster.url(0), "--point", secrets.token_hex(16))
+            except Exception as error:
+                online_point["error"] = str(error)
+            finally:
+                online_point["end"] = CLOCK()
+
         groups = max(args.groups, 2)
         pids = [child.pid for child in cluster.children.values()]
         initial_indices = cluster.applied(args.groups)
@@ -363,6 +375,9 @@ def bench(args, root):
         late_ns = []
         started = CLOCK()
         for i in range(args.count):
+            if args.online_base and i == args.count // 3:
+                online_thread = threading.Thread(target=online_base, daemon=True)
+                online_thread.start()
             if archive and args.storage_outage and i == args.count // 3:
                 archive.objects.rename(saved_store)
                 archive.objects.touch()
@@ -402,6 +417,7 @@ def bench(args, root):
             db = f"bank{i % groups}"
             assert timed(samples, "rust_add", lambda: cluster.mutate(
                 db, "add", {"name": "local", "by": 1}, f"local-{i}"))["value"] == i // groups + 1
+            add_times.append(CLOCK())
             assert timed(samples, "fresh_query", lambda: cluster.query(
                 db, "counter", "local")) == i // groups + 1
             tx = timed(samples, "transfer", lambda: cluster.transfer(f"wire-{i}", 1))
@@ -425,6 +441,15 @@ def bench(args, root):
                 k: round(final[k] - initial[k], 3) for k in final if k != "rss_bytes"
             }
             result["server_resources"]["sampled_peak_rss_bytes"] = max(peak_rss, final["rss_bytes"])
+        if online_thread:
+            online_thread.join(125)
+            if online_thread.is_alive() or "capture" not in online_point:
+                raise RuntimeError(f"online base failed: {online_point.get('error', 'timeout')}")
+            start, end = online_point["start"], online_point["end"]
+            result["online_base"] = dict(
+                duration_ms=(end-start)*1000, pin=online_point["capture"]["pin"],
+                transfers_acknowledged=sum(start <= when <= end for when in tx_times),
+                additions_acknowledged=sum(start <= when <= end for when in add_times))
         result["offer_lateness"] = summary(late_ns)
         final_work = cluster.work_counts(args.groups)
         result["server_counter_deltas"] = {k: v-initial_work[k] for k, v in final_work.items()}
@@ -470,6 +495,9 @@ def bench(args, root):
             result["targets_published_under_load"] = sum(
                 token != result["initial_base_token"] for token in status["admissible"])
             result["archive_bytes"] = bytes_below(archive.objects)
+            result["sampled_unarchived_entries"] = {
+                group: max(0, n-status["latest"]["positions"][group]) for group, n in final_indices.items()
+            }
             if args.base_ms == 3600000:
                 result["entries_since_initial_base"] = {
                     group: index-point["positions"][group] for group, index in status["latest"]["positions"].items()
@@ -506,6 +534,21 @@ def bench(args, root):
                               last_recovered_transfer=f"wire-{recovered-1}" if recovered else None,
                               lost_confirmed_transfers=args.count-recovered,
                               recovered_transfer_ack_age_ms=(failure-tx_times[recovered-1])*1000 if recovered else None)
+                # Query after taking the RTO measurement. The test guest performs
+                # monotone round-robin additions and single-client transfers.
+                # Independent groups may contain different-length local prefixes.
+                local_counts = [destination.query(f"bank{g}", "counter", "local") for g in range(groups)]
+                retained, lost = [], []
+                for i in range(args.count):
+                    for key, when, included in (
+                            (f"local-{i}", add_times[i], i // groups < local_counts[i % groups]),
+                            (f"wire-{i}", tx_times[i], i < recovered)):
+                        (retained if included else lost).append((when, key))
+                last = max(retained, default=None)
+                result.update(recovered_additions_by_group=local_counts,
+                              last_recovered_write=last[1] if last else None,
+                              recovered_write_ack_age_ms=(failure-last[0])*1000 if last else None,
+                              lost_confirmed_write_ids=[key for when, key in lost])
             finally:
                 destination.stop()
         return result
@@ -522,6 +565,8 @@ def main():
     parser.add_argument("--server", required=True, type=Path)
     parser.add_argument("--guest", required=True, type=Path, help="external_transactions.wasm")
     parser.add_argument("--out", type=Path)
+    parser.add_argument("--online-base", action="store_true",
+                        help="create a named base concurrently with fixed traffic in --capture-idle mode")
     parser.add_argument("--groups", type=int, default=2, choices=[0, 2, 8])
     parser.add_argument("--count", type=int, default=100)
     parser.add_argument("--rate", type=float, default=12, help="offered iterations per second")
@@ -535,6 +580,8 @@ def main():
     args = parser.parse_args()
     if args.count < 1 or args.rate <= 0 or not math.isfinite(args.rate):
         parser.error("count and rate must be positive")
+    if args.online_base and (not args.capture_idle or args.count < 3 or not args.groups):
+        parser.error("--online-base requires --capture-idle, data groups and at least three iterations")
     if args.storage_outage and (not args.archive_interval_ms or args.count < 6):
         parser.error("storage outage requires continuous mode and at least six iterations")
     if args.archive_interval_ms is not None and (args.archive_interval_ms <= 0 or args.base_ms <= 0 or args.groups == 0):

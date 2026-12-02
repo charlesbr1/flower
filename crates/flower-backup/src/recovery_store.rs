@@ -239,7 +239,13 @@ impl RecoveryStore {
         plan: &T,
     ) -> Result<(), BackupError> {
         let path = self.plan_path(operation)?;
-        if !self.create_at(&path, path.as_ref(), 0, plan).await? {
+        let raw = serde_json::value::to_raw_value(plan)
+            .map_err(|e| BackupError::Format(e.to_string()))?;
+        if !self.create_at(&path, path.as_ref(), 0, &raw).await? {
+            let existing: Box<serde_json::value::RawValue> = self.read_plan(operation).await?;
+            if existing.get() == raw.get() {
+                return Ok(());
+            }
             return Err(BackupError::Refused(
                 "restore operation already exists".into(),
             ));

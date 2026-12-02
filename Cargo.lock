@@ -482,6 +482,7 @@ dependencies = [
  "flower-sdk",
  "flower-server",
  "futures",
+ "hyper",
  "hyper-util",
  "object_store",
  "rand 0.9.5",

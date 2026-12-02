@@ -1,0 +1,334 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { chromium } from "playwright-core";
+import { harness } from "./harness.mjs";
+
+async function pages(t, count) {
+  const proxy = await harness(t);
+  const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN });
+  t.after(() => browser.close());
+  const context = await browser.newContext();
+  const tabs = [];
+  for (let i = 0; i < count; i++) {
+    const page = await context.newPage();
+    await page.goto(proxy.url);
+    await page.evaluate(async () => {
+      const { actionStore } = await import("/sdk/action-store.js");
+      const source = {
+        incarnation: "ffffffffffffffff",
+        initialized: true,
+        epoch: "18446744073709551615",
+        minEpoch: "0",
+        epochMs: null,
+      };
+      Object.assign(window, {
+        store: actionStore,
+        source,
+        makeInput(id, options) {
+          return {
+            scope: "alice",
+            alias: "mark",
+            contract: "1",
+            digest: "1".repeat(64),
+            id,
+            argsJson: '{"parcel":23}',
+            ...options,
+          };
+        },
+        claim(r, deadline) {
+          return actionStore.update(r, (row) => ({
+            ...row,
+            key: row.key ?? `f1:${source.incarnation}:${source.epoch}:${row.digest}`,
+            source,
+            attempts: row.attempts + 1,
+            status: "sending",
+            certainty: "unknown",
+            nextAt: deadline,
+            reason: "dispatch",
+          }));
+        },
+        finish(r) {
+          return actionStore.update(r, (row) => ({
+            ...row,
+            status: "confirmed",
+            certainty: "decided",
+            reason: "receipt",
+            receipt: {
+              state: "confirmed",
+              uncertain: false,
+              value: null,
+              reason: "receipt",
+              metadata: { revision: 18446744073709551615n, position: 11n },
+            },
+          }));
+        },
+        async journal(fn) {
+          const req = indexedDB.open("flower.offline-actions");
+          const db = await new Promise((ok, no) => {
+            req.onsuccess = () => ok(req.result);
+            req.onerror = () => no(req.error);
+          });
+          try {
+            const tx = db.transaction("records", "readwrite");
+            const done = new Promise((ok, no) => {
+              tx.oncomplete = ok;
+              tx.onabort = () => no(tx.error);
+            });
+            fn(tx.objectStore("records"));
+            await done;
+          } finally {
+            db.close();
+          }
+        },
+      });
+    });
+    tabs.push(page);
+  }
+  return tabs;
+}
+
+test("a fenced claim serializes each lane across tabs and retains every uncertain key", async (t) => {
+  const [a, b] = await pages(t, 2);
+  const first = await a.evaluate(async () => {
+    await store.remember("alice", source);
+    return store.enqueue(makeInput("one", { orderKey: "parcel", intentId: "gesture" }));
+  });
+  assert.equal(first.status, "queued");
+  assert.deepEqual(first.source, {
+    incarnation: "ffffffffffffffff",
+    initialized: true,
+    epoch: "18446744073709551615",
+    minEpoch: "0",
+    epochMs: null,
+  });
+  const queued = await b.evaluate(async () => {
+    const duplicate = await store.enqueue(
+      makeInput("other-id", { orderKey: "parcel", intentId: "gesture", digest: "2".repeat(64) }),
+    );
+    let conflict;
+    try {
+      await store.enqueue(makeInput("other-id", { intentId: "gesture", argsJson: "null" }));
+    } catch (e) {
+      conflict = e.message;
+    }
+    await store.enqueue(makeInput("two", { orderKey: "parcel" }));
+    await store.enqueue(makeInput("three", { orderKey: "elsewhere" }));
+    return {
+      duplicate: duplicate.id,
+      conflict,
+      due: (await store.due("alice", 1000, 10)).map((r) => r.id),
+    };
+  });
+  assert.deepEqual(queued, {
+    duplicate: "one",
+    conflict: "Action intent ID conflict",
+    due: ["one", "three"],
+  });
+  const claims = await Promise.all(
+    [a, b].map((page) => page.evaluate((r) => claim(r, 2000), first)),
+  );
+  assert.equal(claims.filter(Boolean).length, 1);
+  const held = claims.find(Boolean);
+  await b.evaluate(async () => {
+    const two = await store.get("alice", "two");
+    if (await claim(two, 2100)) throw new Error("Non-head lane member dispatched");
+  });
+  const recovery = await b.evaluate(async () => {
+    const before = (await store.due("alice", 1999, 10)).map((r) => r.id);
+    const expired = (await store.due("alice", 2000, 10)).find((r) => r.id === "one");
+    const fresh = await claim(expired, 3000);
+    const due = await store.nextDue("alice");
+    return { before, fresh, due };
+  });
+  assert.deepEqual(recovery.before, ["three"]);
+  assert.equal(recovery.due, 0);
+  assert.equal(recovery.fresh.key, held.key);
+  assert.equal(recovery.fresh.generation, held.generation + 1);
+  assert.equal(await a.evaluate((r) => finish(r), held), undefined);
+  assert.equal(await a.evaluate(() => store.forget("alice", "one")), false);
+  const done = await b.evaluate(async (r) => {
+    await finish(r);
+    const receipt = (await store.get("alice", "one")).receipt;
+    const due = (await store.due("alice", 1, 100)).map((r) => r.id);
+    const removed = await store.forget("alice", "one");
+    return { receipt, due, removed };
+  }, recovery.fresh);
+  assert.equal(done.receipt.metadata.revision, 18446744073709551615n);
+  assert.equal(done.receipt.value, null);
+  assert.deepEqual(done.due, ["two", "three"]);
+  assert.equal(done.removed, true);
+});
+
+test("quotas and transaction aborts leave the last committed dispatch recoverable", async (t) => {
+  const [page] = await pages(t, 1);
+  const results = await page.evaluate(async () => {
+    const out = {};
+    async function abortPut(method, operation) {
+      const fn = IDBObjectStore.prototype[method];
+      IDBObjectStore.prototype[method] = function (...args) {
+        const request = fn.apply(this, args);
+        if (this.name === "records")
+          request.addEventListener("success", () => this.transaction.abort());
+        return request;
+      };
+      try {
+        await operation();
+        return false;
+      } catch {
+        return true;
+      } finally {
+        IDBObjectStore.prototype[method] = fn;
+      }
+    }
+    out.enqueueAborted = await abortPut("add", () => store.enqueue(makeInput("new")));
+    out.missing = (await store.get("alice", "new")) === undefined;
+    const queued = await store.enqueue(makeInput("held"));
+    const held = await claim(queued, 1000);
+    out.receiptAborted = await abortPut("put", () => finish(held));
+    const retry = await store.get("alice", "held");
+    out.sameClaim =
+      retry.generation === held.generation &&
+      retry.key === held.key &&
+      retry.certainty === "unknown";
+    out.recovered = (await finish(retry)).status;
+    try {
+      await store.enqueue(
+        makeInput("too-large", { argsJson: JSON.stringify("é".repeat(17 * 1024 * 1024)) }),
+      );
+    } catch (e) {
+      out.limit = e.message;
+    }
+    out.missingHuge = (await store.get("alice", "too-large")) === undefined;
+    try {
+      await store.purge("alice", () => false);
+    } catch (e) {
+      out.session = e.message;
+    }
+    out.keptAfterFence = (await store.get("alice", "held")).status;
+    return out;
+  });
+  assert.deepEqual(results, {
+    enqueueAborted: true,
+    missing: true,
+    receiptAborted: true,
+    sameClaim: true,
+    recovered: "confirmed",
+    limit: "Action journal limit reached",
+    missingHuge: true,
+    session: "Action session changed",
+    keptAfterFence: "confirmed",
+  });
+});
+
+test("unsupported envelopes are inspectable and cannot block unrelated lanes", async (t) => {
+  const [page] = await pages(t, 1);
+  const result = await page.evaluate(async () => {
+    const first = await store.enqueue(makeInput("broken", { orderKey: "x" }));
+    await store.enqueue(makeInput("later", { orderKey: "x" }));
+    await store.enqueue(makeInput("independent"));
+    await store.enqueue(makeInput("private", { scope: "karim" }));
+    await journal((records) => {
+      const req = records.get(["alice", "broken"]);
+      req.onsuccess = () => {
+        const e = req.result;
+        e.data.version = 42;
+        records.put(e);
+      };
+    });
+    const [broken] = (await store.page("alice", { limit: 1 })).items;
+    const runnable = (await store.due("alice", 1, 100)).map((x) => x.id);
+    const altered = await claim(first, 123);
+    const before = (await store.page("alice", { after: first.sequence })).items.map((r) => r.id);
+    await store.setGate("alice", { reason: "backoff", nextAt: 222, failures: 4 });
+    await store.purge("alice");
+    const replacement = await store.enqueue(makeInput("broken", { orderKey: "x" }));
+    const stale = await claim(first, 100);
+    return {
+      broken: [broken.status, broken.certainty, broken.reason, broken.alias, broken.argsJson],
+      runnable,
+      changed: !!altered,
+      before,
+      stale: !!stale,
+      born: replacement.birth !== first.birth,
+      gate: await store.gate("alice"),
+      others: (await store.page("karim")).items.map((x) => x.id),
+    };
+  });
+  assert.deepEqual(result, {
+    broken: ["blocked", "unknown", "unreadable-envelope", "", "null"],
+    runnable: ["independent"],
+    changed: false,
+    before: ["later", "independent"],
+    stale: false,
+    born: true,
+    gate: undefined,
+    others: ["private"],
+  });
+});
+
+test("new journal schema closes old connections and denies old writers", async (t) => {
+  const [a, b] = await pages(t, 2);
+  await a.evaluate(() => store.enqueue(makeInput("original")));
+  const upgraded = await b.evaluate(
+    () =>
+      new Promise((resolve, reject) => {
+        const req = indexedDB.open("flower.offline-actions", 2);
+        req.onupgradeneeded = () => req.result.createObjectStore("future");
+        req.onblocked = () => reject(new Error("An old writer blocked the upgrade"));
+        req.onerror = () => reject(req.error);
+        req.onsuccess = () => {
+          req.result.close();
+          resolve(true);
+        };
+      }),
+  );
+  assert.equal(upgraded, true);
+  await assert.rejects(
+    a.evaluate(() => store.enqueue(makeInput("old writer"))),
+    /Cannot open/,
+  );
+  const count = await b.evaluate(
+    () =>
+      new Promise((resolve) => {
+        const req = indexedDB.open("flower.offline-actions", 2);
+        req.onsuccess = () => {
+          const db = req.result;
+          const count = db.transaction("records").objectStore("records").count();
+          count.onsuccess = () => {
+            db.close();
+            resolve(count.result);
+          };
+        };
+      }),
+  );
+  assert.equal(count, 1);
+});
+
+test("record and page reads remain bounded as the journal grows", async (t) => {
+  const [page] = await pages(t, 1);
+  const counts = await page.evaluate(async () => {
+    await Promise.all(Array.from({ length: 200 }, (_, i) => store.enqueue(makeInput(String(i)))));
+    const old = IDBIndex.prototype.getAll;
+    const cursor = IDBObjectStore.prototype.openCursor;
+    let pageLimit,
+      scans = 0;
+    IDBIndex.prototype.getAll = function (range, n) {
+      if (this.name === "page") pageLimit = n;
+      return old.call(this, range, n);
+    };
+    IDBObjectStore.prototype.openCursor = function (...args) {
+      scans++;
+      return cursor.apply(this, args);
+    };
+    try {
+      await store.enqueue(makeInput("new"));
+      const a = await store.page("alice", { limit: 7 });
+      const b = await store.page("alice", { limit: 7, after: a.next });
+      return { pageLimit, scans, ids: [a.items[0].id, b.items[0].id], next: b.next };
+    } finally {
+      IDBIndex.prototype.getAll = old;
+      IDBObjectStore.prototype.openCursor = cursor;
+    }
+  });
+  assert.deepEqual(counts, { pageLimit: 8, scans: 0, ids: ["0", "7"], next: 14 });
+});

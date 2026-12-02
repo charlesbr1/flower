@@ -457,9 +457,11 @@ test("public watch freezes query arguments and invalidates a changed identity be
     },
   });
   const args = { after: null };
-  const values = [];
+  const events = [];
   const subscription = client.watch("pizza.world", args, {
-    onSnapshot: (s) => values.push(s.value),
+    onSnapshot: (s) => events.push(["snapshot", s.value]),
+    onError: (error, reconnecting) =>
+      events.push([error.code ?? error.kind, reconnecting, subscription.latest?.value]),
   });
   const expected = {
     db: "kitchen",
@@ -484,7 +486,13 @@ test("public watch freezes query arguments and invalidates a changed identity be
   await settled();
   assert.equal(subscription.latest, undefined);
   assert.equal(requests.length, 2);
-  assert.deepEqual(values, ["A", "A2"]);
+  assert.deepEqual(events, [
+    ["snapshot", "A"],
+    ["transport", true, "A"],
+    ["snapshot", "A2"],
+    ["transport", true, "A2"],
+    ["client_identity_changed", false, undefined],
+  ]);
 });
 
 test("explicit identity invalidation clears every active watch and drops queued deliveries synchronously", async () => {

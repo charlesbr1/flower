@@ -3251,13 +3251,19 @@ mod receipt_tests {
         ));
         // A log entry can win with a different owner or a different result.
         // Coordinates under the same key cannot prove the staged outcome.
-        for (fingerprint, value, accepted) in [
-            ([8; 32], b"null".as_slice(), false),
-            ([3; 32], b"true".as_slice(), false),
-            ([3; 32], b"null".as_slice(), true),
+        let stamped = Some(Committed {
+            revision: 6,
+            position: 17,
+        });
+        for (fingerprint, value, stamp, accepted) in [
+            ([8; 32], b"null".as_slice(), stamped, false),
+            ([3; 32], b"true".as_slice(), stamped, false),
+            ([3; 32], b"null".as_slice(), stamped, true),
+            ([3; 32], b"null".as_slice(), None, true),
         ] {
             let row = Receipt {
                 fingerprint,
+                committed: stamp,
                 result: Some(flower_engine::retry::Outcome::Value(value.to_vec())),
                 ..expected.clone()
             };
@@ -3281,7 +3287,7 @@ mod receipt_tests {
             if accepted {
                 let reply = reply.unwrap();
                 assert!(reply.duplicate);
-                assert_eq!(reply.position, 0); // matching pre-stamp legacy record
+                assert_eq!(reply.position, stamp.map_or(0, |c| c.position));
             } else {
                 assert!(
                     matches!(reply, Err(NodeError::Failure { code, .. }) if code == "outcome_unavailable")

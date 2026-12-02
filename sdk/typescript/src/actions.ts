@@ -11,12 +11,12 @@ import {
   scopedKey,
   usableIdentity,
 } from "./action-protocol.js";
-import { type ActionGate, actionStore, type StoredAction } from "./action-store.js";
+import { type ActionGate, actionLimits, actionStore, type StoredAction } from "./action-store.js";
 import type { Alias, Args, Contract } from "./client.js";
 import { normalizeEndpoint } from "./endpoint.js";
 import type { Json } from "./json.js";
 import { type OfflineScope, scopeKey } from "./offline-key.js";
-import type { CallMetadata } from "./protocol.js";
+import { type CallMetadata, httpInfo } from "./protocol.js";
 
 export interface ActionSession extends OfflineScope {
   /** Omit while signed in locally but unable to authenticate with Flower. */
@@ -137,6 +137,24 @@ function delay(attempt: number, floor = 0n) {
   return Math.min(Number.MAX_SAFE_INTEGER, Date.now() + Math.max(Math.ceil(jitter), Number(floor)));
 }
 
+function scopeWait(
+  reason: string,
+  failures: number,
+  nextAt: number,
+  serverDelay: bigint,
+): ActionGate {
+  const now = Date.now();
+  const hard = Math.min(Number.MAX_SAFE_INTEGER, now + Number(serverDelay));
+  const until = Math.max(nextAt, reason === "authorization_wait" ? now + 60_000 : 0, hard);
+  if (serverDelay > 0n && hard === until) return { reason: "retry_after", failures, nextAt: until };
+  return {
+    reason,
+    failures,
+    nextAt: until,
+    ...(serverDelay > 0n && { retryAfterUntil: hard }),
+  };
+}
+
 function frame(row: {
   id: string;
   scope: string;
@@ -170,8 +188,10 @@ export function createActionQueue<M extends Contract<M>>(
   const first = session();
   if (!first || signal?.aborted) throw new Error("action_session_locked");
   const scope = scopeKey(endpoint, db, module, first);
+  if (signal?.aborted) throw new Error("action_session_locked");
   let locked = false;
   let paused = false;
+  let credentialGeneration = 0;
   let controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   let running: Promise<void> | undefined;
@@ -195,6 +215,14 @@ export function createActionQueue<M extends Contract<M>>(
     }
     lock();
     throw new Error("action_session_locked");
+  }
+  function credentials() {
+    const owner = readSession();
+    try {
+      return owner.credentials;
+    } catch {
+      return undefined;
+    }
   }
   function current() {
     try {
@@ -439,9 +467,16 @@ export function createActionQueue<M extends Contract<M>>(
     if (updated && current()) changed();
     return updated;
   }
+  function awaitCredentials(row: StoredAction, active: () => boolean) {
+    return change(
+      row,
+      { status: "auth", reason: "credentials_unavailable", nextAt: Date.now() + 60_000 },
+      active,
+    );
+  }
   // An HTTP fetch and its body are both bounded, even with an injected transport
   // that ignores abort. Only the worker that still owns the generation can settle.
-  async function exchange(url: URL, init: RequestInit, worker: AbortSignal) {
+  async function exchange(url: URL, init: RequestInit, worker: AbortSignal, dispatch?: () => void) {
     const deadline = AbortSignal.timeout(6_000);
     const abort = AbortSignal.any([worker, deadline]);
     abort.throwIfAborted();
@@ -454,6 +489,7 @@ export function createActionQueue<M extends Contract<M>>(
       return await Promise.race([
         interrupted,
         (async () => {
+          dispatch?.();
           const response = await request(url, {
             ...init,
             signal: abort,
@@ -506,8 +542,10 @@ export function createActionQueue<M extends Contract<M>>(
       return;
     }
     if (!active()) return;
-    // Avoid claiming work for an offline-only login. Read the actual credential again at dispatch.
-    if (readSession().credentials === undefined) return;
+    if (credentials() === undefined) {
+      await awaitCredentials(row, active);
+      return;
+    }
     const claim = await change(
       row,
       {
@@ -525,19 +563,22 @@ export function createActionQueue<M extends Contract<M>>(
     let decision: ActionDecision;
     let started = false;
     try {
-      const creds = readSession().credentials;
+      const generation = credentialGeneration;
+      const creds = credentials();
       if (creds === undefined) throw new Error("credentials_unavailable");
-      const body = actionBody(
-        db,
-        module,
-        row.alias,
-        row.argsJson,
-        key,
-        row.precondition ?? null,
-        creds,
-      );
+      const encode = (value: Json) =>
+        actionBody(db, module, row.alias, row.argsJson, key, row.precondition ?? null, value);
+      const body = encode(creds);
       if (!active()) return;
-      started = true;
+      // Application JSON accessors can synchronously revoke this login while encoding.
+      const latest = credentials();
+      if (
+        latest === undefined ||
+        (latest !== creds && encode(latest) !== body) ||
+        generation !== credentialGeneration
+      )
+        throw new Error("credentials_unavailable");
+      if (!active()) return;
       const { response, raw } = await exchange(
         mutateUrl,
         {
@@ -546,6 +587,9 @@ export function createActionQueue<M extends Contract<M>>(
           body,
         },
         worker,
+        () => {
+          started = true;
+        },
       );
       decision = classifyReply(raw, response, db, prior);
     } catch {
@@ -555,12 +599,20 @@ export function createActionQueue<M extends Contract<M>>(
     }
     if (!active()) return;
     const auth = decision.state === "auth" || decision.reason === "access_denied";
-    const nextAt = delay(claim.attempts, decision.retryAfterMs ?? 0n);
-    const state =
-      decision.state === "retry" && claim.attempts >= budget ? "blocked" : decision.state;
+    const attempts = started ? claim.attempts : row.attempts;
+    const nextAt = delay(Math.max(1, attempts), decision.retryAfterMs ?? 0n);
+    const state = decision.state === "retry" && attempts >= budget ? "blocked" : decision.state;
     const waiting = state === "retry" || state === "auth";
     const definitive = state === "confirmed" || state === "rejected";
-    const until = auth ? Math.max(Date.now() + 60_000, nextAt) : nextAt;
+    const gate =
+      auth || decision.retryAfterMs
+        ? scopeWait(
+            auth ? "authorization_wait" : "retry_after",
+            1,
+            nextAt,
+            decision.retryAfterMs ?? 0n,
+          )
+        : undefined;
     const settled = await actionStore.update(
       claim,
       (r) => {
@@ -568,26 +620,23 @@ export function createActionQueue<M extends Contract<M>>(
         return {
           ...rest,
           status: state,
-          certainty: definitive ? "decided" : decision.uncertain ? "unknown" : "not-executed",
+          attempts,
+          certainty: !started
+            ? row.certainty
+            : definitive
+              ? "decided"
+              : decision.uncertain
+                ? "unknown"
+                : "not-executed",
           reason: state !== decision.state ? "attempt_budget_exhausted" : decision.reason,
-          ...(waiting && { nextAt: until }),
+          ...(waiting && { nextAt: gate?.nextAt ?? nextAt }),
           ...(definitive && { receipt: decision }),
         };
       },
       active,
+      gate,
     );
     if (!settled || !active()) return;
-    if (auth || decision.retryAfterMs) {
-      await actionStore.setGate(
-        scope,
-        {
-          reason: decision.retryAfterMs ? "retry_after" : "authorization_wait",
-          nextAt: until,
-          failures: 1,
-        },
-        active,
-      );
-    }
     changed();
     return auth || !!decision.retryAfterMs;
   }
@@ -595,19 +644,13 @@ export function createActionQueue<M extends Contract<M>>(
   async function drain(worker: AbortSignal) {
     const active = () => !paused && !worker.aborted && current();
     if (!active()) return;
-    const gate = await actionStore.gate(scope);
+    const probe = await actionStore.probeScope(scope, active);
+    const { gate } = probe;
     if (!active() || (gate && gate.nextAt > Date.now())) return;
     const rows = await actionStore.due(scope, Date.now(), batch);
     if (!active()) return;
-    if (readSession().credentials === undefined) {
-      for (const row of rows) {
-        if (row.status === "sending" || row.status === "retry" || row.status === "queued")
-          await change(
-            row,
-            { status: "auth", reason: "credentials_unavailable", nextAt: Date.now() + 60_000 },
-            active,
-          );
-      }
+    if (credentials() === undefined) {
+      for (const row of rows) await awaitCredentials(row, active);
       return;
     }
     if (!rows.length && Date.now() - lastProbe < 60_000) return;
@@ -622,14 +665,8 @@ export function createActionQueue<M extends Contract<M>>(
         worker,
       );
       if (!response.ok) {
-        const seconds = response.headers.get("retry-after");
-        if (seconds && /^\d+$/.test(seconds)) floor = BigInt(seconds) * 1000n;
-        else if (seconds) {
-          const date = Date.parse(seconds);
-          if (Number.isFinite(date)) floor = BigInt(Math.max(0, date - Date.now()));
-        }
+        floor = httpInfo(response).retryAfterMs ?? 0n;
         denied = response.status === 401 || response.status === 403;
-        if (denied && floor < 60_000n) floor = 60_000n;
         throw new Error("retry_identity_unavailable");
       }
       identity = decodeRetryIdentity(raw);
@@ -642,19 +679,21 @@ export function createActionQueue<M extends Contract<M>>(
       const failures = Math.min(8, (gate?.failures ?? 0) + 1);
       await actionStore.setGate(
         scope,
-        {
-          reason: denied ? "authorization_wait" : unavailable,
-          nextAt: delay(failures, floor),
+        scopeWait(
+          denied ? "authorization_wait" : unavailable,
           failures,
-        },
+          delay(failures, floor),
+          floor,
+        ),
         active,
+        undefined,
+        probe.generation,
       );
       return;
     }
-    if (!active()) return;
+    if (!active() || !(await actionStore.remember(scope, identity, active, probe))) return;
     lastProbe = Date.now();
-    await actionStore.remember(scope, identity, active);
-    if (gate) await actionStore.setGate(scope, undefined, active, gate);
+    if (gate) await actionStore.setGate(scope, undefined, active, gate, probe.generation);
     let settledAny = false;
     for (const row of rows) {
       if (!active()) return;
@@ -704,18 +743,25 @@ export function createActionQueue<M extends Contract<M>>(
     await pump();
   }
   async function credentialsChanged() {
-    readSession();
+    credentialGeneration++;
+    if (credentials() === undefined) return;
     const gate = await actionStore.gate(scope);
     if (gate?.reason === "authorization_wait")
       await actionStore.setGate(scope, undefined, current, gate);
-    const rows = await actionStore.authPage(scope, batch);
-    for (const row of rows)
-      await change(row, {
-        status: "retry",
-        attempts: 0,
-        reason: "credentials_renewed",
-        nextAt: Date.now(),
-      });
+    let after = 0;
+    for (let visited = 0; visited < actionLimits.entries; visited += batch) {
+      const page = await actionStore.authPage(scope, batch, after);
+      for (const row of page.items)
+        await change(row, {
+          status: "retry",
+          attempts: 0,
+          reason: "credentials_renewed",
+          nextAt: Date.now(),
+        });
+      if (page.next === undefined) break;
+      after = page.next;
+      readSession();
+    }
     await resume();
   }
 
@@ -773,7 +819,6 @@ export function createActionQueue<M extends Contract<M>>(
       if (
         !row ||
         row.certainty !== "never-sent" ||
-        row.key ||
         row.status === "cancelled" ||
         !(await change(row, { status: "cancelled", reason: "cancelled_locally" }))
       )
@@ -808,18 +853,20 @@ export function createActionQueue<M extends Contract<M>>(
     },
     async reconcile(alias, id, evidence) {
       const row = await load(alias, id);
+      const { state, source, actionId } = evidence;
       if (
         !row ||
         row.contract !== contract ||
         row.certainty !== "unknown" ||
-        evidence.actionId !== id ||
-        typeof evidence.source !== "string" ||
-        !evidence.source.trim()
+        actionId !== id ||
+        (state !== "confirmed" && state !== "rejected") ||
+        typeof source !== "string" ||
+        !source.trim()
       )
         throw new Error("action_evidence_mismatch");
       const reason = "business_evidence";
       const receipt: ActionDecision =
-        evidence.state === "confirmed"
+        state === "confirmed"
           ? {
               state: "confirmed",
               uncertain: false,
@@ -838,7 +885,7 @@ export function createActionQueue<M extends Contract<M>>(
           certainty: "decided",
           reason,
           receipt,
-          proof: evidence.source,
+          proof: source,
         }))
       )
         throw new Error("action_changed");

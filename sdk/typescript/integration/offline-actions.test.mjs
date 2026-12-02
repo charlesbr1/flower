@@ -533,6 +533,15 @@ test("a retired delivery screen cannot reopen a watch or clear its successor", a
   assert.equal(await page.getByRole("listitem").filter({ hasText: parcel }).count(), 0);
   await page.evaluate(() => window.screenLogin.abort());
   assert.equal(await page.locator("main").textContent(), "");
+
+  // A stale logout must also leave a later login of the same account's cached route intact.
+  await mountExample(page);
+  await page.getByText("Tournée confirmée par Flower").waitFor();
+  await page.evaluate(() => window.oldScreen.logout());
+  const reopened = await browser.open(true);
+  await mountExample(reopened);
+  await reopened.getByText(/Dernière tournée enregistrée/).waitFor();
+  await reopened.getByRole("listitem").filter({ hasText: parcel }).waitFor();
 });
 
 test("Flower serializes a delivery racing the dispatcher's reassignment", async (t) => {

@@ -278,7 +278,7 @@ function oneOf<T extends string>(value: unknown, choices: readonly T[]): value i
   return choices.some((choice) => choice === value);
 }
 
-function httpInfo(
+export function httpInfo(
   response?: HttpResponse,
 ): Pick<FailureInfo, "status" | "headers" | "retryAfterMs"> {
   if (!response) return {};

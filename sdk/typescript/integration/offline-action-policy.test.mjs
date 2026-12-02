@@ -26,6 +26,7 @@ async function policyPage(t) {
     window.calls = [];
     window.probes = 0;
     window.mode = "ok";
+    window.login = { account: "alice", organization: "org", credentials: "secret-test-token" };
     window.openQueue = (contract = "v1", decoders) => {
       window.q?.lock();
       window.q = createActionQueue({
@@ -34,14 +35,15 @@ async function policyPage(t) {
         module: "routes",
         contract,
         decoders,
-        session: () => ({
-          account: "alice",
-          organization: "org",
-          credentials: "secret-test-token",
-        }),
+        session: () => window.login,
         fetch: async (url, init) => {
           if (url.pathname === "/mount/v1/retry" && url.searchParams.get("db") === "route db") {
             window.probes++;
+            if (window.mode === "probe-denied")
+              return new Response(null, {
+                status: 401,
+                headers: { "retry-after": window.retrySeconds ?? "120" },
+              });
             return Response.json(window.identity);
           }
           if (url.pathname !== "/mount/v1/mutate") throw new Error("unexpected URL");
@@ -293,9 +295,25 @@ test("an uncertain head fences its parcel while independent actions run; sourced
     } catch {
       evidenceRefused = true;
     }
+    let invalidStateRefused = false;
+    try {
+      await q.reconcile("deliver", first.id, {
+        actionId: first.id,
+        source: "delivery-log",
+        state: "pending",
+        refusal: { code: "X", message: "no decision" },
+      });
+    } catch {
+      invalidStateRefused = true;
+    }
+    let sourceRead = false;
     await q.reconcile("deliver", first.id, {
       actionId: first.id,
-      source: "delivery-log/42",
+      get source() {
+        if (sourceRead) throw new Error("proof source accessed twice");
+        sourceRead = true;
+        return "delivery-log/42";
+      },
       state: "confirmed",
       value: null,
     });
@@ -306,6 +324,7 @@ test("an uncertain head fences its parcel while independent actions run; sourced
       head: head.certainty,
       cancelRefused,
       evidenceRefused,
+      invalidStateRefused,
       proof: resolved.proof,
       reason: resolved.reason,
       end: calls.map((c) => c.args.seq),
@@ -318,6 +337,7 @@ test("an uncertain head fences its parcel while independent actions run; sourced
     head: "unknown",
     cancelRefused: true,
     evidenceRefused: true,
+    invalidStateRefused: true,
     proof: "delivery-log/42",
     reason: "business_evidence",
     end: [1, 3, 1, 2],
@@ -436,4 +456,129 @@ test("session abort during initial scope capture fences reads and sends; decoder
     confirmed: null,
     status: "confirmed",
   });
+});
+
+test("a credential failure before fetch preserves certainty, cancellation and the original attempt count", async (t) => {
+  const page = await policyPage(t);
+  const result = await page.evaluate(async () => {
+    const installRevokingCredential = () => {
+      login.credentials = {
+        toJSON() {
+          delete login.credentials;
+          return "revoked";
+        },
+      };
+    };
+    const first = await q.enqueue("deliver", { seq: 1 });
+    installRevokingCredential();
+    await drain();
+    const waiting = await q.get("deliver", first.id);
+    await q.cancel("deliver", first.id);
+    const cancelled = await q.get("deliver", first.id);
+
+    login.credentials = "renewed";
+    window.mode = "lost";
+    const second = await q.enqueue("deliver", { seq: 2 });
+    await q.credentialsChanged();
+    q.pause();
+    const lost = await q.get("deliver", second.id);
+    window.offset += 120000;
+    installRevokingCredential();
+    await drain();
+    const held = await q.get("deliver", second.id);
+    return {
+      first: [waiting.status, waiting.certainty, waiting.attempts],
+      cancelled: cancelled.status,
+      lost: [lost.status, lost.certainty, lost.attempts],
+      held: [held.status, held.certainty, held.attempts],
+      pinned: held.requestId === lost.requestId,
+      sent: calls.map((c) => [c.args.seq, c.credential]),
+    };
+  });
+  assert.deepEqual(result, {
+    first: ["auth", "never-sent", 0],
+    cancelled: "cancelled",
+    lost: ["retry", "unknown", 1],
+    held: ["auth", "unknown", 1],
+    pinned: true,
+    sent: [[2, "renewed"]],
+  });
+});
+
+test("a Retry-After on the identity endpoint survives token renewal and a browser queue reopen", async (t) => {
+  const page = await policyPage(t);
+  const result = await page.evaluate(async () => {
+    window.mode = "probe-denied";
+    const row = await q.enqueue("deliver", { seq: 1 });
+    const start = Date.now();
+    await drain();
+    const gate = await q.waiting();
+    window.mode = "ok";
+    window.openQueue();
+    window.offset += 119000;
+    await q.credentialsChanged();
+    q.pause();
+    const before = [probes, calls.length, (await q.get("deliver", row.id)).certainty];
+    window.offset += 2000;
+    await drain();
+    return {
+      reason: gate.reason,
+      floor: gate.nextAt >= start + 120000,
+      before,
+      after: [probes, calls.length, (await q.get("deliver", row.id)).status],
+    };
+  });
+  assert.deepEqual(result, {
+    reason: "retry_after",
+    floor: true,
+    before: [1, 0, "never-sent"],
+    after: [2, 1, "confirmed"],
+  });
+});
+
+test("renewal releases the authentication waits beyond the first scheduler batch", async (t) => {
+  const page = await policyPage(t);
+  const result = await page.evaluate(async () => {
+    delete login.credentials;
+    for (let seq = 0; seq < 17; seq++) await q.enqueue("deliver", { seq });
+    await drain();
+    await drain();
+    const before = (await q.page()).items.filter((r) => r.status === "auth").length;
+    login.credentials = "renewed";
+    await q.credentialsChanged();
+    q.pause();
+    await drain();
+    return {
+      before,
+      sends: calls.length,
+      confirmed: (await q.page()).items.filter((r) => r.status === "confirmed").length,
+    };
+  });
+  assert.deepEqual(result, { before: 17, sends: 17, confirmed: 17 });
+});
+
+test("renewing credentials keeps just the server floor of a longer local authorization wait", async (t) => {
+  const page = await policyPage(t);
+  const result = await page.evaluate(async () => {
+    window.mode = "probe-denied";
+    window.retrySeconds = "3";
+    await q.enqueue("deliver", {});
+    await drain();
+    const before = await q.waiting();
+    window.mode = "ok";
+    await q.credentialsChanged();
+    q.pause();
+    const remaining = await q.waiting();
+    const early = calls.length;
+    window.offset += 4000;
+    await drain();
+    return [
+      before.reason,
+      remaining.reason,
+      before.retryAfterUntil === remaining.nextAt,
+      early,
+      calls.length,
+    ];
+  });
+  assert.deepEqual(result, ["authorization_wait", "retry_after", true, 0, 1]);
 });

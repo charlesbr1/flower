@@ -291,6 +291,7 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
     if (route.parentNode === root) root.replaceChildren();
     options.signal.removeEventListener("abort", close);
   }
+  let loggingOut: Promise<void> | undefined;
   root.replaceChildren(
     element("h2", "Ma tournée"),
     updated,
@@ -318,8 +319,11 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
       await queue.credentialsChanged();
     },
     async logout() {
+      if (loggingOut) return loggingOut;
+      if (!active()) return;
       close();
-      await app.invalidateOfflineScope(scope);
+      loggingOut = app.invalidateOfflineScope(scope);
+      await loggingOut;
     },
   };
 }

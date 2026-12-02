@@ -1408,10 +1408,22 @@ fn rederive(
     Standing::Stands(certificate)
 }
 
-/// The outcome and committed position of a transaction receipt after reauthorization.
+/// A stored native transaction outcome, authorized on a committed read view.
 pub struct TransactionReceipt {
     pub result: HostResult<Value>,
     pub committed: Option<Committed>,
+    reply_revision: u64,
+}
+
+impl TransactionReceipt {
+    /// An older receipt has no log position. Report the database revision on
+    /// the same pinned view that supplied the authorized outcome in that case.
+    pub fn reply_coordinates(&self) -> (u64, u64) {
+        (
+            self.reply_revision,
+            self.committed.map_or(0, |c| c.position),
+        )
+    }
 }
 
 /// One pinned snapshot plus the catalog committed for it, for callers
@@ -1502,9 +1514,14 @@ impl ReadView {
         if receipt_owner(principal.principal())? != receipt.owner {
             return Err(foreign_receipt());
         }
+        let reply_revision = match receipt.committed {
+            Some(c) => c.revision,
+            None => self.revision(&first.db)?,
+        };
         Ok(Some(TransactionReceipt {
             result: receipt.result,
             committed: receipt.committed,
+            reply_revision,
         }))
     }
 

@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import random
 import secrets
+import signal
 import socket
 import subprocess
 import sys
@@ -482,11 +483,22 @@ def bench(args, root):
                     raise RuntimeError(caught_up["error"])
                 result.update(catchup_checked_ms=caught_up["ms"], catchup_token=caught_up["token"],
                               catchup_positions=outage_positions)
+            # Stop the publisher first so no new cut can be acknowledged after source loss.
+            stop = CLOCK()
+            already_exited = collector.poll() is not None
+            collector.kill()
+            exit_code = collector.wait(timeout=10)
+            expected = -signal.SIGKILL if os.name == "posix" else 1
+            if already_exited or exit_code != expected:
+                with (root / "collector.log").open("rb") as log:
+                    size = log.seek(0, os.SEEK_END)
+                    log.seek(max(0, size - 2000))
+                    detail = log.read().decode(errors="replace").strip()
+                raise RuntimeError(f"collector exited before source loss ({exit_code}): {detail}")
             failure = CLOCK()
+            result["collector_shutdown_ms"] = (failure - stop) * 1000
             failure_utc_ms = time.time_ns() // 1_000_000
             cluster.stop()
-            collector.terminate()
-            collector.wait(timeout=10)
             status = archive.run("status")
             result["coverage_status"] = status
             result["failure_utc_ms"] = failure_utc_ms

@@ -88,9 +88,11 @@ Linux. The verifier and installer use an isolated temporary directory for
 sampled scratch usage, destination staging and kernel RSS. Capture pin hold times
 measure time holding the per-group engine mutex to pin a read view. Offline
 phase timings break down validation, transfer from the object store,
-installation and replay. The active run kills the source and checks the latest cut on independent
-members, verifies both sides of the last retained transfer and its retry,
-then times the first new publicly confirmed transfer from source failure.
+installation and replay. The active run kills and waits for the collector before killing the source, so a
+publication cannot advance the measured cut after source loss. It records
+collector shutdown separately. An unexpected collector exit invalidates the run.
+Fresh members verify both sides of the last retained transfer and its retry.
+The RTO ends at the first new publicly confirmed transfer.
 `recovered_transfer_ack_age_ms` is measured on the workload client's
 monotonic clock. `age_ms` in the archive status describes the collector's
 coverage independently. A sample with zero recovered transfers has no last

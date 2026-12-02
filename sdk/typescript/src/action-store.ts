@@ -60,6 +60,7 @@ export const actionLimits = {
   entries: 4096,
   bytes: 32 * 1024 * 1024,
   page: 100,
+  dispatches: 4,
 } as const;
 
 const DATABASE = "flower.offline-actions";
@@ -107,7 +108,15 @@ export interface ActionGate {
   failures: number;
 }
 
+interface DispatchLease {
+  id: string;
+  birth: string;
+  generation: number;
+  until: number;
+}
+
 interface Scope {
+  dispatches?: DispatchLease[];
   gate?: ActionGate;
   count: number;
   bytes: number;
@@ -214,6 +223,13 @@ async function meta(tx: IDBTransaction, scope: string): Promise<Scope> {
     return { count: 0, bytes: 0, last: 0 };
   }
   if (
+    (m.dispatches !== undefined &&
+      (!Array.isArray(m.dispatches) ||
+        m.dispatches.length > actionLimits.dispatches ||
+        !m.dispatches.every(
+          (l: DispatchLease) =>
+            l && name(l.id) && name(l.birth) && uint(l.generation) && uint(l.until),
+        ))) ||
     (m.gate !== undefined &&
       (!name(m.gate?.reason) || !uint(m.gate.nextAt) || !uint(m.gate.failures))) ||
     !uint(m.last) ||
@@ -573,6 +589,25 @@ export const actionStore = {
       const replacement = pack(next, head);
       if (e.reserved !== undefined) replacement.reserved = e.reserved;
       const m = await meta(tx, r.scope);
+      // Keep at most four live claims even if many tabs fetched the same due
+      // page before any of them took the write lock. Expired claims free slots
+      // without changing their rows' uncertainty or permitting stale completion.
+      const now = Date.now();
+      const leases = (m.dispatches ?? []).filter(
+        (l) =>
+          l.until > now && !(l.id === r.id && l.birth === r.birth && l.generation === r.generation),
+      );
+      if (next.status === "sending" && next.nextAt !== undefined) {
+        if (leases.length >= actionLimits.dispatches) return undefined;
+        leases.push({
+          id: next.id,
+          birth: next.birth,
+          generation: next.generation,
+          until: next.nextAt,
+        });
+      }
+      if (leases.length) m.dispatches = leases;
+      else delete m.dispatches;
       m.bytes += charge(replacement) - charge(e);
       checkLimit(m);
       guard(current);
@@ -615,14 +650,37 @@ export const actionStore = {
     return transaction("readonly", async (tx) => (await meta(tx, scope)).gate);
   },
 
-  setGate(scope: string, gate: ActionGate | undefined, current: Guard = allowed): Promise<void> {
+  setGate(
+    scope: string,
+    gate: ActionGate | undefined,
+    current: Guard = allowed,
+    expected?: ActionGate,
+  ): Promise<void> {
     if (gate !== undefined && (!name(gate.reason) || !uint(gate.nextAt) || !uint(gate.failures)))
       throw new Error("Invalid action queue gate");
     return transaction("readwrite", async (tx) => {
       const m = await meta(tx, scope);
       guard(current);
-      if (gate === undefined) delete m.gate;
-      else m.gate = gate;
+      const previous = m.gate;
+      if (gate === undefined) {
+        // A successful probe or token rotation may clear only the hold it read.
+        // Another tab can have received a longer Retry-After while it was waiting.
+        if (
+          !expected ||
+          !previous ||
+          previous.reason !== expected.reason ||
+          previous.nextAt !== expected.nextAt ||
+          previous.failures !== expected.failures
+        )
+          return;
+        delete m.gate;
+      } else {
+        const held = previous !== undefined && previous.nextAt > Date.now();
+        if (held && previous.nextAt >= gate.nextAt) return;
+        // A later credential rotation must not shorten a still-live server floor.
+        m.gate =
+          held && previous.reason === "retry_after" ? { ...gate, reason: "retry_after" } : gate;
+      }
       tx.objectStore(META).put(m, scope);
     });
   },

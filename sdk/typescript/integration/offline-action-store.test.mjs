@@ -563,3 +563,68 @@ test("a full per-scope allocation leaves room to cancel or claim its existing in
     freed: true,
   });
 });
+
+test("competing tabs share four dispatch slots and recover expired owners without a scan", async (t) => {
+  const tabs = await pages(t, 3);
+  const rows = await tabs[0].evaluate(async () => {
+    const rows = [];
+    for (let i = 0; i < 6; i++) rows.push(await store.enqueue(makeInput(String(i))));
+    return rows;
+  });
+  const until = Date.now() + 60_000;
+  const claims = await Promise.all(
+    rows.map((row, i) =>
+      tabs[i % tabs.length].evaluate(({ row, until }) => claim(row, until), { row, until }),
+    ),
+  );
+  const live = claims.filter(Boolean);
+  assert.equal(live.length, 4);
+  const waiting = rows.filter((_, i) => !claims[i]);
+  await tabs[0].evaluate((r) => finish(r), live[0]);
+  const replacement = await tabs[2].evaluate(({ row, until }) => claim(row, until), {
+    row: waiting[0],
+    until,
+  });
+  assert.equal(replacement.status, "sending");
+  assert.equal(
+    await tabs[2].evaluate(({ row, until }) => claim(row, until), { row: waiting[1], until }),
+    undefined,
+  );
+  const afterExpiry = await tabs[1].evaluate(
+    async ({ row, until }) => {
+      const now = Date.now;
+      Date.now = () => until + 1;
+      try {
+        return await claim(row, until + 1000);
+      } finally {
+        Date.now = now;
+      }
+    },
+    { row: waiting[1], until },
+  );
+  assert.equal(afterExpiry.status, "sending");
+  // Expiration only made a slot available. Every suspended owner still carries
+  // its previously claimed key and the committed uncertainty marker.
+  const held = await tabs[0].evaluate(({ scope, id }) => store.get(scope, id), live[1]);
+  assert.equal(held.certainty, "unknown");
+  assert.equal(held.key, live[1].key);
+});
+
+test("late gate clears and shorter failures cannot replace newer persisted advice", async (t) => {
+  const [a, b] = await pages(t, 2);
+  const now = Date.now();
+  const first = { reason: "authorization_wait", nextAt: now + 50_000, failures: 1 };
+  const hard = { reason: "retry_after", nextAt: now + 100_000, failures: 2 };
+  await a.evaluate((g) => store.setGate("scope", g), first);
+  const read = await a.evaluate(() => store.gate("scope"));
+  await b.evaluate((g) => store.setGate("scope", g), hard);
+  await a.evaluate((g) => store.setGate("scope", undefined, undefined, g), read);
+  await a.evaluate((g) => store.setGate("scope", g), first);
+  assert.deepEqual(await a.evaluate(() => store.gate("scope")), hard);
+  const longer = { reason: "authorization_wait", nextAt: now + 150_000, failures: 3 };
+  await a.evaluate((g) => store.setGate("scope", g), longer);
+  const retained = await b.evaluate(() => store.gate("scope"));
+  assert.deepEqual(retained, { ...longer, reason: "retry_after" });
+  await b.evaluate((g) => store.setGate("scope", undefined, undefined, g), retained);
+  assert.equal(await b.evaluate(() => store.gate("scope")), undefined);
+});

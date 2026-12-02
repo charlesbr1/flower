@@ -38,17 +38,20 @@ function element<K extends keyof HTMLElementTagNameMap>(tag: K, text = "") {
 
 /** Mount one account's route, local gestures and authorized reconciliation. */
 export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOptions) {
-  const session = options.session();
-  if (!session || options.signal.aborted) throw new Error("Session requise");
+  const { signal, db, module } = options;
+  const destination = { endpoint: String(options.endpoint), db, module };
+  const readSession = options.session.bind(options);
+  const session = readSession();
+  if (!session || signal.aborted) throw new Error("Session requise");
   const scope = {
     account: session.account,
     ...(session.organization !== undefined && { organization: session.organization }),
   };
   let open = true;
   function currentSession() {
-    if (!open || options.signal.aborted) return undefined;
+    if (!open || signal.aborted) return undefined;
     try {
-      const current = options.session();
+      const current = readSession();
       if (current?.account === scope.account && current.organization === scope.organization)
         return current;
     } catch {
@@ -63,9 +66,7 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
   const older = element("button", "Actions suivantes");
   const first = element("button", "Premières actions");
   const app = createClient<DeliveryQueries, DeliveryMutations>({
-    endpoint: options.endpoint,
-    db: options.db,
-    module: options.module,
+    ...destination,
     credentials: () => {
       const current = currentSession();
       if (!current) throw new Error("Session fermée");
@@ -73,7 +74,8 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
     },
   });
   const queue = createActionQueue<DeliveryMutations>({
-    ...options,
+    ...destination,
+    signal,
     session: currentSession,
     contract,
     onError: () => {
@@ -142,11 +144,7 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
   async function checkProof(row: Action) {
     const parcel = parcelOf(row);
     if (!active() || !row.intentId || parcel === undefined) return;
-    const result = await app.query(
-      "delivery_proof",
-      { intent: row.intentId },
-      { signal: options.signal },
-    );
+    const result = await app.query("delivery_proof", { intent: row.intentId }, { signal });
     if (!active()) return;
     if (!result.ok || !result.readToken) {
       notice.textContent = "Impossible de vérifier la preuve de livraison auprès de Flower.";
@@ -252,7 +250,7 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
       {
         scope,
         version: "routes-v1",
-        signal: options.signal,
+        signal,
         onState(view) {
           if (!active()) return;
           const value = view.kind === "empty" ? [] : view.snapshot.value;
@@ -289,7 +287,7 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
     for (const stopHead of stopHeads.values()) stopHead();
     stop();
     if (route.parentNode === root) root.replaceChildren();
-    options.signal.removeEventListener("abort", close);
+    signal.removeEventListener("abort", close);
   }
   let loggingOut: Promise<void> | undefined;
   root.replaceChildren(
@@ -302,7 +300,7 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
     older,
     notice,
   );
-  options.signal.addEventListener("abort", close, { once: true });
+  signal.addEventListener("abort", close, { once: true });
   first.onclick = () => openPage();
   try {
     openPage();

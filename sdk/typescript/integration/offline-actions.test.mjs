@@ -113,21 +113,28 @@ test(
   },
 );
 
-async function mountExample(page, session = sessionAlice) {
-  return page.evaluate(async (session) => {
-    const { mountDeliveryScreen } = await import("/sdk/mark-delivered.js");
-    const app =
-      document.querySelector("main") ?? document.body.appendChild(document.createElement("main"));
-    window.screenSession = session;
-    window.screenLogin = new AbortController();
-    window.screenHandle = mountDeliveryScreen(app, {
-      endpoint: new URL("/a", location.origin),
-      db: "sdk",
-      module: "routes",
-      session: () => window.screenSession,
-      signal: window.screenLogin.signal,
-    });
-  }, session);
+async function mountExample(page, session = sessionAlice, nextMount = "/a") {
+  return page.evaluate(
+    async ({ session, nextMount }) => {
+      const { mountDeliveryScreen } = await import("/sdk/mark-delivered.js");
+      const app =
+        document.querySelector("main") ?? document.body.appendChild(document.createElement("main"));
+      window.screenSession = session;
+      window.screenLogin = new AbortController();
+      let reads = 0;
+      window.screenHandle = mountDeliveryScreen(app, {
+        get endpoint() {
+          return new URL(reads++ === 0 ? "/a" : nextMount, location.origin);
+        },
+        db: "sdk",
+        module: "routes",
+        session: () => window.screenSession,
+        signal: window.screenLogin.signal,
+      });
+      return reads;
+    },
+    { session, nextMount },
+  );
 }
 
 async function loseCommitted(t) {
@@ -490,7 +497,8 @@ test(
   async (t) => {
     const { browser, parcel } = await fixture(t);
     let page = browser.page;
-    await mountExample(page);
+    // Both the watched route and its actions belong to the deployment at mount.
+    assert.equal(await mountExample(page, sessionAlice, "/b"), 1);
     await page.getByText("Tournée confirmée par Flower").waitFor();
     const item = (p) =>
       p.locator("main > ul").first().getByRole("listitem").filter({ hasText: parcel });

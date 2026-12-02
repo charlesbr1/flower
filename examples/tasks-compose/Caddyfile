@@ -13,6 +13,7 @@
 	handle @tasks {
 		reverse_proxy flower:8080 {
 			flush_interval -1
+			header_up -Authorization
 		}
 	}
 	@retry {
@@ -33,7 +34,7 @@
 	handle @assignment {
 		route {
 			request_body {
-				set `{"db":"demo","module":"routes","name":"assign","credentials":"{env.DEMO_DISPATCH_TOKEN}","args":{"parcel":"COLIS-001","driver":"{re.assign.1}"}}`
+				set `\{"db":"demo","module":"routes","name":"assign","credentials":"{env.DEMO_DISPATCH_TOKEN}","args":\{"parcel":"COLIS-001","driver":"{re.assign.1}"}}`
 			}
 			reverse_proxy flower:8080 {
 				rewrite /v1/mutate

@@ -31,6 +31,10 @@ mkdir "$stage/sdk" "$demo/public/sdk"
 tar -xzf "$stage"/flower-local-browser-*.tgz -C "$stage/sdk"
 cp "$stage"/sdk/package/dist/*.js "$demo/public/sdk/"
 cp "$stage/sdk/package/LICENSE" "$demo/public/sdk/"
+mkdir "$demo/reference"
+cp sdk/typescript/src/mark-delivered.ts "$demo/reference/"
+cp sdk/typescript/integration/routes/src/lib.rs "$demo/reference/routes.rs"
+cp "$stage/sdk/package/README.md" "$demo/reference/browser-sdk.md"
 python3 - "$demo/public" examples/tasks-compose/sw.template.js <<'PY'
 import hashlib
 import json

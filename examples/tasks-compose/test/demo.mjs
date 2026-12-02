@@ -6,6 +6,7 @@ import { dirname, join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
 import { chromium } from "playwright-core";
+import { testRoutes } from "./routes.mjs";
 
 if (!process.argv[2]) throw new Error("Usage: node demo.mjs BUNDLE.tar.gz");
 const archive = resolve(process.argv[2]);
@@ -109,7 +110,8 @@ try {
   await task(b, "Keep on disk").waitFor();
   await task(b, "Added while offline").waitFor();
   assert.equal(await task(b, "Send the parcel").count(), 0);
-  console.log(`${platform}: two tabs observed add/complete, persisted data and a fresh snapshot after reconnect.`);
+  await testRoutes(url, browser, join(temp, "driver-profile"));
+  console.log(`${platform}: tasks persisted; an offline action survived a browser restart, reassignment refused Alice and Flower confirmed Karim.`);
 } catch (error) {
   if (started) console.error((await compose("logs", "--no-color").catch(e => e)).stdout);
   throw error;

@@ -238,8 +238,8 @@ impl Host {
         Self::open_deployment(id, dir, runtimes, transport, settings, None).await
     }
 
-    /// Open with peer transport available but all scheduled work held until
-    /// the replacement deployment proves a quorum in every required group.
+    /// Hold a replacement's scheduled work until its caller has checked every
+    /// local image and, on first startup, opened the deployment through Raft.
     pub async fn open_deployment(
         id: NodeId,
         dir: &Path,
@@ -248,7 +248,7 @@ impl Host {
         settings: HostSettings,
         restore: Option<RestoredDeployment>,
     ) -> Result<Host, NodeError> {
-        let duties_enabled = restore.as_ref().is_none_or(|r| !r.founding);
+        let duties_enabled = restore.is_none();
         let (events, _) = broadcast::channel(64);
         let host = Host {
             id,
@@ -579,7 +579,7 @@ impl Host {
         })
     }
 
-    /// Release a bootstrap hold after all required groups proved readiness.
+    /// Start scheduled work after verifying the local replacement and its opening.
     pub async fn enable_duties(&self) {
         let _changing = self.changing.lock().await;
         if self

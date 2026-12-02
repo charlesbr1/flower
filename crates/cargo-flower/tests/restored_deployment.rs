@@ -184,15 +184,19 @@ async fn refuses_foreign_log(mut process: Process) {
     panic!("process did not refuse the foreign log");
 }
 
-fn admin(http: &str, op: &[&str]) -> Output {
-    let output = Command::new(env!("CARGO_BIN_EXE_cargo-flower"))
+fn admin_result(http: &str, op: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_cargo-flower"))
         .arg(op[0])
         .args(["--endpoint", &format!("http://{http}")])
         .args(&op[1..])
         .env("FLOWER_ADMIN_TOKEN", "restore-test-token")
         .env("TOKIO_WORKER_THREADS", "2")
         .output()
-        .unwrap();
+        .unwrap()
+}
+
+fn admin(http: &str, op: &[&str]) -> Output {
+    let output = admin_result(http, op);
     assert!(
         output.status.success(),
         "{}",
@@ -329,12 +333,48 @@ async fn replacement_deployment_quorums_exclude_other_restores_then_serve_after_
     let old_history = old_device.incarnation().await.unwrap();
     let old_position = old_device.position().await.unwrap();
     one.kill().await;
+    // A quorum on other hosts cannot validate a missing local voter image.
+    let east = nodes[0].join("groups/east");
+    let offline = tmp.path().join("offline-east");
+    fs::rename(&east, &offline).unwrap();
+    let mut incomplete = start(0, &nodes[0]);
+    let status = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            assert!(
+                !fs::read_to_string(&incomplete.out)
+                    .unwrap()
+                    .contains("listening http="),
+                "member served despite a missing local voter image"
+            );
+            if let Some(status) = incomplete.child.try_wait().unwrap() {
+                break status;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!status.success());
+    assert!(
+        fs::read_to_string(&incomplete.err)
+            .unwrap()
+            .contains("missing local voter")
+    );
+    fs::rename(offline, east).unwrap();
     admin(
         &addrs[4],
         &["partition", "create", "recoverable", "--group", "west"],
     );
-    // A group from the original point can be removed while member 1 is away.
-    admin(&addrs[4], &["group", "remove", "east"]);
+    // Retirement attests all voters. Reconnect the missing member to finish
+    // removing a group that its original install plan still requires.
+    let remove = ["group", "remove", "east"];
+    let unavailable = admin_result(&addrs[4], &remove);
+    assert!(!unavailable.status.success());
+    assert!(String::from_utf8_lossy(&unavailable.stderr).contains("member 1"));
+    let mut one = start(0, &nodes[0]);
+    one.listening().await;
+    admin(&addrs[4], &remove);
+    one.kill().await;
     // Returning without any of its control files cannot turn even an intact
     // old voter into a node using the ordinary deployment's peer credential.
     for marker in [
@@ -493,24 +533,85 @@ async fn replacement_deployment_quorums_exclude_other_restores_then_serve_after_
     refuses_foreign_log(start(0, &dirs[0])).await;
 }
 
+struct NoModules;
+impl flower_cluster::statemachine::RuntimeFactory for NoModules {
+    fn build(
+        &self,
+        _: &[u8],
+        _: &str,
+        _: &[u8],
+        _: &flower_sdk::Value,
+    ) -> Result<Box<dyn flower_engine::runtime::Runtime>, String> {
+        Err("this fixture has no modules".into())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restarted_deployment_verifies_local_images_before_starting_any_duty() {
+    use flower_cluster::host::{Host, HostSettings, RestoredDeployment, Transport};
+    use flower_cluster::network::Registry;
+    use flower_engine::txn::{RESTORE_OPEN, TXN_DB};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let addrs = (1..=3)
+        .map(|id| format!("127.0.0.1:1900{id}"))
+        .collect::<Vec<_>>();
+    let plan = plan(&addrs);
+    let source = dir.join("images");
+    images(&plan, &source);
+    deployment::finalize(&plan, &source).unwrap();
+    let member = dir.join("member");
+    deployment::install(&plan, &source, 1, &member).unwrap();
+    {
+        let root = GroupStore::open(member.join("group.redb")).unwrap();
+        let write = root.begin_write().unwrap();
+        write
+            .set_meta(TXN_DB, RESTORE_OPEN, &plan.origin().unwrap())
+            .unwrap();
+        write.commit().unwrap();
+    }
+    fs::copy(
+        member.join("group.redb"),
+        member.join("groups/east/group.redb"),
+    )
+    .unwrap();
+    let starts = Arc::new(AtomicUsize::new(0));
+    let observed = starts.clone();
+    let mut settings = HostSettings::new(Arc::new(openraft::Config::default()));
+    settings.extra_duties = Some(Arc::new(move |_, _| {
+        observed.fetch_add(1, Ordering::SeqCst);
+        Vec::new()
+    }));
+    let host = Host::open_deployment(
+        1,
+        &member,
+        Arc::new(NoModules),
+        Transport::InProcess(Registry::new()),
+        settings,
+        Some(RestoredDeployment {
+            digest: plan.origin().unwrap(),
+            installed: plan
+                .groups
+                .iter()
+                .filter(|g| g.voters.contains(&1))
+                .map(|g| g.group.clone())
+                .collect(),
+            founding: false,
+        }),
+    )
+    .await
+    .unwrap();
+    let east = &plan.groups[1].group;
+    assert!(host.open_group(east.clone()).await.is_err());
+    assert_eq!(starts.load(Ordering::SeqCst), 0);
+    host.shutdown().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn restore_resumes_a_founder_that_persisted_only_genesis() {
     use flower_cluster::host::{Host, HostSettings, RestoredDeployment, Transport};
     use flower_cluster::network::Registry;
-    use flower_cluster::statemachine::RuntimeFactory;
-
-    struct NoModules;
-    impl RuntimeFactory for NoModules {
-        fn build(
-            &self,
-            _: &[u8],
-            _: &str,
-            _: &[u8],
-            _: &flower_sdk::Value,
-        ) -> Result<Box<dyn flower_engine::runtime::Runtime>, String> {
-            Err("this fixture has no modules".into())
-        }
-    }
 
     const BOUNDARY: &str = "FLOWER_TEST_FOUNDER_GENESIS_DIR";
     if let Some(dir) = std::env::var_os(BOUNDARY) {

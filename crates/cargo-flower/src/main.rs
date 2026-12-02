@@ -4002,8 +4002,12 @@ async fn serve_node(mut args: ServeArgs) -> Result<(), String> {
         host.enable_restored_receipts().map_err(|e| e.to_string())?;
     }
     let host = Arc::new(host);
-    if founding && let Some(marker) = &replacement {
-        marker.bootstrap(&host).await?;
+    if let Some(marker) = &replacement {
+        if founding {
+            marker.bootstrap(&host).await?;
+        } else {
+            marker.check_local_voters(&host)?;
+        }
         host.enable_duties().await;
     }
     host.start();

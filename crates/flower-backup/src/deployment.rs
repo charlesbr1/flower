@@ -465,6 +465,41 @@ impl Installed {
         Ok(())
     }
 
+    /// The keeper discovers files by enumerating the local directory. Check
+    /// that every still-active voter installed here actually opened.
+    pub fn check_local_voters(&self, host: &Host) -> Result<(), String> {
+        use flower_engine::catalog::{GroupStatus, group};
+        let root = host.root();
+        let read = root
+            .reader()
+            .store()
+            .begin_read()
+            .map_err(|e| e.to_string())?;
+        for layout in self
+            .replacement
+            .groups
+            .iter()
+            .filter(|g| !g.group.is_root() && g.voters.contains(&self.member))
+        {
+            let name = &layout.group.name;
+            let entry = group(&read, name)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("root has no catalog entry for planned group {name}"))?;
+            if entry.status == GroupStatus::Active
+                && entry.members.contains(&self.member)
+                && host
+                    .group(name)
+                    .is_none_or(|node| node.group().uid != entry.uid)
+            {
+                return Err(format!(
+                    "missing local voter image for {name}#{:016x}; reinstall this member's sealed plan in a fresh directory",
+                    entry.uid
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Root serializes first opening after every required group has a quorum.
     /// Once root recorded it, a reinstalled member may never found an empty
     /// group again. It catches up to the *current* catalog and active groups.
@@ -508,6 +543,7 @@ impl Installed {
                 return Err("root did not commit restore opening".into());
             }
         }
+        self.check_local_voters(host)?;
         Self::seed_snapshots(host).await?;
         // A leader's commit reply may precede this follower's apply. Its
         // durable sidecar can authorize a restart only once the same root

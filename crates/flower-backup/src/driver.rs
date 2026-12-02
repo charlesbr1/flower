@@ -1554,6 +1554,9 @@ impl Driver {
             .authenticated_current()
             .map_err(BackupError::Crypto)?;
         let versions = self.key.versions().map_err(BackupError::Crypto)?;
+        if versions.iter().all(|&version| version >= current) {
+            return Ok(Vec::new());
+        }
         let mut referenced = HashSet::new();
         // Close before inventorying. A later rotation can add a new current
         // version while we scan, so only consider versions older than this
@@ -1774,16 +1777,28 @@ impl Driver {
     /// only they reference, unreferenced view objects older than
     /// `grace`, and segments whose range another segment of the same
     /// history contains. Fresh unreferenced views are spared because a
-    /// backup or re-encryption uploads views before the manifest
-    /// naming them; a zero grace collects regardless of age and is
-    /// only safe while nothing else writes.
+    /// backup or re-encryption uploads views before the manifest naming them.
+    /// Pending publications also protect older uploads. Zero grace is reserved
+    /// for offline cleanup after every writer and store request has stopped.
     pub async fn gc_orphans_older_than(&self, grace: Duration) -> Result<GcSummary, BackupError> {
+        // List candidate views before checking intents. Each candidate's writer
+        // is then either still pinned or visible in the subsequent manifest listing.
+        let now = now_ms();
+        let grace_ms = as_ms(grace);
+        let mut candidates = self.list_meta(&format!("{PREFIX}/obj")).await?;
+        candidates.retain(|meta| now.saturating_sub(modified_ms(meta)) >= grace_ms);
+        if !grace.is_zero()
+            && !candidates.is_empty()
+            && crate::key_use::has_pending(self.store.as_ref()).await?
+        {
+            candidates.clear();
+        }
         let all = self.list_all_manifests().await?;
         let superseded: HashSet<&str> = all
             .iter()
             .filter_map(|(_, manifest)| manifest.supersedes.as_deref())
             .collect();
-        let live_objects: HashSet<&str> = all
+        let mut accounted: HashSet<&str> = all
             .iter()
             .filter(|(name, _)| !superseded.contains(name.as_str()))
             .flat_map(|(_, manifest)| manifest.objects.iter().map(|object| object.name.as_str()))
@@ -1796,48 +1811,87 @@ impl Driver {
             self.delete(name).await?;
             deleted += 1;
             for object in &manifest.objects {
-                if !live_objects.contains(object.name.as_str()) {
+                if accounted.insert(object.name.as_str()) {
                     self.delete(&object.name).await?;
                     deleted += 1;
                 }
             }
         }
-        let now = now_ms();
-        let grace_ms = as_ms(grace);
-        for meta in self.list_meta(&format!("{PREFIX}/obj")).await? {
+        for meta in candidates {
             let name = meta.location.to_string();
-            if live_objects.contains(name.as_str()) {
-                continue;
-            }
-            let modified = modified_ms(&meta);
-            if !grace.is_zero() && now.saturating_sub(modified) < grace_ms {
+            if accounted.contains(name.as_str()) {
                 continue;
             }
             self.delete(&name).await?;
             deleted += 1;
         }
-        // A segment inside another's range of the same history is
-        // redundant: committed entries never change, so the wider one
-        // holds the same data.
-        let segments: Vec<(SegmentRange, String)> = self
+        let mut segments: Vec<_> = self
             .list(SEGMENT_DIR)
             .await?
             .into_iter()
-            .filter_map(|name| segment_range_from_name(&name).map(|range| (range, name)))
+            .filter_map(|name| {
+                let r = segment_range_from_name(&name)?;
+                Some((
+                    r.incarnation,
+                    Span {
+                        first: r.first,
+                        last: r.last,
+                        name,
+                    },
+                ))
+            })
             .collect();
-        for (range, name) in &segments {
-            let contained = segments.iter().any(|(other, _)| {
-                other.incarnation == range.incarnation
-                    && other.first <= range.first
-                    && other.last >= range.last
-                    && other != range
-            });
-            if contained {
-                self.delete(name).await?;
-                deleted += 1;
-            }
+        segments.sort_unstable_by_key(|(inc, s)| (*inc, s.first, std::cmp::Reverse(s.last)));
+        for history in segments.chunk_by(|a, b| a.0 == b.0) {
+            deleted += self.collect_contained_segments(history).await?;
         }
         Ok(GcSummary { deleted })
+    }
+
+    /// Disjoint ranges require no downloads. For nested ranges a replacement
+    /// must retain the group's authenticated identity and membership evidence.
+    async fn collect_contained_segments(
+        &self,
+        history: &[(u64, Span)],
+    ) -> Result<usize, BackupError> {
+        if history
+            .windows(2)
+            .all(|pair| pair[0].1.last < pair[1].1.last)
+        {
+            return Ok(0);
+        }
+        let mut contains = vec![false; history.len()];
+        let mut min_end = None;
+        for (i, (_, span)) in history.iter().enumerate().rev() {
+            contains[i] = min_end.is_some_and(|end| span.last >= end);
+            min_end = Some(min_end.map_or(span.last, |end: u64| end.min(span.last)));
+        }
+        let mut furthest = None;
+        let mut by_group: HashMap<_, u64> = HashMap::new();
+        let mut deleted = 0;
+        for ((inc, span), has_child) in history.iter().zip(contains) {
+            if !has_child && furthest.is_none_or(|end| span.last > end) {
+                continue;
+            }
+            let scope = self.archive_scope(span, *inc).await?;
+            let covered = match &scope {
+                Some(group) => by_group.get(group).copied(),
+                None => furthest,
+            };
+            if covered.is_some_and(|end| end >= span.last) {
+                self.delete(&span.name).await?;
+                deleted += 1;
+            } else if has_child {
+                furthest = Some(furthest.map_or(span.last, |end: u64| end.max(span.last)));
+                if let Some(group) = scope {
+                    by_group
+                        .entry(group)
+                        .and_modify(|end| *end = (*end).max(span.last))
+                        .or_insert(span.last);
+                }
+            }
+        }
+        Ok(deleted)
     }
 
     /// Run continuous backup until shutdown flips true or its sender

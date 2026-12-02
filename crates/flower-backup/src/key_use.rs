@@ -151,6 +151,15 @@ impl<'a> Publication<'a> {
     }
 }
 
+pub(crate) async fn has_pending(objects: &dyn ObjectStore) -> Result<bool, BackupError> {
+    Ok(objects
+        .list(Some(&Path::from(PENDING)))
+        .try_next()
+        .await
+        .map_err(store_error)?
+        .is_some())
+}
+
 /// A version with an open intent must survive this retirement pass.
 pub(crate) async fn close_version(
     objects: &dyn ObjectStore,

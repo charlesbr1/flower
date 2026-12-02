@@ -101,7 +101,9 @@ jobs:
       - run: cargo clippy --locked --manifest-path web/docs/examples/Cargo.toml --all-targets -- -D warnings
       - run: cargo test --locked --manifest-path web/docs/examples/Cargo.toml
       - name: Package the tasks demo from the locked Wasm example
-        run: bash scripts/package-tasks-demo.sh "$RUNNER_TEMP/flower-tasks-demo.tar.gz"
+        run: |
+          npm ci --prefix sdk/typescript
+          bash scripts/package-tasks-demo.sh "$RUNNER_TEMP/flower-tasks-demo.tar.gz"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: tasks-demo

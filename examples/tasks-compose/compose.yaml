@@ -35,13 +35,12 @@ services:
       flower:
         condition: service_healthy
     volumes:
-      - data:/data:ro
+      - data:/server:ro
+      - sessions:/data
       - ./tasks.wasm:/demo/tasks.wasm:ro
-    entrypoint: ["/bin/sh", "-ec"]
-    command:
-      - |
-        export FLOWER_ADMIN_TOKEN="$$(cat /data/.demo-token)"
-        exec /usr/local/bin/flower deploy --endpoint http://flower:8080 --db demo --module tasks --wasm /demo/tasks.wasm
+      - ./routes.wasm:/demo/routes.wasm:ro
+      - ./provision.sh:/demo/provision.sh:ro
+    entrypoint: ["/bin/bash", "/demo/provision.sh"]
 
   web:
     image: caddy:2.11.2-alpine@sha256:834468128c7696cec0ceea6172f7d692daf645ae51983ca76e39da54a97c570d
@@ -54,6 +53,13 @@ services:
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - ./public:/srv:ro
+      - sessions:/demo-sessions:ro
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        export DEMO_DISPATCH_TOKEN="$$(cat /demo-sessions/dispatcher)"
+        exec caddy run --config /etc/caddy/Caddyfile --adapter caddyfile
 
 volumes:
   data:
+  sessions:

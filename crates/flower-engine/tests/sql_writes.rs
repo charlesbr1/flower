@@ -327,6 +327,29 @@ impl Fixture {
         self.mutate("admin", "put", task(key, project, visible, locked))
             .unwrap();
     }
+    fn redeploy_tasks(
+        &mut self,
+        change: impl FnOnce(&mut std::collections::BTreeMap<String, Value>),
+    ) {
+        let rt = NativeRuntime::new(&app::APP);
+        let mut manifest = rt.manifest().unwrap();
+        let Value::Object(root) = &mut manifest else {
+            unreachable!()
+        };
+        let Some(Value::Array(collections)) = root.get_mut("collections") else {
+            unreachable!()
+        };
+        let Some(Value::Object(tasks)) = collections
+            .iter_mut()
+            .find(|c| c.as_object().unwrap()["name"] == Value::from("tasks"))
+        else {
+            unreachable!()
+        };
+        change(tasks);
+        self.engine
+            .deploy(b"db", "tasks", [95; 32], b"", &manifest, Box::new(rt))
+            .unwrap();
+    }
     fn read(&self, method: &str, args: Value) -> Value {
         self.engine
             .invoke_query(b"db", "tasks", method, &args, &who("admin"))
@@ -419,31 +442,16 @@ fn indexed_update_revalidates_visible_legacy_keys_under_the_active_schema() {
     f.put("a", "p", true, false);
     f.put("z-long", "p", true, false);
     f.put("hidden-long", "private", false, false);
-    let rt = NativeRuntime::new(&app::APP);
-    let mut manifest = rt.manifest().unwrap();
-    let Value::Object(root) = &mut manifest else {
-        unreachable!()
-    };
-    let Some(Value::Array(collections)) = root.get_mut("collections") else {
-        unreachable!()
-    };
-    let Some(Value::Object(tasks)) = collections
-        .iter_mut()
-        .find(|c| c.as_object().unwrap()["name"] == Value::from("tasks"))
-    else {
-        unreachable!()
-    };
-    tasks.insert(
-        "key".into(),
-        flower_sdk::schema::v::string()
-            .max(1)
-            .build()
-            .to_value()
-            .unwrap(),
-    );
-    f.engine
-        .deploy(b"db", "tasks", [95; 32], b"", &manifest, Box::new(rt))
-        .unwrap();
+    f.redeploy_tasks(|tasks| {
+        tasks.insert(
+            "key".into(),
+            flower_sdk::schema::v::string()
+                .max(1)
+                .build()
+                .to_value()
+                .unwrap(),
+        );
+    });
     assert_eq!(
         f.exec("move", group(Some("private"))).unwrap(),
         Value::Number(0.0)
@@ -470,6 +478,61 @@ fn indexed_update_revalidates_visible_legacy_keys_under_the_active_schema() {
     assert_eq!(
         f.exec("remove", group(Some("p"))).unwrap(),
         Value::Number(2.0)
+    );
+}
+
+#[test]
+fn update_checks_active_patterns_on_stored_keys_and_retained_fields() {
+    use flower_sdk::schema::v;
+    let mut f = Fixture::new("legacy-pattern");
+    f.put("a", "p", true, false);
+    f.put("long", "q", true, false);
+    let mut stale = task("b", "p", true, false);
+    let Value::Object(args) = &mut stale else {
+        unreachable!()
+    };
+    let Some(Value::Object(row)) = args.get_mut("task") else {
+        unreachable!()
+    };
+    row.insert("secret".into(), Value::from("stale"));
+    f.mutate("admin", "put", stale).unwrap();
+    f.redeploy_tasks(|tasks| {
+        tasks.insert(
+            "key".into(),
+            v::string().pattern("^[ab]$").build().to_value().unwrap(),
+        );
+        let Some(Value::Object(value)) = tasks.get_mut("value") else {
+            unreachable!()
+        };
+        let Some(Value::Array(fields)) = value.get_mut("fields") else {
+            unreachable!()
+        };
+        let Some(Value::Object(secret)) = fields
+            .iter_mut()
+            .find(|field| field.as_object().unwrap()["name"] == Value::from("secret"))
+        else {
+            unreachable!()
+        };
+        secret.insert(
+            "schema".into(),
+            v::string().pattern("^kept$").build().to_value().unwrap(),
+        );
+    });
+    assert_eq!(
+        f.exec("one", id("long")).unwrap_err().code,
+        codes::SCHEMA_MISMATCH
+    );
+    assert_eq!(
+        f.exec("move", group(Some("p"))).unwrap_err().code,
+        codes::SCHEMA_MISMATCH
+    );
+    for key in ["a", "b"] {
+        assert_eq!(f.field(key, "project"), Value::from("p"));
+    }
+    assert_eq!(f.exec("one", id("a")).unwrap(), Value::Number(1.0));
+    assert_eq!(
+        f.exec("remove_one", id("long")).unwrap(),
+        Value::Number(1.0)
     );
 }
 
@@ -868,4 +931,91 @@ fn delete_reprepares_when_a_record_enters_or_leaves_its_index_group() {
         Value::Number(0.0),
         SnapshotTable::IndexEntries,
     );
+}
+
+mod legacy_scalar {
+    use super::{Fixture, app, id};
+    use flower_engine::{engine::Engine, runtime::NativeRuntime, storage::GroupStore};
+    use flower_sdk::{Value, error::codes, prelude::*};
+
+    #[collection(name = "tasks", key = String, value = String)]
+    pub struct OldTasks;
+
+    #[collection(name = "tasks", key = String, value = app::Task)]
+    pub struct CurrentTasks;
+
+    #[mutation]
+    pub fn seed(ctx: &mut MutationCtx<'_, '_>) -> Result<()> {
+        OldTasks::set(ctx, &"legacy".into(), &"original".into())
+    }
+
+    #[mutation]
+    pub fn caught_point(ctx: &mut MutationCtx<'_, '_>) -> Result<String> {
+        app::Markers::set(ctx, &"before".into(), &"outside".into())?;
+        let result = app::POINT.run(
+            ctx,
+            &app::Id {
+                id: "legacy".into(),
+            },
+        );
+        app::Markers::set(ctx, &"after".into(), &"outside".into())?;
+        Ok(match result {
+            Err(error) => error.code,
+            Ok(count) => count.to_string(),
+        })
+    }
+
+    static OLD: App = App::new(&[&OldTasks, &SEED]);
+    static CURRENT: App = App::new(&[
+        &CurrentTasks,
+        &app::Markers,
+        &app::POINT,
+        &app::MARKER,
+        &CAUGHT_POINT,
+    ]);
+
+    fn deploy(engine: &mut Engine, app: &'static App, tag: u8) {
+        let runtime = NativeRuntime::new(app);
+        engine
+            .deploy(
+                b"db",
+                "tasks",
+                [tag; 32],
+                b"",
+                &runtime.manifest().unwrap(),
+                Box::new(runtime),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn updating_a_stored_scalar_after_a_schema_change_is_recoverable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("group.redb");
+        let mut f = Fixture {
+            engine: Engine::new(GroupStore::create(&path).unwrap()),
+            path,
+        };
+        deploy(&mut f.engine, &OLD, 1);
+        let empty = || Value::Object(Default::default());
+        f.mutate("admin", "seed", empty()).unwrap();
+
+        deploy(&mut f.engine, &CURRENT, 2);
+        assert_eq!(
+            f.mutate("admin", "caught_point", empty()).unwrap(),
+            Value::from(codes::SCHEMA_MISMATCH)
+        );
+        for key in ["before", "after"] {
+            assert_eq!(f.read("marker", id(key)), Value::from("outside"));
+        }
+        let snapshot = f.engine.snapshot().unwrap();
+        let collection = snapshot.intern_id(b"db", b"tasks\0tasks").unwrap().unwrap();
+        assert_eq!(
+            snapshot
+                .get_record(b"db", collection, br#""legacy""#)
+                .unwrap()
+                .unwrap(),
+            br#""original""#
+        );
+    }
 }

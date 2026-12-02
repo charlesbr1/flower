@@ -460,3 +460,90 @@ fn deletes_on_keys_admit_scalar_values_and_bound_the_retained_image() {
     );
     assert!(selector.work() > before);
 }
+
+#[test]
+fn nullable_objects_cannot_shadow_the_synthetic_key_in_delete() {
+    const OBJECT: flower_sdk::schema::Schema = v::object(&[v::field("_key", String::SCHEMA)]);
+    let plan = WritePlan::bind(
+        "DELETE FROM tasks WHERE _key = 'a'",
+        String::SCHEMA,
+        v::nullable(&OBJECT),
+        <()>::SCHEMA,
+        budget(),
+        1,
+        &[],
+    );
+    assert_eq!(plan.unwrap_err().code, SQL_INVALID);
+}
+
+#[test]
+fn write_binding_rejects_one_index_name_for_different_component_lists() {
+    let index = |fields: &[&str]| Index {
+        name: "by_group".into(),
+        fields: fields.iter().map(|name| (*name).into()).collect(),
+    };
+    let bind = |indexes: &[Index]| {
+        WritePlan::bind(
+            "UPDATE tasks SET owner = 'new' WHERE project = 'p'",
+            String::SCHEMA,
+            Task::SCHEMA,
+            <()>::SCHEMA,
+            budget(),
+            1,
+            indexes,
+        )
+    };
+    for fields in [vec!["status"], vec!["owner", "status"]] {
+        assert_eq!(
+            bind(&[index(&fields), index(&["project"])])
+                .unwrap_err()
+                .code,
+            SQL_INVALID
+        );
+        assert_eq!(
+            bind(&[index(&["project"]), index(&fields)])
+                .unwrap_err()
+                .code,
+            SQL_INVALID
+        );
+    }
+    assert!(bind(&[index(&["project"]), index(&["project"])]).is_ok());
+}
+
+#[test]
+fn a_null_key_or_complete_index_equality_matches_nothing_for_noncanonical_types() {
+    use flower_sdk::schema::Schema;
+    const ROW: Schema = v::object(&[
+        v::field("amount", Schema::DecimalU64),
+        v::field("owner", String::SCHEMA),
+    ]);
+    const ARGS: Schema = v::object(&[v::field("nil", Schema::Null)]);
+    let indexes = [Index {
+        name: "by_owner_amount".into(),
+        fields: vec!["owner".into(), "amount".into()],
+    }];
+    let bind = |pred: &str| {
+        WritePlan::bind(
+            &format!("DELETE FROM tasks WHERE {pred}"),
+            Schema::DecimalU64,
+            ROW,
+            ARGS,
+            budget(),
+            1,
+            &indexes,
+        )
+    };
+    let args = Value::Object(BTreeMap::from([("nil".into(), Value::Null)]));
+    for pred in [
+        "_key = NULL",
+        ":nil = _key",
+        "owner = 'p' AND amount = NULL",
+    ] {
+        assert_eq!(
+            bind(pred).unwrap().access(&args).unwrap(),
+            Access::Empty,
+            "{pred}"
+        );
+    }
+    assert!(bind("amount = NULL").is_err()); // Incomplete composite.
+}

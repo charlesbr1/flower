@@ -3,7 +3,7 @@
 //! equality constraint. Decimal equality is logical rather than byte equality
 //! ("07" equals "7"); those fields and keys deliberately keep the scan path.
 
-use alloc::{string::String, vec::Vec};
+use alloc::{collections::BTreeMap, string::String, vec::Vec};
 use flower_sdk::{Result, Value, schema::Schema};
 
 use crate::{
@@ -105,6 +105,16 @@ impl Plan {
     }
 
     pub(super) fn with_write_indexes(self, indexes: &[Index]) -> Result<Self> {
+        // An index name identifies a single physical keyspace. Conflicting
+        // declarations would mix different equality buckets during writes.
+        let mut definitions = BTreeMap::new();
+        for index in indexes {
+            if let Some(fields) = definitions.insert(&index.name, &index.fields)
+                && fields != &index.fields
+            {
+                return Err(invalid("SQL writes require unambiguous index definitions"));
+            }
+        }
         self.choose_indexes::<true>(indexes, false)
     }
 
@@ -115,9 +125,10 @@ impl Plan {
     ) -> Result<Self> {
         self.access = Path::Scan;
         if let Some(predicate) = &self.ast.predicate {
-            if exact_bytes(self.key, true)
+            let canonical_key = exact_bytes(self.key, true);
+            if (canonical_key || WRITE)
                 && let Some(expr) = equality(predicate, "_key", &|rhs| {
-                    !WRITE || self.exact_write_selector(rhs, true)
+                    !WRITE || self.exact_write_selector(rhs, true, canonical_key)
                 })
             {
                 self.access = Path::Key(expr.clone());
@@ -132,11 +143,12 @@ impl Plan {
                         let Some(field) = fields.iter().find(|f| f.name == name) else {
                             break;
                         };
-                        if !exact_bytes(field.schema, false) {
+                        let canonical = exact_bytes(field.schema, false);
+                        if !canonical && !WRITE {
                             break;
                         }
                         let Some(expr) = equality(predicate, name, &|rhs| {
-                            !WRITE || self.exact_write_selector(rhs, false)
+                            !WRITE || self.exact_write_selector(rhs, false, canonical)
                         }) else {
                             break;
                         };

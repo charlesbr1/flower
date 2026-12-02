@@ -36,13 +36,16 @@ fn exact_parameter(schema: Schema, primary: bool) -> bool {
 }
 
 impl Plan {
-    pub(super) fn exact_write_selector(&self, rhs: &Expr, primary: bool) -> bool {
+    pub(super) fn exact_write_selector(&self, rhs: &Expr, primary: bool, canonical: bool) -> bool {
         match rhs {
-            Expr::Literal(Value::Number(n)) => !primary && *n != 0.0,
-            Expr::Literal(_) => true,
-            Expr::Param(_) => self
-                .expr_schema(rhs)
-                .is_ok_and(|(parameter, _, _)| exact_parameter(parameter, primary)),
+            // Access::Empty is exact for every storage encoding.
+            Expr::Literal(Value::Null) => true,
+            Expr::Literal(Value::Number(n)) => canonical && !primary && *n != 0.0,
+            Expr::Literal(_) => canonical,
+            Expr::Param(_) => self.expr_schema(rhs).is_ok_and(|(parameter, _, _)| {
+                crate::inner(parameter) == Schema::Null
+                    || (canonical && exact_parameter(parameter, primary))
+            }),
             Expr::Path(_) => false,
         }
     }
@@ -65,6 +68,7 @@ pub struct WritePlan {
     action: WriteAction,
     targets: u32,
     patterns: patterns::Patterns,
+    has_update_patterns: bool,
 }
 
 impl WritePlan {
@@ -92,7 +96,13 @@ impl WritePlan {
             ));
         }
         let write = parse::parse_write(statement)?;
-        let fields = match value {
+        // A nullable object still declares stored member names. UPDATE needs
+        // an object row, whereas DELETE can also select scalar and NULL rows.
+        let stored = match write.action {
+            WriteAction::Delete => crate::inner(value),
+            WriteAction::Update(_) => value,
+        };
+        let fields = match stored {
             Schema::Object { fields } => fields,
             _ if matches!(write.action, WriteAction::Delete) => &[],
             _ => {
@@ -127,6 +137,11 @@ impl WritePlan {
         }
         let filter = filter.with_write_indexes(indexes)?;
         let mut patterns = patterns::Patterns::default();
+        if matches!(write.action, WriteAction::Update(_)) {
+            patterns.compile(key)?;
+            patterns.compile(value)?;
+        }
+        let has_update_patterns = !patterns.is_empty();
         patterns.compile(params)?;
         for (name, rhs) in write.action.assignments() {
             let field = fields
@@ -134,10 +149,7 @@ impl WritePlan {
                 .find(|f| f.name == name)
                 .ok_or_else(|| invalid(alloc::format!("unknown SET field `{name}`")))?;
             let fits = match rhs {
-                Expr::Literal(v) => {
-                    patterns.compile(field.schema)?;
-                    field.schema.is(v) && patterns.matches(field.schema, v)
-                }
+                Expr::Literal(v) => field.schema.is(v) && patterns.matches(field.schema, v),
                 Expr::Param(_) => field.schema.accepts(&filter.expr_schema(rhs)?.0),
                 Expr::Path(_) => false,
             };
@@ -152,7 +164,23 @@ impl WritePlan {
             action: write.action,
             targets,
             patterns,
+            has_update_patterns,
         })
+    }
+
+    /// Validate the host-enforced string patterns on the complete post-image,
+    /// including a key or untouched field stored before a schema change.
+    pub fn validate_update_patterns(&self, key: &Value, row: &Value) -> Result<()> {
+        if self.has_update_patterns
+            && !(self.patterns.matches(self.filter.key, key)
+                && self.patterns.matches(self.filter.value, row))
+        {
+            return Err(fail(
+                codes::SCHEMA_MISMATCH,
+                "updated record violates a collection string pattern",
+            ));
+        }
+        Ok(())
     }
 
     /// The host dispatches by the bound operation, never by caller-supplied SQL.

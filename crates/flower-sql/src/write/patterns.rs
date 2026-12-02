@@ -24,6 +24,10 @@ impl PartialEq for Patterns {
 }
 
 impl Patterns {
+    pub(super) fn is_empty(&self) -> bool {
+        self.compiled.is_empty()
+    }
+
     pub(super) fn compile(&mut self, schema: Schema) -> Result<()> {
         match schema {
             Schema::String {

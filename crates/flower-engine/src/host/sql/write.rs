@@ -141,6 +141,7 @@ impl Host<'_> {
                                 &assignments,
                             )?;
                         }
+                        plan.validate_update_patterns(&target.parsed_key, &next)?;
                         let json = if preserve_wire {
                             Self::validate_record(def, &next)?;
                             patch_wire_fields(&target.stored, &assignments)?
@@ -224,7 +225,7 @@ impl Host<'_> {
 
 fn assigned_value(mut previous: Value, assignments: &[(&str, &Value)]) -> OpResult<Value> {
     let Value::Object(ref mut fields) = previous else {
-        return Err(Error::corrupt("bound UPDATE row is not an object").into());
+        return Err(fail(codes::SCHEMA_MISMATCH, "UPDATE requires a stored object").into());
     };
     for &(name, value) in assignments {
         fields.insert(name.to_owned(), value.clone());

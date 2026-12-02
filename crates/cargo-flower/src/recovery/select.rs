@@ -36,7 +36,6 @@ pub(super) struct Slice {
 struct IndexEntry {
     slot: u64,
     token: String,
-    point: Option<String>,
     observed_from_ms: u64,
     observed_to_ms: u64,
     stable_utc: Option<(u64, u64)>,
@@ -56,7 +55,6 @@ impl IndexEntry {
             cut: digest(&targets)?,
             token: record.token(),
             slot: record.slot,
-            point: record.point,
             observed_from_ms: record.observed_from_ms,
             observed_to_ms: record.observed_to_ms,
             stable_utc: record.stable_utc,
@@ -76,12 +74,6 @@ fn select<'a>(records: &'a [IndexEntry], target: &Target) -> Result<&'a IndexEnt
             .iter()
             .find(|r| r.token() == token)
             .ok_or_else(|| format!("unavailable recovery token {token}"));
-    }
-    if let Some(point) = &target.point {
-        return records
-            .iter()
-            .find(|r| r.point.as_ref() == Some(point))
-            .ok_or_else(|| format!("unknown point {point}"));
     }
     let at = match (&target.at_utc, target.at_ms) {
         (Some(t), None) => utc_ms(t)?,
@@ -537,7 +529,8 @@ pub(super) async fn plan(a: &Archive, mut target: Target, peers: &Path, out: &Pa
     let mut records = Vec::new();
     let mut gaps = Vec::new();
     let mut previous_slot = 0;
-    for slot in a.store.slots().await.map_err(err)? {
+    let slots = a.store.slots().await.map_err(err)?;
+    for &slot in &slots {
         if slot > previous_slot + 1 {
             gaps.push(format!("missing slots {}..{}", previous_slot + 1, slot - 1));
         }
@@ -556,7 +549,15 @@ pub(super) async fn plan(a: &Archive, mut target: Target, peers: &Path, out: &Pa
         target.token = Some(token.into());
     }
     let mut audited = Audited::default();
-    let (r, record_digest) = if target.latest {
+    let (r, record_digest) = if let Some(name) = &target.point {
+        match a.bound_point(name).await? {
+            Some(pair) => pair,
+            None => a
+                .legacy_point(name, &slots)
+                .await?
+                .ok_or_else(|| format!("unknown point {name}"))?,
+        }
+    } else if target.latest {
         let mut found = None;
         for entry in records.iter().rev() {
             let (r, hash) = a.bound_record(entry.slot).await?;
@@ -1013,7 +1014,6 @@ mod tests {
         IndexEntry {
             slot,
             token: format!("token-{slot}"),
-            point: None,
             observed_from_ms: from,
             observed_to_ms: to,
             stable_utc: None,

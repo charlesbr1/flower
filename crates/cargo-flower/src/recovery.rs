@@ -20,6 +20,7 @@ use super::{
 };
 
 mod capture;
+mod point;
 mod receipt;
 mod select;
 mod transition;

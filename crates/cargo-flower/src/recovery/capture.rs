@@ -581,25 +581,18 @@ async fn collect(
 
 pub(super) async fn publish(a: &Archive, online: &Online, point: Option<String>) -> Result<Record> {
     for _ in 0..5 {
+        if let Some(name) = &point
+            && let Some((r, _)) = a.bound_point(name).await?
+        {
+            select::verify_publication(a, &r).await?;
+            return Ok(r);
+        }
         let slots = a.store.slots().await.map_err(err)?;
-        if point.is_some() {
-            let mut unreadable = None;
-            for &slot in slots.iter().rev() {
-                match a.record(slot).await {
-                    Ok(r) if r.point == point => {
-                        select::verify_publication(a, &r).await?;
-                        return Ok(r);
-                    }
-                    Ok(_) => (),
-                    Err(e) if unreadable.is_none() => {
-                        unreadable = Some(format!("slot {slot}: {e}"))
-                    }
-                    Err(_) => (),
-                }
-            }
-            if let Some(e) = unreadable {
-                return Err(format!("cannot exclude an existing point in {e}"));
-            }
+        if let Some(name) = &point
+            && let Some((r, _)) = a.legacy_point(name, &slots).await?
+        {
+            select::verify_publication(a, &r).await?;
+            return Ok(r);
         }
         let previous = match slots.last() {
             Some(&n) => Some(a.record(n).await?),
@@ -617,7 +610,7 @@ pub(super) async fn publish(a: &Archive, online: &Online, point: Option<String>)
             point.clone(),
         )
         .await?;
-        if a.store.append(record.slot, &record).await.map_err(err)? {
+        if a.append_publication(&record).await? {
             return Ok(record);
         }
     }
@@ -647,7 +640,18 @@ pub(super) async fn watch(
                     if previous.is_none() {
                         previous = Some(r.clone());
                     }
-                    if r.point.is_some() {
+                    if let Some(name) = &r.point {
+                        match a.bound_point(name).await? {
+                            Some((bound, _)) if bound.slot != slot => {
+                                return Err(format!(
+                                    "slot {slot} conflicts with the binding for {name}"
+                                ));
+                            }
+                            Some(_) => (),
+                            None => {
+                                a.bind_existing_point(name, slot).await?;
+                            }
+                        }
                         next_base = now()?.checked_sub(r.observed_to_ms).map(|age| {
                             (
                                 std::time::Instant::now(),
@@ -663,7 +667,7 @@ pub(super) async fn watch(
                 .then(new_id);
             let record =
                 collect(a, &client, online.clock_error_ms, previous.as_ref(), point).await?;
-            if !a.store.append(record.slot, &record).await.map_err(err)? {
+            if !a.append_publication(&record).await? {
                 return Err("another collector published first".into());
             }
             Ok::<_, String>(record)

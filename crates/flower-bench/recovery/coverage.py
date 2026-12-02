@@ -53,6 +53,21 @@ def exercise(server, guest, root):
         assert len(list(slots.iterdir())) == 3
         views[-1].write_bytes(old)
 
+        # Manufacture a second authentic manifest with the same name and slot
+        # on a divergent archive. Keep the original encrypted name binding.
+        name = sealed[-1]["point"]
+        marker = archive.objects / "flower-recovery" / "v1" / "point" / archive.generation / name
+        tip = slots / f"{3:020}"
+        original_slot, original_binding = tip.read_bytes(), marker.read_bytes()
+        tip.unlink()
+        marker.unlink()
+        alternate = archive.run("create", "--endpoint", source.url(0), "--point", name)
+        assert alternate["token"] != sealed[-1]["token"]
+        assert alternate["positions"]["root"] > sealed[-1]["positions"]["root"]
+        divergent_slot = tip.read_bytes()
+        marker.write_bytes(original_binding)
+        tip.write_bytes(original_slot)
+
     finally:
         source.stop()
     shutil.rmtree(source.root)
@@ -101,6 +116,28 @@ def exercise(server, guest, root):
         assert "cannot exclude an existing point" in refused
     finally:
         later.write_bytes(clean)
+    for replacement, expected in [(None, "bound to unavailable slot"),
+                                  (clean[:-1], "bound to unavailable slot"),
+                                  (divergent_slot, "no longer contains its bound manifest")]:
+        if replacement is None:
+            later.unlink()
+            unknown = rejected(archive.argv("create", "--endpoint", source.url(0),
+                                            "--point", secrets.token_hex(16)), archive.env,
+                               "new name across lost archive tail")
+            assert "has no listed manifest" in unknown, unknown
+        else:
+            later.write_bytes(replacement)
+        for command in [archive.argv("create", "--endpoint", source.url(0), "--point", name),
+                        plan("--point", name)]:
+            detail = rejected(command, archive.env, "bound point lost or replaced")
+            assert expected in detail and not receipt.exists(), detail
+    later.write_bytes(clean)
+    marker.write_bytes(original_binding[:-1])
+    try:
+        detail = rejected(plan("--point", name), archive.env, "corrupt point binding")
+        assert "cannot read binding" in detail and not receipt.exists(), detail
+    finally:
+        marker.write_bytes(original_binding)
     intact = views[2].read_bytes()
     views[2].write_bytes(intact[:-1])
     status = archive.run("status")
@@ -150,7 +187,33 @@ def exercise(server, guest, root):
     receipt.unlink()
     rejected(plan("--token", middle), archive.env, "missing publication")
     assert not receipt.exists()
-    return {"named_retry_across_unreadable_publication": True, "unknown_utc_bound_refused": True,
+    # Simulate legacy manifests on either side of the gap. A known name
+    # backfills offline through create or plan; a missing name cannot be allocated.
+    points = marker.parent
+    (points / sealed[0]["point"]).unlink()
+    def retry_legacy(_):
+        return archive.run("create", "--endpoint", source.url(0), "--point", sealed[0]["point"])
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        repeated = list(pool.map(retry_legacy, range(2)))
+    assert all(r["token"] == first for r in repeated) and (points / sealed[0]["point"]).exists()
+    marker.unlink()
+    chosen = archive.run("plan", "--point", name, "--peers", peers, "--out", receipt)
+    assert chosen["within_token"] == last and marker.exists()
+    refused = rejected(archive.argv("create", "--endpoint", source.url(0), "--point", secrets.token_hex(16)),
+                       archive.env, "allocate a name across an unindexed hole")
+    assert "cannot exclude an existing point in missing slots 2..2" in refused, refused
+    before_reseal = marker.read_bytes()
+    archive.run("rotate", "--group", "root")
+    archive.run("reseal", "--group", "root", "--budget", "128")
+    assert marker.read_bytes() != before_reseal
+    known = archive.run("create", "--endpoint", source.url(0), "--point", name)
+    assert known["token"] == last
+    return {"binding_survived_reseal": True, "bound_name_refused_missing_corrupt_or_reused_tip": True,
+            "corrupt_name_binding_refused": True, "unknown_name_refused_across_missing_tail": True,
+            "legacy_named_create_and_plan_backfilled_across_gap": True,
+            "concurrent_offline_backfills_returned_same_point": True,
+            "unknown_name_refused_across_interior_gap": True,
+            "named_retry_across_unreadable_publication": True, "unknown_utc_bound_refused": True,
             "future_entry_refused": True, "single_publication_for_shared_locator": True,
             "changed_old_view_blocks_tick": True, "missing_old_view_blocks_tick": True,
             "latest_via_previous_base": 3, "sealed_routes_did_not_switch": True,
@@ -173,9 +236,13 @@ def warm_collector(server, guest, root):
             source.start()
             source.create(0, guest)
             point = archive.run("create", "--endpoint", source.url(0), "--point", secrets.token_hex(16))
+            binding_dir = archive.objects / "flower-recovery" / "v1" / "point" / archive.generation
+            # A crash after slot creation leaves precisely this disk state.
+            (binding_dir / point["point"]).unlink()
             watcher = subprocess.Popen(archive.argv("watch", "--endpoint", source.url(0),
                                        "--interval-ms", "1200"), stdout=output, stderr=errors, env=archive.env)
             until("first healthy incremental target", lambda: len(list(global_dir.iterdir())) >= 2)
+            assert (binding_dir / point["point"]).exists()
             view = next(views.iterdir())
             healthy = view.read_bytes()
             # Flip a byte while preserving the original object length.
@@ -192,7 +259,20 @@ def warm_collector(server, guest, root):
             view.write_bytes(healthy)
             until("same collector catches up", lambda: len(list(global_dir.iterdir())) > n)
             assert archive.run("status")["latest"]["positions"]["root"] > point["positions"]["root"]
-            return {"blocked": True, "resumed_same_process": True}
+            watcher.kill()
+            watcher.wait()
+            # Start another watch with a due full base and inspect its first announcement.
+            rotated = subprocess.Popen(archive.argv("watch", "--endpoint", source.url(0),
+                                       "--interval-ms", "1200", "--base-ms", "1"), stdout=output,
+                                       stderr=errors, env=archive.env)
+            watcher = rotated
+            def named_output():
+                lines = os.pread(output.fileno(), 131072, 0).splitlines()
+                return next((r for line in lines if (r := json.loads(line))["point"]), None)
+            named = until("watch confirmed its named base", named_output)
+            assert (binding_dir / named["point"]).exists()
+            return {"blocked": True, "resumed_same_process": True,
+                    "interrupted_binding_backfilled": True, "announced_base_has_binding": True}
         finally:
             if watcher is not None:
                 watcher.kill()

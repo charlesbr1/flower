@@ -20,6 +20,8 @@ trap 'exit 1' INT TERM
 # dependencies and resolves the SDK by its public package name.
 mkdir "$temp/consumer"
 archive=$(cd sdk/typescript && npm pack --silent --pack-destination "$temp")
+node -e 'const fs = require("node:fs"), { createHash } = require("node:crypto");
+  console.log("Installed SDK archive SHA-256", createHash("sha256").update(fs.readFileSync(process.argv[1])).digest("hex"))' "$temp/$archive"
 (
   cd "$temp/consumer"
   printf '%s\n' '{"type":"module","private":true}' > package.json

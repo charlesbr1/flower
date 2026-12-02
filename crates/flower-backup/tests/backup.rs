@@ -457,6 +457,8 @@ struct Hooked {
     fail_deletes: AtomicBool,
     /// Whether multipart uploads never finish a part after their first.
     stall_parts: AtomicBool,
+    /// Number of archive inventory requests.
+    listings: AtomicUsize,
     /// Multipart uploads aborted.
     aborted: Arc<AtomicUsize>,
 }
@@ -616,6 +618,7 @@ impl object_store::ObjectStore for Hooked {
         &self,
         prefix: Option<&ObjPath>,
     ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        self.listings.fetch_add(1, SeqCst);
         self.inner.list(prefix)
     }
 
@@ -3030,6 +3033,83 @@ async fn recovery_range_joins_archived_prefix_and_retained_tail() {
     let joined = driver.capture_recovery_range(&root, &range).await.unwrap();
     assert_eq!(joined[0].sha256, direct[0].sha256);
     driver.read_recovery_segment(&joined[0]).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wider_legacy_archive_preserves_an_authenticated_range_after_compaction() {
+    use flower_backup::driver::capture::RecoveryRange;
+    use flower_cluster::group::GroupId;
+    use openraft::storage::RaftLogStorage;
+    let history = History::record(&[
+        &[("a", "base")],
+        &[("b", "authenticated")],
+        &[("c", "later")],
+    ])
+    .await;
+    let mut logs = history.logs();
+    let store = Arc::new(Hooked::default());
+    let root = GroupId::root();
+    let range = RecoveryRange {
+        group: root.clone(),
+        incarnation: history.incarnation,
+        after: history.applied(0),
+        through: history.applied(1),
+    };
+    let collector = history
+        .driver_over(1, store.clone(), &logs)
+        .with_recovery_group(root.clone());
+    let direct = collector
+        .capture_recovery_range(&root, &range)
+        .await
+        .unwrap();
+    let captured = ObjPath::from(direct[0].object.as_str());
+    store.delete(&captured).await.unwrap();
+
+    store.fail_next_put("flower-backup/v1/archive-pos/");
+    assert!(
+        history
+            .driver_over(2, store.clone(), &logs)
+            .archive_now()
+            .await
+            .is_err()
+    );
+    collector.archive_now().await.unwrap();
+    logs.purge(log_id_at(&logs, range.through)).await.unwrap();
+    for collect_orphans in [false, true] {
+        if collect_orphans {
+            collector.gc_orphans().await.unwrap();
+        }
+        let restored = collector
+            .capture_recovery_range(&root, &range)
+            .await
+            .unwrap();
+        assert_eq!(restored[0].sha256, direct[0].sha256);
+        store.delete(&captured).await.unwrap();
+    }
+    let wider = flower_backup::object::segment_name(history.incarnation, 1, history.applied(2));
+    store
+        .put(&ObjPath::from(wider), b"incomplete".as_slice().into())
+        .await
+        .unwrap();
+    let restored = collector
+        .capture_recovery_range(&root, &range)
+        .await
+        .unwrap();
+    assert_eq!(restored[0].sha256, direct[0].sha256);
+}
+
+#[tokio::test]
+async fn retirement_without_superseded_keys_skips_the_archive_inventory() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Hooked::default());
+    let keys = dir.path().join("archive.keys");
+    let manager = Driver::offline(store.clone(), &keys, kek(), builder()).unwrap();
+    BackupKey::open(&keys, kek())
+        .unwrap()
+        .seal_current(b"backup")
+        .unwrap();
+    assert!(manager.retire_versions().await.unwrap().is_empty());
+    assert_eq!(store.listings.load(SeqCst), 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]

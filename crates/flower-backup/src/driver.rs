@@ -1554,6 +1554,9 @@ impl Driver {
             .authenticated_current()
             .map_err(BackupError::Crypto)?;
         let versions = self.key.versions().map_err(BackupError::Crypto)?;
+        if versions.iter().all(|&version| version >= current) {
+            return Ok(Vec::new());
+        }
         let mut referenced = HashSet::new();
         // Close before inventorying. A later rotation can add a new current
         // version while we scan, so only consider versions older than this
@@ -1816,28 +1819,73 @@ impl Driver {
             self.delete(&name).await?;
             deleted += 1;
         }
-        // A segment inside another's range of the same history is
-        // redundant: committed entries never change, so the wider one
-        // holds the same data.
-        let segments: Vec<(SegmentRange, String)> = self
+        let mut segments: Vec<_> = self
             .list(SEGMENT_DIR)
             .await?
             .into_iter()
-            .filter_map(|name| segment_range_from_name(&name).map(|range| (range, name)))
+            .filter_map(|name| {
+                let r = segment_range_from_name(&name)?;
+                Some((
+                    r.incarnation,
+                    Span {
+                        first: r.first,
+                        last: r.last,
+                        name,
+                    },
+                ))
+            })
             .collect();
-        for (range, name) in &segments {
-            let contained = segments.iter().any(|(other, _)| {
-                other.incarnation == range.incarnation
-                    && other.first <= range.first
-                    && other.last >= range.last
-                    && other != range
-            });
-            if contained {
-                self.delete(name).await?;
-                deleted += 1;
-            }
+        segments.sort_unstable_by_key(|(inc, s)| (*inc, s.first, std::cmp::Reverse(s.last)));
+        for history in segments.chunk_by(|a, b| a.0 == b.0) {
+            deleted += self.collect_contained_segments(history).await?;
         }
         Ok(GcSummary { deleted })
+    }
+
+    /// Disjoint ranges require no downloads. For nested ranges a replacement
+    /// must retain the group's authenticated identity and membership evidence.
+    async fn collect_contained_segments(
+        &self,
+        history: &[(u64, Span)],
+    ) -> Result<usize, BackupError> {
+        if history
+            .windows(2)
+            .all(|pair| pair[0].1.last < pair[1].1.last)
+        {
+            return Ok(0);
+        }
+        let mut contains = vec![false; history.len()];
+        let mut min_end = None;
+        for (i, (_, span)) in history.iter().enumerate().rev() {
+            contains[i] = min_end.is_some_and(|end| span.last >= end);
+            min_end = Some(min_end.map_or(span.last, |end: u64| end.min(span.last)));
+        }
+        let mut furthest = None;
+        let mut by_group: HashMap<_, u64> = HashMap::new();
+        let mut deleted = 0;
+        for ((inc, span), has_child) in history.iter().zip(contains) {
+            if !has_child && furthest.is_none_or(|end| span.last > end) {
+                continue;
+            }
+            let scope = self.archive_scope(span, *inc).await?;
+            let covered = match &scope {
+                Some(group) => by_group.get(group).copied(),
+                None => furthest,
+            };
+            if covered.is_some_and(|end| end >= span.last) {
+                self.delete(&span.name).await?;
+                deleted += 1;
+            } else if has_child {
+                furthest = Some(furthest.map_or(span.last, |end: u64| end.max(span.last)));
+                if let Some(group) = scope {
+                    by_group
+                        .entry(group)
+                        .and_modify(|end| *end = (*end).max(span.last))
+                        .or_insert(span.last);
+                }
+            }
+        }
+        Ok(deleted)
     }
 
     /// Run continuous backup until shutdown flips true or its sender

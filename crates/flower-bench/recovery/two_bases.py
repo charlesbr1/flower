@@ -8,9 +8,60 @@ import json
 from pathlib import Path
 import shutil
 import tempfile
+from urllib.request import Request, urlopen
 
 from drill import Archive
 from exercise import Members
+
+
+def read_balances(cluster):
+    # Independent public reads enter through two different members.
+    return {
+        "bank0": cluster.query("bank0", "counter", "balance", member=0),
+        "bank1": cluster.query("bank1", "counter", "balance", member=1),
+    }
+
+
+def transfer_response(cluster, key, amount):
+    request = Request(cluster.url(2) + "/v1/transaction",
+                      data=json.dumps(cluster.transfer_body(key, amount)).encode(),
+                      headers={"Content-Type": "application/json",
+                               "Authorization": "Bearer " + cluster.env["FLOWER_ADMIN_TOKEN"]})
+    with urlopen(request, timeout=15) as response:
+        return {"http_status": response.status, "body": json.load(response)}
+
+
+def verify_replacement(cluster, present, original_payment):
+    before = read_balances(cluster)
+    assert before == {"bank0": 83, "bank1": 17}, before
+    document = cluster.query("bank0", "words.pending", "document", member=1)
+    if present:
+        assert document["input"] == {"text": "original"}, document
+    else:
+        assert document is None, document
+    audit = cluster.query("bank1", "words.pending", "audit", member=2)
+    assert audit["input"] == {"text": "legitimate"}, audit
+
+    retry = transfer_response(cluster, "payment", 17)
+    assert retry["http_status"] == 200 and retry["body"]["ok"] is True, retry
+    assert retry["body"]["duplicate"] is True, retry
+    assert retry["body"]["value"] == original_payment["value"], retry
+    after_retry = read_balances(cluster)
+    assert after_retry == before, after_retry
+
+    fresh = transfer_response(cluster, "fresh", 2)
+    assert fresh["http_status"] == 200 and fresh["body"]["ok"] is True, fresh
+    assert fresh["body"]["duplicate"] is False, fresh
+    assert fresh["body"]["value"] == [81, 19], fresh
+    after_fresh = read_balances(cluster)
+    assert after_fresh == {"bank0": 81, "bank1": 19}, after_fresh
+    return {
+        "present": document is not None, "retry": retry["body"]["value"],
+        "next": fresh["body"]["value"], "document": document, "audit": audit,
+        "balances_before_retry": before, "balances_after_retry": after_retry,
+        "balances_after_fresh": after_fresh, "source_payment": original_payment,
+        "retry_response": retry, "fresh_response": fresh,
+    }
 
 
 def run(binary, guest, root, backup_url=None, s3_env=None):
@@ -25,7 +76,9 @@ def run(binary, guest, root, backup_url=None, s3_env=None):
         source.mutate("bank0","add",{"name":"balance","by":100},"fund")
         source.mutate("bank0","put",{"id":"document","text":"original"},"put")
         archive.run("create","--endpoint",source.url(0),"--point","a"*32)
-        assert source.transfer_lost_reply("payment",17)["value"]==[83,17]
+        payment = source.transfer_lost_reply("payment", 17)
+        assert payment["ok"] is True and payment["duplicate"] is False, payment
+        assert payment["value"] == [83, 17], payment
         source.mutate("bank1","put",{"id":"audit","text":"legitimate"},"add-audit")
         deleted=source.mutate("bank0","remove","document","delete")["position"]
         second=archive.run("create","--endpoint",source.url(0),"--point","b"*32)
@@ -49,14 +102,9 @@ def run(binary, guest, root, backup_url=None, s3_env=None):
             list(pool.map(install,range(3)))
         try:
             replacement.start()
-            doc=replacement.query("bank0","words.pending","document",1)
-            assert (doc["input"]["text"] if doc else None)==("original" if present else None)
-            assert replacement.query("bank1","words.pending","audit")["input"]["text"]=="legitimate"
-            retry=replacement.transfer("payment",17)
-            assert retry["value"]==[83,17] and retry["duplicate"]
-            assert replacement.transfer("fresh",2)["value"]==[81,19]
-            print(json.dumps({"selector":selector,"positions":info["resolved"]["positions"],
-                             "present":present,"retry":retry["value"],"next":[81,19]}),flush=True)
+            observed = verify_replacement(replacement, present, payment)
+            print(json.dumps({"selector": selector, "deletion_index": deleted,
+                              "positions": info["resolved"]["positions"], **observed}), flush=True)
         finally:
             replacement.stop()
 

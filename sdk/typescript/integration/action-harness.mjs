@@ -215,3 +215,37 @@ export async function assertNoSecrets(page) {
     "credentials in browser state",
   );
 }
+
+export async function expireReceipts() {
+  const endpoint = process.env.FLOWER_ENDPOINT;
+  const status = () => fetch(new URL("/v1/retry?db=sdk", endpoint)).then((r) => r.json());
+  const identity = await status();
+  // Change the server policy during the outage, then fence and physically
+  // collect the old epoch. No client clock or cached policy participates.
+  const control = async (operation) => {
+    const response = await fetch(new URL("/v1/admin/retention", endpoint), {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${process.env.FLOWER_TEST_RETENTION_OPERATOR}`,
+      },
+      body: JSON.stringify({ db: "sdk", ...operation }),
+    });
+    const output = await response.json();
+    assert.equal(output.ok, true, `operator ${operation.operation} returned ${output.code}`);
+    return output.retention;
+  };
+  await control({ operation: "rotate", epoch_ms: 3600000, keep_epochs: 3 });
+  await control({
+    operation: "advance",
+    from_epoch: identity.epoch,
+    current_epoch: identity.epoch + 1,
+    min_epoch: identity.epoch + 1,
+  });
+  let page;
+  do {
+    page = await control({ operation: "collect", limit: 256 });
+    assert.equal(typeof page.complete, "boolean");
+  } while (!page.complete);
+  assert.equal((await status()).min_epoch, identity.epoch + 1);
+}

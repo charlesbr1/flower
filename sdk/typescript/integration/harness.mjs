@@ -13,6 +13,7 @@ export async function harness(
     "/a": process.env.FLOWER_ENDPOINT,
     "/b": process.env.FLOWER_SECONDARY_ENDPOINT,
   },
+  extraRoute,
 ) {
   const entry = new URL(process.env.FLOWER_TEST_ENTRY);
   const calls = new Set();
@@ -45,6 +46,7 @@ export async function harness(
     });
   `;
   const server = createServer(async (req, res) => {
+    if (extraRoute && (await extraRoute(req, res))) return;
     if (req.url === "/sw.js") {
       res
         .writeHead(200, { "content-type": "text/javascript", "cache-control": "no-store" })

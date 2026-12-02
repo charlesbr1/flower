@@ -239,3 +239,14 @@ The SDK development checks run on Node.js 24 in CI.
 Run `npm ci`, `npm test`, `npm run check` and `npm run test:pack`. The packaging test installs the archive in an empty consumer, compiles the examples from the packaged README and `test/example.ts`, checks strict consumer types with both the minimum and development TypeScript versions under NodeNext and Bundler resolution, and imports the ESM client.
 
 For `npm run test:integration`, install the workspace Rust build tools and the `wasm32-unknown-unknown` target. Set `CHROME_BIN` to an installed Chrome executable or run `npx playwright-core install chromium` first. The harness installs the tarball in a fresh consumer, builds Flower and the example modules, checks the generated contracts and starts temporary local nodes. Browser pages import the installed ESM and exercise live updates, reconnection, cancellation, offline reloads, reassignment, access refusal and cross-tab account changes through a same-origin proxy. Playwright is a development dependency used only to drive the browser.
+
+
+### Desktop and mobile browser checks
+
+`npm run test:browsers` runs the reassignment, lost response and expired receipt scenarios against the installed package and a live Flower node. Choose drivers with `FLOWER_MATRIX_TARGETS`, a comma-separated list. For example, on macOS with Safari WebDriver and an Xcode iPhone simulator available:
+
+```sh
+FLOWER_MATRIX_TARGETS=chrome,firefox,safari,safari-ios,chrome-android-emulated,firefox-android-emulated npm run test:browsers
+```
+
+The emulated mobile profiles exercise phone screen dimensions and touch input on the desktop Chrome and Firefox engines. The Safari iOS target terminates and relaunches Mobile Safari on a disposable iPhone simulator. On macOS, Safari WebDriver closes all application tabs and opens fresh ones in the same isolated session so IndexedDB survives. Chrome and Firefox restart with the same temporary profile. Set `CHROME_BIN` or `FIREFOX_BIN` to select an installed executable. The test output reports the browser identity and the independent server counters for each target.

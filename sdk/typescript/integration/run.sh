@@ -87,6 +87,10 @@ for endpoint in "$FLOWER_ENDPOINT" "$FLOWER_SECONDARY_ENDPOINT"; do
     -H 'content-type: application/json' --data '{"db":"sdk","operation":"rotate","keep_epochs":2}' \
     "$endpoint/v1/admin/retention" | node -e 'if (!JSON.parse(require("fs").readFileSync(0)).ok) process.exit(1)'
 done
+if [[ "${1:-}" == "--browsers" ]]; then
+  FLOWER_TEST_RETENTION_OPERATOR="$admin" node --test integration/matrix.test.mjs
+  exit
+fi
 if [[ -n "${FLOWER_BENCH_FILE:-}" ]]; then
   node --test "$FLOWER_BENCH_FILE"
   exit

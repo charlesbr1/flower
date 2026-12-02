@@ -32,6 +32,7 @@
     "test": "npm run build && node --test test/*.test.mjs",
     "test:pack": "node test/pack.mjs",
     "test:integration": "bash integration/run.sh",
+    "test:browsers": "bash integration/run.sh --browsers",
     "prepack": "npm run build"
   },
   "devDependencies": {

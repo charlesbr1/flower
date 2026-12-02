@@ -345,6 +345,13 @@ impl Trust {
 /// there from a follower ([`crate::forward`]), after their credential
 /// checks.
 pub fn router(state: AppState) -> Router {
+    state.node.member_desk().set_recovery_ready(
+        state.recovery_capture
+            && state
+                .backup
+                .as_ref()
+                .is_some_and(|d| d.captures_engine(state.node.engine())),
+    );
     let forward = || middleware::from_fn_with_state(state.clone(), crate::forward::layer);
     let admin = Router::new()
         .route(

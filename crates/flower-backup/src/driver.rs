@@ -1556,12 +1556,18 @@ impl Driver {
         // A distributed plan pins its components' plaintext identities across
         // key rotation. Positions, group captures and global commits all use
         // sealed streams under this group's key in a separate namespace.
-        for name in self.list(capture::RECOVERY_PREFIX).await? {
-            referenced.insert(self.peek_object_version(&name).await?);
-        }
         let current = self.key.current().map_err(BackupError::Crypto)?;
+        let versions = self.key.versions().map_err(BackupError::Crypto)?;
+        if versions
+            .iter()
+            .any(|v| *v != current && !referenced.contains(v))
+        {
+            for name in self.list(capture::RECOVERY_PREFIX).await? {
+                referenced.insert(self.peek_object_version(&name).await?);
+            }
+        }
         let mut retired = Vec::new();
-        for version in self.key.versions().map_err(BackupError::Crypto)? {
+        for version in versions {
             if version != current
                 && !referenced.contains(&version)
                 && self.key.retire(version).map_err(BackupError::Crypto)?

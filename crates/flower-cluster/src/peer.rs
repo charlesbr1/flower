@@ -20,6 +20,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock, Weak};
 
 use serde::{Deserialize, Serialize};
@@ -248,6 +249,7 @@ pub struct MemberDesk {
     /// forwarder: the member holds this desk.
     control: RwLock<Option<Weak<dyn ControlHandler>>>,
     api_url: RwLock<Option<String>>,
+    recovery_ready: AtomicBool,
 }
 
 impl MemberDesk {
@@ -257,6 +259,7 @@ impl MemberDesk {
             forwarder: RwLock::new(None),
             control: RwLock::new(None),
             api_url: RwLock::new(None),
+            recovery_ready: AtomicBool::new(false),
         }
     }
 
@@ -271,6 +274,15 @@ impl MemberDesk {
             .forwarder
             .write()
             .unwrap_or_else(PoisonError::into_inner) = Some(forwarder);
+    }
+
+    /// Advertise this group's capture capability once its backup driver exists.
+    pub fn set_recovery_ready(&self, ready: bool) {
+        self.recovery_ready.store(ready, Ordering::Release);
+    }
+
+    pub(crate) fn recovery_ready(&self) -> bool {
+        self.recovery_ready.load(Ordering::Acquire)
     }
 
     /// Advertise where this member's API serves clients.

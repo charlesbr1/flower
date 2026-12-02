@@ -150,6 +150,40 @@ impl Process {
     }
 }
 
+// A pre-binding restore held the generation in its sealed group snapshot
+// but had no local member ownership row in the Raft database.
+fn make_legacy_log(dir: &Path) {
+    let log = redb::Database::open(dir.join("raft.redb")).unwrap();
+    let tx = log.begin_write().unwrap();
+    let meta = redb::TableDefinition::<&[u8], &[u8]>::new("raft_meta");
+    assert!(
+        tx.open_table(meta)
+            .unwrap()
+            .remove(b"restored_member_v1".as_slice())
+            .unwrap()
+            .is_some()
+    );
+    tx.commit().unwrap();
+}
+
+async fn refuses_foreign_log(mut process: Process) {
+    for _ in 0..150 {
+        let log = fs::read_to_string(&process.out).unwrap();
+        assert!(
+            !log.contains("listening http="),
+            "a member with a foreign Raft log served its restored group image"
+        );
+        if let Some(status) = process.child.try_wait().unwrap() {
+            assert!(!status.success());
+            let err = fs::read_to_string(&process.err).unwrap();
+            assert!(err.contains("restore_origin"), "{err}");
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("process did not refuse the foreign log");
+}
+
 fn admin(http: &str, op: &[&str]) -> Output {
     let output = Command::new(env!("CARGO_BIN_EXE_cargo-flower"))
         .arg(op[0])
@@ -356,6 +390,10 @@ async fn replacement_deployment_quorums_exclude_other_restores_then_serve_after_
             .contains("partition=recoverable")
     );
     again.kill().await;
+    make_legacy_log(&reinstalled);
+    let mut upgraded = start(0, &reinstalled);
+    upgraded.listening().await;
+    upgraded.kill().await;
     two.kill().await;
     three.kill().await;
     // A restore-opened sidecar can survive a partial volume rollback. A
@@ -439,4 +477,18 @@ async fn replacement_deployment_quorums_exclude_other_restores_then_serve_after_
         "{error:?}"
     );
     assert_eq!(old_device.position().await.unwrap(), old_position);
+    tokio::join!(a.kill(), b.kill(), c.kill());
+    // Simulate restoring just the Raft volume from another operation on
+    // this same member. The deployment markers and group file still agree.
+    fs::copy(dirs[0].join("raft.redb"), reinstalled.join("raft.redb")).unwrap();
+    refuses_foreign_log(start(0, &reinstalled)).await;
+    // The old format must also reject the *complete* log and snapshot pair
+    // of B: its checksum is valid but its group belongs to another operation.
+    make_legacy_log(&reinstalled);
+    fs::remove_dir_all(reinstalled.join("snapshots")).unwrap();
+    fs::rename(dirs[0].join("snapshots"), reinstalled.join("snapshots")).unwrap();
+    refuses_foreign_log(start(0, &reinstalled)).await;
+    // Even in one generation, each voter must retain its own votes.
+    fs::copy(dirs[1].join("raft.redb"), dirs[0].join("raft.redb")).unwrap();
+    refuses_foreign_log(start(0, &dirs[0])).await;
 }

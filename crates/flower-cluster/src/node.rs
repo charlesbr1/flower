@@ -1076,13 +1076,16 @@ impl Node {
             Self::reset_applied_positions(&engine)?;
         }
         let raft = files(&raft_path).map_err(|error| NodeError::coded("raft_log", error))?;
-        let logs = LogStore::from_database(raft, Some(&raft_path))
+        let logs = LogStore::open_before_recovery(raft, Some(&raft_path))
             .map_err(|error| NodeError::coded("raft_log", error))?;
         let claimed = logs
             .claim_contract(compat::storage_contract())
             .map_err(|error| NodeError::coded("raft_log", error))?;
         compat::check_store(&raft_path, claimed)
             .map_err(|message| NodeError::coded(compat::INCOMPATIBLE_STORE, message))?;
+        Self::check_log_origin(&logs, origin, id)?;
+        logs.recover_images()
+            .map_err(|error| NodeError::coded("raft_log", error))?;
         StateMachine::resume_install(&mut engine, runtimes, &logs)
             .map_err(|error| NodeError::coded("install", error))?;
         let raft_log = |error| NodeError::coded("raft_log", error);
@@ -1102,6 +1105,55 @@ impl Node {
         let lost_tail = !logs.take_clean_shutdown().map_err(raft_log)?
             && logs.uncommit_own_vote(id).map_err(raft_log)?;
         Ok((engine, logs, amnesiac, lost_tail))
+    }
+
+    fn check_log_origin(
+        logs: &LogStore,
+        expected: Option<crate::group::ExpectedOrigin>,
+        id: NodeId,
+    ) -> Result<(), NodeError> {
+        let stored = logs
+            .restored_member()
+            .map_err(|e| NodeError::coded("raft_log", e))?;
+        let mismatch = || {
+            NodeError::coded(
+                "restore_origin",
+                "Raft log belongs to another member or restore, or lacks proof of ownership; reinstall this voter from its sealed plan in a fresh directory",
+            )
+        };
+        let Some(expected) = expected else {
+            return if stored.is_none() {
+                Ok(())
+            } else {
+                Err(mismatch())
+            };
+        };
+        let mut binding = [0; 40];
+        binding[..32].copy_from_slice(&expected.digest);
+        binding[32..].copy_from_slice(&id.to_be_bytes());
+        if let Some(stored) = stored {
+            return if stored == binding {
+                Ok(())
+            } else {
+                Err(mismatch())
+            };
+        }
+        if logs
+            .has_raft_state()
+            .map_err(|e| NodeError::coded("raft_log", e))?
+        {
+            let image = logs
+                .current_image()
+                .map_err(|e| NodeError::coded("raft_log", e))?
+                .ok_or_else(mismatch)?;
+            let found = StateMachine::snapshot_restore_origin(&image)
+                .map_err(|e| NodeError::coded("restore_origin", e))?;
+            if found.as_deref() != Some(expected.digest.as_slice()) {
+                return Err(mismatch());
+            }
+        }
+        logs.bind_restored_member(&binding)
+            .map_err(|e| NodeError::coded("raft_log", e))
     }
 
     fn check_origin(

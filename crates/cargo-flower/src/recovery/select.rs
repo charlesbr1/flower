@@ -457,6 +457,16 @@ pub(super) async fn apply(a: &Archive, path: &Path, dest: Option<(u64, &Path)>) 
     )
 }
 
+/// Use the earliest possible observation to bound data loss. A clock rollback
+/// on the collector or an operator clock behind the observation cannot attest
+/// that the archive meets its freshness objective.
+fn coverage_age(start: u64, end: u64, uncertainty: u64, now: u64) -> Result<u64> {
+    if end < start || now < end.saturating_sub(uncertainty) {
+        return Err("UTC clocks disagree with the recovery observation".into());
+    }
+    Ok(now - start.saturating_sub(uncertainty))
+}
+
 pub(super) async fn status(
     a: &Archive,
     max_age: Option<u64>,
@@ -494,10 +504,19 @@ pub(super) async fn status(
             Err(e) => gaps.push(json!({"slot":slot,"reason":e})),
         }
     }
-    let age = last
-        .as_ref()
-        .map(|r| now().map(|n| n.saturating_sub(r.observed_from_ms)))
-        .transpose()?;
+    let inspected_at = now()?;
+    let (age, age_error) = match &last {
+        Some(r) => match coverage_age(
+            r.observed_from_ms,
+            r.observed_to_ms,
+            r.clock_error_ms.unwrap_or(0),
+            inspected_at,
+        ) {
+            Ok(ms) => (Some(ms), None),
+            Err(reason) => (None, Some(reason)),
+        },
+        None => (None, None),
+    };
     let missed = max_age.is_some_and(|limit| age.is_none_or(|v| v > limit));
     let mut per_group = BTreeMap::new();
     if let Some(r) = &last {
@@ -522,10 +541,10 @@ pub(super) async fn status(
         }
     }
     print(
-        json!({"latest":last.as_ref().map(Record::summary),"admissible":admissible,"gaps":gaps,"age_ms":age,"rpo_exceeded":missed,"groups":per_group}),
+        json!({"latest":last.as_ref().map(Record::summary),"admissible":admissible,"gaps":gaps,"age_ms":age,"age_error":age_error,"rpo_exceeded":missed,"groups":per_group}),
     )?;
     if missed {
-        return Err("recovery age exceeds the configured objective".into());
+        return Err("archive cannot attest the configured recovery age objective".into());
     }
     Ok(())
 }
@@ -719,6 +738,16 @@ mod tests {
         history[1].observed_from_ms = 9;
         history[1].observed_to_ms = 10;
         assert!(select(&history, &at(15)).is_err());
+    }
+
+    #[test]
+    fn recovery_age_alarm_accounts_for_uncertainty_and_clock_rollback() {
+        assert_eq!(coverage_age(100, 110, 0, 130).unwrap(), 30);
+        assert_eq!(coverage_age(100, 110, 5, 130).unwrap(), 35);
+        assert_eq!(coverage_age(100, 110, 5, 105).unwrap(), 10);
+        assert!(coverage_age(100, 110, 5, 104).is_err());
+        assert!(coverage_age(110, 100, 0, 130).is_err());
+        assert!(coverage_age(100, 110, 0, 99).is_err());
     }
 
     #[test]

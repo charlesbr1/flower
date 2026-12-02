@@ -402,11 +402,9 @@ after redaction, and sorting/limiting stays in logical value order.
    empty result. This coverage proof works for optional/nullable fields too:
    missing or null components cannot satisfy their required equality. A partial
    prefix is not sufficient, even if the trailing schema fields are required.
-   Numeric reads probe one physical encoding. Signed zeros can occupy different
-   keys or index buckets even though they compare equal. With the default JSON
-   decoder, distinct primary keys can also decode to the same nonzero number.
-   A numeric equality read can therefore omit a row a full scan would match.
-   Write plans require the stricter proof described above.
+   With the default JSON decoder, distinct stored primary keys can decode to
+   the same nonzero number. An indexed numeric primary-key read can then omit
+   a row a full scan would match. Write plans require the stricter proof above.
 3. Point lookups take priority. When several complete equality indexes qualify,
    the index name breaks ties deterministically, independently of catalog order.
    SQL considers indexes with at most 64 components. Otherwise it selects the

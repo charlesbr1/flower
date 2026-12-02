@@ -496,6 +496,7 @@ impl Driver {
         secret: &str,
     ) -> Result<Arc<dyn ObjectStore>, BackupError> {
         let store = object_store::aws::AmazonS3Builder::new()
+            .with_copy_if_not_exists(object_store::aws::S3CopyIfNotExists::Multipart)
             .with_bucket_name(bucket)
             .with_region(region)
             .with_access_key_id(key_id)
@@ -556,7 +557,8 @@ impl Driver {
             .or_else(|| get("AWS_REGION"))
             .or_else(|| get("AWS_DEFAULT_REGION"))
             .unwrap_or_else(|| "us-east-1".to_string());
-        let mut builder = AmazonS3Builder::new();
+        let mut builder = AmazonS3Builder::new()
+            .with_copy_if_not_exists(object_store::aws::S3CopyIfNotExists::Multipart);
         for name in [
             "AWS_WEB_IDENTITY_TOKEN_FILE",
             "AWS_ROLE_ARN",
@@ -626,6 +628,7 @@ impl Driver {
         allow_http: bool,
     ) -> Result<Arc<dyn ObjectStore>, BackupError> {
         let builder = object_store::aws::AmazonS3Builder::new()
+            .with_copy_if_not_exists(object_store::aws::S3CopyIfNotExists::Multipart)
             .with_bucket_name(bucket)
             .with_region(region)
             .with_access_key_id(key_id)

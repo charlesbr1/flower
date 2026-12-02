@@ -327,6 +327,35 @@ async fn s3_large_objects_go_up_in_parts() {
 /// credentials from the environment it is given, and keeps every object below
 /// its prefix; what it cannot use, it refuses.
 #[tokio::test(flavor = "multi_thread")]
+async fn s3_conditional_segment_copy_keeps_the_published_payload() {
+    use object_store::{ObjectStoreExt, path::Path as ObjPath};
+    let dir = tempfile::tempdir().unwrap();
+    let endpoint = serve_s3(&dir.path().join("s3root")).await;
+    let store =
+        Driver::s3_with_endpoint(BUCKET, REGION, ACCESS_KEY, SECRET_KEY, &endpoint, true).unwrap();
+    let stage = ObjPath::from("staging");
+    let target = ObjPath::from("content");
+    store.put(&stage, "first".into()).await.unwrap();
+    store.copy_if_not_exists(&stage, &target).await.unwrap();
+    store.put(&stage, "second".into()).await.unwrap();
+    assert!(matches!(
+        store.copy_if_not_exists(&stage, &target).await,
+        Err(object_store::Error::AlreadyExists { .. } | object_store::Error::Precondition { .. })
+    ));
+    assert_eq!(
+        store
+            .get(&target)
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap()
+            .as_ref(),
+        b"first"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn s3_urls_configure_from_the_environment() {
     let dir = tempfile::tempdir().unwrap();
     let endpoint = serve_s3(&dir.path().join("s3root")).await;

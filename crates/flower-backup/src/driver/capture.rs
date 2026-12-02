@@ -15,7 +15,7 @@ use flower_engine::storage::keys::{decode_record_suffix, encode_db};
 use flower_engine::storage::{ReadTxn, SnapshotTable};
 use flower_engine::txn::is_recovery_row;
 use futures::{StreamExt, TryStreamExt, stream};
-use object_store::{ObjectStoreExt, path::Path as ObjPath};
+use object_store::{ObjectStoreExt, PutMode, path::Path as ObjPath};
 use openraft::EntryPayload;
 use serde::{Deserialize, Serialize};
 
@@ -24,7 +24,7 @@ use crate::error::BackupError;
 use crate::manifest::{
     BackupManifest, LogSegment, MANIFEST_VERSION, SEGMENT_VERSION, SegmentEntry,
 };
-use crate::object::new_id;
+use crate::object::{ZSTD_LEVEL, new_id, object_name};
 use flower_crypto::hash::sha256;
 
 /// Every object in this namespace is a sealed stream. Historical retention
@@ -481,12 +481,62 @@ impl Driver {
             };
             Self::validate_recovery_segment(&reference, envelope)?;
             if new_object {
-                self.put_object(&reference.object, true, &bytes).await?;
+                self.store_recovery_segment(&reference, &bytes).await?;
             }
             refs.push(reference);
             after = last;
         }
         Ok(refs)
+    }
+
+    /// Repeated captures of identical Raft entries must retain the original
+    /// object version, including when two collectors upload at the same time.
+    async fn store_recovery_segment(
+        &self,
+        reference: &RecoverySegment,
+        bytes: &[u8],
+    ) -> Result<(), BackupError> {
+        let path = ObjPath::from(reference.object.as_str());
+        // Avoid another upload if an earlier attempt lost its response.
+        match self.store.head(&path).await {
+            Ok(_) => return self.read_recovery_segment(reference).await.map(|_| ()),
+            Err(object_store::Error::NotFound { .. }) => {}
+            Err(error) => return Err(super::store_error(error).component(&reference.object)),
+        }
+        let created = if bytes.len() <= self.part_bytes {
+            let compressed =
+                zstd::stream::encode_all(bytes, ZSTD_LEVEL).map_err(super::io_error)?;
+            let (_, sealed) = self
+                .key
+                .seal_current(&compressed)
+                .map_err(BackupError::Crypto)?;
+            self.store
+                .put_opts(&path, sealed.into(), PutMode::Create.into())
+                .await
+                .map(|_| ())
+        } else {
+            // Multipart completion has no portable create-only option. Seal
+            // and stream to a unique staging key, then publish by conditional
+            // copy. Historical orphan GC handles a crash before cleanup.
+            let temp = object_name("obj");
+            self.put_object(&temp, true, bytes).await?;
+            let copied = self
+                .store
+                .copy_if_not_exists(&ObjPath::from(temp.as_str()), &path)
+                .await;
+            if let Err(error) = self.delete(&temp).await {
+                tracing::warn!(object = %temp, %error, "recovery staging object awaits orphan collection");
+            }
+            copied
+        };
+        match created {
+            Ok(()) => Ok(()),
+            Err(
+                object_store::Error::AlreadyExists { .. }
+                | object_store::Error::Precondition { .. },
+            ) => self.read_recovery_segment(reference).await.map(|_| ()),
+            Err(error) => Err(super::store_error(error).component(&reference.object)),
+        }
     }
 
     /// Reuse an already durable segment after Raft releases the interval.

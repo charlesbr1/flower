@@ -412,6 +412,23 @@ impl object_store::MultipartUpload for HookedUpload {
 }
 
 impl Hooked {
+    async fn pause_publication(&self, name: &str) {
+        let pause = {
+            let mut pause = self.pause_put.lock().unwrap();
+            let hit = pause
+                .as_deref()
+                .is_some_and(|prefix| name.starts_with(prefix));
+            if hit {
+                *pause = None;
+            }
+            hit
+        };
+        if pause {
+            self.paused.notify_one();
+            self.resume.notified().await;
+        }
+    }
+
     fn fail_next_put(&self, prefix: &str) {
         self.fail_puts.lock().unwrap().push(prefix.to_string());
     }
@@ -455,20 +472,7 @@ impl object_store::ObjectStore for Hooked {
                 source: format!("injected failure writing {name}").into(),
             });
         }
-        let pause = {
-            let mut pause = self.pause_put.lock().unwrap();
-            let hit = pause
-                .as_deref()
-                .is_some_and(|prefix| name.starts_with(prefix));
-            if hit {
-                *pause = None;
-            }
-            hit
-        };
-        if pause {
-            self.paused.notify_one();
-            self.resume.notified().await;
-        }
+        self.pause_publication(&name).await;
         self.inner.put_opts(location, payload, opts).await
     }
 
@@ -549,6 +553,7 @@ impl object_store::ObjectStore for Hooked {
         to: &ObjPath,
         options: object_store::CopyOptions,
     ) -> object_store::Result<()> {
+        self.pause_publication(to.as_ref()).await;
         self.inner.copy_opts(from, to, options).await
     }
 }
@@ -2666,6 +2671,57 @@ async fn recovery_range_joins_archived_prefix_and_retained_tail() {
     let joined = driver.capture_recovery_range(&root, &range).await.unwrap();
     assert_eq!(joined[0].sha256, direct[0].sha256);
     driver.read_recovery_segment(&joined[0]).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_recovery_range_preserves_the_first_sealed_object() {
+    use flower_backup::driver::capture::RecoveryRange;
+    use flower_cluster::group::GroupId;
+    let history = History::record(&[&[("a", "base")], &[("b", "next")]]).await;
+    let logs = history.logs();
+    for part_bytes in [usize::MAX, 64] {
+        let store = Arc::new(Hooked::default());
+        let root = GroupId::root();
+        let driver = history
+            .driver_over(1, store.clone(), &logs)
+            .with_recovery_group(root.clone())
+            .with_part_bytes(part_bytes);
+        let range = RecoveryRange {
+            group: root.clone(),
+            incarnation: history.incarnation,
+            after: history.applied(0),
+            through: history.applied(1),
+        };
+        store.pause_next_put("flower-recovery/v1/segment/");
+        let (late, (first, original)) =
+            tokio::join!(driver.capture_recovery_range(&root, &range), async {
+                store.paused.notified().await;
+                let first = driver.capture_recovery_range(&root, &range).await.unwrap();
+                let original = store
+                    .head(&ObjPath::from(first[0].object.as_str()))
+                    .await
+                    .unwrap();
+                store.resume.notify_one();
+                (first, original)
+            });
+        assert_eq!(late.unwrap(), first);
+        let path = ObjPath::from(first[0].object.as_str());
+        assert_eq!(store.head(&path).await.unwrap(), original);
+        assert_eq!(
+            driver.capture_recovery_range(&root, &range).await.unwrap(),
+            first
+        );
+        assert_eq!(store.head(&path).await.unwrap(), original);
+        let staging = ObjPath::from("flower-backup/v1/obj");
+        assert!(
+            store
+                .list(Some(&staging))
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

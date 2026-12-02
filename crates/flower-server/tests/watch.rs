@@ -4,7 +4,7 @@
 //! JSON Patch deltas against the value they hold.
 
 mod fixtures;
-#[path = "../../../examples/sql-queries/test-support.rs"]
+#[path = "fixtures/sql_example.rs"]
 mod sql_example;
 
 use fixtures::{field, hc, obj, s};

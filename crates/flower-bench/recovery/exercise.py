@@ -168,6 +168,31 @@ class Members:
         return indices
 
 
+    def work_counts(self, groups):
+        """Sum per-replica counters so leadership placement cannot hide work."""
+        fields = {
+            "writer": ("batches", "writes", "decided", "stale"),
+            "reads": ("lease_reads", "quorum_rounds", "remote_fences", "fences_served", "forwards"),
+            "retention": ("defaults", "advances", "collections", "deleted"),
+            "log_purge": ("transactions", "deleted"),
+        }
+        layouts = {"root": range(self.size)}
+        layouts.update({f"g{i}": range(i % 2, self.size) for i in range(groups)})
+        total = {}
+        for group, voters in layouts.items():
+            for member in voters:
+                m = self.api(f"/v1/metrics?group={group}", member=member)
+                counters = {f"{family}.{key}": m[family][key]
+                            for family, keys in fields.items() for key in keys}
+                counters["queries.watch_evaluations"] = m["queries"]["watch_evaluations"]
+                counters["queries.cache_misses"] = m["queries"]["cache"]["misses"]
+                counters["queries.cache_hits"] = m["queries"]["cache"]["hits"]
+                counters["authorization.evaluations"] = m["authorization"]["decisions"]["evaluations"]
+                for key, value in counters.items():
+                    total[key] = total.get(key, 0) + value
+        return total
+
+
     def mutate(self, db, name, args, identity, member=0):
         return self.api("/v1/mutate", {"db": db, "module": MODULE, "name": name, "args": args,
                         "idempotency_key": identity}, member)
@@ -330,6 +355,7 @@ def bench(args, root):
         groups = max(args.groups, 2)
         pids = [child.pid for child in cluster.children.values()]
         initial_indices = cluster.applied(args.groups)
+        initial_work = cluster.work_counts(args.groups)
         initial = process_sample(pids)
         peak_rss = initial.get("rss_bytes", 0)
         late_ns = []
@@ -390,6 +416,8 @@ def bench(args, root):
             }
             result["server_resources"]["sampled_peak_rss_bytes"] = max(peak_rss, final["rss_bytes"])
         result["offer_lateness"] = summary(late_ns)
+        final_work = cluster.work_counts(args.groups)
+        result["server_counter_deltas"] = {k: v-initial_work[k] for k, v in final_work.items()}
         final_indices = cluster.applied(args.groups)
         result["applied_index_deltas"] = {g: final_indices[g] - n for g, n in initial_indices.items()}
         assert cluster.transfer("wire-0", 1)["duplicate"] is True

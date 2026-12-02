@@ -34,6 +34,18 @@ a voter is lost, and it rejoins after a new transfer. Elapsed times in the
 drill include deliberate failure injections, verification and consecutive
 restores of the same source loss. Use `--named-only` for the named milestone.
 
+To exercise external effects, build the existing tasks guest and run a second
+three-member drill. It restores an already delivered queue item, a claim and
+a pending timer. A separate SQLite sink keeps its delivery idempotency key
+across the source loss. The old queue claim must be refused and the timer
+must emit its own item exactly once.
+
+```sh
+cargo build --locked --release --target wasm32-unknown-unknown -p flower-guest-test
+tasks="${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/release/flower_guest_test.wasm"
+python3 crates/flower-bench/recovery/effects.py --server "$server" --guest "$guest" --task-guest "$tasks"
+```
+
 ## Fixed-work runs
 
 ```sh
@@ -67,8 +79,8 @@ polls the archive until a new token covers every participant position of the
 last transfer acknowledged during the outage. The collector must survive.
 
 Each report includes the binary identities, operation counts, latency
-percentiles and useful calls per second. Kernel CPU, read/write I/O and
-sampled aggregate resident memory cover the workload window on macOS and
+percentiles and useful calls per second. Public
+metrics from every hosting voter include writer batches and writes, cache and watch evaluations, quorum rounds, retention and purge work. The CPU, I/O and sampled aggregate resident memory cover the workload window on macOS and
 Linux. The verifier and installer use an isolated temporary directory for
 sampled scratch usage and report their own kernel RSS. Capture pin hold times
 measure time holding the per-group engine mutex to pin a read view. Offline

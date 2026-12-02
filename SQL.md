@@ -435,22 +435,12 @@ executes reads; the engine manifest loader rebinds at deployment.
 ## Compatibility and deployment
 
 Host operations 35/36, named plans, scoped SDK endpoints and decimal schemas
-were introduced in **state_machine 10**. Named INNER JOINs require
-**state_machine 13**. LEFT JOINs and their nullable right side require
-**state_machine 14**. Nullable object source binding and accounting for every
-driving candidate require **state_machine 15**. Version **16** handles stored
-NULL values in indexed collections, bounds JOIN policy keys and fuel charges,
-and reads both stored encodings of numeric zero for SQL equality. Version
-**17** extends those bounds to driving selectors and covers equality lookups
-on legacy JSON values after a schema change.
-Every member validates deployment entries and executes
-plans. The peer protocol remains **raft_wire 7**.
-Peer handshakes reject older members; deployments must not run in mixed
-groups. Storage-contract checks reject files claimed by earlier state machines.
-Use the existing backup/restore procedure into a fresh directory for a contract
-change; do not rewrite a file's marker. No index/record codec changed:
-`value_format` remains 4 and the snapshot format is unchanged. No automatic
-in-place contract upgrade or index migration is introduced here.
+were introduced in **state_machine 10**. Named INNER and LEFT JOINs use **state_machine 17**.
+Every cluster member validates and executes plans and must use the same
+state-machine version. The peer protocol is **raft_wire 7**, the stored
+value format is **4**, and the snapshot format is **1**. To upgrade across
+a storage-contract change, back up the database and restore it into a fresh
+directory as described in the [CLI guide](web/docs/reference/cli.html#serve).
 
 ## Next increments and acceptance conditions
 

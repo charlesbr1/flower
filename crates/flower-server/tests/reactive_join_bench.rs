@@ -285,8 +285,7 @@ fn plan() -> String {
 
 fn manifest(method: &str) -> Value {
     let mut manifest = NativeRuntime::new(&app::APP).manifest().unwrap();
-    // Only the plan under measurement is deployed. The same source compiles on
-    // BASE and INNER, whose binders cannot deploy the newer operators.
+    // Deploy only the selected operator so the fixture can run against older binders.
     let Value::Object(root) = &mut manifest else {
         unreachable!()
     };
@@ -431,8 +430,7 @@ fn indexed_parents() {
     let outer = matches!(method.as_str(), "left_joined" | "manual_left");
     for parents in [1, 10, 100] {
         for unrelated in [0, 2_000] {
-            // Complete the fixture before the first certified read anchors its
-            // revision. Direct Engine mutations bypass the replicated journal.
+            // Direct engine writes must finish before the first certified read pins the revision.
             let (_dir, mut engine) = fixture(&method);
             projects(&mut engine, 0, parents + unrelated);
             if matches != 100 {
@@ -443,8 +441,7 @@ fn indexed_parents() {
                 );
             }
             if matches == 50 && parents == 1 {
-                // With a single visible target, nullable references split the
-                // children exactly in half without introducing a second key.
+                // Null references give a single visible parent a 50% match rate.
                 mutate(&mut engine, "seed_half_null_tasks", args(json!({})));
             } else {
                 mutate(&mut engine, "seed_tasks", args(json!({"parents":parents})));
@@ -479,7 +476,6 @@ fn indexed_parents() {
             assert_eq!(answer, reference);
             for cache in [0, 8 << 20] {
                 reader.set_query_cache_bytes(cache);
-                // Install the first entry before collecting timed-hit counters.
                 assert_eq!(call(&method), reference);
                 let before = reader.query_cache_stats();
                 let samples = measure(
@@ -535,8 +531,7 @@ async fn event(rx: &mut mpsc::Receiver<HubMessage>) -> serde_json::Value {
     serde_json::from_slice(&event.value).unwrap()
 }
 
-// A masked rename leaves the value unchanged, so there is no snapshot to await.
-// The same completion check is used on the SQL and Rust arms.
+// Renaming an invisible parent triggers evaluation without publishing a snapshot.
 async fn hidden_refresh(hub: &Hub, views: &mut [mpsc::Receiver<HubMessage>], target: u64) {
     tokio::time::timeout(Duration::from_secs(10), async {
         while hub.evaluations() < target {
@@ -708,14 +703,13 @@ async fn subscriptions() {
         let began = Instant::now();
         let shared = tick % 2 == 0;
         let title = format!("v{tick}");
-        let at = Instant::now();
+        let rename = Instant::now();
         write(
             &node,
             rename_method,
             args(json!({"key":if shared {"p00000"} else {"unused"}, "name":title})),
         )
         .await;
-        let rename = at;
         let at = Instant::now();
         let current = node
             .query(b"db", "app", "point", &point, &options)

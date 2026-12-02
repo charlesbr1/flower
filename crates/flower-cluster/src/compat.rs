@@ -208,12 +208,10 @@ pub fn compatibility() -> &'static Compatibility {
         // read footprints; managed X25519 shared handles scoped to each invocation.
         // 12: participant footprints certify cached derived sources;
         // receipt and snapshot-backed queue/timer conflicts are precise.
-        // 13: deploy-time binding and execution of named INNER JOIN plans.
-        // Entries deploying these plans are invalid under state machine 12.
-        // 14: named LEFT JOIN plans retain unmatched rows with nullable
-        // right columns. State machine 13 rejects these manifests.
-        // 15: JOINs bind nullable object sources and their indexes, reserve
-        // _key in their fields, and charge work for every driving candidate.
+        // 13: named INNER JOIN plans.
+        // 14: named LEFT JOIN plans with null extension.
+        // 15: nullable JOIN sources and indexes, reserved _key fields,
+        // and work charged per driving candidate.
         // 16: indexed NULL records have no field buckets, JOIN policy keys
         // and fuel charges are bounded, and SQL equality probes both signed zeros.
         // 17: SQL bounds driving selectors before encoding their addresses.

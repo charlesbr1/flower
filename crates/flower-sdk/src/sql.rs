@@ -60,7 +60,7 @@ pub struct SqlBudget {
     /// including hidden rows. Primary-key equality counts matching records
     /// across all physical encodings of numeric zero.
     pub candidates: u32,
-    /// Maximum input plus projected/sort bytes retained by the evaluator.
+    /// Maximum bytes charged for input, cached parent lookups, projected rows and sort keys.
     pub bytes: u32,
     /// Maximum input-byte, expression and comparison work, sharing host fuel.
     pub work: u32,
@@ -133,9 +133,9 @@ impl<P: FlowerType, R: FlowerType> SqlQuery<P, R> {
         }
     }
 
-    /// Reject deployment unless a primary-key lookup or a complete index
-    /// equality bucket can be proven for the driving collection. A joined
-    /// parent lookup does not satisfy this requirement. All budgets still apply.
+    /// Require a primary-key lookup or equality on every field of an index
+    /// on the driving collection. Deployment rejects a plan whose only lookup
+    /// is on the joined collection. All execution budgets still apply.
     pub const fn require_index(mut self) -> Self {
         self.definition.allow_scan = false;
         self

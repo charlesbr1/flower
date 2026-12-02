@@ -748,10 +748,11 @@ one-row bound. Numeric keys can have several physical matches, and equality
 buckets have no proven cardinality.
 
 Host operation 35 and decimal schemas were introduced in state machine
-contract 10, named INNER JOIN in 13 and LEFT JOIN in 14. The current contract
-is 17 and the stored value format remains 4. Indexed equality checks driving selectors against the encoded-byte budget and accounts for signed zeros in legacy JSON records. Members must share the same
-compatibility contract. Upgrading across contracts requires restoring a backup
-into a fresh directory.
+contract 10. Named INNER and LEFT JOINs use contract 17. The stored value
+format is 4. Indexed equality checks driving selectors against the encoded-byte
+budget and accounts for signed zeros in JSON records written under an earlier
+schema. Members must share the same compatibility contract. Upgrading across
+contracts requires restoring a backup into a fresh directory.
 See [SQL.md](SQL.md) for exact semantics, compatibility and deferred features.
 
 ### One declaration per operation

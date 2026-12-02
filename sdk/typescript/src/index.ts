@@ -5,6 +5,7 @@ export type {
   MutationOptions,
   MutationResult,
   PreparedMutation,
+  QueryOptions,
   RequestOptions,
 } from "./client.js";
 export { createClient } from "./client.js";

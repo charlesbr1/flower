@@ -70,6 +70,20 @@ export async function checkTypes(endpoint: string) {
   if (tips.ok) {
     const ordering: [bigint, bigint] = [tips.revision, tips.position];
     void ordering;
+    app.prepareMutation(
+      "pizza.tip",
+      { shop: ["a", "b"], amount: 1 },
+      { expectedRevision: tips.revision },
+    );
+    // @ts-expect-error Revision preconditions require an exact bigint.
+    app.prepareMutation("pizza.tip", { shop: ["a", "b"], amount: 1 }, { expectedRevision: 1 });
+    if (tips.readToken) {
+      await app.query("pizza.world", {}, { atLeast: tips.readToken });
+      // @ts-expect-error Causal read bounds apply only to queries.
+      await app.mutate("pizza.tip", { shop: ["a", "b"], amount: 1 }, { atLeast: tips.readToken });
+    }
+    // @ts-expect-error A revision alone does not identify a database history.
+    await app.query("pizza.world", {}, { atLeast: tips.revision });
   }
 
   const offline = app.watchOffline("pizza.shop", ["tenant-1", "store-0"], {

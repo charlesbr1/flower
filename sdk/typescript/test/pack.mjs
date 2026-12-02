@@ -51,6 +51,17 @@ try {
     join(consumer, "node_modules/@flower-local/browser/README.md"),
     "utf8",
   );
+  const onlineExamples = [
+    ...readme.split("## Watch a query")[0].matchAll(/```ts\n([\s\S]*?)\n```/g),
+  ];
+  if (onlineExamples.length !== 2)
+    throw new Error("Missing packaged client or causal query example");
+  writeFileSync(
+    join(consumer, "online-example.ts"),
+    ["declare function userToken(): string;", ...onlineExamples.map((match) => match[1])].join(
+      "\n",
+    ),
+  );
   const section = readme
     .replaceAll("\r\n", "\n")
     .split("## Keep a personal view offline\n")[1]
@@ -103,6 +114,7 @@ try {
         resolution,
         "example.ts",
         "types.ts",
+        "online-example.ts",
         "offline-example.ts",
         "queue-examples.ts",
         "actions-types.ts",
@@ -125,7 +137,7 @@ try {
       "}",
     ].join("\n"),
   ]);
-  console.log("Packed ESM import, README offline example and strict consumer types passed.");
+  console.log("Packed ESM imports, README examples and strict consumer types passed.");
 } finally {
   rmSync(consumer, { recursive: true, force: true });
 }

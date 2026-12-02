@@ -7,7 +7,10 @@ on:
       - "crates/**"
       - "vendor/**"
       - "examples/goblin-pizza/**"
+      - "examples/sql-queries/**"
       - "examples/typed-modules-*/**"
+      - "web/docs/examples/Cargo.*"
+      - "web/docs/examples/snippets/**"
       - "web/docs/assets/protocol/**"
       - "Cargo.*"
       - ".github/workflows/typescript-sdk.yml"
@@ -51,7 +54,14 @@ jobs:
         run: |
           cargo test --locked -p flower-server --lib
           cargo test --locked -p flower-server --test api a_watch_
-      - name: Test against Flower in Node.js and Chrome
+      - name: Install pinned Firefox and WebKit engines with Linux dependencies
+        run: node node_modules/playwright-core/cli.js install --with-deps firefox webkit
+      - name: Test the installed SDK against Flower in desktop and touch profiles
         env:
           CHROME_BIN: /usr/bin/google-chrome
-        run: npm run test:integration
+          FLOWER_MATRIX_TARGETS: chrome,firefox,webkit,chrome-android-emulated,firefox-android-emulated,webkit-ios-emulated
+        run: |
+          archive=$(npm pack --silent --pack-destination "$RUNNER_TEMP")
+          export FLOWER_TEST_ARCHIVE="$RUNNER_TEMP/$archive"
+          npm run test:integration
+          npm run test:browsers

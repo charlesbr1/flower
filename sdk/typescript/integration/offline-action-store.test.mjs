@@ -290,7 +290,7 @@ test("new journal schema closes old connections and denies old writers", async (
   const upgraded = await b.evaluate(
     () =>
       new Promise((resolve, reject) => {
-        const req = indexedDB.open("flower.offline-actions", 2);
+        const req = indexedDB.open("flower.offline-actions", 3);
         req.onupgradeneeded = () => req.result.createObjectStore("future");
         req.onblocked = () => reject(new Error("An old writer blocked the upgrade"));
         req.onerror = () => reject(req.error);
@@ -308,7 +308,7 @@ test("new journal schema closes old connections and denies old writers", async (
   const count = await b.evaluate(
     () =>
       new Promise((resolve) => {
-        const req = indexedDB.open("flower.offline-actions", 2);
+        const req = indexedDB.open("flower.offline-actions", 3);
         req.onsuccess = () => {
           const db = req.result;
           const count = db.transaction("records").objectStore("records").count();
@@ -628,11 +628,290 @@ test("late gate clears and shorter failures cannot replace newer persisted advic
   const longer = { reason: "authorization_wait", nextAt: now + 150_000, failures: 3 };
   await a.evaluate((g) => store.setGate("scope", g), longer);
   const retained = await b.evaluate(() => store.gate("scope"));
-  assert.deepEqual(retained, { ...longer, reason: "retry_after" });
+  assert.deepEqual(retained, { ...longer, retryAfterUntil: hard.nextAt });
   await b.evaluate((g) => store.setGate("scope", undefined, undefined, g), retained);
+  assert.deepEqual(await b.evaluate(() => store.gate("scope")), {
+    ...hard,
+    failures: longer.failures,
+  });
+  // Another response with a short hard floor can also arrive under an existing
+  // longer auth hold. Rotating credentials preserves this floor in either order.
+  await b.evaluate((g) => store.setGate("scope", g), longer);
+  const extended = { ...hard, nextAt: hard.nextAt + 1000 };
+  await b.evaluate((g) => store.setGate("scope", g), extended);
+  const mixed = await b.evaluate(() => store.gate("scope"));
+  assert.equal(mixed.retryAfterUntil, extended.nextAt);
+  await b.evaluate((g) => store.setGate("scope", undefined, undefined, g), mixed);
+  await a.evaluate(async (until) => {
+    const now = Date.now;
+    Date.now = () => until + 1;
+    try {
+      const current = await store.gate("scope");
+      await store.setGate("scope", undefined, undefined, current);
+    } finally {
+      Date.now = now;
+    }
+  }, extended.nextAt);
   assert.equal(await b.evaluate(() => store.gate("scope")), undefined);
   assert.equal(
     (await a.evaluate((row) => claim(row, Date.now() + 8000), candidate)).status,
     "sending",
+  );
+});
+
+test("late identity probes cannot restore a purged scope or rewind its learned history", async (t) => {
+  const [a, b] = await pages(t, 2);
+  const old = await a.evaluate(() => store.probeScope("alice"));
+  await b.evaluate(() => store.purge("alice"));
+  const stale = await a.evaluate(async (probe) => {
+    const saved = await store.remember("alice", source, undefined, probe);
+    await store.setGate(
+      "alice",
+      { reason: "authorization_wait", nextAt: Date.now() + 1000, failures: 1 },
+      undefined,
+      undefined,
+      probe.generation,
+    );
+    return { saved, gate: await store.gate("alice"), identity: await store.identity("alice") };
+  }, old);
+  assert.deepEqual(stale, { saved: false, gate: undefined, identity: undefined });
+  const fresh = await b.evaluate(() => store.probeScope("alice"));
+  assert.notEqual(fresh.generation, old.generation);
+  const same = await b.evaluate((p) => store.remember("alice", source, undefined, p), fresh);
+  assert.equal(same, true);
+  assert.equal(
+    await a.evaluate(
+      (p) => store.remember("alice", { ...source, epoch: "1" }, undefined, p),
+      fresh,
+    ),
+    false,
+  );
+  assert.equal(
+    await a.evaluate(
+      (p) => store.remember("alice", { ...source, incarnation: "eeeeeeeeeeeeeeee" }, undefined, p),
+      fresh,
+    ),
+    false,
+  );
+});
+
+test("a claimed but unsent dispatch keeps its key and can still be cancelled", async (t) => {
+  const [page] = await pages(t, 1);
+  const x = await page.evaluate(async () => {
+    const r = await store.enqueue(makeInput("one"));
+    const held = await claim(r, Date.now() + 8000);
+    const unsent = await store.update(held, (row) => ({
+      ...row,
+      status: "auth",
+      reason: "credentials_unavailable",
+      certainty: "never-sent",
+      attempts: 0,
+    }));
+    const cancelled = await store.update(unsent, (row) => ({
+      ...row,
+      status: "cancelled",
+      reason: "cancelled_locally",
+    }));
+    return {
+      status: cancelled.status,
+      keyKept: held.key === cancelled.key,
+      certainty: cancelled.certainty,
+    };
+  });
+  assert.deepEqual(x, { status: "cancelled", keyKept: true, certainty: "never-sent" });
+});
+
+test("an aborted settlement releases neither its dispatch nor its Retry-After transaction", async (t) => {
+  const [page] = await pages(t, 1);
+  const x = await page.evaluate(async () => {
+    const one = await store.enqueue(makeInput("one"));
+    const two = await store.enqueue(makeInput("two"));
+    const held = await claim(one, Date.now() + 8000);
+    const hold = { reason: "retry_after", nextAt: Date.now() + 60000, failures: 1 };
+    const settle = () =>
+      store.update(
+        held,
+        (row) => ({
+          ...row,
+          status: "retry",
+          certainty: "unknown",
+          reason: "network_failure",
+          nextAt: hold.nextAt,
+        }),
+        undefined,
+        hold,
+      );
+    const put = IDBObjectStore.prototype.put;
+    IDBObjectStore.prototype.put = function (...args) {
+      const req = put.apply(this, args);
+      if (this.name === "scopes") req.addEventListener("success", () => this.transaction.abort());
+      return req;
+    };
+    let failed = false;
+    try {
+      await settle();
+    } catch {
+      failed = true;
+    } finally {
+      IDBObjectStore.prototype.put = put;
+    }
+    const before = [(await store.get("alice", "one")).status, await store.gate("alice")];
+    await settle();
+    const after = [(await store.get("alice", "one")).status, (await store.gate("alice")).reason];
+    return { failed, before, after, blocked: !(await claim(two, Date.now() + 8000)) };
+  });
+  assert.deepEqual(x, {
+    failed: true,
+    before: ["sending", undefined],
+    after: ["retry", "retry_after"],
+    blocked: true,
+  });
+});
+
+test("corrupt scheduling and reservation headers expose an opaque suspended action", async (t) => {
+  const [page] = await pages(t, 1);
+  const states = await page.evaluate(async () => {
+    for (const id of ["lost", "early", "accounting"]) {
+      await store.enqueue(makeInput(id, { orderKey: id }));
+    }
+    await journal((records) => {
+      for (const id of ["lost", "early", "accounting"]) {
+        const req = records.get(["alice", id]);
+        req.onsuccess = () => {
+          const e = req.result;
+          if (id === "lost") delete e.due;
+          else if (id === "early") e.due = 1;
+          else e.reserved = Number.NaN;
+          records.put(e);
+        };
+      }
+    });
+    const ready = await store.due("alice", Date.now(), 10);
+    const rows = (await store.page("alice")).items;
+    return { ready: ready.length, rows: rows.map((r) => [r.status, r.reason, r.alias]) };
+  });
+  assert.deepEqual(states, {
+    ready: 0,
+    rows: Array.from({ length: 3 }, () => ["blocked", "unreadable-envelope", ""]),
+  });
+});
+
+test("auth renewal can page past unreadable records", async (t) => {
+  const [page] = await pages(t, 1);
+  const x = await page.evaluate(async () => {
+    for (const id of ["damaged", "later"]) {
+      const r = await store.enqueue(makeInput(id));
+      await store.update(r, (row) => ({
+        ...row,
+        status: "auth",
+        reason: "credentials_unavailable",
+        nextAt: Date.now() + 60000,
+      }));
+    }
+    await journal((records) => {
+      const req = records.get(["alice", "damaged"]);
+      req.onsuccess = () => {
+        const e = req.result;
+        e.data.version = 42;
+        records.put(e);
+      };
+    });
+    const first = await store.authPage("alice", 1);
+    const second = await store.authPage("alice", 1, first.next);
+    return {
+      first: first.items.map((r) => r.id),
+      cursor: first.next,
+      second: second.items.map((r) => r.id),
+    };
+  });
+  assert.deepEqual(x, { first: [], cursor: 1, second: ["later"] });
+});
+
+test("upgrading a v1 sender fences the old writer and retains its exact uncertain command", async (t) => {
+  const [a, b] = await pages(t, 2);
+  const old = await a.evaluate(async () => {
+    const r = {
+      ...makeInput("legacy", { orderKey: "parcel" }),
+      version: 1,
+      birth: "v1",
+      sequence: 1,
+      generation: 2,
+      source,
+      key: `f1:${source.incarnation}:${source.epoch}:${"1".repeat(64)}`,
+      attempts: 1,
+      nextAt: 50,
+      uncertainBeforeSend: false,
+      status: "sending",
+      certainty: "unknown",
+      reason: "dispatch_claimed",
+    };
+    const bytes = new TextEncoder().encode(JSON.stringify(r));
+    let hash = 0x811c9dc5;
+    for (const byte of bytes) hash = Math.imul(hash ^ byte, 0x01000193);
+    const db = await new Promise((ok, no) => {
+      const req = indexedDB.open("flower.offline-actions", 1);
+      req.onupgradeneeded = () => {
+        const records = req.result.createObjectStore("records", { keyPath: ["scope", "id"] });
+        records.createIndex("page", ["scope", "sequence"], { unique: true });
+        records.createIndex("intent", ["scope", "intentId"], { unique: true });
+        records.createIndex("lane", ["scope", "lane", "sequence"]);
+        records.createIndex("status", ["scope", "data.status", "sequence"]);
+        records.createIndex("due", ["scope", "due", "sequence"]);
+        req.result.createObjectStore("scopes");
+      };
+      req.onsuccess = () => ok(req.result);
+      req.onerror = () => no(req.error);
+    });
+    db.onversionchange = () => {
+      window.oldWriterRetired = true;
+      db.close();
+    };
+    const tx = db.transaction(["records", "scopes"], "readwrite");
+    tx.objectStore("records").put({
+      scope: r.scope,
+      id: r.id,
+      sequence: 1,
+      lane: r.orderKey,
+      due: r.nextAt,
+      data: r,
+      checksum: hash >>> 0,
+      bytes: bytes.length,
+      reserved: bytes.length + 1024,
+    });
+    tx.objectStore("scopes").put(
+      { count: 1, last: 1, bytes: bytes.length + 1024, identity: source },
+      r.scope,
+    );
+    await new Promise((ok, no) => {
+      tx.oncomplete = ok;
+      tx.onabort = () => no(tx.error);
+    });
+    return r;
+  });
+  const result = await b.evaluate(async (old) => {
+    const restored = await store.get(old.scope, old.id);
+    const replay = await claim(restored, Date.now() + 8000);
+    return {
+      restored,
+      generation: replay.generation,
+      key: replay.key,
+      late: !!(await finish(restored)),
+    };
+  }, old);
+  assert.deepEqual(result, { restored: old, generation: 3, key: old.key, late: false });
+  assert.equal(await a.evaluate(() => window.oldWriterRetired), true);
+  assert.equal(
+    await a.evaluate(
+      () =>
+        new Promise((resolve) => {
+          const req = indexedDB.open("flower.offline-actions", 1);
+          req.onerror = () => resolve(req.error.name);
+          req.onsuccess = () => {
+            req.result.close();
+            resolve("opened");
+          };
+        }),
+    ),
+    "VersionError",
   );
 });

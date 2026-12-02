@@ -193,7 +193,7 @@ pub struct Host {
     admission: Admission,
     settings: HostSettings,
     groups: RwLock<BTreeMap<Arc<str>, Hosted>>,
-    pub(crate) restored_receipts_until: Option<u64>,
+    pub(crate) has_restored_receipts: bool,
     pub(crate) check_native_transaction_receipts: bool,
     pub(crate) restore_receipt_floors: BTreeMap<String, u64>,
     restore: Option<RestoredDeployment>,
@@ -259,7 +259,7 @@ impl Host {
             admission: Admission::new(settings.admission.clone()),
             settings,
             groups: RwLock::new(BTreeMap::new()),
-            restored_receipts_until: None,
+            has_restored_receipts: false,
             check_native_transaction_receipts: restore.is_some(),
             restore_receipt_floors: BTreeMap::new(),
             restore,
@@ -324,7 +324,7 @@ impl Host {
             self.restore_receipt_floors = serde_json::from_slice(&floors)
                 .map_err(|e| NodeError::coded("transaction_history_unavailable", e))?;
         }
-        self.restored_receipts_until = (until > 0).then_some(until);
+        self.has_restored_receipts = until != 0;
         Ok(())
     }
 

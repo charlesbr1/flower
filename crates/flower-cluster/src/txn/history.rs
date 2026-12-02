@@ -93,6 +93,21 @@ pub fn previous_owners(
 }
 
 impl Host {
+    pub(super) async fn coordinator_binding(
+        &self,
+        group: &GroupId,
+        key: &str,
+    ) -> Result<Option<CoordinatorRecord>, NodeError> {
+        match self
+            .txn_request(group, TxnRequest::CoordinatorByKey { key: key.into() })
+            .await?
+        {
+            ControlAnswer::Applied(text) => serde_json::from_str(&text)
+                .map_err(|e| NodeError::coded("transaction_history_unavailable", e)),
+            ControlAnswer::Refused { code, message, .. } => Err(NodeError::coded(&code, message)),
+        }
+    }
+
     /// Only a route that moved can change the protocol or coordinator for
     /// this request. A miss at every possible owner is required to run it anew.
     pub(super) async fn moved_transaction(
@@ -150,18 +165,7 @@ impl Host {
                     format!("historical coordinator {name} was removed"),
                 )
             })?;
-            let record = match self
-                .txn_request(&group, TxnRequest::CoordinatorByKey { key: key.clone() })
-                .await?
-            {
-                ControlAnswer::Applied(text) => {
-                    serde_json::from_str::<Option<CoordinatorRecord>>(&text)
-                        .map_err(|e| NodeError::coded("transaction_history_unavailable", e))?
-                }
-                ControlAnswer::Refused { code, message, .. } => {
-                    return Err(NodeError::coded(&code, message));
-                }
-            };
+            let record = self.coordinator_binding(&group, &key).await?;
             let Some(r) = record else {
                 continue;
             };

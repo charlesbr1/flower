@@ -584,8 +584,8 @@ impl Host {
     }
 
     /// Root's restored receipt index is immutable and already present in all
-    /// replacement images. A miss costs one local lookup on a restored host
-    /// only while its historical keys can still be replayed.
+    /// replacement images. An indexed key identifies the native coordinator
+    /// even if the first database moved before the recovery point.
     async fn restored_transaction(
         &self,
         steps: &[MultiStep],
@@ -608,9 +608,49 @@ impl Host {
                     .transpose()
             })
             .await?;
-        let Some(record) = receipt.filter(|r| now_ms() < restored_until(r)) else {
+        let Some(record) = receipt else {
             return Ok(None);
         };
+        let original = record.participants.first().ok_or_else(|| {
+            NodeError::coded("restore_receipt", "archived receipt lacks its coordinator")
+        })?;
+        let key = flower_engine::hex::encode(key);
+        if record.key.as_ref() != Some(&key) {
+            return Err(NodeError::coded(
+                "restore_receipt",
+                "archived receipt has a different key",
+            ));
+        }
+        let catalog = self.cached_catalog();
+        if catalog
+            .groups
+            .get(&original.group)
+            .is_some_and(|group| group.uid == original.uid && group.receipt_drain_proven())
+        {
+            return Ok(None);
+        }
+        let group = self.group_id(&catalog, &original.group)
+            .filter(|group| group.uid == original.uid)
+            .ok_or_else(|| NodeError::coded("transaction_history_unavailable", "the archived coordinator has no matching retained identity or certified retirement"))?;
+        // A replicated key release is irreversible. A router's wall clock can
+        // move backwards after the key was collected and used for another call.
+        let Some(bound) = self.coordinator_binding(&group, &key).await? else {
+            return Ok(None);
+        };
+        if bound.key != record.key
+            || bound
+                .participants
+                .first()
+                .is_none_or(|p| p.group != group.name.as_ref() || p.uid != group.uid)
+        {
+            return Err(NodeError::coded(
+                "transaction_history_conflict",
+                "native key or coordinator identity changed",
+            ));
+        }
+        if bound.id != record.id {
+            return Ok(None);
+        }
         self.authorize_coordinator_retry(&record, steps, options)
             .await?;
         let mut response = answer_of(&record)?;
@@ -699,11 +739,10 @@ impl Host {
     ) -> Result<WriteResponse, NodeError> {
         // Linear, before any writer or hook sees the list.
         flower_engine::engine::check_transaction_steps(steps).map_err(NodeError::failure)?;
-        if let Some(until) = self.restored_receipts_until
+        if self.has_restored_receipts
             && let Some(key) = &options.idempotency_key
             && options.retry.is_none()
             && options.expected_revision.is_none()
-            && now_ms() < until
             && let Some(answer) = self.restored_transaction(steps, options, key).await?
         {
             return Ok(answer);

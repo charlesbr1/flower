@@ -285,6 +285,7 @@ pub(crate) fn status_error(status: u16, body: &[u8]) -> FlowerError {
             message: problem.message,
             revision: None,
             position: None,
+            receipt_recorded: false,
             details: problem.details,
         };
     }
@@ -313,6 +314,7 @@ pub(crate) fn decode_ok<T: DeserializeOwned>(body: &[u8]) -> Result<T, FlowerErr
             message: envelope.message.unwrap_or_default(),
             revision: None,
             position: None,
+            receipt_recorded: false,
             details: envelope.details,
         });
     }
@@ -336,8 +338,9 @@ pub(crate) struct Call<'a> {
     pub(crate) db: Option<&'a str>,
 }
 
-/// A 200 reply: its body plus its `x-flower-*` headers.
+/// A successful HTTP exchange or a 422 call envelope.
 pub(crate) struct Reply {
+    status: u16,
     /// Response body.
     pub(crate) body: Vec<u8>,
     /// Response headers the transport reported.
@@ -611,12 +614,14 @@ pub(crate) async fn send_call(
                 // (a proxy's, a framework's) is the server's failure.
                 200 => {
                     return Ok(Reply {
+                        status: response.status,
                         body: response.body,
                         headers,
                     });
                 }
                 422 if call_envelope(&response.body) => {
                     return Ok(Reply {
+                        status: response.status,
                         body: response.body,
                         headers,
                     });
@@ -827,7 +832,7 @@ impl FlowerClient {
         let reply = self
             .send_with(Method::Post, "/v1/query", Some(&body), &headers, options)
             .await?;
-        let response = decode_call(&reply.body, false)?;
+        let response = decode_call(&reply, false)?;
         response.validate(false).map_err(FlowerError::Decode)?;
         let mut staleness = reply
             .headers
@@ -1021,15 +1026,17 @@ impl FlowerClient {
         body: &serde_json::Value,
         options: &RequestOptions,
     ) -> Result<CallResponse, FlowerError> {
-        let bytes = self.send(Method::Post, path, Some(body), options).await?;
-        decode_call(&bytes, path == "/v1/mutate")
+        let reply = self
+            .send_with(Method::Post, path, Some(body), &[], options)
+            .await?;
+        decode_call(&reply, path == "/v1/mutate")
     }
 }
 
 /// Decode a call envelope: business failures surface as
 /// [`FlowerError::Business`].
-fn decode_call(bytes: &[u8], mutation: bool) -> Result<CallResponse, FlowerError> {
-    let call: CallResponse = serde_json::from_slice(bytes)
+fn decode_call(reply: &Reply, mutation: bool) -> Result<CallResponse, FlowerError> {
+    let call: CallResponse = serde_json::from_slice(&reply.body)
         .map_err(|error| FlowerError::Decode(format!("call envelope: {error}")))?;
     if call.ok {
         Ok(call)
@@ -1037,11 +1044,33 @@ fn decode_call(bytes: &[u8], mutation: bool) -> Result<CallResponse, FlowerError
         // Only recorded refusals require write coordinates. Earlier failures can omit them.
         call.validate(mutation && call.receipt_recorded)
             .map_err(FlowerError::Decode)?;
+        // Older peers prove a replay with the duplicate flag and both original
+        // coordinates. An admission refusal may also carry coordinates alone.
+        let receipt_recorded = call.receipt_recorded
+            || (mutation && call.duplicate && call.revision.is_some() && call.position.is_some());
+        if call.receipt_recorded {
+            #[derive(serde::Deserialize)]
+            struct Extension {
+                problem: Option<flower_protocol::Problem>,
+            }
+            let extension: Extension = serde_json::from_slice(&reply.body)
+                .map_err(|error| FlowerError::Decode(format!("recorded refusal: {error}")))?;
+            if extension.problem.is_some_and(|p| {
+                p.status != reply.status
+                    || Some(&p.code) != call.code.as_ref()
+                    || Some(&p.message) != call.message.as_ref()
+                    || p.origin != flower_protocol::Origin::Application
+                    || p.execution != flower_protocol::Execution::Decided
+            }) {
+                return Err(FlowerError::Decode("contradictory recorded refusal".into()));
+            }
+        }
         Err(FlowerError::Business {
             code: call.code.unwrap_or_else(|| "business".to_string()),
             message: call.message.unwrap_or_default(),
             revision: call.revision,
             position: call.position,
+            receipt_recorded,
             details: call.details,
         })
     }

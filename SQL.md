@@ -12,7 +12,9 @@ Read plans and endpoints offer `explain_typed`, which returns the access path
 and resource ceilings in a `SqlExplain`, with the full response in `raw`.
 When a parser diagnostic identifies a location, it reports zero-based UTF-8
 byte offsets with an exclusive `end_byte`. An end-of-input span is empty.
-Statement-size and token-count errors have no span. Evaluator budget errors identify the
+Deployment and offline `cargo flower sql-explain` report the named plan and
+byte range for syntax errors. Statement-size and token-count errors have no
+span. Evaluator budget errors identify the
 exhausted dimension in `details.budget`.
 
 ## Indexed writes inside a Rust mutation

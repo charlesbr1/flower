@@ -26,8 +26,9 @@ Bundled third-party components retain their own licenses, including the
   descriptors, contexts, modules and policies. No runtime dependencies.
 - `crates/flower-sdk-macros` — derive/attribute macros expanding on the
   compiler host.
-- `crates/flower-sql` — read-only SQL parser, schema binder, logical ordering,
-  budgeted evaluator and explain output. Guests use the SDK's `SqlQuery` handle.
+- `crates/flower-sql` — SQL parser, schema binder, logical ordering and explain
+  output for bounded reads, reactive foreign-key joins and indexed set writes.
+  Guests use the SDK's `SqlQuery` and `SqlWrite` handles.
 - `crates/flower-protocol` — shared wire contracts, version/capability
   negotiation, structured problems, ordering tokens and sync coverage validation.
 - `crates/flower-engine` — engine core: wasmtime execution, evaluator,

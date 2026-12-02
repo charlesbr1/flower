@@ -134,6 +134,9 @@ test("a fenced claim serializes each lane across tabs and retains every uncertai
     if (await claim(two, 2100)) throw new Error("Non-head lane member dispatched");
   });
   const recovery = await b.evaluate(async () => {
+    const first = await store.head("alice", "parcel");
+    if (first.status !== "sending" || first.id !== "one")
+      throw new Error("Missing sending lane head");
     const before = (await store.due("alice", 1999, 10)).map((r) => r.id);
     const expired = (await store.due("alice", 2000, 10)).find((r) => r.id === "one");
     const fresh = await claim(expired, 3000);
@@ -163,6 +166,8 @@ test("a fenced claim serializes each lane across tabs and retains every uncertai
     await finish(r);
     const receipt = (await store.get("alice", "one")).receipt;
     const due = (await store.due("alice", 1, 100)).map((r) => r.id);
+    const successor = await store.head("alice", "parcel");
+    if (successor.id !== "two") throw new Error("Missing promoted lane head");
     const removed = await store.forget("alice", "one");
     return { receipt, due, removed };
   }, recovery.fresh);
@@ -429,4 +434,65 @@ test("intent IDs compare objects by members without rounding lost-precision wire
     distinct: "different-tap",
     wire: '{"x":{"n":9007199254740993,"s":"n9007199254740993"},"other":2}',
   });
+});
+
+test("Chromium disk quota rejects the local commit; restoring quota permits a new write", async (t) => {
+  const [page] = await pages(t, 1);
+  const cdp = await page.context().newCDPSession(page);
+  const origin = new URL(page.url()).origin;
+  await cdp.send("Storage.overrideQuotaForOrigin", { origin, quotaSize: 262144 });
+  await page.evaluate(() => store.enqueue(makeInput("existing")));
+  const failed = await page.evaluate(async () => {
+    // Random characters resist the database's compression and stay under the SDK byte cap.
+    const chars = [];
+    for (let i = 0; i < 256; i++)
+      chars.push(btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32768)))));
+    try {
+      await store.enqueue(makeInput("denied", { argsJson: JSON.stringify(chars) }));
+    } catch {
+      return true;
+    }
+    return false;
+  });
+  assert.equal(failed, true);
+  const rows = await page.evaluate(async () => (await store.page("alice")).items.map((x) => x.id));
+  assert.deepEqual(rows, ["existing"]);
+  await cdp.send("Storage.overrideQuotaForOrigin", { origin });
+  assert.equal((await page.evaluate(() => store.enqueue(makeInput("restored")))).sequence, 2);
+});
+
+test("unavailable opening and aborted schema initialization both permit later recovery", async (t) => {
+  const [page] = await pages(t, 1);
+  const x = await page.evaluate(async () => {
+    const original = IDBFactory.prototype.open;
+    let openFailed = false,
+      upgradeFailed = false;
+    IDBFactory.prototype.open = () => {
+      throw new DOMException("Test unavailable", "SecurityError");
+    };
+    try {
+      await store.enqueue(makeInput("denied"));
+    } catch {
+      openFailed = true;
+    }
+    IDBFactory.prototype.open = function (...args) {
+      const req = original.apply(this, args);
+      req.addEventListener("upgradeneeded", () => req.transaction.abort());
+      return req;
+    };
+    try {
+      await store.enqueue(makeInput("upgrade"));
+    } catch {
+      upgradeFailed = true;
+    }
+    IDBFactory.prototype.open = original;
+    const saved = await store.enqueue(makeInput("restored"));
+    return {
+      openFailed,
+      upgradeFailed,
+      sequence: saved.sequence,
+      rows: (await store.page("alice")).items.map((x) => x.id),
+    };
+  });
+  assert.deepEqual(x, { openFailed: true, upgradeFailed: true, sequence: 1, rows: ["restored"] });
 });

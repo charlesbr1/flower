@@ -478,6 +478,18 @@ export const actionStore = {
     });
   },
 
+  head(scope: string, orderKey: string): Promise<StoredAction | undefined> {
+    return transaction("readonly", async (tx) => {
+      const first: Envelope | undefined = await read(
+        tx
+          .objectStore(RECORDS)
+          .index("lane")
+          .get(range([scope, orderKey])),
+      );
+      return first ? unpack(first) : undefined;
+    });
+  },
+
   due(scope: string, now: number, limit: number): Promise<StoredAction[]> {
     return transaction("readwrite", async (tx) => {
       const records = tx.objectStore(RECORDS);

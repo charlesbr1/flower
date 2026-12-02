@@ -84,6 +84,22 @@ pub struct RecoveryRange {
     pub through: u64,
 }
 
+/// Exclusive monotonic wall-time measurements for materializing one group.
+/// Cross-group finalization and replacement bootstrap occur in the caller.
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize)]
+pub struct RecoveryTimings {
+    /// Manifest, control and segment validation plus range and path checks.
+    pub validation_ns: u64,
+    /// Object reads, including streaming authentication, decompression,
+    /// content hashing and temporary spooling of database views.
+    pub download_ns: u64,
+    /// Application of archived Raft entries to the staging engine.
+    pub replay_ns: u64,
+    /// Installing views, reloading Wasm, control writes, closing, linking,
+    /// syncing and cleaning the private staging directory.
+    pub install_ns: u64,
+}
+
 /// Immutable reference to committed data and the covered blank positions.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecoverySegment {
@@ -531,10 +547,12 @@ impl Driver {
         Self::decode_recovery_segment(reference, &bytes)
     }
 
-    async fn open_recovery_base(&self, base: &RecoveryBase) -> Result<GroupManifest, BackupError> {
-        let bytes = self.get_sealed(&base.manifest).await?;
-        let image: GroupManifest = serde_json::from_slice(&bytes).map_err(format)?;
-        if sha256(&bytes) != base.sha256
+    fn decode_recovery_base(
+        base: &RecoveryBase,
+        bytes: &[u8],
+    ) -> Result<GroupManifest, BackupError> {
+        let image: GroupManifest = serde_json::from_slice(bytes).map_err(format)?;
+        if sha256(bytes) != base.sha256
             || image.version != VERSION
             || image.probe != base.probe
             || image.views.version != MANIFEST_VERSION
@@ -552,7 +570,8 @@ impl Driver {
     /// every required view and control page. Full restore additionally opens
     /// all frames, hashes the uncompressed payloads and executes the replay.
     pub async fn verify_recovery_base(&self, base: &RecoveryBase) -> Result<(), BackupError> {
-        let image = self.open_recovery_base(base).await?;
+        let bytes = self.get_sealed(&base.manifest).await?;
+        let image = Self::decode_recovery_base(base, &bytes)?;
         let components = image
             .views
             .objects
@@ -591,6 +610,27 @@ impl Driver {
         segments: &[RecoverySegment],
         through: u64,
     ) -> Result<(), BackupError> {
+        self.restore_recovery_group_profiled(path, base, segments, through)
+            .await
+            .map(|_| ())
+    }
+
+    /// Materialize a group and report the time spent on each part.
+    pub async fn restore_recovery_group_profiled(
+        &self,
+        path: &Path,
+        base: &RecoveryBase,
+        segments: &[RecoverySegment],
+        through: u64,
+    ) -> Result<RecoveryTimings, BackupError> {
+        let mut times = RecoveryTimings::default();
+        let mut boundary = std::time::Instant::now();
+        let mut lap = || {
+            let now = std::time::Instant::now();
+            let elapsed = now - boundary;
+            boundary = now;
+            u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX)
+        };
         if path.try_exists().map_err(super::io_error)?
             || path
                 .parent()
@@ -603,7 +643,10 @@ impl Driver {
                 "distributed restore requires a fresh staging directory",
             ));
         }
-        let image = self.open_recovery_base(base).await?;
+        times.validation_ns += lap();
+        let bytes = self.get_sealed(&base.manifest).await?;
+        times.download_ns += lap();
+        let image = Self::decode_recovery_base(base, &bytes)?;
         let mut covered = base.probe.index;
         if through < covered {
             return Err(refused("target precedes the base"));
@@ -624,13 +667,16 @@ impl Driver {
                 "archive ends at {covered}, target {through}"
             )));
         }
+        times.validation_ns += lap();
         let dir = path
             .parent()
             .filter(|dir| !dir.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
         let staging = tempfile::tempdir_in(dir).map_err(super::io_error)?;
         let staged = staging.path().join("group.redb");
+        times.install_ns += lap();
         let views = self.download_views(&image.views, &staged).await?;
+        times.download_ns += lap();
         let mut engine = self.install_views(
             &staged,
             views,
@@ -638,12 +684,15 @@ impl Driver {
             image.views.head,
             Some(base.probe.incarnation),
         )?;
+        times.install_ns += lap();
         for page in image.controls {
             let bytes = self.get_object(&page.object, true).await?;
+            times.download_ns += lap();
             if sha256(&bytes) != page.sha256 {
                 return Err(format(format!("invalid control page {}", page.object)));
             }
             let rows: Vec<(Vec<u8>, Vec<u8>)> = serde_json::from_slice(&bytes).map_err(format)?;
+            times.validation_ns += lap();
             let write = engine.store().begin_write().map_err(BackupError::engine)?;
             for (name, value) in rows {
                 if !is_recovery_row(&name)
@@ -659,11 +708,14 @@ impl Driver {
                     .map_err(BackupError::engine)?;
             }
             write.commit().map_err(BackupError::engine)?;
+            times.install_ns += lap();
         }
         for r in segments {
-            for entry in self
-                .read_recovery_segment(r)
-                .await?
+            let bytes = self.get_object(&r.object, true).await?;
+            times.download_ns += lap();
+            let segment = Self::decode_recovery_segment(r, &bytes)?;
+            times.validation_ns += lap();
+            for entry in segment
                 .entries
                 .into_iter()
                 .take_while(|e| e.index <= through)
@@ -676,6 +728,7 @@ impl Driver {
                     entry.index,
                 )?;
             }
+            times.replay_ns += lap();
         }
         let marker = engine.store().begin_write().map_err(BackupError::engine)?;
         marker
@@ -688,6 +741,8 @@ impl Driver {
         std::fs::File::open(dir)
             .and_then(|file| file.sync_all())
             .map_err(super::io_error)?;
-        Ok(())
+        drop(staging);
+        times.install_ns += lap();
+        Ok(times)
     }
 }

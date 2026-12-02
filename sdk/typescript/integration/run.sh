@@ -39,8 +39,9 @@ check_contract() {
 }
 check_contract goblin-pizza goblin-pizza
 check_contract typed-modules-provider provider
+check_contract sdk-test-routes routes
 
-# Only the server and provisioning process receive the operator credential.
+# The operator credential stays in server-side processes, outside the browser.
 admin=$(node -p 'crypto.randomUUID()')
 start_node() {
   local name=$1 log="$temp/$1.log" server address attempt
@@ -78,4 +79,14 @@ export FLOWER_ROUTE_TOKENS
 FLOWER_ROUTE_TOKENS=$(FLOWER_ADMIN_TOKEN="$admin" node integration/provision-routes.mjs)
 export FLOWER_TEST_ENTRY
 FLOWER_TEST_ENTRY=$(cd "$temp/consumer" && node --input-type=module -e 'console.log(import.meta.resolve("@flower-local/browser"))')
-node --test --test-concurrency=1 "$temp/consumer/calls.test.mjs" integration/browser.test.mjs integration/offline-*.test.mjs
+# Initialize scoped retention on both deployments before any queued delivery.
+for endpoint in "$FLOWER_ENDPOINT" "$FLOWER_SECONDARY_ENDPOINT"; do
+  curl --silent --fail --max-time 10 -H "Authorization: Bearer $admin" \
+    -H 'content-type: application/json' --data '{"db":"sdk","operation":"rotate","keep_epochs":2}' \
+    "$endpoint/v1/admin/retention" | node -e 'if (!JSON.parse(require("fs").readFileSync(0)).ok) process.exit(1)'
+done
+if [[ -n "${FLOWER_BENCH_FILE:-}" ]]; then
+  node --test "$FLOWER_BENCH_FILE"
+  exit
+fi
+FLOWER_TEST_RETENTION_OPERATOR="$admin" node --test --test-concurrency=1 "$temp/consumer/calls.test.mjs" integration/browser.test.mjs integration/offline-*.test.mjs

@@ -4,14 +4,27 @@ The operator selects a named point, a certified UTC instant, an inclusive group 
 
 ## Release acceptance
 
-Runtime `6ff202894eab01fa4ff4e5b4dd6f86358af74a6e` was built in release mode. The primary exercise used a signed S3 service on loopback with root and two data groups, including a group on a voter subset. A relay dropped the original transfer response after the server committed. The source directories were deleted before either replacement was planned. Each row below used three fresh processes. Account reads entered through different members.
+Runtime `4717d098ac891cd168b720bb5cade5c81385c284` was built in release mode. The primary exercise used a signed S3 service on loopback with root and two data groups, including a group on a voter subset. A relay dropped the original transfer response after the server committed. The source directories were deleted before either replacement was planned. Each row below used three fresh processes. Account reads entered through different members.
 
 | Requested target | Document | Legitimate audit write | Before retry | After the same key | After a new transfer |
 |---|---|---|---|---|---|
-| Before deletion at g0@14 | Original content | Present | 83 / 17 | 83 / 17, duplicate | 81 / 19 |
-| Through deletion at g0@14 | Absent | Present | 83 / 17 | 83 / 17, duplicate | 81 / 19 |
+| Before deletion at g0@13 | Original content | Present | 83 / 17 | 83 / 17, duplicate | 81 / 19 |
+| Through deletion at g0@13 | Absent | Present | 83 / 17 | 83 / 17, duplicate | 81 / 19 |
 
 The confirmed source transfer and both retries returned the same two amounts. The fresh transfers each returned HTTP 200. The [machine-readable review results](review.json) include the group vectors and the receipts.
+
+## Recovery, retention and monitoring
+
+| Fault or boundary | Observed result |
+|---|---|
+| A data group's original voter volumes return at an earlier index | A new full base reports the group and both indices. The latest certified token remains available. |
+| A backup stalls after uploading a view and orphan collection runs | The published manifest can still restore the uploaded data after the interrupted request resumes. A superseded or incorrect key cannot remove active data. |
+| A wider pre-upgrade segment overlaps the only authenticated range after Raft compaction | The reader finds the authenticated range, and automatic collection preserves it. A retirement pass with no superseded key versions performs no inventory requests. |
+| A second restoration follows collection and local reuse of a distributed key | Finalization discards the obsolete inherited receipt after checking the coordinator and preserves the current result. An abort tombstone from a delayed prepare can outlive its coordinator. A commit still requires coordinator evidence. |
+| A live status probe crosses the maximum recovery age | The CLI reports a per-group probe failure and exits with the age alarm. UTC diagnostics classify candidate tokens using their stated clock uncertainty. |
+| The continuous collector exits before source loss | The benchmark rejects the run. Successful measurements stop the collector at the source-loss boundary and verify the recovered operation through the public API. |
+
+The process exercises also checked three-member restart, named and sliced recovery over signed S3, collection during key rotation, the four decision and ownership boundaries, retired coordinators and all four placement retry routes. Two SQL watches were reconnected after source loss. Their results matched the restored LEFT JOIN queries, the retry returned both original row counts, and a fresh DELETE committed. The [release evidence](review.json) records the returned values, native test names and tested revisions.
 
 ## Operator and storage regressions
 
@@ -72,7 +85,7 @@ cargo build --locked --offline --release -p cargo-flower
 python3 crates/flower-bench/recovery/two_bases.py --server "$server" --guest "$guest" --local-s3 --legacy-planner "$historical"
 ```
 
-The [performance tables](report.md) and [raw observations](observations.jsonl) cover the measurements completed at `e70f046796badfc498dcca7f7ec4f1f138c167cc`. The current release review ran correctness checks. The measured source-loss times on that earlier binary were 13.01 s for two data groups and 21.50 s for eight. The final recovered transfers were wire-42 and wire-32 respectively, out of confirmed IDs 0–47.
+The [release benchmark results](benchmark-review.md) and [raw release observations](benchmark-review.jsonl) cover the runtime tested above. The [historical performance tables](report.md) and [original observations](observations.jsonl) preserve the baseline and per-stage measurements at their original revisions.
 
 ## Revisions
 
@@ -84,4 +97,4 @@ The [performance tables](report.md) and [raw observations](observations.jsonl) c
 | Continuous archive and prefix selection | `fc3ff42ec66da5a74842e13a0c55a45a784b3b71` |
 | Operator recovery | `0cda0769ed1aaeda7a39b9f6caafcca2155f168a` |
 | Earlier integrated acceptance | `348cc242bc710e19e677590ba3d0b05e37e13f44` |
-| Reviewed runtime | `6ff202894eab01fa4ff4e5b4dd6f86358af74a6e` |
+| Reviewed runtime | `4717d098ac891cd168b720bb5cade5c81385c284` |

@@ -3,7 +3,7 @@
 //! The caller certifies a vector of group positions before publication.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -19,7 +19,7 @@ use object_store::{ObjectStoreExt, PutMode, path::Path as ObjPath};
 use openraft::EntryPayload;
 use serde::{Deserialize, Serialize};
 
-use super::{Driver, encode_json, now_ms};
+use super::{Driver, Span, encode_json, now_ms};
 use crate::error::BackupError;
 use crate::key_use::Publication;
 use crate::manifest::{
@@ -158,6 +158,34 @@ struct Segment {
     incarnation: u64,
     membership: Vec<u64>,
     segment: LogSegment,
+}
+
+fn valid_segment(segment: &LogSegment, first: u64, last: u64) -> bool {
+    segment.version == SEGMENT_VERSION
+        && segment.first_index == first
+        && segment.last_index == last
+        && first <= last
+        && segment
+            .entries
+            .iter()
+            .all(|e| (first..=last).contains(&e.index) && e.proposed_ms == e.write.proposed_ms())
+        && segment
+            .entries
+            .windows(2)
+            .all(|pair| pair[0].index < pair[1].index)
+}
+
+fn valid_membership(membership: &[u64], segment: &LogSegment) -> bool {
+    membership
+        .iter()
+        .all(|index| (segment.first_index..=segment.last_index).contains(index))
+        && membership.windows(2).all(|pair| pair[0] < pair[1])
+        && membership.iter().all(|index| {
+            segment
+                .entries
+                .binary_search_by_key(index, |e| e.index)
+                .is_err()
+        })
 }
 
 impl Segment {
@@ -636,6 +664,37 @@ impl Driver {
         Ok(out)
     }
 
+    async fn archived_segment(
+        &self,
+        span: &Span,
+        incarnation: u64,
+    ) -> Result<BoundSegment<'static>, BackupError> {
+        let bytes = self.get_object(&span.name, true).await?;
+        let archived: BoundSegment = serde_json::from_slice(&bytes).map_err(format)?;
+        if !valid_segment(&archived.segment, span.first, span.last)
+            || archived.recovery.as_ref().is_some_and(|source| {
+                source.version != VERSION
+                    || source.incarnation != incarnation
+                    || !valid_membership(&source.membership, &archived.segment)
+            })
+        {
+            return Err(format(format!("substituted archive {}", span.name)));
+        }
+        Ok(archived)
+    }
+
+    pub(super) async fn archive_scope(
+        &self,
+        span: &Span,
+        incarnation: u64,
+    ) -> Result<Option<GroupId>, BackupError> {
+        Ok(self
+            .archived_segment(span, incarnation)
+            .await?
+            .recovery
+            .map(|s| s.group))
+    }
+
     async fn recovery_slice_from_archive(
         &self,
         group: &GroupId,
@@ -643,14 +702,13 @@ impl Driver {
         first: u64,
         last: u64,
     ) -> Result<Segment, BackupError> {
-        let spans = self.segment_spans(incarnation).await?;
-        let chain = super::plan_chain(&spans, first - 1);
-        if chain.next <= last {
-            return Err(refused(format!(
-                "{group}: no source log or archive for {}..={last}",
-                chain.next
-            )));
-        }
+        let mut spans = self
+            .segment_spans(incarnation)
+            .await?
+            .into_iter()
+            .peekable();
+        let mut candidates = BinaryHeap::new();
+        let mut unavailable: Option<(u64, BackupError)> = None;
         let mut segment = LogSegment {
             version: SEGMENT_VERSION,
             first_index: first,
@@ -659,37 +717,54 @@ impl Driver {
         };
         let mut membership = vec![];
         let mut next = first;
-        for span in chain
-            .spans
-            .into_iter()
-            .take_while(|span| span.first <= last)
-        {
-            let bytes = self.get_object(&span.name, true).await?;
-            let archived: BoundSegment = serde_json::from_slice(&bytes).map_err(format)?;
-            let source = archived.recovery.ok_or_else(|| {
-                refused(format!(
-                    "{group}: archive {} predates authenticated recovery history",
-                    span.name
-                ))
-            })?;
-            if source.version != VERSION
-                || source.group != *group
-                || source.incarnation != incarnation
-                || archived.segment.version != SEGMENT_VERSION
-                || archived.segment.first_index != span.first
-                || archived.segment.last_index != span.last
-            {
-                return Err(format(format!(
-                    "{group}: substituted archive {}",
-                    span.name
-                )));
+        while next <= last {
+            while let Some(span) = spans.next_if(|s| s.first <= next) {
+                if span.last >= next {
+                    candidates.push((span.last, span));
+                }
             }
+            let Some((_, span)) = candidates.pop().filter(|(end, _)| *end >= next) else {
+                if let Some((end, error)) = unavailable
+                    && end >= next
+                {
+                    return Err(error);
+                }
+                return Err(refused(format!(
+                    "{group}: no source log or archive for {next}..={last}"
+                )));
+            };
+            let candidate = self
+                .archived_segment(&span, incarnation)
+                .await
+                .and_then(|archive| {
+                    let source = archive.recovery.ok_or_else(|| {
+                        refused(format!(
+                            "{group}: archive {} predates authenticated recovery history",
+                            span.name
+                        ))
+                    })?;
+                    if source.group != *group {
+                        return Err(format(format!(
+                            "{group}: substituted archive {}",
+                            span.name
+                        )));
+                    }
+                    Ok((source, archive.segment))
+                });
+            let (source, archived) = match candidate {
+                Ok(pair) => pair,
+                Err(error) => {
+                    if unavailable.as_ref().is_none_or(|(end, _)| *end < span.last) {
+                        unavailable = Some((span.last, error.component(&span.name)));
+                    }
+                    continue;
+                }
+            };
             let end = last.min(span.last);
             let take = |index: u64| (next..=end).contains(&index);
             membership.extend(source.membership.into_iter().filter(|index| take(*index)));
             segment.entries.extend(
                 archived
-                    .segment
                     .into_owned()
                     .entries
                     .into_iter()
@@ -732,21 +807,8 @@ impl Driver {
             || envelope.group != reference.group
             || envelope.incarnation != reference.incarnation
             || envelope.membership != reference.membership
-            || envelope
-                .membership
-                .iter()
-                .any(|i| !(reference.first..=reference.last).contains(i))
-            || envelope.membership.windows(2).any(|w| w[0] >= w[1])
-            || segment.version != SEGMENT_VERSION
-            || segment.first_index != reference.first
-            || segment.last_index != reference.last
-            || reference.first > reference.last
-            || segment.entries.iter().any(|e| {
-                e.index < reference.first
-                    || e.index > reference.last
-                    || e.proposed_ms != e.write.proposed_ms()
-            })
-            || segment.entries.windows(2).any(|w| w[0].index >= w[1].index)
+            || !valid_segment(&segment, reference.first, reference.last)
+            || !valid_membership(&envelope.membership, &segment)
         {
             return Err(format(format!(
                 "invalid recovery segment {}",

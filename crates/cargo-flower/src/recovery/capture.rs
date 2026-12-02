@@ -5,7 +5,7 @@ use futures::{StreamExt, TryStreamExt, stream};
 
 use super::*;
 
-const FANOUT: usize = 4;
+pub(super) const FANOUT: usize = 4;
 type Probes = BTreeMap<String, RecoveryProbe>;
 
 pub(super) async fn probe(client: &FlowerClient, name: &str) -> Result<RecoveryProbe> {
@@ -48,14 +48,16 @@ async fn sweep(client: &FlowerClient, groups: &BTreeMap<String, GroupId>) -> Res
 }
 
 fn follows(a: &RecoveryProbe, b: &RecoveryProbe) -> Result<()> {
-    if a.group != b.group
-        || a.incarnation == 0
-        || a.incarnation != b.incarnation
-        || a.index > b.index
-    {
+    if a.group != b.group || a.incarnation == 0 || a.incarnation != b.incarnation {
         return Err(format!(
             "{}: observed history or applied index changed incompatibly",
             a.group
+        ));
+    }
+    if a.index > b.index {
+        return Err(format!(
+            "{}: applied index regressed from {} to {}",
+            a.group, a.index, b.index
         ));
     }
     Ok(())
@@ -335,13 +337,20 @@ async fn collect(
             continue;
         }
         // A newly created group can have a different leader or deployment.
-        probe(client, name).await?;
+        let observed = probe(client, name).await?;
+        if let Some(old) = previous.and_then(|r| r.groups.get(name))
+            && old.target.group == observed.group
+            && old.target.incarnation == observed.incarnation
+        {
+            follows(&old.target, &observed)?;
+        }
         let v = client
             .recovery_base(name, &RequestOptions::default())
             .await
             .map_err(|e| format!("{name}: {e}"))?;
         require_v2(&v, name, true)?;
         let base: RecoveryBase = serde_json::from_value(v).map_err(err)?;
+        follows(&observed, &base.probe)?;
         if base.probe.group != *id {
             return Err(format!("{name}: group replaced during base capture"));
         }

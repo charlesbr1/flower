@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import random
 import secrets
+import signal
 import socket
 import subprocess
 import sys
@@ -276,6 +277,40 @@ def bytes_below(directory):
     return sum(f.stat().st_size for f in directory.rglob("*") if f.is_file())
 
 
+@contextlib.contextmanager
+def unavailable_archive(path):
+    """Atomically exchange the live test directory with a regular file."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    name = {"darwin": "renameatx_np", "linux": "renameat2"}.get(sys.platform)
+    exchange = getattr(libc, name, None) if name else None
+    if exchange is None:
+        raise RuntimeError("storage outage requires atomic rename exchange on macOS or Linux")
+    blocker = path.with_name("store-blocker")
+    blocker.touch(exist_ok=False)
+    directory = os.open(path.parent, os.O_RDONLY)
+    def swap():
+        # Both Darwin RENAME_SWAP and Linux RENAME_EXCHANGE use flag 2.
+        if exchange(directory, os.fsencode(path.name), directory, os.fsencode(blocker.name), 2):
+            error = ctypes.get_errno()
+            raise OSError(error, os.strerror(error), str(path))
+    try:
+        swap()
+        try:
+            try:
+                (path / ".outage-probe").touch(exist_ok=False)
+            except NotADirectoryError:
+                pass
+            else:
+                raise RuntimeError("archive accepted a new object during the injected outage")
+            yield
+        finally:
+            swap()
+    finally:
+        os.close(directory)
+        if blocker.is_file():
+            blocker.unlink()
+
+
 def process_sample(pids):
     """Cumulative kernel CPU and disk counters, plus current process RSS."""
     if sys.platform == "darwin":
@@ -327,6 +362,7 @@ def bench(args, root):
     cluster = Members(args.server, root / "members", 3 if args.groups else 1, opts)
     result, samples, tx_times, add_times = {}, {}, [], []
     archive = collector = None
+    outage = contextlib.ExitStack()
     try:
         if args.archive_interval_ms or args.capture_idle:
             archive = Archive(args.server, root, cluster.env)
@@ -346,7 +382,6 @@ def bench(args, root):
                 collector = subprocess.Popen(archive.argv("watch", "--endpoint", cluster.url(0),
                         "--interval-ms", str(args.archive_interval_ms), "--base-ms", str(args.base_ms)),
                         env=cluster.env, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
-        saved_store = root / "store-unmounted"
         outage_start = returned_at = None
         caught_up = {}
         caught_up_event = threading.Event()
@@ -379,12 +414,10 @@ def bench(args, root):
                 online_thread = threading.Thread(target=online_base, daemon=True)
                 online_thread.start()
             if archive and args.storage_outage and i == args.count // 3:
-                archive.objects.rename(saved_store)
-                archive.objects.touch()
+                outage.enter_context(unavailable_archive(archive.objects))
                 outage_start = CLOCK()
             if archive and args.storage_outage and i == 2 * args.count // 3:
-                archive.objects.unlink()
-                saved_store.rename(archive.objects)
+                outage.close()
                 returned_at = CLOCK()
                 # The last transfer confirmed while writes to the archive path
                 # failed gives an unambiguous catch-up goal on both groups.
@@ -482,11 +515,22 @@ def bench(args, root):
                     raise RuntimeError(caught_up["error"])
                 result.update(catchup_checked_ms=caught_up["ms"], catchup_token=caught_up["token"],
                               catchup_positions=outage_positions)
+            # Stop the publisher first so no new cut can be acknowledged after source loss.
+            stop = CLOCK()
+            already_exited = collector.poll() is not None
+            collector.kill()
+            exit_code = collector.wait(timeout=10)
+            expected = -signal.SIGKILL if os.name == "posix" else 1
+            if already_exited or exit_code != expected:
+                with (root / "collector.log").open("rb") as log:
+                    size = log.seek(0, os.SEEK_END)
+                    log.seek(max(0, size - 2000))
+                    detail = log.read().decode(errors="replace").strip()
+                raise RuntimeError(f"collector exited before source loss ({exit_code}): {detail}")
             failure = CLOCK()
+            result["collector_shutdown_ms"] = (failure - stop) * 1000
             failure_utc_ms = time.time_ns() // 1_000_000
             cluster.stop()
-            collector.terminate()
-            collector.wait(timeout=10)
             status = archive.run("status")
             result["coverage_status"] = status
             result["failure_utc_ms"] = failure_utc_ms
@@ -553,10 +597,13 @@ def bench(args, root):
                 destination.stop()
         return result
     finally:
-        if collector is not None and collector.poll() is None:
-            collector.kill()
-            collector.wait()
-        cluster.stop()
+        try:
+            outage.close()
+        finally:
+            if collector is not None and collector.poll() is None:
+                collector.kill()
+                collector.wait()
+            cluster.stop()
 
 
 

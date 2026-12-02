@@ -76,8 +76,10 @@ Set `--base-ms` for the coordinated base cadence. To measure a full base
 under traffic, pass `--capture-idle --online-base`. The client launches a
 separate named capture one third of the way through the workload and
 counts writes acknowledged during its execution.
-`--storage-outage` replaces the test store directory with a regular file for
-the middle third of offered operations, then returns the objects. The run
+`--storage-outage` atomically exchanges the test store directory with a regular file
+for the middle third of offered operations. New object creation must fail while
+the exchange is in effect. The original directory is restored on completion or
+error. This exercise requires rename exchange on macOS or Linux. The run
 polls the archive until a new token covers every participant position of the
 last transfer acknowledged during the outage. The collector must survive.
 
@@ -88,9 +90,11 @@ Linux. The verifier and installer use an isolated temporary directory for
 sampled scratch usage, destination staging and kernel RSS. Capture pin hold times
 measure time holding the per-group engine mutex to pin a read view. Offline
 phase timings break down validation, transfer from the object store,
-installation and replay. The active run kills the source and checks the latest cut on independent
-members, verifies both sides of the last retained transfer and its retry,
-then times the first new publicly confirmed transfer from source failure.
+installation and replay. The active run kills and waits for the collector before killing the source, so a
+publication cannot advance the measured cut after source loss. It records
+collector shutdown separately. An unexpected collector exit invalidates the run.
+Fresh members verify both sides of the last retained transfer and its retry.
+The RTO ends at the first new publicly confirmed transfer.
 `recovered_transfer_ack_age_ms` is measured on the workload client's
 monotonic clock. `age_ms` in the archive status describes the collector's
 coverage independently. A sample with zero recovered transfers has no last
@@ -188,7 +192,26 @@ faults, archive lag, first successful transaction and per-stage tables.
 [Individual observations](results/observations.jsonl) include rejected quiet
 reruns and their host samples.
 
+## Replay length
+
+Compare a named base with two incremental targets from the same archive. The
+source is deleted before planning. Each target starts three new members,
+checks both balances, retries the original transfer and commits a new one.
+Elapsed recovery time is measured from each plan start. Run with two and
+eight data groups under the same benchmark reservation.
+
+```sh
+python3 crates/flower-bench/recovery/replay_cost.py --server "$server" --guest "$guest" --groups 2 --out replay-2.json
+python3 crates/flower-bench/recovery/replay_cost.py --server "$server" --guest "$guest" --groups 8 --out replay-8.json
+```
+
 ## Source-loss validation
+
+To check a source restored from inconsistent voter backups, the following drill rolls one data group back behind its archived writes. A new named base must refuse the regression and keep the latest certified point.
+
+```sh
+python3 crates/flower-bench/recovery/volume_rollback.py --server "$server" --guest "$guest"
+```
 
 The [release review](results/review.md) and its [machine-readable results](results/review.json) record the current recovery paths, fault exercises and public API receipts.
 
@@ -196,4 +219,4 @@ The source-loss drill deletes the source directories and restores the selected c
 
 The [original acceptance results](results/acceptance.json) include the observed positions, public responses, replicated decision and partition cutover, storage interruption, key rotation, interrupted replacement, and the forward compatibility check for an older sealed plan. They also include the same two-base drill over a signed local S3 service, with a periodic receipt collection following the deletion. The combined SQL exercise checks the same retry guarantee across set writes on two groups and reconnects two LEFT JOIN watches.
 
-The last performance comparison used `e70f046796badfc498dcca7f7ec4f1f138c167cc`. The later release runs exercise correctness under collection, clock skew and interrupted activation. The [release measurement tables](results/report.md) identify the exact binary for each performance result.
+The [current release benchmarks](results/benchmark-review.md) cover inactive costs, continuous collection and recovery latency. The [historical measurement tables](results/report.md) preserve the baseline and per-stage results. Each report identifies the measured binary.

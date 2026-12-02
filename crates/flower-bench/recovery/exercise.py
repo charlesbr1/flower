@@ -357,6 +357,8 @@ def bench(args, root):
         initial_indices = cluster.applied(args.groups)
         initial_work = cluster.work_counts(args.groups)
         initial = process_sample(pids)
+        archive_initial = process_sample([collector.pid]) if collector else {}
+        archive_peak_rss = archive_initial.get("rss_bytes", 0)
         peak_rss = initial.get("rss_bytes", 0)
         late_ns = []
         started = CLOCK()
@@ -395,6 +397,8 @@ def bench(args, root):
             late_ns.append(round(max(0, CLOCK() - due) * 1e9))
             if i % 4 == 0:
                 peak_rss = max(peak_rss, process_sample(pids).get("rss_bytes", 0))
+                if collector and collector.poll() is None:
+                    archive_peak_rss = max(archive_peak_rss, process_sample([collector.pid]).get("rss_bytes", 0))
             db = f"bank{i % groups}"
             assert timed(samples, "rust_add", lambda: cluster.mutate(
                 db, "add", {"name": "local", "by": 1}, f"local-{i}"))["value"] == i // groups + 1
@@ -410,6 +414,12 @@ def bench(args, root):
                     "bank0", "balance", 0)) == -i - 1
         elapsed = CLOCK() - started
         final = process_sample(pids)
+        if archive_initial and collector.poll() is None:
+            archive_final = process_sample([collector.pid])
+            result["collector_resources"] = {
+                k: round(archive_final[k]-archive_initial[k], 3) for k in archive_final if k != "rss_bytes"
+            }
+            result["collector_resources"]["sampled_peak_rss_bytes"] = max(archive_peak_rss, archive_final["rss_bytes"])
         if final:
             result["server_resources"] = {
                 k: round(final[k] - initial[k], 3) for k in final if k != "rss_bytes"

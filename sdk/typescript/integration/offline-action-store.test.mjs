@@ -144,6 +144,19 @@ test("a fenced claim serializes each lane across tabs and retains every uncertai
   assert.equal(recovery.due, 0);
   assert.equal(recovery.fresh.key, held.key);
   assert.equal(recovery.fresh.generation, held.generation + 1);
+  await assert.rejects(
+    b.evaluate(
+      (r) =>
+        store.update(r, (current) => ({
+          ...current,
+          status: "auth",
+          certainty: "not-executed",
+          reason: "next-attempt-denied",
+        })),
+      recovery.fresh,
+    ),
+    /Cannot erase an earlier uncertain dispatch/,
+  );
   assert.equal(await a.evaluate((r) => finish(r), held), undefined);
   assert.equal(await a.evaluate(() => store.forget("alice", "one")), false);
   const done = await b.evaluate(async (r) => {
@@ -331,4 +344,44 @@ test("record and page reads remain bounded as the journal grows", async (t) => {
     }
   });
   assert.deepEqual(counts, { pageLimit: 8, scans: 0, ids: ["0", "7"], next: 14 });
+});
+
+test("explicit retirement of a nonexecuted refusal releases its lane", async (t) => {
+  const [page] = await pages(t, 1);
+  const x = await page.evaluate(async () => {
+    const r = await store.enqueue(makeInput("one", { orderKey: "parcel" }));
+    await store.enqueue(makeInput("two", { orderKey: "parcel" }));
+    const sent = await claim(r, 100);
+    const retire = (x) =>
+      store.update(x, (current) => ({ ...current, status: "retired", reason: "operator-retired" }));
+    let refused = false;
+    try {
+      await retire(sent);
+    } catch {
+      refused = true;
+    }
+    const blocked = await store.update(sent, (current) => ({
+      ...current,
+      status: "blocked",
+      certainty: "not-executed",
+      reason: "wrong_history",
+    }));
+    const held = (await store.due("alice", 1000, 10)).map((x) => x.id);
+    const retired = await retire(blocked);
+    const released = (await store.due("alice", 1000, 10)).map((x) => x.id);
+    return {
+      refused,
+      held,
+      released,
+      final: retired.status,
+      forgotten: await store.forget("alice", "one"),
+    };
+  });
+  assert.deepEqual(x, {
+    refused: true,
+    held: [],
+    released: ["two"],
+    final: "retired",
+    forgotten: true,
+  });
 });

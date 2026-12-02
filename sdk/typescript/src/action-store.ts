@@ -30,6 +30,7 @@ export type ActionStatus =
   | "rejected"
   | "verify"
   | "blocked"
+  | "retired"
   | "cancelled";
 
 export interface StoredAction extends ActionInput {
@@ -40,6 +41,7 @@ export interface StoredAction extends ActionInput {
   source?: RetryIdentity;
   key?: string;
   attempts: number;
+  uncertainBeforeSend?: boolean;
   nextAt?: number;
   status: ActionStatus;
   certainty: "never-sent" | "not-executed" | "unknown" | "decided";
@@ -71,6 +73,7 @@ const states = [
   "rejected",
   "verify",
   "blocked",
+  "retired",
   "cancelled",
 ];
 const certainties = ["never-sent", "not-executed", "unknown", "decided"];
@@ -226,7 +229,12 @@ function range(prefix: (string | number)[]) {
 }
 
 function terminal(r: StoredAction) {
-  return r.status === "confirmed" || r.status === "rejected" || r.status === "cancelled";
+  return (
+    r.status === "confirmed" ||
+    r.status === "rejected" ||
+    r.status === "cancelled" ||
+    r.status === "retired"
+  );
 }
 
 function dueAt(r: StoredAction) {
@@ -272,16 +280,34 @@ function valid(r: StoredAction) {
     (r.source !== undefined && (!isRetryIdentity(r.source) || !usableIdentity(r.source)))
   )
     return false;
-  if (r.key !== undefined && (!isScopedKey(r.key) || !r.key.endsWith(`:${r.digest}`))) return false;
+  if (
+    r.key !== undefined &&
+    (!r.source ||
+      !isScopedKey(r.key) ||
+      r.key !== `f1:${r.source.incarnation}:${r.source.epoch}:${r.digest}` ||
+      r.certainty === "never-sent")
+  )
+    return false;
   if (
     (r.certainty === "unknown" || r.certainty === "not-executed" || r.status === "sending") &&
     !r.key
   )
     return false;
-  if (r.status === "sending" && (r.certainty !== "unknown" || r.nextAt === undefined)) return false;
+  if (
+    r.status === "sending" &&
+    (r.certainty !== "unknown" ||
+      r.nextAt === undefined ||
+      typeof r.uncertainBeforeSend !== "boolean")
+  )
+    return false;
   if (r.status === "cancelled" && r.certainty !== "never-sent") return false;
+  if (r.status === "retired" && r.certainty !== "not-executed") return false;
   if (r.status === "confirmed" || r.status === "rejected")
-    return r.certainty === "decided" && (r.receipt?.state === r.status || !!r.proof);
+    return (
+      r.certainty === "decided" &&
+      r.receipt?.state === r.status &&
+      (r.receipt.metadata !== undefined || !!r.proof)
+    );
   return r.certainty !== "decided";
 }
 
@@ -482,6 +508,18 @@ export const actionStore = {
       const proposed = edit(structuredClone(r));
       if (!proposed) return undefined;
       const next = { ...proposed, generation: r.generation + 1 };
+      if (next.status === "retired" && (r.status !== "blocked" || r.certainty !== "not-executed"))
+        throw new Error("Cannot retire an undecided action");
+      if (next.status === "sending") {
+        next.uncertainBeforeSend = r.certainty === "unknown";
+        if (e.due === undefined || e.due > Date.now()) return undefined;
+      } else {
+        const earlierUnknown =
+          r.status === "sending" ? r.uncertainBeforeSend : r.certainty === "unknown";
+        if (earlierUnknown && next.certainty !== "decided" && next.certainty !== "unknown")
+          throw new Error("Cannot erase an earlier uncertain dispatch");
+        delete next.uncertainBeforeSend;
+      }
       if (
         !valid(next) ||
         !sameContent(r, next) ||

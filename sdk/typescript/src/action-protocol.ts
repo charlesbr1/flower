@@ -166,7 +166,15 @@ export function isActionMetadata(value: unknown): value is CallMetadata {
   if (
     !record(value) ||
     !Object.keys(value).every((key) =>
-      ["revision", "position", "revisions", "positions", "duplicate", "readToken"].includes(key),
+      [
+        "revision",
+        "position",
+        "revisions",
+        "positions",
+        "duplicate",
+        "receiptRecorded",
+        "readToken",
+      ].includes(key),
     )
   )
     return false;
@@ -186,6 +194,7 @@ export function isActionMetadata(value: unknown): value is CallMetadata {
       return false;
   }
   if ("duplicate" in value && typeof value.duplicate !== "boolean") return false;
+  if ("receiptRecorded" in value && value.receiptRecorded !== true) return false;
   const token = value.readToken;
   if (!("readToken" in value) || token === null) return true;
   return (
@@ -259,12 +268,13 @@ export function isActionDecision(value: unknown): value is ActionDecision {
       ((isActionMetadata(meta) && hasReceipt(meta)) ||
         (value.reason === "business_evidence" && !("metadata" in value))) &&
       (value.state === "confirmed"
-        ? json(value.value) && !("refusal" in value)
+        ? json(value.value) && !("refusal" in value) && !(record(meta) && meta.receiptRecorded)
         : isActionRefusal(value.refusal) &&
           !("value" in value) &&
           (!meta ||
             (value.reason === value.refusal.code &&
-              ((record(meta) && meta.duplicate === true) || !unrecorded(value.refusal.code)))))
+              ((record(meta) && (meta.duplicate === true || meta.receiptRecorded === true)) ||
+                !unrecorded(value.refusal.code)))))
     );
   }
   if ("value" in value || "refusal" in value || "metadata" in value) return false;
@@ -379,7 +389,8 @@ export function classifyReply(
       (response.status === 413 && error.code === "transaction_too_large"));
   if (
     error.code !== undefined &&
-    (replay ||
+    (error.receiptRecorded ||
+      replay ||
       (failureEnvelope &&
         error.kind === "business" &&
         error.execution === "decided" &&
@@ -391,7 +402,13 @@ export function classifyReply(
       uncertain: false,
       reason: error.code,
       ...wait,
-      metadata: receipt(error),
+      // Keep ordinary and replayed records readable to older live queue instances.
+      metadata: {
+        ...receipt(error),
+        ...(error.receiptRecorded &&
+          !error.duplicate &&
+          unrecorded(error.code) && { receiptRecorded: true }),
+      },
       refusal: {
         code: error.code,
         message: error.message,

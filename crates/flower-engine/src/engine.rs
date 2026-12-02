@@ -615,6 +615,8 @@ pub struct ApplyOutcome {
     /// nothing ran again. Receipts written before they recorded where they
     /// committed answer as duplicates too, with no position.
     pub duplicate: bool,
+    /// The entry installed a receipt for its returned outcome in this transaction.
+    pub receipt_recorded: bool,
 }
 
 /// A patch checked against local state and ready to commit: the
@@ -3006,6 +3008,7 @@ impl Engine {
                 revision: checked.revision,
                 replayed_position: None,
                 duplicate: false,
+                receipt_recorded: false,
             });
         }
         // A prepared participant's read and write footprint must remain
@@ -3016,6 +3019,7 @@ impl Engine {
                 revision: checked.revision,
                 replayed_position: None,
                 duplicate: false,
+                receipt_recorded: false,
             });
         }
         // Retention decides first, here as at preparation: a retired,
@@ -3030,6 +3034,7 @@ impl Engine {
                 revision: checked.revision,
                 replayed_position: None,
                 duplicate: false,
+                receipt_recorded: false,
             });
         }
         // Duplicates replay before any other verdict: the key already
@@ -3047,12 +3052,14 @@ impl Engine {
                     revision: committed.map_or(checked.revision, |committed| committed.revision),
                     replayed_position: committed.map(|committed| committed.position),
                     duplicate: true,
+                    receipt_recorded: false,
                 },
                 Recorded::Refused(failure) => ApplyOutcome {
                     result: Err(failure),
                     revision: checked.revision,
                     replayed_position: None,
                     duplicate: false,
+                    receipt_recorded: false,
                 },
             });
         }
@@ -3065,6 +3072,7 @@ impl Engine {
                 revision: checked.revision,
                 replayed_position: None,
                 duplicate: false,
+                receipt_recorded: false,
             });
         }
         let revision = if patch.failed {
@@ -3086,6 +3094,7 @@ impl Engine {
                 revision: checked.revision,
                 replayed_position: None,
                 duplicate: false,
+                receipt_recorded: false,
             });
         }
         let fresh = checked.revision == patch.base_revision;
@@ -3123,6 +3132,7 @@ impl Engine {
             revision,
             replayed_position: None,
             duplicate: false,
+            receipt_recorded: !stamped.is_empty() && !write.is_scratch(),
         })
     }
 

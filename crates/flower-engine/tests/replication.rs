@@ -241,8 +241,12 @@ fn prepare_failure_replicates_receipt() {
     assert_eq!(failure.code, "BOOM");
     // Failure patches persist only their receipt, without a revision bump.
     let ApplyOutcome {
-        result, revision, ..
+        result,
+        revision,
+        receipt_recorded,
+        ..
     } = engine.apply_patch(&prepared.patch, 1).unwrap();
+    assert!(receipt_recorded);
     assert_eq!(result.unwrap_err().code, "BOOM");
     assert_eq!(revision, 0);
     assert_eq!(applied(&engine, b"db"), 1);

@@ -510,3 +510,60 @@ test("a stored guest refusal can share a code with admission; access refusals di
     );
   }
 });
+
+test("a first recorded refusal resolves an uncertain action even when its code is reserved", () => {
+  for (const code of [
+    "epoch_retired",
+    "partition_moved",
+    "queue_purging",
+    "overloaded",
+    "transaction_too_large",
+  ]) {
+    const body = {
+      ok: false,
+      code,
+      message: "recorded by the module",
+      details: { parcel: "P" },
+      receipt_recorded: true,
+      revision: 4,
+      position: 11,
+      duplicate: false,
+    };
+    const decided = reply(body, 422, true);
+    assert.equal(decided.state, "rejected");
+    assert.deepEqual(decided.refusal, { code, message: body.message, details: body.details });
+    assert.equal(decided.metadata.position, 11n);
+    assert.equal(decided.metadata.receiptRecorded, code === "overloaded" ? undefined : true);
+    assert.equal(decided.metadata.duplicate, false);
+    for (const malformed of [
+      { ...body, receipt_recorded: "true" },
+      { ...body, position: 0 },
+      { ...body, revision: null },
+      {
+        ...body,
+        problem: {
+          status: 422,
+          origin: "admission",
+          execution: "not_started",
+          code,
+          message: body.message,
+          retryable: false,
+        },
+      },
+    ])
+      assert.equal(reply(malformed, 422, true).reason, "invalid_response");
+    assert.notEqual(reply({ ...body, receipt_recorded: false }, 422, true).state, "rejected");
+    assert.equal(reply(body, 403, true).state, "verify");
+  }
+  const ordinary = {
+    ok: false,
+    code: "PARCEL_REASSIGNED",
+    message: "reassigned",
+    revision: 3,
+    position: 9,
+    duplicate: false,
+  };
+  assert.deepEqual(reply({ ...ordinary, receipt_recorded: true }, 422), reply(ordinary, 422));
+  const replay = { ...ordinary, code: "epoch_retired", duplicate: true };
+  assert.deepEqual(reply({ ...replay, receipt_recorded: true }, 422), reply(replay, 422));
+});

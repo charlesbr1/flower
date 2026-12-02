@@ -10,6 +10,8 @@
 
 <p>That holds whichever member the retry reaches, and after any number of later writes. A business failure is an outcome too: a retry of a request that failed with <code>TASK_EXISTS</code> gets <code>TASK_EXISTS</code> again. If the original is still committing when the retry arrives, the retry waits for it (up to five seconds).</p>
 
+<p>A failed mutation carrying <code>"receipt_recorded": true</code> and its revision and position has a durable business refusal. This holds even when its application code is also used for routing or admission. The first recorded refusal has <code>"duplicate": false</code>. A redelivery that recovers it has <code>"duplicate": true</code>. Older servers omit the marker. In that case, the coordinates of a refused log entry alone cannot prove a stored outcome for an ambiguous code.</p>
+
 <p>Retries are authorized again before they are answered: a caller whose credentials were revoked cannot read a recorded result. A receipt also remembers which principal wrote it; another principal presenting the same key gets <code>identity_conflict</code>.</p>
 
 <div class="callout warning">

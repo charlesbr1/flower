@@ -7,8 +7,8 @@ use alloc::{string::String, vec::Vec};
 use flower_sdk::auth::{Access, AuthRequest, Authentication, Authorization, Principal};
 use flower_sdk::crypto::hex_encode;
 use flower_sdk::{
-    App, FlowerType, MethodCtx, MutationCtx, QueryCtx, Result, Value, collection, export, fail,
-    mutation, query,
+    App, FlowerError, FlowerType, MethodCtx, MutationCtx, QueryCtx, Result, Value, collection,
+    export, fail, fail_with, mutation, query,
 };
 
 #[collection(name = "accounts", key = String, value = String)]
@@ -59,6 +59,119 @@ pub fn assign(ctx: &mut MutationCtx<'_, '_>, parcel: String, driver: String) -> 
     Assignments::set(ctx, &parcel, &Assignment { driver })
 }
 
+/// A dispatcher can prepare multiple parcels with the same assignment.
+#[mutation(http, access = dispatch)]
+pub fn assign_batch(
+    ctx: &mut MutationCtx<'_, '_>,
+    parcels: Vec<String>,
+    driver: String,
+) -> Result<()> {
+    for parcel in parcels {
+        Assignments::set(
+            ctx,
+            &parcel,
+            &Assignment {
+                driver: driver.clone(),
+            },
+        )?;
+    }
+    Ok(())
+}
+
+#[derive(FlowerType)]
+pub struct Delivery {
+    pub parcel: String,
+    pub intent: String,
+    pub driver: String,
+}
+
+#[derive(FlowerError)]
+pub enum DeliveryFailure {
+    #[flower(code = "PARCEL_REASSIGNED")]
+    Reassigned,
+    #[flower(code = "DRIVER_REQUIRED")]
+    DriverRequired,
+    #[flower(code = "DELIVERY_WRITE_FAILED")]
+    WriteFailed,
+}
+
+#[collection(name = "delivery_proofs", key = (String, String), value = Delivery)]
+pub struct Proofs;
+
+// Counters are independent of the stored proof. Even an identical second
+// delivery of a re-assigned parcel increments both counters again.
+#[collection(name = "deliveries_by_parcel", key = (String, String), value = u64)]
+pub struct ParcelCounts;
+
+#[collection(name = "deliveries_by_driver", key = String, value = u64)]
+pub struct DriverCounts;
+
+#[mutation(http)]
+pub fn mark_delivered(
+    ctx: &mut MutationCtx<'_, '_>,
+    parcel: String,
+    intent: String,
+) -> core::result::Result<Delivery, DeliveryFailure> {
+    let failed = |_| DeliveryFailure::WriteFailed;
+    let driver = ctx
+        .principal()
+        .map_err(failed)?
+        .ok_or(DeliveryFailure::DriverRequired)?
+        .subject;
+    let assigned = Assignments::get(ctx, &parcel).map_err(failed)?;
+    if !assigned.is_some_and(|assignment| assignment.driver == driver) {
+        return Err(DeliveryFailure::Reassigned);
+    }
+    // Read the current assignment and write the effect in the same mutation.
+    Assignments::delete(ctx, &parcel).map_err(failed)?;
+    let per_parcel = (parcel.clone(), driver.clone());
+    let count = ParcelCounts::get(ctx, &per_parcel)
+        .map_err(failed)?
+        .unwrap_or(0);
+    ParcelCounts::set(ctx, &per_parcel, &(count + 1)).map_err(failed)?;
+    let total = DriverCounts::get(ctx, &driver)
+        .map_err(failed)?
+        .unwrap_or(0);
+    DriverCounts::set(ctx, &driver, &(total + 1)).map_err(failed)?;
+    let key = (driver.clone(), intent.clone());
+    let proof = Delivery {
+        driver,
+        intent,
+        parcel,
+    };
+    Proofs::set(ctx, &key, &proof).map_err(failed)?;
+    Ok(proof)
+}
+
+#[query(http)]
+pub fn delivery_proof(ctx: &mut QueryCtx<'_, '_>, intent: String) -> Result<Option<Delivery>> {
+    let driver = ctx
+        .principal()?
+        .ok_or_else(|| fail("UNAUTHENTICATED", "driver required"))?;
+    Proofs::get(ctx, &(driver.subject, intent))
+}
+
+// Low-level guest failures can share a code with Flower's routing advice.
+#[mutation(http)]
+pub fn refuse_transfer(ctx: &mut MutationCtx<'_, '_>, parcel: String) -> Result<()> {
+    let _ = ctx;
+    Err(fail_with(
+        "partition_moved",
+        "Parcel belongs to a different delivery area",
+        Value::String(parcel),
+    ))
+}
+
+#[query(http, access = dispatch)]
+pub fn delivery_count(ctx: &mut QueryCtx<'_, '_>, parcel: String, driver: String) -> Result<u64> {
+    Ok(ParcelCounts::get(ctx, &(parcel, driver))?.unwrap_or(0))
+}
+
+#[query(http, access = dispatch)]
+pub fn driver_count(ctx: &mut QueryCtx<'_, '_>, driver: String) -> Result<u64> {
+    Ok(DriverCounts::get(ctx, &driver)?.unwrap_or(0))
+}
+
 #[query(http)]
 pub fn my_route(ctx: &mut QueryCtx<'_, '_>) -> Result<Vec<String>> {
     let driver = ctx
@@ -77,6 +190,22 @@ static AUTH: Authorization = Authorization {
     methods: &[],
 };
 
-static APP: App = App::new(&[&AUTH, &Accounts, &Assignments, &GRANT, &ASSIGN, &MY_ROUTE]);
+static APP: App = App::new(&[
+    &AUTH,
+    &Accounts,
+    &Assignments,
+    &Proofs,
+    &ParcelCounts,
+    &DriverCounts,
+    &GRANT,
+    &ASSIGN,
+    &ASSIGN_BATCH,
+    &MARK_DELIVERED,
+    &DELIVERY_PROOF,
+    &REFUSE_TRANSFER,
+    &DELIVERY_COUNT,
+    &DRIVER_COUNT,
+    &MY_ROUTE,
+]);
 
 export!(APP);

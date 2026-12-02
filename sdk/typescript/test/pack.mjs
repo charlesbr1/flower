@@ -36,7 +36,14 @@ try {
       readdirSync(consumer).find((name) => name.endsWith(".tgz")),
     ),
   ]);
-  for (const file of ["example.ts", "types.ts", "goblin-pizza.ts", "provider.ts"]) {
+  for (const file of [
+    "example.ts",
+    "types.ts",
+    "actions-types.ts",
+    "routes.ts",
+    "goblin-pizza.ts",
+    "provider.ts",
+  ]) {
     copyFileSync(join(sdk, "test", file), join(consumer, file));
   }
   // Compile the actual example shipped in the README, with its host UI bindings.
@@ -60,6 +67,23 @@ try {
       example,
     ].join("\n"),
   );
+  const actionsSection = readme.split("## Record a mutation offline\n")[1]?.split("\n## ")[0];
+  const snippets = [...(actionsSection ?? "").matchAll(/```ts\n([\s\S]*?)\n```/g)].map(
+    (match) => match[1],
+  );
+  if (snippets.length < 3) throw new Error("Missing packaged action examples");
+  writeFileSync(
+    join(consumer, "queue-examples.ts"),
+    [
+      'import type { FlowerClient } from "@flower-local/browser";',
+      'import type { Queries } from "./routes.js";',
+      "declare const app: FlowerClient<Queries,Mutations>;",
+      'declare function showDelivery(value:Mutations["mark_delivered"]["result"]):void;',
+      "declare function showReason(text:string):void;",
+      "declare function showPending(text:string):void;",
+      ...snippets,
+    ].join("\n"),
+  );
   // Check the published declarations with both the oldest supported compiler
   // and the development compiler, using common ESM consumer resolutions.
   for (const compiler of ["typescript-minimum", "typescript"]) {
@@ -80,6 +104,8 @@ try {
         "example.ts",
         "types.ts",
         "offline-example.ts",
+        "queue-examples.ts",
+        "actions-types.ts",
       ]);
     }
   }
@@ -87,6 +113,9 @@ try {
     "--input-type=module",
     "-e",
     [
+      'import { createActionQueue } from "@flower-local/browser/actions";',
+      'import { mountDeliveryScreen } from "@flower-local/browser/examples/mark-delivered";',
+      'if (typeof createActionQueue !== "function" || typeof mountDeliveryScreen !== "function") throw new Error("Missing packaged action API or screen");',
       'import { kitchen } from "./nodenext/example.js";',
       'import { createClient } from "@flower-local/browser";',
       'if (typeof createClient !== "function") throw new Error("Missing packaged createClient");',

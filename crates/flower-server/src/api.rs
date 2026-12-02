@@ -350,7 +350,7 @@ pub fn router(state: AppState) -> Router {
             && state
                 .backup
                 .as_ref()
-                .is_some_and(|d| d.captures_engine(state.node.engine())),
+                .is_some_and(|d| d.captures_replica(state.node.group(), state.node.engine())),
     );
     let forward = || middleware::from_fn_with_state(state.clone(), crate::forward::layer);
     let admin = Router::new()

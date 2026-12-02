@@ -26,7 +26,7 @@ async fn source(state: &AppState) -> Result<&Driver, ApiError> {
     state
         .backup
         .as_deref()
-        .filter(|driver| driver.captures_engine(state.node.engine()))
+        .filter(|driver| driver.captures_replica(state.node.group(), state.node.engine()))
         .ok_or_else(|| ApiError::Unavailable("backup not configured for this replica".into()))
 }
 

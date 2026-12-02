@@ -223,13 +223,28 @@ impl Driver {
 
     /// Check that the selected driver still belongs to this open replica.
     /// A group name may have been retired and reused.
-    pub fn captures_engine(&self, engine: &Arc<tokio::sync::Mutex<Engine>>) -> bool {
-        self.engine
-            .as_ref()
-            .is_some_and(|own| Arc::ptr_eq(own, engine))
+    pub fn captures_replica(
+        &self,
+        group: &GroupId,
+        engine: &Arc<tokio::sync::Mutex<Engine>>,
+    ) -> bool {
+        self.recovery_group.as_ref() == Some(group)
+            && self
+                .engine
+                .as_ref()
+                .is_some_and(|own| Arc::ptr_eq(own, engine))
     }
 
-    async fn pin_recovery_read(&self) -> Result<(ReadTxn, u64, u64), BackupError> {
+    async fn pin_recovery_read(&self, group: &GroupId) -> Result<(ReadTxn, u64, u64), BackupError> {
+        if self
+            .recovery_group
+            .as_ref()
+            .is_some_and(|source| source != group)
+        {
+            return Err(refused(format!(
+                "{group}: driver belongs to another group UID"
+            )));
+        }
         let engine = self
             .engine
             .as_ref()
@@ -247,7 +262,7 @@ impl Driver {
     /// Probe after the caller fences this group's leader. This also proves
     /// progress for groups with no new proposals.
     pub async fn recovery_probe(&self, group: &GroupId) -> Result<RecoveryProbe, BackupError> {
-        probe(group, &self.pin_recovery_read().await?.0)
+        probe(group, &self.pin_recovery_read(group).await?.0)
     }
 
     /// Capture the Raft prefix and membership, database snapshots, and
@@ -256,7 +271,7 @@ impl Driver {
         &self,
         group: &GroupId,
     ) -> Result<RecoveryBase, BackupError> {
-        let (read, pin_wait_ns, pin_hold_ns) = self.pin_recovery_read().await?;
+        let (read, pin_wait_ns, pin_hold_ns) = self.pin_recovery_read(group).await?;
         let probe = probe(group, &read)?;
         let dbs = StateMachine::replicated_databases_in(&read).map_err(BackupError::engine)?;
         let expiry_clock = StateMachine::expiry_clock_in(&read).map_err(BackupError::engine)?;
@@ -591,13 +606,20 @@ impl Driver {
             );
         for (name, compressed) in components {
             let path = ObjPath::from(name.as_str());
-            let meta = self.store.head(&path).await.map_err(super::store_error)?;
+            let meta = self
+                .store
+                .head(&path)
+                .await
+                .map_err(|error| super::store_error(error).component(name))?;
             let header = self
                 .store
                 .get_range(&path, 0..flower_crypto::aead::STREAM_HEADER_LEN as u64)
                 .await
-                .map_err(super::store_error)?;
-            let opener = self.key.opener(&header).map_err(BackupError::Crypto)?;
+                .map_err(|error| super::store_error(error).component(name))?;
+            let opener = self
+                .key
+                .opener(&header)
+                .map_err(|error| BackupError::Crypto(error).component(name))?;
             if opener.sealed_len(compressed) != Some(meta.size) {
                 return Err(format(format!("truncated or substituted component {name}")));
             }

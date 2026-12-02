@@ -2500,6 +2500,19 @@ async fn distributed_capture_preserves_control_and_replays_bound_archive_after_p
     let last = history
         .driver(1, &store, &logs)
         .with_recovery_group(root.clone());
+    let first_uid = GroupId::new("reused", 10).unwrap();
+    let next_uid = GroupId::new("reused", 11).unwrap();
+    let stale = history
+        .driver(0, &store, &logs)
+        .with_recovery_group(first_uid);
+    assert!(
+        stale
+            .capture_recovery_base(&next_uid)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("another group UID")
+    );
     let range = RecoveryRange {
         group: root.clone(),
         incarnation: history.incarnation,

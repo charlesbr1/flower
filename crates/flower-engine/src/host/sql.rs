@@ -15,6 +15,37 @@ fn scan_failure() -> OpError {
     .into()
 }
 
+// Keep the allocation within the same ceiling as the encoded bytes.
+fn append_json_fragment(out: &mut Vec<u8>, part: &str, limit: usize) {
+    let end = out.len() + part.len();
+    debug_assert!(end <= limit);
+    if end > out.capacity() {
+        let capacity = out.capacity().saturating_mul(2).max(8).max(end).min(limit);
+        out.reserve_exact(capacity - out.len());
+    }
+    out.extend_from_slice(part.as_bytes());
+}
+
+fn encode_selector(value: &Value, limit: usize) -> OpResult<Vec<u8>> {
+    let mut out = Vec::new();
+    value
+        .write_canonical_json(&mut |part| {
+            if part.len() > limit - out.len() {
+                return Err(scan_failure().failure);
+            }
+            append_json_fragment(&mut out, part, limit);
+            Ok(())
+        })
+        .map_err(|error| {
+            if error.code == flower_sql::SQL_BUDGET {
+                OpError::from(error)
+            } else {
+                Error::corrupt(format!("cannot render canonical JSON: {}", error.message)).into()
+            }
+        })?;
+    Ok(out)
+}
+
 impl Host<'_> {
     pub(super) fn op_sql(&mut self, args: Value) -> OpResult<Value> {
         let args = expect_array(args, 3, "SQL takes [plan, params, explain]")?;
@@ -226,12 +257,11 @@ impl Host<'_> {
     fn sql_key(&mut self, collection: u32, key: &Value, bytes: usize) -> OpResult<SqlInput> {
         self.session.spend(1)?;
         let bytes = bytes.min(self.session.fuel_left().min(usize::MAX as u64) as usize);
-        let key = render(key)?;
+        let key = encode_selector(key, bytes.checked_sub(128).ok_or_else(scan_failure)?)?;
         self.session
             .record_dep(encode_record_dep(collection, &key)?);
-        let base = key.len().saturating_add(128);
-        let available = bytes.checked_sub(base).ok_or_else(scan_failure)?;
-        let value = self.sql_record(collection, &key, available)?;
+        let base = key.len() + 128;
+        let value = self.sql_record(collection, &key, bytes - base)?;
         let mut rows = BTreeMap::new();
         let size = base + value.as_ref().map_or(0, Vec::len);
         if let Some(value) = value {
@@ -300,11 +330,9 @@ impl Host<'_> {
         let mut components = Vec::new();
         let mut used = 0usize;
         for value in values {
-            let part = render(value)?;
-            used = used.saturating_add(part.len()).saturating_add(4);
-            if used > bytes {
-                return Err(scan_failure());
-            }
+            let remaining = (bytes - used).checked_sub(4).ok_or_else(scan_failure)?;
+            let part = encode_selector(value, remaining)?;
+            used += 4 + part.len();
             components.push(part);
         }
         self.session.record_dep(encode_range_dep(

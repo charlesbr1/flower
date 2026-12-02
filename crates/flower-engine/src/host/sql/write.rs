@@ -128,7 +128,7 @@ impl Host<'_> {
                         ) {
                             Self::validate_record_key(def, &target.parsed_key)?;
                         }
-                        selector.charge_update(&previous, &assignments)?;
+                        let credit = selector.charge_update_with_credit(&previous, &assignments)?;
                         let next = assigned_value(previous.clone(), &assignments)?;
                         if let Some(policy) = guard.as_deref() {
                             self.admit_assignments(
@@ -142,13 +142,14 @@ impl Host<'_> {
                             )?;
                         }
                         plan.validate_update_patterns(&target.parsed_key, &next)?;
-                        let json = if preserve_wire {
-                            Self::validate_record(def, &next)?;
-                            patch_wire_fields(&target.stored, &assignments)?
-                        } else {
-                            Self::validated_record(def, &next)?
-                        };
-                        Some(json)
+                        Self::validate_record(def, &next)?;
+                        Some(encode_update(
+                            &next,
+                            &assignments,
+                            preserve_wire.then_some(&target.stored[..]),
+                            credit,
+                            &mut selector,
+                        )?)
                     }
                     WriteOperation::Delete => {
                         selector.charge_delete(&previous)?;
@@ -245,31 +246,76 @@ fn can_contain_number(schema: Schema) -> bool {
     }
 }
 
+/// Render directly into the staging buffer. charge_update already reserved
+/// the logical image. Charge only the part that grows beyond it on the wire,
+/// before retaining each fragment (escaped strings and expanded floats).
+fn encode_update(
+    next: &Value,
+    assignments: &[(&str, &Value)],
+    original: Option<&[u8]>,
+    mut credit: usize,
+    selector: &mut flower_sql::WriteSelector<'_>,
+) -> OpResult<Vec<u8>> {
+    let limit = credit.saturating_add(selector.remaining_staged_bytes());
+    let mut out = Vec::new();
+    let mut write = |part: &str| {
+        let covered = credit.min(part.len());
+        credit -= covered;
+        if part.len() > covered {
+            selector.charge_staged_bytes(part.len() - covered)?;
+        }
+        append_json_fragment(&mut out, part, limit);
+        Ok(())
+    };
+    if let Some(stored) = original {
+        patch_wire_fields(stored, assignments, &mut write)?;
+    } else {
+        next.write_canonical_json(&mut write).map_err(|failure| {
+            if failure.code == flower_sql::SQL_BUDGET {
+                failure
+            } else {
+                fail(codes::INVALID_VALUE, "value is not storable")
+            }
+        })?;
+    }
+    Ok(out)
+}
+
 /// Some stored floats change by one ULP on each decode/re-encode cycle.
 /// Carry over untouched fields verbatim so assigning another column cannot
 /// change their values, indexes or policy visibility.
-fn patch_wire_fields(stored: &[u8], assignments: &[(&str, &Value)]) -> OpResult<Vec<u8>> {
+fn patch_wire_fields(
+    stored: &[u8],
+    assignments: &[(&str, &Value)],
+    write: &mut impl FnMut(&str) -> flower_sdk::Result<()>,
+) -> OpResult<()> {
     use serde_json::value::RawValue;
-    use std::borrow::Cow;
+    enum Field<'a> {
+        Raw(&'a str),
+        Assigned(&'a Value),
+    }
+
     let original: BTreeMap<String, &RawValue> = serde_json::from_slice(stored)
         .map_err(|_| Error::corrupt("bound UPDATE row is not a JSON object"))?;
-    let mut fields: BTreeMap<_, Cow<'_, str>> = original
+    let mut fields: BTreeMap<_, _> = original
         .into_iter()
-        .map(|(name, field)| (name, Cow::Borrowed(field.get())))
+        .map(|(name, field)| (name, Field::Raw(field.get())))
         .collect();
     for &(name, value) in assignments {
-        fields.insert(name.to_owned(), Cow::Owned(value.canonical_json()?));
+        fields.insert(name.to_owned(), Field::Assigned(value));
     }
-    let mut out = Vec::with_capacity(stored.len());
-    out.push(b'{');
+    write("{")?;
     for (i, (name, field)) in fields.into_iter().enumerate() {
         if i != 0 {
-            out.push(b',');
+            write(",")?;
         }
-        out.extend_from_slice(Value::String(name).canonical_json()?.as_bytes());
-        out.push(b':');
-        out.extend_from_slice(field.as_bytes());
+        Value::String(name).write_canonical_json(write)?;
+        write(":")?;
+        match field {
+            Field::Raw(raw) => write(raw)?,
+            Field::Assigned(value) => value.write_canonical_json(write)?,
+        }
     }
-    out.push(b'}');
-    Ok(out)
+    write("}")?;
+    Ok(())
 }

@@ -547,3 +547,72 @@ fn a_null_key_or_complete_index_equality_matches_nothing_for_noncanonical_types(
     }
     assert!(bind("amount = NULL").is_err()); // Incomplete composite.
 }
+
+#[test]
+fn a_redeployed_null_column_cannot_grant_byte_equality_to_its_parameter() {
+    use flower_sdk::schema::{Schema, v};
+
+    const ROW: Schema = v::object(&[
+        v::field("changed", Schema::Null),
+        v::field("project", String::SCHEMA),
+    ]);
+    const DECIMAL: Schema = v::object(&[v::field("match", Schema::DecimalU64)]);
+    const JSON: Schema = v::object(&[v::field("match", Schema::Json)]);
+    let indexes = [
+        Index {
+            name: "by_changed".into(),
+            fields: vec!["changed".into()],
+        },
+        Index {
+            name: "by_project".into(),
+            fields: vec!["project".into()],
+        },
+    ];
+    for (schema, needle, historical) in [
+        (DECIMAL, Value::from("7"), Value::from("007")),
+        (
+            JSON,
+            Value::Array(vec![Value::Number(0.0)]),
+            Value::Array(vec![Value::Number(-0.0)]),
+        ),
+    ] {
+        // Legacy index components use these distinct canonical encodings.
+        assert_ne!(
+            needle.canonical_json().unwrap(),
+            historical.canonical_json().unwrap()
+        );
+        let params = Value::Object(BTreeMap::from([("match".into(), needle)]));
+        let old_row = Value::Object(BTreeMap::from([
+            ("changed".into(), historical),
+            ("project".into(), Value::from("p")),
+        ]));
+        let bind = |pred: &str| {
+            WritePlan::bind(
+                &format!("DELETE FROM tasks WHERE {pred}"),
+                Schema::Null,
+                ROW,
+                schema,
+                budget(),
+                1,
+                &indexes,
+            )
+        };
+        for comparison in ["changed = :match", ":match = changed"] {
+            // Records written before a schema change keep their original values.
+            let fallback = bind(&format!("{comparison} AND project = 'p'")).unwrap();
+            assert!(
+                fallback
+                    .selector(&params, 0)
+                    .unwrap()
+                    .matches(&Value::Null, &old_row)
+                    .unwrap()
+            );
+            assert_eq!(
+                fallback.explain().as_object().unwrap()["index"],
+                Value::from("by_project")
+            );
+            assert!(bind(comparison).is_err());
+        }
+        assert!(bind("_key = :match").is_err());
+    }
+}

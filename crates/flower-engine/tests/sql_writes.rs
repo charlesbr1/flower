@@ -1019,3 +1019,158 @@ mod legacy_scalar {
         );
     }
 }
+
+mod encoded_update_budget {
+    use super::{Fixture, app, id};
+    use flower_engine::{engine::Engine, runtime::NativeRuntime, storage::GroupStore};
+    use flower_sdk::{SqlBudget, SqlWrite, Value, prelude::*};
+
+    #[derive(FlowerType)]
+    pub struct WireRow {
+        keep: f64,
+        x: Value,
+    }
+
+    #[collection(name = "rows", key = String, value = WireRow)]
+    pub struct Rows;
+
+    #[derive(FlowerType)]
+    pub struct Arg {
+        x: Value,
+    }
+
+    static UPDATE: SqlWrite<Arg> = SqlWrite::new(
+        "set_x",
+        "UPDATE rows SET x = :x WHERE _key = 'a'",
+        SqlBudget::new(1, 10_000, 10_000),
+        1,
+    );
+
+    #[mutation]
+    pub fn seed(ctx: &mut MutationCtx<'_, '_>) -> Result<()> {
+        Rows::set(
+            ctx,
+            &"a".into(),
+            &WireRow {
+                keep: 1.0,
+                x: Value::Null,
+            },
+        )
+    }
+
+    #[mutation]
+    pub fn caught(ctx: &mut MutationCtx<'_, '_>, x: Value) -> Result<String> {
+        app::Markers::set(ctx, &"before".into(), &"outer".into())?;
+        let result = UPDATE.run(ctx, &Arg { x });
+        app::Markers::set(ctx, &"after".into(), &"outer".into())?;
+        Ok(match result {
+            Ok(count) => count.to_string(),
+            Err(error) => error.code,
+        })
+    }
+
+    static APP: App = App::new(&[&Rows, &UPDATE, &SEED, &CAUGHT, &app::Markers, &app::MARKER]);
+
+    #[test]
+    fn exact_encoded_size_is_metered_for_both_update_renderers() {
+        let original = br#"{"keep":1,"x":null}"#;
+        let old_payload = WireRow {
+            keep: 1.0,
+            x: Value::Null,
+        }
+        .encode()
+        .unwrap()
+        .encode_binary()
+        .unwrap()
+        .len();
+        for x in [
+            Value::from("short"),
+            Value::from("\0".repeat(48)),
+            Value::Array(vec![Value::Number(1e-300); 4]),
+        ] {
+            let params = Arg { x: x.clone() }.encode().unwrap();
+            let x_payload = x.encode_binary().unwrap().len();
+            let post = WireRow { keep: 1.0, x }
+                .encode()
+                .unwrap()
+                .canonical_json()
+                .unwrap();
+            // The input row and frozen key have a 128-byte entry charge each.
+            // Staging has its own entry and must cover the encoded post-image.
+            let fixed_bytes = params.encode_binary().unwrap().len()
+                + (128 + 3 + original.len())
+                + (128 + Value::from("a").encode_binary().unwrap().len())
+                + 128;
+            for (sets, keep_assignment) in [("x = :x", 0), ("x = :x, keep = 1", 4 + 4 + 9)] {
+                let logical_image = old_payload + (4 + 1 + x_payload) + keep_assignment;
+                let exact = fixed_bytes + logical_image.max(post.len());
+                // One candidate, one predicate and two one-character operands
+                // add 1 + 1 + 2 + 2 work units beyond the logical bytes.
+                let exact_work = exact + 6;
+                for (bytes, work, result) in [
+                    (exact - 1, 10_000, flower_sql::SQL_BUDGET),
+                    (exact, 10_000, "1"),
+                    (10_000, exact_work - 1, flower_sql::SQL_BUDGET),
+                    (10_000, exact_work, "1"),
+                ] {
+                    let dir = tempfile::tempdir().unwrap();
+                    let path = dir.path().join("group.redb");
+                    let mut f = Fixture {
+                        engine: Engine::new(GroupStore::create(&path).unwrap()),
+                        path,
+                    };
+                    let rt = NativeRuntime::new(&APP);
+                    let Value::Object(mut manifest) = rt.manifest().unwrap() else {
+                        unreachable!()
+                    };
+                    let Some(Value::Array(plans)) = manifest.get_mut("sql") else {
+                        unreachable!()
+                    };
+                    let Value::Object(plan) = &mut plans[0] else {
+                        unreachable!()
+                    };
+                    plan.insert(
+                        "statement".into(),
+                        Value::from(format!("UPDATE rows SET {sets} WHERE _key = 'a'")),
+                    );
+                    plan.insert("bytes".into(), Value::Number(bytes as f64));
+                    plan.insert("work".into(), Value::Number(work as f64));
+                    f.engine
+                        .deploy(
+                            b"db",
+                            "tasks",
+                            [1; 32],
+                            b"",
+                            &Value::Object(manifest),
+                            Box::new(rt),
+                        )
+                        .unwrap();
+                    f.mutate("admin", "seed", Value::Object(Default::default()))
+                        .unwrap();
+                    assert_eq!(
+                        f.mutate("admin", "caught", params.clone()).unwrap(),
+                        Value::from(result),
+                        "{sets}, {bytes} bytes, {work} work"
+                    );
+                    let snapshot = f.engine.snapshot().unwrap();
+                    let collection = snapshot.intern_id(b"db", b"tasks\0rows").unwrap().unwrap();
+                    let stored = snapshot
+                        .get_record(b"db", collection, br#""a""#)
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(
+                        stored,
+                        if result == "1" {
+                            post.as_bytes()
+                        } else {
+                            original.as_slice()
+                        }
+                    );
+                    for key in ["before", "after"] {
+                        assert_eq!(f.read("marker", id(key)), Value::from("outer"));
+                    }
+                }
+            }
+        }
+    }
+}

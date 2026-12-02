@@ -30,8 +30,11 @@ fn exact_parameter(schema: Schema, primary: bool) -> bool {
         number @ (Schema::Int { .. } | Schema::Number { .. }) => {
             !primary && !number.is(&Value::Number(0.0))
         }
-        Schema::Tuple { elements } => elements.iter().all(|s| exact_parameter(*s, primary)),
-        _ => true,
+        Schema::Tuple { elements } if primary => elements.iter().all(|s| exact_parameter(*s, true)),
+        Schema::Null | Schema::Boolean | Schema::Enum { .. } | Schema::String { .. } => true,
+        // A Null-typed column can compare with any parameter type, including
+        // decimals and JSON whose logically equal values may encode differently.
+        _ => false,
     }
 }
 
@@ -301,7 +304,8 @@ impl WriteSelector<'_> {
         Ok(self.filter.predicate(predicate, key, shown)? == Truth::True)
     }
 
-    fn reserve(&mut self, bytes: usize) -> Result<()> {
+    /// Charge logical bytes for frozen targets, staged records and index entries.
+    pub fn charge_staged_bytes(&mut self, bytes: usize) -> Result<()> {
         self.filter.spend(bytes.min(u32::MAX as usize) as u32)?;
         self.filter.bytes = self.filter.bytes.saturating_add(bytes);
         if self.filter.bytes > self.filter.plan.budget.bytes as usize {
@@ -316,34 +320,53 @@ impl WriteSelector<'_> {
             .remaining
             .checked_sub(1)
             .ok_or_else(|| exhausted("targets"))?;
-        self.reserve(payload_size(key).saturating_add(128))
+        self.charge_staged_bytes(payload_size(key).saturating_add(128))
     }
 
     /// Bound the temporary post-image and staging work before cloning any
     /// assignment values. Reusing the same parameter for several fields costs
     /// its full size for every assignment, on every target.
     pub fn charge_update(&mut self, row: &Value, assignments: &[(&str, &Value)]) -> Result<()> {
-        self.reserve(payload_size(row).saturating_add(128))?;
+        self.charge_update_with_credit(row, assignments).map(|_| ())
+    }
+
+    /// Charge the post-image and return its logical encoding credit, excluding
+    /// entry overhead. The encoder only charges bytes beyond this credit.
+    pub fn charge_update_with_credit(
+        &mut self,
+        row: &Value,
+        assignments: &[(&str, &Value)],
+    ) -> Result<usize> {
+        let start = self.filter.bytes;
+        self.charge_staged_bytes(payload_size(row).saturating_add(128))?;
         for (name, value) in assignments {
             // Stop before traversing another (possibly repeated) nested value.
-            self.reserve(
+            self.charge_staged_bytes(
                 4usize
                     .saturating_add(name.len())
                     .saturating_add(payload_size(value)),
             )?;
         }
-        Ok(())
+        Ok(self.filter.bytes - start - 128)
     }
 
     /// Reserve the directly deleted image for the transaction's deletion
     /// journal before it is staged. Retention and cascades run during settle.
     pub fn charge_delete(&mut self, row: &Value) -> Result<()> {
-        self.reserve(payload_size(row).saturating_add(128))
+        self.charge_staged_bytes(payload_size(row).saturating_add(128))
+    }
+
+    /// Largest additional staging allocation the remaining byte and work
+    /// budgets can cover. Used to cap geometric growth of the output buffer.
+    pub fn remaining_staged_bytes(&self) -> usize {
+        let bytes = (self.filter.plan.budget.bytes as usize).saturating_sub(self.filter.bytes);
+        let work = self.filter.work_limit.saturating_sub(self.filter.work());
+        bytes.min(work as usize)
     }
 
     /// Reserve logical bytes for staged index keys and each encoded component.
     pub fn charge_index_bytes(&mut self, bytes: usize) -> Result<()> {
-        self.reserve(bytes)
+        self.charge_staged_bytes(bytes)
     }
 
     /// Work spent, including failed predicates or reservation attempts.

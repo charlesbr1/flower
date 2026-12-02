@@ -4,6 +4,7 @@ import {
   isRetryIdentity,
   isScopedKey,
   type RetryIdentity,
+  retryIdentityRegressed,
   usableIdentity,
 } from "./action-protocol.js";
 import { parseSortedJson } from "./json.js";
@@ -65,7 +66,8 @@ export const actionLimits = {
 } as const;
 
 const DATABASE = "flower.offline-actions";
-const SCHEMA_VERSION = 2;
+const SCHEMA_VERSION = 3;
+const BINDINGS = "bindings";
 const RECORDS = "records";
 const META = "scopes";
 const states = [
@@ -128,6 +130,7 @@ interface DispatchLease {
 }
 
 interface Scope {
+  integrity?: number;
   generation?: string;
   dispatches?: DispatchLease[];
   gate?: ActionGate;
@@ -155,10 +158,14 @@ function open(): Promise<IDBDatabase> {
         req.transaction?.abort();
         return;
       }
-      // Version 2 changes atomic gate/claim semantics. Keep all v1 records and
-      // close older writers before they can clear a newer server hold.
-      if (oldVersion === 1) return;
       const db = req.result;
+      const bindings = db.createObjectStore(BINDINGS);
+      if (oldVersion !== 0) {
+        const records = req.transaction?.objectStore(RECORDS);
+        if (!records) throw new Error("Missing journal upgrade transaction");
+        migrateBindings(records, bindings);
+        return;
+      }
       const records = db.createObjectStore(RECORDS, { keyPath: ["scope", "id"] });
       records.createIndex("page", ["scope", "sequence"], { unique: true });
       records.createIndex("intent", ["scope", "intentId"], { unique: true });
@@ -201,7 +208,7 @@ async function transaction<T>(
 ): Promise<T> {
   const db = await open();
   const tx = db.transaction(
-    [META, RECORDS],
+    [META, RECORDS, BINDINGS],
     mode,
     mode === "readwrite" ? { durability: "strict" } : {},
   );
@@ -263,7 +270,10 @@ async function meta(tx: IDBTransaction, scope: string): Promise<Scope> {
   const m = await read(tx.objectStore(META).get(scope));
   if (m === undefined) {
     // Missing accounting/identity evidence must never make an existing scope look fresh.
-    if (await read(tx.objectStore(RECORDS).getKey(range([scope]))))
+    if (
+      (await read(tx.objectStore(RECORDS).getKey(range([scope])))) ||
+      (await read(tx.objectStore(BINDINGS).getKey(range([scope]))))
+    )
       throw new Error("Missing action journal metadata");
     return { count: 0, bytes: 0, last: 0 };
   }
@@ -287,11 +297,36 @@ async function meta(tx: IDBTransaction, scope: string): Promise<Scope> {
   ) {
     throw new Error("Invalid action journal metadata");
   }
+  if (m.integrity !== inventory(scope, m))
+    throw new Error("Invalid action journal accounting or delivery metadata");
   return m;
 }
 
+function inventory(scope: string, m: Scope) {
+  return fingerprintText(
+    JSON.stringify([
+      scope,
+      m.count,
+      m.bytes,
+      m.last,
+      m.generation,
+      m.identity,
+      m.gate,
+      m.dispatches,
+    ]),
+  ).checksum;
+}
+
+function saveScope(tx: IDBTransaction, scope: string, m: Scope) {
+  tx.objectStore(META).put({ ...m, integrity: inventory(scope, m) }, scope);
+}
+
 function range(prefix: (string | number)[]) {
-  return IDBKeyRange.bound(prefix, [...prefix, []], false, true);
+  // A string followed by NUL is its least strictly greater string. This scope
+  // range also erases legacy records whose malformed primary id is an array.
+  const last = prefix.at(-1);
+  const upper = typeof last === "string" ? [...prefix.slice(0, -1), `${last}\0`] : [...prefix, []];
+  return IDBKeyRange.bound(prefix, upper, false, true);
 }
 
 function terminal(r: StoredAction) {
@@ -390,7 +425,10 @@ function valid(r: StoredAction) {
 // the application cannot contain BigInt; the internal metadata can. Check all fields,
 // including the uncertainty marker (losing it could make a replay unsafe).
 function fingerprint(r: StoredAction) {
-  const json = JSON.stringify(r, (_, v) => (typeof v === "bigint" ? `#bigint:${v}` : v));
+  return fingerprintText(JSON.stringify(r, (_, v) => (typeof v === "bigint" ? `#bigint:${v}` : v)));
+}
+
+function fingerprintText(json: string) {
   const bytes = new TextEncoder().encode(json);
   let hash = 0x811c9dc5;
   for (const byte of bytes) hash = Math.imul(hash ^ byte, 0x01000193);
@@ -446,10 +484,14 @@ function unpack(e: Envelope): StoredAction {
   } catch {
     /* Unknown or malformed data is inspectable by opaque address. */
   }
+  return unreadable(e.scope, e.id, e.sequence);
+}
+
+function unreadable(scope: string, id: string, sequence: number): StoredAction {
   return {
-    scope: name(e.scope) ? e.scope : "",
-    id: name(e.id) ? e.id : "",
-    sequence: uint(e.sequence) ? e.sequence : 0,
+    scope: name(scope) ? scope : "",
+    id: name(id) ? id : "",
+    sequence: uint(sequence) ? sequence : 0,
     version: 0,
     generation: 0,
     birth: "",
@@ -461,6 +503,175 @@ function unpack(e: Envelope): StoredAction {
     status: "blocked",
     certainty: "unknown",
     reason: "unreadable-envelope",
+  };
+}
+
+// These small keys survive the loss of an envelope index field. The independent
+// order/intent bindings never contain arguments, credentials or receipt values.
+function addBindings(store: IDBObjectStore, r: StoredAction) {
+  store.put(1, [r.scope, "page", r.sequence, r.id]);
+  if (r.intentId) store.put(1, [r.scope, "intent", r.intentId, r.id]);
+  if (r.orderKey && !terminal(r)) store.put(1, [r.scope, "lane", r.orderKey, r.sequence, r.id]);
+}
+
+function migrateBindings(records: IDBObjectStore, bindings: IDBObjectStore) {
+  // One cursor materializes at most one legacy payload at a time. Existing
+  // commands and receipts are never rewritten, including after a lost reply.
+  const scopes = records.transaction.objectStore(META);
+  // Primary keys are ordered by scope then id. Only one scope's accumulator
+  // is kept while the upgrade reads legacy rows; totals are discarded below.
+  let previousScope: string | undefined;
+  let count = 0,
+    bytes = 0,
+    last = 0;
+  function flush() {
+    if (previousScope !== undefined) bindings.put({ count, bytes, last }, [1, previousScope]);
+    count = 0;
+    bytes = 0;
+    last = 0;
+  }
+  const scan = records.openCursor();
+  scan.onsuccess = () => {
+    const cursor = scan.result;
+    if (!cursor) {
+      flush();
+      numberDamagedPages(bindings, scopes);
+      return;
+    }
+    const e: Envelope = cursor.value;
+    const scope = (cursor.primaryKey as [unknown, unknown])[0];
+    if (name(scope)) {
+      if (previousScope !== scope) {
+        flush();
+        previousScope = scope;
+      }
+      count++;
+      bytes +=
+        uint(e.bytes) && (e.reserved === undefined || uint(e.reserved)) ? charge(e) : Number.NaN;
+      if (uint(e.sequence)) last = Math.max(last, e.sequence);
+    }
+    const r = unpack(e);
+    if (r.version) addBindings(bindings, r);
+    else {
+      const [scope, key] = cursor.primaryKey as [unknown, unknown];
+      // SDK scopes are always strings. Unaddressable foreign keys stay untouched.
+      if (!name(scope)) {
+        cursor.continue();
+        return;
+      }
+      const id = name(key) ? key : crypto.randomUUID();
+      if (uint(e.sequence) && e.sequence > 0) bindings.put(1, [scope, "page", e.sequence, id]);
+      else bindings.put(1, [0, scope, id]);
+      if (
+        !e.data ||
+        typeof e.data !== "object" ||
+        (!name(e.intentId) && !name(e.data.intentId) && !name(e.lane) && !name(e.data.orderKey))
+      ) {
+        // With no remaining assignment evidence, other scopes can still operate.
+        // This scope stays inspectable and its explicit purge removes the fence.
+        bindings.put(1, [scope, "unresolved-bindings"]);
+      }
+      // Neither of two divergent claims is safe to reuse. Hold all named
+      // candidates; placing a damaged lane member first forbids overtaking it.
+      for (const intent of new Set([e.intentId, e.data?.intentId]))
+        if (name(intent)) bindings.put(1, [scope, "intent", intent, id]);
+      for (const lane of new Set([e.lane, e.data?.orderKey]))
+        if (name(lane)) bindings.put(1, [scope, "lane", lane, 0, id]);
+    }
+    cursor.continue();
+  };
+}
+
+// Assign a page address after all trustworthy positions have been indexed. The
+// temporary numeric-prefix keys are disjoint from every normal (string) scope.
+function numberDamagedPages(bindings: IDBObjectStore, scopes: IDBObjectStore) {
+  const pending = bindings.openKeyCursor(IDBKeyRange.bound([0], [1], false, true));
+  pending.onsuccess = async () => {
+    const cursor = pending.result;
+    if (!cursor) {
+      auditLegacyScopes(bindings, scopes);
+      return;
+    }
+    try {
+      const [, scope, id] = cursor.key as [number, string, string];
+      const m: Scope | undefined = await read(scopes.get(scope));
+      const last = await read(bindings.openKeyCursor(range([scope, "page"]), "prev"));
+      const highest = (last?.key as [string, string, number, string] | undefined)?.[2] ?? 0;
+      let sequence = Math.max(highest, uint(m?.last) ? m.last : 0) + 1;
+      if (!uint(sequence)) {
+        sequence = 1;
+        while (await read(bindings.getKey(range([scope, "page", sequence])))) sequence++;
+      }
+      bindings.add(1, [scope, "page", sequence, id]);
+      if (m && uint(m.last) && sequence > m.last) scopes.put({ ...m, last: sequence }, scope);
+      bindings.delete(cursor.key);
+      cursor.continue();
+    } catch {
+      bindings.transaction.abort();
+    }
+  };
+}
+
+// A pre-v3 accounting value had no integrity stamp. Verify it against the
+// actual rows before using it as a new authority for admission or eviction.
+function auditLegacyScopes(bindings: IDBObjectStore, scopes: IDBObjectStore) {
+  const scan = scopes.openCursor();
+  scan.onsuccess = async () => {
+    const cursor = scan.result;
+    if (!cursor) {
+      bindings.delete(IDBKeyRange.bound([1], [2], false, true));
+      return;
+    }
+    const scope = cursor.primaryKey;
+    if (!name(scope)) {
+      cursor.continue();
+      return;
+    }
+    try {
+      const actual = (await read(bindings.get([1, scope]))) ?? { count: 0, bytes: 0, last: 0 };
+      const m: Scope = cursor.value;
+      if (m && m.count === actual.count && m.bytes === actual.bytes && m.last >= actual.last) {
+        try {
+          cursor.update({ ...m, integrity: inventory(scope, m) });
+        } catch {
+          /* Leave malformed legacy data inspectable. */
+        }
+      }
+      cursor.continue();
+    } catch {
+      scopes.transaction.abort();
+    }
+  };
+}
+
+interface LaneHead {
+  id: string;
+  sequence: number;
+  consistent: boolean;
+}
+async function laneHead(
+  tx: IDBTransaction,
+  scope: string,
+  lane: string,
+): Promise<LaneHead | undefined> {
+  const [binding, indexed] = await Promise.all([
+    read(tx.objectStore(BINDINGS).getKey(range([scope, "lane", lane]))) as Promise<
+      [string, string, string, number, string] | undefined
+    >,
+    read(
+      tx
+        .objectStore(RECORDS)
+        .index("lane")
+        .openKeyCursor(range([scope, lane])),
+    ),
+  ]);
+  if (!binding && !indexed) return undefined;
+  const indexedId = (indexed?.primaryKey as [string, string] | undefined)?.[1];
+  const sequence = (indexed?.key as [string, string, number] | undefined)?.[2];
+  return {
+    id: binding?.[4] ?? indexedId ?? "",
+    sequence: binding?.[3] ?? sequence ?? 0,
+    consistent: !!binding && binding[4] === indexedId && binding[3] === sequence,
   };
 }
 
@@ -505,14 +716,27 @@ function size(limit: number) {
 }
 
 export const actionStore = {
-  async enqueue(input: ActionInput, current: Guard = allowed): Promise<StoredAction> {
+  async enqueue(
+    input: ActionInput,
+    current: Guard = allowed,
+    probe?: ScopeProbe,
+  ): Promise<StoredAction> {
     if (!validInput(input)) throw new TypeError("Invalid action intent");
     return transaction("readwrite", async (tx) => {
       const records = tx.objectStore(RECORDS);
       const m = await meta(tx, input.scope);
+      if (probe && m.generation !== probe.generation) throw new Error("Action journal was purged");
+      const bindings = tx.objectStore(BINDINGS);
+      if (await read(bindings.getKey([input.scope, "unresolved-bindings"])))
+        throw new Error("Unrecoverable action bindings for this scope");
       if (input.intentId !== undefined) {
-        const previous = await read(records.index("intent").get([input.scope, input.intentId]));
-        if (previous) {
+        const [previous, owners] = await Promise.all([
+          read(records.index("intent").get([input.scope, input.intentId])),
+          read(bindings.getAllKeys(range([input.scope, "intent", input.intentId]), 2)),
+        ]);
+        if (previous || owners.length) {
+          if (!previous || owners.length !== 1 || (owners[0] as IDBValidKey[])[3] !== previous.id)
+            throw new Error("Action intent ID conflict");
           const existing = unpack(previous);
           guard(current);
           if (!existing.version || !sameContent(existing, input, true))
@@ -520,21 +744,21 @@ export const actionStore = {
           return existing;
         }
       }
+      const source = probe?.identity ?? m.identity;
       const r: StoredAction = {
         ...input,
         version: 1,
         generation: 1,
         birth: crypto.randomUUID(),
         sequence: m.last + 1,
-        ...(m.identity === undefined ? {} : { source: m.identity }),
+        ...(source === undefined ? {} : { source }),
         attempts: 0,
         status: "queued",
         certainty: "never-sent",
-        reason: m.identity ? "recorded" : "awaiting-retry-identity",
+        reason: source ? "recorded" : "awaiting-retry-identity",
       };
       if (!uint(r.sequence)) throw new Error("Action sequence exhausted");
-      const head =
-        !r.orderKey || !(await read(records.index("lane").getKey(range([r.scope, r.orderKey]))));
+      const head = !r.orderKey || !(await laneHead(tx, r.scope, r.orderKey));
       const e = pack(r, head);
       // Another row's large receipt cannot consume the space needed for this
       // gesture's ordinary lifecycle (in particular, cancellation at the cap).
@@ -545,7 +769,8 @@ export const actionStore = {
       checkLimit(m);
       guard(current);
       records.add(seal(e));
-      tx.objectStore(META).put(m, r.scope);
+      addBindings(bindings, r);
+      saveScope(tx, r.scope, m);
       return r;
     });
   },
@@ -563,27 +788,37 @@ export const actionStore = {
   ): Promise<{ items: StoredAction[]; next?: number }> {
     if (!uint(after)) throw new RangeError("Invalid action page cursor");
     return transaction("readonly", async (tx) => {
-      const index = tx.objectStore(RECORDS).index("page");
-      const envelopes: Envelope[] = await read(
-        index.getAll(IDBKeyRange.bound([scope, after], [scope, []], true, true), size(limit) + 1),
+      const records = tx.objectStore(RECORDS);
+      // A damaged record index must not hide an uncertain action from its owner.
+      // Skip every id at the previous sequence using the array upper sentinel.
+      const keys = (await read(
+        tx
+          .objectStore(BINDINGS)
+          .getAllKeys(
+            IDBKeyRange.bound([scope, "page", after, []], [scope, "page", []], true, true),
+            size(limit) + 1,
+          ),
+      )) as [string, string, number, string][];
+      const more = keys.length > limit;
+      if (more) keys.pop();
+      const items = await Promise.all(
+        keys.map(async ([, , sequence, id]) => {
+          const e: Envelope | undefined = await read(records.get([scope, id]));
+          return e && e.sequence === sequence ? unpack(e) : unreadable(scope, id, sequence);
+        }),
       );
-      const more = envelopes.length > limit;
-      if (more) envelopes.pop();
-      const items = envelopes.map(unpack);
-      const last = items.at(-1);
-      return more && last ? { items, next: last.sequence } : { items };
+      const last = keys.at(-1);
+      return more && last ? { items, next: last[2] } : { items };
     });
   },
 
   head(scope: string, orderKey: string): Promise<StoredAction | undefined> {
     return transaction("readonly", async (tx) => {
-      const first: Envelope | undefined = await read(
-        tx
-          .objectStore(RECORDS)
-          .index("lane")
-          .get(range([scope, orderKey])),
-      );
-      return first ? unpack(first) : undefined;
+      const first = await laneHead(tx, scope, orderKey);
+      if (!first) return undefined;
+      if (!first.consistent) return unreadable(scope, first.id, first.sequence);
+      const e: Envelope = await read(tx.objectStore(RECORDS).get([scope, first.id]));
+      return unpack(e);
     });
   },
 
@@ -666,12 +901,27 @@ export const actionStore = {
         (r.key !== undefined && r.key !== next.key)
       )
         throw new Error("Invalid transition of durable action");
-      const lane = r.orderKey && range([r.scope, r.orderKey]);
-      const first: Envelope | undefined = lane
-        ? await read(records.index("lane").get(lane))
-        : undefined;
-      const head = !lane || first?.id === r.id;
-      if (next.status === "sending" && !head) return undefined;
+      if (
+        next.status === "sending" &&
+        (await read(tx.objectStore(BINDINGS).getKey([r.scope, "unresolved-bindings"])))
+      ) {
+        guard(current);
+        e.quarantined = true;
+        delete e.due;
+        records.put(seal(e));
+        return undefined;
+      }
+      const first = r.orderKey ? await laneHead(tx, r.scope, r.orderKey) : undefined;
+      const head = !r.orderKey || (first?.consistent === true && first.id === r.id);
+      if (next.status === "sending" && !head) {
+        // A disagreement cannot consume the first due page forever. An ordered
+        // follower can be promoted later; an inconsistent head needs inspection.
+        guard(current);
+        delete e.due;
+        if (!first?.consistent) e.quarantined = true;
+        records.put(seal(e));
+        return undefined;
+      }
       const replacement = pack(next, head);
       if (e.reserved !== undefined) replacement.reserved = e.reserved;
       const m = await meta(tx, r.scope);
@@ -703,14 +953,21 @@ export const actionStore = {
       checkLimit(m);
       guard(current);
       records.put(seal(replacement));
-      tx.objectStore(META).put(m, r.scope);
-      if (head && lane && terminal(next)) {
-        const successor: Envelope | undefined = await read(records.index("lane").get(lane));
-        if (successor) {
-          const action = unpack(successor);
+      saveScope(tx, r.scope, m);
+      if (r.orderKey && terminal(next)) {
+        const bindings = tx.objectStore(BINDINGS);
+        const address = [r.scope, "lane", r.orderKey, r.sequence, r.id];
+        if (!head && !(await read(bindings.getKey(address))))
+          throw new Error("Invalid action lane binding");
+        guard(current);
+        bindings.delete(address);
+        const successor = head ? await laneHead(tx, r.scope, r.orderKey) : undefined;
+        if (successor?.consistent) {
+          const envelope: Envelope = await read(records.get([r.scope, successor.id]));
+          const action = unpack(envelope);
           const due = dueAt(action);
           guard(current);
-          if (action.version && due !== undefined) records.put(seal({ ...successor, due }));
+          if (action.version && due !== undefined) records.put(seal({ ...envelope, due }));
         }
       }
       return next;
@@ -759,7 +1016,7 @@ export const actionStore = {
       guard(current);
       if (!m.generation) {
         m.generation = crypto.randomUUID();
-        tx.objectStore(META).put(m, scope);
+        saveScope(tx, scope, m);
       }
       return {
         generation: m.generation,
@@ -803,7 +1060,7 @@ export const actionStore = {
           m.gate = { reason: "retry_after", nextAt: hard, failures: previous.failures };
         else delete m.gate;
       } else m.gate = mergeGate(previous, gate, Date.now());
-      tx.objectStore(META).put(m, scope);
+      saveScope(tx, scope, m);
     });
   },
 
@@ -824,18 +1081,17 @@ export const actionStore = {
       guard(current);
       if (probe && m.generation !== probe.generation) return false;
       const previous = m.identity;
-      if (previous?.incarnation === identity.incarnation) {
-        if (
-          BigInt(identity.epoch) < BigInt(previous.epoch) ||
-          BigInt(identity.minEpoch) < BigInt(previous.minEpoch)
-        )
-          return false;
-      } else if (probe && previous?.incarnation !== probe.identity?.incarnation) {
+      if (retryIdentityRegressed(previous, identity)) return false;
+      if (
+        previous?.incarnation !== identity.incarnation &&
+        probe &&
+        previous?.incarnation !== probe.identity?.incarnation
+      ) {
         // A conflicting history was learned while this GET was in flight.
         // Another probe observes it before making a fresh decision.
         return false;
       }
-      tx.objectStore(META).put({ ...m, identity }, scope);
+      saveScope(tx, scope, { ...m, identity });
       return true;
     });
   },
@@ -844,12 +1100,17 @@ export const actionStore = {
     return transaction("readwrite", async (tx) => {
       const records = tx.objectStore(RECORDS);
       const e: Envelope | undefined = await read(records.get([scope, id]));
-      if (!e || !terminal(unpack(e))) return false;
+      if (!e) return false;
+      const r = unpack(e);
+      if (!terminal(r)) return false;
       const m = await meta(tx, scope);
       guard(current);
       if (!m.count || m.bytes < charge(e)) throw new Error("Invalid action journal accounting");
       records.delete([scope, id]);
-      tx.objectStore(META).put({ ...m, count: m.count - 1, bytes: m.bytes - charge(e) }, scope);
+      const bindings = tx.objectStore(BINDINGS);
+      bindings.delete([scope, "page", r.sequence, id]);
+      if (r.intentId) bindings.delete([scope, "intent", r.intentId, id]);
+      saveScope(tx, scope, { ...m, count: m.count - 1, bytes: m.bytes - charge(e) });
       return true;
     });
   },
@@ -861,6 +1122,7 @@ export const actionStore = {
       await read(scopes.getKey(scope));
       guard(current);
       tx.objectStore(RECORDS).delete(range([scope]));
+      tx.objectStore(BINDINGS).delete(range([scope]));
       scopes.delete(scope);
     });
   },

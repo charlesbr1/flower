@@ -134,10 +134,10 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
         return "À vérifier · reçu illisible";
       return row.proof ? "Livraison vérifiée" : "Livraison confirmée";
     }
-    if (row.status === "rejected")
-      return row.reason === "PARCEL_REASSIGNED"
-        ? "Refusé · colis réaffecté"
-        : `Refusé · ${row.reason}`;
+    if (row.status === "rejected") {
+      const code = row.receipt?.state === "rejected" ? row.receipt.refusal.code : row.reason;
+      return code === "PARCEL_REASSIGNED" ? "Refusé · colis réaffecté" : `Refusé · ${code}`;
+    }
     if (row.status === "retired") return "Classée sans livraison";
     if (row.status === "cancelled") return "Annulée sur cet appareil";
     if (row.status === "verify" || row.status === "blocked") return `À vérifier · ${row.reason}`;

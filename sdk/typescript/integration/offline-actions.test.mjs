@@ -611,3 +611,33 @@ test(
     diagnostic(t, "decided refusal after redelivery", 0, proxy);
   },
 );
+
+test("the delivery screen shows the business reason when a refusal is reconciled", async (t) => {
+  const { browser, proxy, parcel, intent } = await fixture(t);
+  const page = browser.page;
+  await assign(parcel, "Karim");
+  await startQueue(page);
+  const loss = proxy.dropNextMutation(tokens.actionAlice);
+  const row = await enqueue(page, parcel, intent);
+  const { reply } = await loss;
+  proxy.offline(true);
+  assert.equal(reply.code, "PARCEL_REASSIGNED");
+  await until(page, row.id, ["retry"]);
+  // The proxy saw Flower's committed refusal even though the browser lost the response.
+  await page.evaluate(
+    async ({ id, code, message }) => {
+      window.q.pause();
+      await window.q.reconcile("mark_delivered", id, {
+        state: "rejected",
+        actionId: id,
+        refusal: { code, message },
+        source: "verified_dispatch_receipt",
+      });
+    },
+    { id: row.id, code: reply.code, message: reply.message },
+  );
+  await mountExample(page);
+  await page.getByText("Refusé · colis réaffecté", { exact: false }).waitFor();
+  assert.equal(await count(parcel), 0);
+  assert.equal(proxy.mutationCount, 1);
+});

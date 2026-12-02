@@ -326,6 +326,19 @@ fn settle_partition(groups: &Groups, p: &PartitionEntry) -> Result<(), String> {
     if let Some(m) = &p.movement {
         let source = group(&m.source)?;
         let destination = group(&m.destination)?;
+        if p.status != PartitionStatus::Moving
+            || m.partition != p.name
+            || m.source == m.destination
+            || m.source_epoch.checked_add(1) != Some(m.epoch)
+            || m.group_uids
+                .as_ref()
+                .is_some_and(|ids| ids.source != source.uid || ids.destination != destination.uid)
+        {
+            return Err(format!(
+                "invalid identities or transfer epoch for move {}",
+                m.op
+            ));
+        }
         let op = m.op.clone();
         let post = matches!(m.phase, MovePhase::Activating | MovePhase::Retiring);
         if post {
@@ -348,24 +361,76 @@ fn settle_partition(groups: &Groups, p: &PartitionEntry) -> Result<(), String> {
                 },
             )?;
         } else {
-            if p.owner != m.source {
-                return Err("invalid source before catalog cutover".into());
+            let abort_epoch = m.epoch.checked_add(1).ok_or("move abort epoch overflow")?;
+            let catalog_epoch = if m.phase == MovePhase::Abandoning {
+                abort_epoch
+            } else {
+                m.source_epoch
+            };
+            if p.owner != m.source || p.epoch != catalog_epoch || m.phase.finished() {
+                return Err("invalid source or epoch before catalog cutover".into());
             }
             let held = source.placement(&p.name)?;
             if held != Some(Placement::Active { epoch: p.epoch }) {
+                // A thaw reaches the source before root records Abandoning.
+                let thawed = m.phase == MovePhase::Aborting
+                    && held == Some(Placement::Active { epoch: abort_epoch });
                 source.change_placement(
                     &p.name,
                     PlacementCommand::Thaw {
-                        epoch: m.source_epoch,
+                        epoch: if thawed { abort_epoch } else { m.source_epoch },
                         op: op.clone(),
                         next: p.epoch,
                     },
                 )?;
             }
+            let import_matches = match destination.placement(&p.name)? {
+                None => true,
+                Some(Placement::Retired {
+                    epoch,
+                    op: by,
+                    moved_to,
+                }) => {
+                    epoch < m.epoch
+                        || (m.phase == MovePhase::Abandoning
+                            && epoch == m.epoch
+                            && by == op
+                            && moved_to.as_deref() == Some(m.source.as_str()))
+                }
+                Some(
+                    Placement::Importing {
+                        epoch,
+                        op: by,
+                        source,
+                        ..
+                    }
+                    | Placement::Copied {
+                        epoch,
+                        op: by,
+                        source,
+                        ..
+                    }
+                    | Placement::Staged {
+                        epoch,
+                        op: by,
+                        source,
+                        ..
+                    },
+                ) => epoch == m.epoch && by == op && source == m.source,
+                _ => false,
+            };
+            if !import_matches {
+                return Err(format!(
+                    "destination image does not match pending move {}",
+                    m.op
+                ));
+            }
             destination.change_placement(
                 &p.name,
                 PlacementCommand::Abandon {
-                    epoch: m.epoch,
+                    // New moves start at the catalog epoch plus one. The old
+                    // deployment cannot send requests into this Raft history.
+                    epoch: p.epoch,
                     op,
                     source: m.source.clone(),
                 },

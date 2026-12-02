@@ -76,8 +76,10 @@ Set `--base-ms` for the coordinated base cadence. To measure a full base
 under traffic, pass `--capture-idle --online-base`. The client launches a
 separate named capture one third of the way through the workload and
 counts writes acknowledged during its execution.
-`--storage-outage` replaces the test store directory with a regular file for
-the middle third of offered operations, then returns the objects. The run
+`--storage-outage` atomically exchanges the test store directory with a regular file
+for the middle third of offered operations. New object creation must fail while
+the exchange is in effect. The original directory is restored on completion or
+error. This exercise requires rename exchange on macOS or Linux. The run
 polls the archive until a new token covers every participant position of the
 last transfer acknowledged during the outage. The collector must survive.
 

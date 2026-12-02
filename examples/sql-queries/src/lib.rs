@@ -15,16 +15,29 @@ mod shop {
         pub show_name: bool,
     }
 
-    fn project_access() -> flower_sdk::access::Policy {
-        use flower_sdk::access::{FieldAccess, Operand, Policy, Rule};
-        let owner = Operand::row(&["owner"]).eq(Operand::subject());
+    fn owner_writes() -> flower_sdk::access::Policy {
+        use flower_sdk::access::{Operand, Policy};
+        let owns_row = Operand::row(&["owner"]).eq(Operand::subject());
+        let owns_next = Operand::next(&["owner"]).eq(Operand::subject());
         Policy::new()
+            .insert(owns_next.clone())
+            .update(owns_row.clone().and(owns_next))
+            .delete(owns_row)
+    }
+
+    fn task_access() -> flower_sdk::access::Policy {
+        owner_writes().read(flower_sdk::access::Rule::allow())
+    }
+
+    fn project_access() -> flower_sdk::access::Policy {
+        use flower_sdk::access::{FieldAccess, Operand, Rule};
+        let owner = Operand::row(&["owner"]).eq(Operand::subject());
+        owner_writes()
             .read(
                 owner
                     .clone()
                     .or(Operand::row(&["shared"]).eq(Operand::literal(true))),
             )
-            .write(Rule::allow())
             .field(
                 "name",
                 FieldAccess::new()
@@ -43,7 +56,7 @@ mod shop {
         pub project: Option<String>,
     }
 
-    #[collection(name = "tasks", key = String, value = Task,
+    #[collection(name = "tasks", key = String, value = Task, access = task_access,
         index(name = "by_owner", fields(owner), types(String)),
         index(name = "by_project", fields(project), types(String)),
         reference(target = Projects, fields(project), on_delete = cascade))]
@@ -122,10 +135,16 @@ mod shop {
     ) -> Result<Vec<OptionalProjectTask>> {
         use alloc::collections::{BTreeMap, btree_map::Entry};
         let mut parents: BTreeMap<String, Option<Project>> = BTreeMap::new();
+        if !(1..=10_000).contains(&limit) {
+            return Err(fail(
+                flower_sdk::error::codes::SQL_INVALID,
+                "LIMIT must be an integer between 1 and 10000",
+            ));
+        }
         let mut result = Vec::new();
         let mut cursor: Option<String> = None;
         let mut candidates = 0;
-        while result.len() < limit as usize {
+        loop {
             let mut range = Tasks::BY_OWNER.prefix((owner.clone(),));
             if let Some(after) = &cursor {
                 range = range.after(after);
@@ -134,7 +153,10 @@ mod shop {
             for row in page.rows {
                 candidates += 1;
                 if candidates > TASK_BUDGET.candidates {
-                    return Err(fail("SQL_BUDGET", "too many candidate tasks"));
+                    return Err(fail(
+                        flower_sdk::error::codes::SQL_BUDGET,
+                        "too many candidate tasks",
+                    ));
                 }
                 let task = row.value;
                 let parent = match task.project {
@@ -153,20 +175,26 @@ mod shop {
                     None if keep_unmatched => Omittable::Present(None),
                     None => continue,
                 };
-                result.push(OptionalProjectTask {
-                    task_title: task.title,
-                    project_name,
-                });
-                if result.len() == limit as usize {
-                    return Ok(result);
-                }
+                result.push((
+                    row.key,
+                    OptionalProjectTask {
+                        task_title: task.title,
+                        project_name,
+                    },
+                ));
             }
             cursor = page.cursor;
             if cursor.is_none() {
                 break;
             }
         }
-        Ok(result)
+        // The index breaks ties using encoded key bytes. SQL orders decoded strings.
+        result.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        Ok(result
+            .into_iter()
+            .take(limit as usize)
+            .map(|(_, row)| row)
+            .collect())
     }
 
     #[mutation(http)]

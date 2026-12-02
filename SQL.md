@@ -157,6 +157,8 @@ a plan does not read collection rows.
 
 The `sql-queries` guest exposes two watchable Rust queries, `project_tasks` (INNER)
 and `all_project_tasks` (LEFT).
+Tasks are publicly readable in this example. The caller can create or update
+only its own tasks and projects, and an update preserves the owner.
 Each task has a nullable String reference to `projects`. The catalog declares
 `reference(target = Projects, fields(project), on_delete = cascade)` and the
 covering `by_project` index. A separate `by_owner` equality index drives this plan.
@@ -405,7 +407,8 @@ executes reads; the engine manifest loader rebinds at deployment.
 Host operations 35/36, named plans, scoped SDK endpoints and decimal schemas
 were introduced in **state_machine 10**. Named INNER JOINs require
 **state_machine 13**. LEFT JOINs and their nullable right side require
-**state_machine 14**. Every member validates deployment entries and executes
+**state_machine 14**. Nullable object source binding and accounting for every
+driving candidate require **state_machine 15**. Every member validates deployment entries and executes
 plans. The peer protocol remains **raft_wire 7**.
 Peer handshakes reject older members; deployments must not run in mixed
 groups. Storage-contract checks reject files claimed by earlier state machines.

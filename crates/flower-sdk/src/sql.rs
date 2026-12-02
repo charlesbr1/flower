@@ -182,7 +182,7 @@ impl<P: FlowerType, R: FlowerType> Component for SqlQuery<P, R> {
 
 /// A request-time SQL capability, declared once in App. A module query chooses
 /// who may call it; the host fixes its source collections and resource ceilings.
-/// Statements use the same read-only dialect as named plans.
+/// Statements read one collection. Foreign-key joins require a named plan.
 #[derive(Clone, Copy, Debug)]
 pub struct SqlEndpoint {
     /// Module-local capability name, not an HTTP alias.

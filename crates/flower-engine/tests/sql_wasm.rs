@@ -108,11 +108,18 @@ fn typed_sql_example_executes_through_real_wasm() {
         explain.as_object().unwrap()["index"],
         Value::from("by_owner_status")
     );
-    let mutate = |engine: &mut Engine, name, args: serde_json::Value| {
+    let mutate = |engine: &mut Engine, subject: Option<&str>, name, args: serde_json::Value| {
         let args = parse_value(&serde_json::to_vec(&args).unwrap()).unwrap();
-        engine
-            .invoke_mutation(b"db", "sql", name, &args, &MutationOptions::default())
-            .unwrap();
+        let options = MutationOptions {
+            call: CallOptions {
+                external: true,
+                principal: subject
+                    .map(|s| flower_sdk::Principal::new(s.into(), None, None).unwrap()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        engine.invoke_mutation(b"db", "sql", name, &args, &options)
     };
     use serde_json::json;
     for (id, shared, show) in [
@@ -121,10 +128,10 @@ fn typed_sql_example_executes_through_real_wasm() {
         ("masked", true, false),
     ] {
         mutate(
-            &mut engine,
+            &mut engine, Some("ada"),
             "put_project",
             json!({"id":id, "project":{"owner":"ada", "shared":shared, "show_name":show, "name":id}}),
-        );
+        ).unwrap();
     }
     for (title, project) in [
         ("b", Some("p")),
@@ -135,8 +142,46 @@ fn typed_sql_example_executes_through_real_wasm() {
     ] {
         mutate(
             &mut engine,
+            Some("ada"),
             "put_task",
             json!({"id":title, "task":{"title":title,"owner":"ada","project":project}}),
+        )
+        .unwrap();
+    }
+    for (id, title) in [("A", "second"), ("\n", "first")] {
+        mutate(
+            &mut engine,
+            Some("bea"),
+            "put_task",
+            json!({"id":id, "task":{"title":title,"owner":"bea","project":"p"}}),
+        )
+        .unwrap();
+    }
+    for (subject, method, args) in [
+        (
+            None,
+            "put_task",
+            json!({"id":"new", "task":{"title":"new","owner":"ada","project":null}}),
+        ),
+        (
+            Some("bea"),
+            "put_task",
+            json!({"id":"a", "task":{"title":"changed","owner":"bea","project":null}}),
+        ),
+        (
+            Some("ada"),
+            "put_task",
+            json!({"id":"a", "task":{"title":"changed","owner":"bea","project":null}}),
+        ),
+        (
+            Some("bea"),
+            "put_project",
+            json!({"id":"hidden","project":{"name":"changed","owner":"bea","shared":true,"show_name":true}}),
+        ),
+    ] {
+        assert_eq!(
+            mutate(&mut engine, subject, method, args).unwrap_err().code,
+            "ACCESS_DENIED"
         );
     }
     let run = |name, args, principal, external| {
@@ -190,6 +235,12 @@ fn typed_sql_example_executes_through_real_wasm() {
         tasks("all_project_tasks", "ada", 10, ada()),
         json!([owner[0], owner[1], no_reference, owner[2], owner[3]])
     );
+    for plan in ["project_tasks", "all_project_tasks"] {
+        assert_eq!(
+            tasks(plan, "bea", 1, None),
+            json!([{"task_title":"first","project_name":"p"}])
+        );
+    }
     drop(engine);
     std::fs::remove_file(path).unwrap();
 }

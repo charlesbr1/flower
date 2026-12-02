@@ -502,7 +502,11 @@ fn index_replies(groups: &Groups) -> Result<(), String> {
             }
             let until = restored_until(&receipt);
             if until <= root.clock {
-                if from_index {
+                // The pinned root read can still see an expired inherited row
+                // after another coordinator indexed a newer use of this key.
+                if from_index
+                    && write.meta(txn::TXN_DB, &address).map_err(err)?.as_deref() == Some(value)
+                {
                     write.delete_meta(txn::TXN_DB, &address).map_err(err)?;
                 }
                 return Ok(());

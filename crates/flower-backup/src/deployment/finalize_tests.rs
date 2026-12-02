@@ -478,3 +478,107 @@ fn retry_receipt_survives_tombstone_collection_and_a_second_restore() {
         );
     }
 }
+
+#[test]
+fn expired_inherited_receipt_does_not_remove_a_new_outcome_for_the_same_key() {
+    use flower_cluster::txn::{KEEP_RECORDS, restored_receipt_key};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let (plan, root, mut east) = fixture(dir);
+    place(&root, &east, "east", "b");
+    StateMachine::register_database(root.engine.store(), b"a").unwrap();
+    let mut record = CoordinatorRecord {
+        id: "original".into(),
+        key: Some("fe".into()),
+        participants: [("east", 42, "b", 1), ("root", 0, "a", 0)]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (name, uid, db, epoch))| Participant {
+                group: name.into(),
+                uid,
+                dbs: vec![PlacedDb {
+                    db: db.into(),
+                    epoch,
+                    steps: vec![i],
+                }],
+            })
+            .collect(),
+        steps: 2,
+        decision: None,
+        results: vec![],
+        reason: None,
+        details: None,
+        code: None,
+        finished: vec![],
+        commits: vec![],
+        complete: false,
+        created_ms: 0,
+        decided_ms: None,
+        completed_ms: None,
+    };
+    east.deliver(TxnCommand::Begin {
+        record: Box::new(record.clone()),
+    })
+    .unwrap();
+    drop((root, east));
+    // The first restore aborts the undecided transaction and indexes its reply.
+    finalize(&plan, dir).unwrap();
+    let address = restored_receipt_key(b"b", &[0xfe]);
+    let read_reply = || {
+        let root = GroupStore::open(dir.join(GROUP_FILE)).unwrap();
+        let read = root.begin_read().unwrap();
+        read.meta(txn::TXN_DB, &address)
+            .unwrap()
+            .map(|bytes| serde_json::from_slice::<CoordinatorRecord>(&bytes).unwrap())
+    };
+    assert_eq!(
+        read_reply()
+            .expect("first restore indexed the original reply")
+            .id,
+        "original"
+    );
+
+    // A real collector removes expired coordinator records and tombstones.
+    // The inherited index is still present when the same caller key is reused.
+    let now = KEEP_RECORDS.as_millis() as u64 + 1;
+    for (uid, file) in [
+        (0, dir.join(GROUP_FILE)),
+        (42, dir.join("groups/east").join(GROUP_FILE)),
+    ] {
+        let mut group = Group::open(uid, &file).unwrap();
+        let write = group.engine.store().begin_write().unwrap();
+        StateMachine::advance_expiry_clock(&write, now).unwrap();
+        write.commit().unwrap();
+        group.clock = now;
+        group
+            .deliver(TxnCommand::Collect {
+                records_before_ms: 1,
+                tombstones_before_ms: 1,
+                limit: 16,
+            })
+            .unwrap();
+    }
+    let mut east = Group::open(42, &dir.join("groups/east").join(GROUP_FILE)).unwrap();
+    record.id = "reused".into();
+    east.deliver(TxnCommand::Begin {
+        record: Box::new(record),
+    })
+    .unwrap();
+    east.deliver(TxnCommand::Decide {
+        id: "reused".into(),
+        decision: Decision::Abort,
+        results: vec![],
+        reason: Some("new refusal".into()),
+        details: None,
+        code: None,
+    })
+    .unwrap();
+    drop(east);
+
+    finalize(&plan, dir).unwrap();
+    let reply = read_reply().expect("second restore must preserve the new reply");
+    assert_eq!(reply.id, "reused");
+    assert_eq!(reply.reason.as_deref(), Some("new refusal"));
+    assert_eq!(reply.completed_ms, Some(now));
+}

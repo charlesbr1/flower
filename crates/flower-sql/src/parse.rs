@@ -434,14 +434,28 @@ impl JoinNames<'_> {
     }
 }
 
-pub(crate) fn parse(sql: &str) -> Result<Ast> {
+fn statement<T>(sql: &str, body: impl FnOnce(&mut Parser) -> Result<T>) -> Result<T> {
     let (tokens, spans) = lex(sql)?;
     let mut p = Parser {
         tokens,
         at: 0,
         nodes: 0,
     };
-    let result = (|| {
+    let result = body(&mut p).and_then(|value| {
+        p.symbol(';');
+        if p.at != p.tokens.len() {
+            return Err(invalid("unsupported SQL clause or additional statement"));
+        }
+        Ok(value)
+    });
+    result.map_err(|error| {
+        let (start, end) = spans.get(p.at).copied().unwrap_or((sql.len(), sql.len()));
+        at_span(error, start, end)
+    })
+}
+
+pub(crate) fn parse(sql: &str) -> Result<Ast> {
+    statement(sql, |p| {
         p.need("SELECT")?;
         let star = p.symbol('*');
         let mut projection = Vec::new();
@@ -517,10 +531,6 @@ pub(crate) fn parse(sql: &str) -> Result<Ast> {
         }
         p.need("LIMIT")?;
         let limit = p.expr(None)?;
-        p.symbol(';');
-        if p.at != p.tokens.len() {
-            return Err(invalid("unsupported SQL clause or additional statement"));
-        }
         let join = join.map(|(source, _)| Box::new(source));
         Ok(Ast {
             collection,
@@ -531,9 +541,77 @@ pub(crate) fn parse(sql: &str) -> Result<Ast> {
             order,
             limit,
         })
-    })();
-    result.map_err(|error| {
-        let (start, end) = spans.get(p.at).copied().unwrap_or((sql.len(), sql.len()));
-        at_span(error, start, end)
     })
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum WriteAction {
+    Update(Vec<(String, Expr)>),
+    Delete,
+}
+
+impl WriteAction {
+    pub fn assignments(&self) -> &[(String, Expr)] {
+        match self {
+            Self::Update(assignments) => assignments,
+            Self::Delete => &[],
+        }
+    }
+}
+
+pub(crate) struct WriteAst {
+    pub collection: String,
+    pub predicate: Predicate,
+    pub action: WriteAction,
+}
+
+pub(crate) fn parse_write(sql: &str) -> Result<WriteAst> {
+    statement(sql, |p| {
+        let (collection, action) = if p.word("UPDATE") {
+            let collection = p.ident()?;
+            p.need("SET")?;
+            (collection, WriteAction::Update(p.assignments()?))
+        } else {
+            p.need("DELETE")?;
+            p.need("FROM")?;
+            (p.ident()?, WriteAction::Delete)
+        };
+        p.need("WHERE")?;
+        Ok(WriteAst {
+            collection,
+            predicate: p.predicate(0, 0, None)?,
+            action,
+        })
+    })
+}
+
+impl Parser {
+    fn assignments(&mut self) -> Result<Vec<(String, Expr)>> {
+        let mut assignments = Vec::new();
+        let mut names = BTreeSet::new();
+        loop {
+            let name = self.ident()?;
+            if name == "_key" || !names.insert(name.clone()) {
+                return Err(invalid(
+                    "cannot assign the primary key or assign a field twice",
+                ));
+            }
+            if self.tokens.get(self.at) != Some(&Token::Op(Compare::Eq)) {
+                return Err(invalid("expected = after a top-level stored field"));
+            }
+            self.at += 1;
+            let rhs = self.expr(None)?;
+            if !matches!(rhs, Expr::Param(_) | Expr::Literal(_)) {
+                return Err(invalid("SET requires a named parameter or a literal"));
+            }
+            assignments.push((name, rhs));
+            if assignments.len() > 64 {
+                return Err(invalid("at most 64 SET assignments"));
+            }
+            if !self.symbol(',') {
+                break;
+            }
+        }
+        Ok(assignments)
+    }
 }

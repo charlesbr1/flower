@@ -697,6 +697,7 @@ impl Driver {
         let views = objects.len();
         let manifest = BackupManifest {
             version: MANIFEST_VERSION,
+            value_format: Some(flower_cluster::compat::compatibility().value_format),
             backup_id: backup_id.clone(),
             created_ms: now_ms(),
             covered_index: covered,
@@ -2389,6 +2390,14 @@ impl Driver {
         manifest: &BackupManifest,
         group_path: &Path,
     ) -> Result<Vec<SpooledView>, BackupError> {
+        let local = flower_cluster::compat::compatibility().value_format;
+        if let Some(source) = manifest.value_format
+            && source != local
+        {
+            return Err(BackupError::Refused(format!(
+                "backup value format {source} does not match local value format {local}"
+            )));
+        }
         let dir = match group_path.parent() {
             Some(dir) if !dir.as_os_str().is_empty() => dir,
             _ => Path::new("."),

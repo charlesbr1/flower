@@ -115,7 +115,9 @@ Candidates count physical committed and staged entries, including hidden rows
 and entries shadowed by the overlay. The fourth argument bounds distinct
 targets from 1 through the candidate ceiling, inclusive. Temporary key lists,
 input, updated rows and old/new secondary index entries consume the logical
-byte and work budgets. Exhausting
+byte and work budgets. If escaped strings or formatted numbers make an
+UPDATE row larger on the wire than its reservation, the host charges the
+extra bytes as it encodes the row. Exhausting
 a statement ceiling returns `SQL_BUDGET`. A caught statement failure discards
 the whole batch and retains outside writes, dependencies and fuel charges.
 Fatal invocation errors abort the mutation. Settlement sees the entire batch.
@@ -429,7 +431,9 @@ key, including absence. Equality reads record the whole index bucket plus every
 record probed: entering/leaving the bucket invalidates the result, and so does a
 change to a non-indexed projected/predicate field. Other buckets do not invalidate
 it unless a policy lookup observes them. Dependencies are registered before reads,
-so cached budget failures repair when relevant data changes. A NULL required
+so cached budget failures repair when relevant data changes. A selector whose
+encoded key already exceeds the ceiling fails before any lookup and records no
+data dependency. A NULL required
 selector can produce an empty result without observing collection data. No path
 narrows its dependency by output limit. Policy lookups retain their own
 dependencies. Reads see staged inserts, replacements, index-bucket moves and
@@ -444,18 +448,23 @@ executes reads; the engine manifest loader rebinds at deployment.
 Host operations 35/36, named plans, scoped SDK endpoints and decimal schemas
 were introduced in **state_machine 10**. Indexed UPDATE introduced contract
 **0x5701** and DELETE introduced **0x5702**. Contract **0x5703** revised
-exact-access proofs, work accounting and fatal mutation outcomes. The current
-write contract is **0x5704** with **raft_wire 7**. Peers must agree on binding
-and UPDATE schema validation as well as which trigger and retention effects
-an explicit settle or savepoint can publish.
+exact-access proofs, work accounting and fatal mutation outcomes. Contract
+**0x5704** revised schema validation and rollback of trigger and retention
+effects. The current write contract is **0x5705** with **raft_wire 7**. It
+accounts for the encoded UPDATE row, checks historical selector types and
+revalidates references when a hook stages another change in a later round.
 The protocol keeps durable partition plans and transaction footprints
 with certified derived sources and precise receipt, timer and queue conflicts.
 Peer handshakes reject older members; deployments must not run in mixed
 groups. Storage-contract checks reject files claimed by earlier state machines.
 Use the existing backup/restore procedure into a fresh directory for a contract
-change; do not rewrite a file's marker. No index/record codec changed:
-`value_format` remains 4 and the snapshot format is unchanged. No automatic
-in-place contract upgrade or index migration is introduced here.
+change. The snapshot layout is unchanged. The reported `value_format` now
+distinguishes the default JSON number decoder (4) from serde_json's
+`float_roundtrip` decoder (5). Cargo can enable the latter through another
+package, including a workspace build with flower-bench. The two decoders can
+produce different physical secondary-index keys for the same stored number.
+Members and new backups require a matching value format. For backups made
+before the format was recorded, restore with the same decoder as the source.
 
 ## Next increments and acceptance conditions
 

@@ -216,7 +216,9 @@ pub fn compatibility() -> &'static Compatibility {
         // accounting, and fatal errors take precedence over a guest failure.
         // 0x5704: unambiguous bounded write selectors, post-image pattern
         // checks, and transactional settlement of triggers and retention.
-        state_machine: 0x5704,
+        // 0x5705: historical selector types, encoded UPDATE byte ceilings,
+        // and foreign-key validation on every new settlement round.
+        state_machine: 0x5705,
         snapshot_format: SYNC_SNAPSHOT_VERSION,
         // 2: `$queue` rows split into ready (scope, priority, turn,
         // due), waiting, claimed, dead and completed classes under a
@@ -228,7 +230,18 @@ pub fn compatibility() -> &'static Compatibility {
         // (`flower_engine::storage::codec::OutcomeTime`) behind a flag.
         // 4: the time follows the code identity with no flag, and the
         // decoder refuses format 3's flag as corrupt.
-        value_format: 4,
+        // Cargo can unify serde_json's float_roundtrip feature through another
+        // dependency. Identical record bytes can then produce different
+        // numeric index keys. Identify the decoder actually linked into the
+        // engine, even when the final application selected the feature.
+        value_format: match flower_engine::json::canonicalize(b"1.9999999999999998")
+            .expect("valid numeric storage-format probe")
+            .as_slice()
+        {
+            b"2" => 4,
+            b"1.9999999999999998" => 5,
+            other => panic!("unrecognized numeric storage format: {other:?}"),
+        },
         // flower-engine pins wasmtime exactly: bump with it.
         guest_runtime: "wasmtime-49.0.0".to_string(),
         build: env!("CARGO_PKG_VERSION").to_string(),
@@ -248,7 +261,7 @@ mod tests {
     #[test]
     fn members_must_support_every_write_plan_the_group_can_deploy() {
         let current = compatibility();
-        for previous in [12, 0x5701, 0x5702, 0x5703] {
+        for previous in [12, 0x5701, 0x5702, 0x5703, 0x5704] {
             let other = Compatibility {
                 state_machine: previous,
                 ..current.clone()
@@ -293,6 +306,27 @@ mod tests {
     }
 
     #[test]
+    fn value_format_distinguishes_the_effective_numeric_index_codec() {
+        use flower_engine::json::canonicalize;
+        // The two supported serde_json configurations round this stored field
+        // to different numbers, which become different physical index keys.
+        let component = canonicalize(b"1.9999999999999998").unwrap();
+        let (expected, other) = match component.as_slice() {
+            b"2" => (4, 5),
+            b"1.9999999999999998" => (5, 4),
+            _ => panic!("unrecognized numeric index encoding {component:?}"),
+        };
+        let current = compatibility();
+        assert_eq!(current.value_format, expected);
+        let different = Compatibility {
+            value_format: other,
+            ..current.clone()
+        };
+        assert!(!current.compatible_with(&different));
+        assert_ne!(current.stored(), different.stored());
+    }
+
+    #[test]
     fn the_value_format_names_the_stored_outcome_layout() {
         // A change to how derived outcomes encode, stored and in
         // patches, must bump `value_format`: this is the layout the
@@ -311,10 +345,8 @@ mod tests {
         layout.push(0x02);
         layout.extend_from_slice(&5u64.to_be_bytes());
         layout.extend_from_slice(b"v");
-        assert_eq!(
-            (compatibility().value_format, encode_outcome(&outcome)),
-            (4, layout)
-        );
+        assert!(matches!(compatibility().value_format, 4 | 5));
+        assert_eq!(encode_outcome(&outcome), layout);
     }
 
     #[test]

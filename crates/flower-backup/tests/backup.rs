@@ -125,6 +125,85 @@ async fn backup_restore_roundtrip() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn restore_checks_the_sealed_value_format_and_preserves_unmarked_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Driver::local_store(dir.path()).unwrap();
+    let keystore = dir.path().join("keystore.json");
+    let driver = Driver::new(
+        store.clone(),
+        &keystore,
+        kek(),
+        Arc::new(tokio::sync::Mutex::new(fixture(dir.path()))),
+        LogStore::open(&dir.path().join("source-raft.redb")).unwrap(),
+        builder(),
+    )
+    .unwrap();
+    let backup = driver.backup_now().await.unwrap();
+    let key = BackupKey::open(&keystore, kek()).unwrap();
+    let read = |name: &str| -> serde_json::Value {
+        let sealed = std::fs::read(dir.path().join(name)).unwrap();
+        serde_json::from_slice(&key.open_sealed(&sealed).unwrap()).unwrap()
+    };
+    let write = |manifest: &serde_json::Value| {
+        let (_, sealed) = key
+            .seal_current(&serde_json::to_vec(manifest).unwrap())
+            .unwrap();
+        std::fs::write(dir.path().join(&backup.manifest), sealed).unwrap();
+    };
+    let local = flower_cluster::compat::compatibility().value_format;
+    let other = if local == 4 { 5 } else { 4 };
+    let mut manifest = read(&backup.manifest);
+    assert_eq!(manifest["value_format"], local);
+    manifest["value_format"] = other.into();
+    write(&manifest);
+
+    // A format mismatch must win even when the first view cannot be read.
+    let view = dir
+        .path()
+        .join(manifest["objects"][0]["name"].as_str().unwrap());
+    let held = dir.path().join("withheld-view");
+    std::fs::rename(&view, &held).unwrap();
+    let target_dir = tempfile::tempdir().unwrap();
+    let group = target_dir.path().join("group.redb");
+    let raft = target_dir.path().join("raft.redb");
+    std::fs::write(&group, b"previous group").unwrap();
+    std::fs::write(&raft, b"previous raft").unwrap();
+    let error = driver
+        .restore_backup(&group, &backup.manifest)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, BackupError::Refused(message) if message.contains(&format!("value format {other}")))
+    );
+    assert_eq!(std::fs::read(&group).unwrap(), b"previous group");
+    assert_eq!(std::fs::read(&raft).unwrap(), b"previous raft");
+
+    std::fs::rename(held, view).unwrap();
+    manifest.as_object_mut().unwrap().remove("value_format");
+    write(&manifest);
+    driver
+        .restore_backup(&group, &backup.manifest)
+        .await
+        .unwrap();
+    assert_eq!(
+        GroupStore::open(&group)
+            .unwrap()
+            .begin_read()
+            .unwrap()
+            .meta_u64(b"db", meta::REVISION)
+            .unwrap(),
+        2
+    );
+
+    key.rotate().unwrap();
+    let offline = Driver::offline(store, &keystore, kek(), builder()).unwrap();
+    assert_eq!(offline.reencrypt(1).await.unwrap().manifests, 1);
+    let restored = offline.restore_latest(&group).await.unwrap();
+    assert_ne!(restored.manifest, backup.manifest);
+    assert!(read(&restored.manifest).get("value_format").is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn rotation_reencrypt_retire() {
     let dir = tempfile::tempdir().unwrap();
     let engine = fixture(dir.path());

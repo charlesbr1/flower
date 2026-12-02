@@ -3098,6 +3098,40 @@ async fn wider_legacy_archive_preserves_an_authenticated_range_after_compaction(
     assert_eq!(restored[0].sha256, direct[0].sha256);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn orphan_collection_preserves_uploaded_views_until_manifest_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Hooked::default());
+    let keys = dir.path().join("archive.keys");
+    let online = Driver::new(
+        store.clone(),
+        &keys,
+        kek(),
+        Arc::new(tokio::sync::Mutex::new(fixture(dir.path()))),
+        LogStore::open(&dir.path().join("raft.redb")).unwrap(),
+        builder(),
+    )
+    .unwrap();
+    let offline = Driver::offline(store.clone(), &keys, kek(), builder()).unwrap();
+    store.pause_next_put("flower-backup/v1/manifest/");
+    let (published, collected) = tokio::join!(online.backup_now(), async {
+        store.paused.notified().await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let result = offline
+            .gc_orphans_older_than(Duration::from_millis(1))
+            .await;
+        store.resume.notify_one();
+        result
+    });
+    let backup = published.unwrap();
+    let collected = collected.unwrap();
+    offline
+        .restore_backup(&restore_target(dir.path(), "reopened"), &backup.manifest)
+        .await
+        .unwrap();
+    assert_eq!(collected.deleted, 0);
+}
+
 #[tokio::test]
 async fn retirement_without_superseded_keys_skips_the_archive_inventory() {
     let dir = tempfile::tempdir().unwrap();

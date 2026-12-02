@@ -1777,16 +1777,28 @@ impl Driver {
     /// only they reference, unreferenced view objects older than
     /// `grace`, and segments whose range another segment of the same
     /// history contains. Fresh unreferenced views are spared because a
-    /// backup or re-encryption uploads views before the manifest
-    /// naming them; a zero grace collects regardless of age and is
-    /// only safe while nothing else writes.
+    /// backup or re-encryption uploads views before the manifest naming them.
+    /// Pending publications also protect older uploads. Zero grace is reserved
+    /// for offline cleanup after every writer and store request has stopped.
     pub async fn gc_orphans_older_than(&self, grace: Duration) -> Result<GcSummary, BackupError> {
+        // List candidate views before checking intents. Each candidate's writer
+        // is then either still pinned or visible in the subsequent manifest listing.
+        let now = now_ms();
+        let grace_ms = as_ms(grace);
+        let mut candidates = self.list_meta(&format!("{PREFIX}/obj")).await?;
+        candidates.retain(|meta| now.saturating_sub(modified_ms(meta)) >= grace_ms);
+        if !grace.is_zero()
+            && !candidates.is_empty()
+            && crate::key_use::has_pending(self.store.as_ref()).await?
+        {
+            candidates.clear();
+        }
         let all = self.list_all_manifests().await?;
         let superseded: HashSet<&str> = all
             .iter()
             .filter_map(|(_, manifest)| manifest.supersedes.as_deref())
             .collect();
-        let live_objects: HashSet<&str> = all
+        let mut accounted: HashSet<&str> = all
             .iter()
             .filter(|(name, _)| !superseded.contains(name.as_str()))
             .flat_map(|(_, manifest)| manifest.objects.iter().map(|object| object.name.as_str()))
@@ -1799,21 +1811,15 @@ impl Driver {
             self.delete(name).await?;
             deleted += 1;
             for object in &manifest.objects {
-                if !live_objects.contains(object.name.as_str()) {
+                if accounted.insert(object.name.as_str()) {
                     self.delete(&object.name).await?;
                     deleted += 1;
                 }
             }
         }
-        let now = now_ms();
-        let grace_ms = as_ms(grace);
-        for meta in self.list_meta(&format!("{PREFIX}/obj")).await? {
+        for meta in candidates {
             let name = meta.location.to_string();
-            if live_objects.contains(name.as_str()) {
-                continue;
-            }
-            let modified = modified_ms(&meta);
-            if !grace.is_zero() && now.saturating_sub(modified) < grace_ms {
+            if accounted.contains(name.as_str()) {
                 continue;
             }
             self.delete(&name).await?;

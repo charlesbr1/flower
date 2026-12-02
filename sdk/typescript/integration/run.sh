@@ -63,4 +63,6 @@ FLOWER_ADMIN_TOKEN="$admin" "$cli" deploy --db sdk --module provider --wasm "$te
 cd sdk/typescript
 export FLOWER_TEST_BEARER
 FLOWER_TEST_BEARER=$(FLOWER_ADMIN_TOKEN="$admin" node integration/provision.mjs)
-node --test "$temp/consumer/calls.test.mjs"
+export FLOWER_TEST_ENTRY
+FLOWER_TEST_ENTRY=$(cd "$temp/consumer" && node --input-type=module -e 'console.log(import.meta.resolve("@flower-local/browser"))')
+node --test --test-concurrency=1 "$temp/consumer/calls.test.mjs" integration/browser.test.mjs

@@ -58,6 +58,19 @@ pub enum GroupStatus {
     Removed,
 }
 
+/// Root's reservation for draining one coordinator, and the certified
+/// group-log position once removal commits. Old catalog rows have no proof.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ReceiptDrain {
+    #[serde(with = "uid")]
+    pub uid: u64,
+    #[serde(with = "uid")]
+    pub revision: u64,
+    pub op: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal: Option<u64>,
+}
+
 /// One group, as the catalog lists it.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct GroupEntry {
@@ -77,6 +90,22 @@ pub struct GroupEntry {
     pub op: String,
     /// When it was created, ms since the epoch.
     pub created_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt_drain: Option<ReceiptDrain>,
+}
+
+impl GroupEntry {
+    /// This group's terminal log certified that no coordinator outcome or
+    /// preparation remained. An older unchecked removal cannot prove a miss.
+    pub fn receipt_drain_proven(&self) -> bool {
+        self.status == GroupStatus::Removed
+            && self.receipt_drain.as_ref().is_some_and(|proof| {
+                proof.uid == self.uid
+                    && proof.op == self.op
+                    && proof.revision > 0
+                    && proof.terminal.is_some_and(|index| index > 0)
+            })
+    }
 }
 
 /// A partition's lifecycle in the catalog.
@@ -488,6 +517,7 @@ fn step(write: &WriteTxn, change: &CatalogChange, now_ms: u64) -> Result<Step> {
                 founder: None,
                 op: op.clone(),
                 created_ms: now_ms,
+                receipt_drain: None,
             };
             put(write, &key(GROUP_PREFIX, group), &entry)?;
             management::spread(write, &entry)?;

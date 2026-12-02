@@ -372,6 +372,8 @@ struct Hooked {
     paused: tokio::sync::Notify,
     /// Lets the paused put proceed.
     resume: tokio::sync::Notify,
+    /// Simulate a backend that cannot identify object versions on HEAD.
+    omit_identity: AtomicBool,
     /// Whether every delete fails, as without delete permission.
     fail_deletes: AtomicBool,
     /// Whether multipart uploads never finish a part after their first.
@@ -499,7 +501,13 @@ impl object_store::ObjectStore for Hooked {
             self.paused.notify_one();
             self.resume.notified().await;
         }
-        self.inner.get_opts(location, options).await
+        let omit = options.head && self.omit_identity.load(SeqCst);
+        let mut result = self.inner.get_opts(location, options).await?;
+        if omit {
+            result.meta.e_tag = None;
+            result.meta.version = None;
+        }
+        Ok(result)
     }
 
     fn delete_stream(
@@ -2682,6 +2690,76 @@ async fn distributed_segment_contents_remain_pinned_across_retries_and_earlier_f
     assert_eq!(old[0].object, legacy);
     assert_eq!(old[0].sha256, reference.sha256);
     driver.read_recovery_segment(&old[0]).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn recovery_fingerprints_recheck_old_views_controls_and_segments() {
+    use flower_backup::driver::capture::RecoveryRange;
+    use flower_cluster::group::GroupId;
+    use flower_cluster::statemachine::CLUSTER_DB;
+
+    let history = History::record(&[&[("a", "base")], &[("b", "next")]]).await;
+    let logs = history.logs();
+    let store = Arc::new(Hooked::default());
+    let root = GroupId::root();
+    {
+        let captured = GroupStore::open(&history.phases[0].0).unwrap();
+        let write = captured.begin_write().unwrap();
+        write
+            .set_meta(CLUSTER_DB, b"txn_key\0receipt", b"old")
+            .unwrap();
+        write.commit().unwrap();
+    }
+    let old_driver = history.driver_over(0, store.clone(), &logs);
+    let old = old_driver.capture_recovery_base(&root).await.unwrap();
+    let driver = history.driver_over(1, store.clone(), &logs);
+    let new = driver.capture_recovery_base(&root).await.unwrap();
+    let range = RecoveryRange {
+        group: root.clone(),
+        incarnation: history.incarnation,
+        after: old.probe.index,
+        through: new.probe.index,
+    };
+    let segments = driver.capture_recovery_range(&root, &range).await.unwrap();
+    let ids = driver.recovery_fingerprints(&old, &segments).await.unwrap();
+    assert_eq!(
+        ids,
+        driver.recovery_fingerprints(&old, &segments).await.unwrap()
+    );
+    assert!(ids.contains_key(&old.manifest));
+    let segment = &segments[0].object;
+    assert!(ids.contains_key(segment));
+    let view = ids.keys().find(|k| k.contains("/view/")).unwrap();
+    let control = ids.keys().find(|k| k.contains("/control/")).unwrap();
+    let path = ObjPath::from(view.as_str());
+    let bytes = store.get(&path).await.unwrap().bytes().await.unwrap();
+    let clipped = bytes.slice(..bytes.len() - 1);
+    store.put(&path, clipped.into()).await.unwrap();
+    let changed = driver.recovery_fingerprints(&old, &segments).await.unwrap();
+    assert_ne!(ids[view], changed[view]);
+    assert!(driver.verify_recovery_base(&old).await.is_err());
+    store.put(&path, bytes.into()).await.unwrap();
+    for missing in [view, control, segment] {
+        let path = ObjPath::from(missing.as_str());
+        let saved = store.get(&path).await.unwrap().bytes().await.unwrap();
+        store.delete(&path).await.unwrap();
+        let err = driver
+            .recovery_fingerprints(&old, &segments)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains(missing), "{err}");
+        driver.recovery_fingerprints(&new, &[]).await.unwrap();
+        store.put(&path, saved.into()).await.unwrap();
+    }
+    store.omit_identity.store(true, SeqCst);
+    assert!(
+        driver
+            .recovery_fingerprints(&old, &segments)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("full verification required")
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -3,6 +3,7 @@
 //! The caller certifies a vector of group positions before publication.
 
 use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -13,6 +14,7 @@ use flower_engine::engine::Engine;
 use flower_engine::storage::keys::{decode_record_suffix, encode_db};
 use flower_engine::storage::{ReadTxn, SnapshotTable};
 use flower_engine::txn::is_recovery_row;
+use futures::{StreamExt, TryStreamExt, stream};
 use object_store::{ObjectStoreExt, path::Path as ObjPath};
 use openraft::EntryPayload;
 use serde::{Deserialize, Serialize};
@@ -661,6 +663,45 @@ impl Driver {
             return Err(format(format!("invalid recovery base {}", base.manifest)));
         }
         Ok(image)
+    }
+
+    /// Reopen the authenticated manifest and HEAD every exact component.
+    /// A caller may reuse a previous full verification only while all of the
+    /// fingerprints stay unchanged. A fingerprint is store metadata, never a
+    /// substitute for the initial authentication or the final replay.
+    pub async fn recovery_fingerprints(
+        &self,
+        base: &RecoveryBase,
+        segments: &[RecoverySegment],
+    ) -> Result<BTreeMap<String, String>, BackupError> {
+        let bytes = self
+            .get_sealed(&base.manifest)
+            .await
+            .map_err(|error| error.component(&base.manifest))?;
+        let image = Self::decode_recovery_base(base, &bytes)?;
+        let names: BTreeSet<_> = std::iter::once(base.manifest.clone())
+            .chain(image.views.objects.into_iter().map(|view| view.name))
+            .chain(image.controls.into_iter().map(|page| page.object))
+            .chain(segments.iter().map(|segment| segment.object.clone()))
+            .collect();
+        stream::iter(names)
+            .map(|name| async move {
+                let path = ObjPath::from(name.as_str());
+                let meta = self.store.head(&path).await
+                    .map_err(|error| super::store_error(error).component(&name))?;
+                let version = meta.version.as_deref().filter(|v| !v.is_empty() && *v != "null");
+                let etag = meta.e_tag.as_deref().filter(|v| !v.is_empty() && !v.starts_with("W/"));
+                if meta.location != path || (version.is_none() && etag.is_none()) {
+                    return Err(refused(format!("{name}: store returned no reliable object identity; full verification required")));
+                }
+                let identity = serde_json::to_string(&(
+                    meta.size, version, etag, meta.last_modified.timestamp(),
+                    meta.last_modified.timestamp_subsec_nanos()
+                )).map_err(format)?;
+                Ok((name, identity))
+            })
+            .buffer_unordered(8)
+            .try_collect().await
     }
 
     /// Check the sealed manifest, the key headers, and exact stored sizes of

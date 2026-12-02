@@ -39,7 +39,7 @@ use crate::json::{parse_value, render};
 use crate::patch::{apply_index, apply_record, install_derived};
 use crate::retry::{FailureData, HASH_LEN, Outcome, Receipt};
 use crate::runtime::CallKind;
-use crate::session::{CallerKind, Invocation, StagedOp};
+use crate::session::{CallerKind, Invocation, Staged, StagedOp};
 use crate::storage::codec::decode_outcome;
 use crate::storage::keys::decode_derived_key;
 use crate::storage::{GroupStore, IndexEntry, ReadTxn, ScanRange, WriteTxn, meta};
@@ -1072,7 +1072,7 @@ fn rounds(host: &mut Host, write: Option<&WriteTxn>) -> OpResult<()> {
         if let Some(write) = write.filter(|_| len > applied) {
             apply_slice(host, write, applied, len)?;
         }
-        let (touches, index_touches) = gather_slice(host, applied, len)?;
+        let (touches, index_touches) = gather_slice(&host.session.staged, applied, len)?;
         applied = len;
         let fresh: Vec<RecordChange> = touches
             .into_iter()
@@ -1153,20 +1153,29 @@ fn drain_caches(host: &mut Host, write: &WriteTxn) -> OpResult<()> {
 /// Collect one journal slice's touched records (deduplicated, with final
 /// after-images from the overlay) and index deltas.
 fn gather_slice(
-    host: &Host,
+    staged: &Staged,
     from: usize,
     to: usize,
 ) -> OpResult<(Vec<RecordChange>, Vec<IndexChange>)> {
-    let mut keys: HashSet<(u32, Vec<u8>)> = HashSet::new();
-    let mut index: HashSet<IndexChange> = HashSet::new();
-    for op in &host.session.staged.journal()[from..to] {
+    // A trigger can observe what an earlier trigger wrote. Emit changes in
+    // journal order, using the sets only for membership, never for iteration.
+    let mut keys = HashSet::new();
+    let mut entries = HashSet::new();
+    let mut records = Vec::new();
+    let mut indexes = Vec::new();
+    for op in &staged.journal()[from..to] {
         match op {
             StagedOp::Record {
                 collection,
                 key,
                 value: _,
             } => {
-                keys.insert((*collection, key.clone()));
+                if keys.insert((*collection, key)) {
+                    let after = staged
+                        .staged_record(*collection, key)
+                        .ok_or_else(|| Error::corrupt("staged journal diverged from overlay"))?;
+                    records.push((*collection, key.clone(), after));
+                }
             }
             StagedOp::Index {
                 index: id,
@@ -1174,20 +1183,13 @@ fn gather_slice(
                 primary,
                 present: _,
             } => {
-                index.insert((*id, components.clone(), primary.clone()));
+                if entries.insert((*id, components, primary)) {
+                    indexes.push((*id, components.clone(), primary.clone()));
+                }
             }
         }
     }
-    let mut records = Vec::with_capacity(keys.len());
-    for (collection, key) in keys {
-        let after = host
-            .session
-            .staged
-            .staged_record(collection, &key)
-            .ok_or_else(|| Error::corrupt("staged journal diverged from overlay"))?;
-        records.push((collection, key, after));
-    }
-    Ok((records, index.into_iter().collect()))
+    Ok((records, indexes))
 }
 
 /// Mid-execution fixpoint: invalidate derived values touched by staged
@@ -1195,13 +1197,23 @@ fn gather_slice(
 /// until the journal stabilizes. Fuel bounds the loop: every iteration
 /// stages through trigger invocations that spend fuel.
 pub(crate) fn settle(host: &mut Host) -> OpResult<()> {
+    if host.session.staged.settled() >= host.session.staged.journal().len() {
+        return Ok(());
+    }
+    host.session.push_settlement_savepoint();
+    let result = settle_pending(host);
+    host.session.pop_savepoint(result.is_err());
+    result
+}
+
+fn settle_pending(host: &mut Host) -> OpResult<()> {
     loop {
         let from = host.session.staged.settled();
         let len = host.session.staged.journal().len();
         if from >= len {
             break;
         }
-        let (records, indexes) = gather_slice(host, from, len)?;
+        let (records, indexes) = gather_slice(&host.session.staged, from, len)?;
         host.session.staged.set_settled(len);
         host.invalidate(&records, &indexes)?;
         host.retain_each(&records)?;
@@ -1526,32 +1538,40 @@ fn target_has(host: &Host, module: &str, target: &str, key: &[u8]) -> OpResult<b
 /// the target collection.
 fn target_has_prefix(host: &Host, module: &str, target: &str, key: &[u8]) -> OpResult<bool> {
     let row_key = parse_value(key)?;
-    for candidate in prefix_candidates(&row_key) {
-        let candidate =
-            render(&candidate).map_err(|_| Error::corrupt("key prefix does not render"))?;
-        if target_has(host, module, target, &candidate)? {
+    match &row_key {
+        Value::Array(items) => any_array_prefix(items, |key| target_has(host, module, target, key)),
+        _ => target_has(host, module, target, &render(&row_key)?),
+    }
+}
+
+/// Probe canonical array prefixes in order, then the scalar first element.
+/// Keep one growing key and stop rendering elements as soon as a parent exists.
+fn any_array_prefix<'a>(
+    items: impl IntoIterator<Item = &'a Value>,
+    mut exists: impl FnMut(&[u8]) -> OpResult<bool>,
+) -> OpResult<bool> {
+    let mut prefix = b"[]".to_vec();
+    if exists(&prefix)? {
+        return Ok(true);
+    }
+    let mut first_scalar = None;
+    for (i, item) in items.into_iter().enumerate() {
+        prefix.pop();
+        if i > 0 {
+            prefix.push(b',');
+        }
+        prefix.extend(render(item)?);
+        if i == 0 && !matches!(item, Value::Array(_)) {
+            first_scalar = Some(prefix.len());
+        }
+        prefix.push(b']');
+        if exists(&prefix)? {
             return Ok(true);
         }
     }
-    Ok(false)
-}
-
-/// Every key that [`match_prefix`] accepts as a prefix of `key`.
-fn prefix_candidates(key: &Value) -> Vec<Value> {
-    match key {
-        Value::Array(items) => {
-            let mut candidates: Vec<Value> = (0..=items.len())
-                .map(|len| Value::Array(items[..len].to_vec()))
-                .collect();
-            if let Some(first) = items
-                .first()
-                .filter(|first| !matches!(first, Value::Array(_)))
-            {
-                candidates.push(first.clone());
-            }
-            candidates
-        }
-        other => vec![other.clone()],
+    match first_scalar {
+        Some(end) => exists(&prefix[1..end]),
+        None => Ok(false),
     }
 }
 
@@ -1980,6 +2000,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn settlement_keeps_first_touch_order_and_reads_the_final_images() {
+        let mut staged = Staged::default();
+        let keys = [8, 1, 7, 2, 6, 3, 5, 4];
+        for key in keys {
+            staged.stage_record(1, vec![key], None);
+            staged.stage_index(2, vec![vec![3]], vec![key], false);
+        }
+        for key in keys.into_iter().rev() {
+            staged.stage_record(1, vec![key], Some(vec![key]));
+            staged.stage_index(2, vec![vec![3]], vec![key], true);
+        }
+        let (rows, indexes) = gather_slice(&staged, 0, staged.journal().len()).unwrap();
+        assert_eq!(rows, keys.map(|k| (1, vec![k], Some(vec![k]))));
+        assert_eq!(indexes, keys.map(|k| (2, vec![vec![3]], vec![k])));
+    }
+
+    #[test]
     fn prefixes_match_structurally() {
         let array = |items: Vec<Value>| Value::Array(items);
         // Array prefixes match element-wise.
@@ -2030,20 +2067,41 @@ mod tests {
     }
 
     #[test]
-    fn prefix_candidates_are_exactly_the_matching_keys() {
-        let t = || Value::String("t".to_string());
-        let key = Value::Array(vec![t(), Value::Number(1.0), Value::Number(2.0)]);
-        let candidates = prefix_candidates(&key);
-        assert_eq!(candidates.len(), 5);
-        for candidate in &candidates {
-            assert!(match_prefix(candidate, &key), "{candidate:?}");
-        }
-        assert!(candidates.contains(&t()));
-        assert!(candidates.contains(&Value::Array(Vec::new())));
-        // Scalar keys are only prefixed by themselves.
-        assert_eq!(prefix_candidates(&t()), vec![t()]);
-        // Nested arrays never act as scalar first elements.
-        let nested = Value::Array(vec![Value::Array(vec![t()])]);
-        assert_eq!(prefix_candidates(&nested).len(), 2);
+    fn array_prefix_probes_preserve_canonical_order_and_stop_at_the_first_parent() {
+        let items = [
+            Value::from("a,]\""),
+            Value::Array(vec![Value::Number(-0.0)]),
+        ];
+        let mut probes = Vec::new();
+        assert!(
+            !any_array_prefix(&items, |bytes| {
+                probes.push(bytes.to_vec());
+                Ok(false)
+            })
+            .unwrap()
+        );
+        let mut expected = (0..=items.len())
+            .map(|len| render(&Value::Array(items[..len].to_vec())).unwrap())
+            .collect::<Vec<_>>();
+        expected.push(render(&items[0]).unwrap());
+        assert_eq!(probes, expected);
+        let mut visited = 0;
+        assert!(
+            any_array_prefix(items.iter().inspect(|_| visited += 1), |bytes| {
+                Ok(bytes == expected[1])
+            })
+            .unwrap()
+        );
+        assert_eq!(visited, 1);
+        let nested = [Value::Array(vec![Value::from("x")])];
+        let mut visited = 0;
+        assert!(
+            !any_array_prefix(&nested, |_| {
+                visited += 1;
+                Ok(false)
+            })
+            .unwrap()
+        );
+        assert_eq!(visited, 2);
     }
 }

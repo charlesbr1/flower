@@ -75,14 +75,19 @@ key as a nonzero integer. Numeric primary-key selectors (including numeric
 tuple components) therefore require another eligible equality. An equality
 to NULL still proves an empty selection. Decimal integer strings also lack
 an exact byte-equality proof.
-Additional predicates run on the policy-visible row. NULL comparison follows
+Each index name on the target collection must identify a single list of
+components. Additional predicates run on the policy-visible row. NULL comparison follows
 the read dialect. A partial composite prefix alone, a collection scan, joins
 and subqueries fail deployment. SET accepts a list of distinct stored,
 top-level fields and a named parameter or literal per field. The primary key is
 immutable. Parameter types must fit the target schema, including nullability,
-bounds and structural constraints. String patterns used by write parameters
-and assigned literals are compiled at deployment. A plan admits up to 64
-patterns of at most 4 KiB each with 1 MiB of compiled automata. Unsupported
+bounds and structural constraints. The host compiles parameter patterns and,
+for UPDATE, the collection's key and value patterns at deployment. UPDATE
+checks the entire resulting row, including untouched fields and the stored
+key, against the active schema. An unchanged field can therefore cause a
+schema error after redeployment. DELETE can still remove that row under its
+ordinary admission rules. A plan admits up to 64 patterns of at most 4 KiB
+each with 1 MiB of compiled automata. Unsupported
 patterns fail deployment.
 
 `run` returns the number of distinct visible rows directly matched and admitted
@@ -98,7 +103,10 @@ probes use the remaining invocation fuel. Cascaded deletes carry this accounting
 through later settlement rounds. Watches observe the committed result. A keyed
 retry replays the original count.
 The host freezes targets in canonical key-byte order before staging the first
-change. Selection sees earlier writes in the same mutation. A missing key or
+change. Within each settlement round, triggers process changed rows in journal
+order, once per row and final image. A failed explicit settle rolls back its
+callback effects. Rolling back a nested call also restores the pending trigger
+and retention work for writes that preceded it. Selection sees earlier writes in the same mutation. A missing key or
 empty index bucket registers a read dependency for conflict detection.
 Each row goes through ordinary write admission, field policy, validation and
 index maintenance. Untargeted hidden fields retain their stored values.
@@ -435,9 +443,11 @@ executes reads; the engine manifest loader rebinds at deployment.
 
 Host operations 35/36, named plans, scoped SDK endpoints and decimal schemas
 were introduced in **state_machine 10**. Indexed UPDATE introduced contract
-**0x5701** and DELETE introduced **0x5702**. The current write contract is
-**0x5703** with **raft_wire 7**. Peers must agree on exact-access proofs at
-deployment, on work charged to a batch, and on fatal mutation outcomes.
+**0x5701** and DELETE introduced **0x5702**. Contract **0x5703** revised
+exact-access proofs, work accounting and fatal mutation outcomes. The current
+write contract is **0x5704** with **raft_wire 7**. Peers must agree on binding
+and UPDATE schema validation as well as which trigger and retention effects
+an explicit settle or savepoint can publish.
 The protocol keeps durable partition plans and transaction footprints
 with certified derived sources and precise receipt, timer and queue conflicts.
 Peer handshakes reject older members; deployments must not run in mixed

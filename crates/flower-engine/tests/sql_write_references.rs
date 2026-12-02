@@ -51,6 +51,17 @@ mod app {
     // image. Two registrations let us distinguish direct and cascaded deletes.
     fn keep(ctx: &mut Ctx<'_, '_>, deletion: &DeletedRow) -> Result<()> {
         let id = String::decode(deletion.key.clone())?;
+        if deletion.collection == "parents"
+            && id == "c"
+            && ctx
+                .get(CollectionRef::local("audit"), &Value::from("hold"))?
+                .is_some()
+        {
+            return Err(flower_sdk::fail(
+                "retention_blocked",
+                "archive temporarily held",
+            ));
+        }
         let key = Value::from(format!("archive/{}/{id}", deletion.collection));
         ctx.set(CollectionRef::local("audit"), &key, deletion.value.clone())
     }
@@ -153,6 +164,45 @@ mod app {
         }
         Ok(direct)
     }
+    fn settle(ctx: &mut MutationCtx<'_, '_>) -> Result<()> {
+        ctx.host_op(flower_sdk::HostOp::Settle, Value::Array(Vec::new()))?;
+        Ok(())
+    }
+
+    #[mutation]
+    pub fn revert_after_settle(ctx: &mut MutationCtx<'_, '_>) -> Result<()> {
+        settle(ctx)?;
+        Err(flower_sdk::fail("revert", "undo this nested call"))
+    }
+
+    #[mutation]
+    pub fn settled_delete(ctx: &mut MutationCtx<'_, '_>, hold: bool) -> Result<bool> {
+        if hold {
+            Audit::set(ctx, &"hold".into(), &Value::Bool(true))?;
+        }
+        DELETE.run(
+            ctx,
+            &Group {
+                group: "outside".into(),
+            },
+        )?;
+        if hold {
+            // The final commit must still enforce the unsuccessful hook.
+            let error = settle(ctx).unwrap_err();
+            assert_eq!(error.code, "retention_blocked");
+            return Ok(false);
+        }
+        let args = Value::Object(Default::default());
+        let reverted = ctx.try_mutation("app", "revert_after_settle", &args);
+        assert!(
+            matches!(reverted, Ok(flower_sdk::CallOutcome::Failure(failure)) if failure.code == "revert")
+        );
+        let key = "archive/parents/c".into();
+        assert!(Audit::get(ctx, &key)?.is_none());
+        settle(ctx)?;
+        Ok(Audit::get(ctx, &key)?.is_some())
+    }
+
     pub static APP: App = App::new(&[
         &Parents,
         &Children,
@@ -162,6 +212,8 @@ mod app {
         &DELETE,
         &SEED,
         &CLEAR,
+        &REVERT_AFTER_SETTLE,
+        &SETTLED_DELETE,
         &CHILD_COUNT,
         &VISIBLE_COUNT,
         &KEEP_PARENTS,
@@ -210,6 +262,41 @@ fn seeded() -> (tempfile::TempDir, Engine) {
         .invoke_mutation(b"db", "app", "seed", &obj(vec![]), &options)
         .unwrap();
     (dir, engine)
+}
+
+#[test]
+fn aborted_settlement_preserves_pending_deletion_hooks() {
+    use flower_engine::engine::PrepareOutcome;
+
+    let (_dir, mut engine) = seeded();
+    let options = MutationOptions::default();
+    let args = |hold| obj(vec![("hold", Value::Bool(hold))]);
+    let prepare = |engine: &mut Engine, hold| {
+        engine.prepare_mutation(b"db", "app", "settled_delete", &args(hold), &options)
+    };
+    let delete = |engine: &mut Engine, hold| {
+        engine.invoke_mutation(b"db", "app", "settled_delete", &args(hold), &options)
+    };
+    assert_eq!(
+        prepare(&mut engine, true).unwrap_err().code,
+        "retention_blocked"
+    );
+    let PrepareOutcome::Patch(prepared) = prepare(&mut engine, false).unwrap() else {
+        panic!("expected successful nested rollback to prepare");
+    };
+    assert_eq!(prepared.outcome.unwrap(), Value::Bool(true));
+    assert_eq!(
+        delete(&mut engine, true).unwrap_err().code,
+        "retention_blocked"
+    );
+    assert!(row(&engine, "parents", "c").is_some());
+    assert_eq!(row(&engine, "audit", "hold"), None);
+    assert_eq!(delete(&mut engine, false).unwrap(), Value::Bool(true));
+    assert!(row(&engine, "parents", "c").is_none());
+    assert_eq!(
+        row(&engine, "audit", "archive/parents/c"),
+        Some(obj(vec![("group", s("outside"))]))
+    );
 }
 
 #[test]

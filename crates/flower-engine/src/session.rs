@@ -173,27 +173,26 @@ struct StagedDerived {
     basis: usize,
 }
 
-/// The state one derived key had before a change inside a savepoint:
-/// rollback restores it exactly, whatever order later changes ran in.
+/// State that cannot be restored by truncating the staged journals.
 #[derive(Clone, Debug)]
-struct DerivedUndo {
-    /// Full `derived` key bytes.
-    key: Vec<u8>,
-    /// The staged outcome, if any.
-    staged: Option<StagedDerived>,
-    /// Whether an eviction was staged.
-    dropped: bool,
+enum MetadataUndo {
+    Derived {
+        key: Vec<u8>,
+        staged: Option<StagedDerived>,
+        dropped: bool,
+    },
+    /// A nested settle may process writes staged before its savepoint.
+    Settlement { settled: usize, retained: usize },
 }
 
-/// A savepoint: journal lengths to truncate back to plus the derived
-/// undo position. Dependency scopes are deliberately not part of
-/// savepoints: reads from failed branches remain dependencies.
+/// A savepoint records journal lengths and the metadata undo position.
+/// Reads from failed branches remain dependencies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Savepoint {
     /// Journal length.
     journal: usize,
-    /// Derived undo-log length.
-    derived_undo: usize,
+    /// Metadata undo-log length.
+    metadata_undo: usize,
     /// Staged receipt count.
     receipts: usize,
     /// Fired-change count.
@@ -213,7 +212,7 @@ pub struct Staged {
     index: BTreeMap<IndexKey, bool>,
     derived: BTreeMap<Vec<u8>, StagedDerived>,
     drops: BTreeSet<Vec<u8>>,
-    derived_undo: Vec<DerivedUndo>,
+    metadata_undo: Vec<MetadataUndo>,
     open_savepoints: usize,
     receipts: Vec<(Vec<u8>, Vec<u8>)>,
     fired: Vec<FiredChange>,
@@ -505,7 +504,7 @@ impl Staged {
         if self.open_savepoints == 0 {
             return;
         }
-        self.derived_undo.push(DerivedUndo {
+        self.metadata_undo.push(MetadataUndo::Derived {
             key: key.to_vec(),
             staged: self.derived.get(key).cloned(),
             dropped: self.drops.contains(key),
@@ -649,7 +648,7 @@ impl Staged {
         self.open_savepoints += 1;
         Savepoint {
             journal: self.journal.len(),
-            derived_undo: self.derived_undo.len(),
+            metadata_undo: self.metadata_undo.len(),
             receipts: self.receipts.len(),
             fired: self.fired.len(),
             deletions: self.deletions.len(),
@@ -661,11 +660,17 @@ impl Staged {
     fn release(&mut self) {
         self.open_savepoints = self.open_savepoints.saturating_sub(1);
         if self.open_savepoints == 0 {
-            self.derived_undo.clear();
+            self.metadata_undo.clear();
         }
     }
 
     fn truncate(&mut self, point: &Savepoint) {
+        // A callback can reject pending work without writing a record or
+        // index. Its metadata still rolls back, while the overlay is intact.
+        if self.journal.len() == point.journal {
+            self.truncate_metadata(point);
+            return;
+        }
         self.journal.truncate(point.journal);
         self.records.clear();
         self.index.clear();
@@ -743,24 +748,35 @@ impl Staged {
 
     fn truncate_metadata(&mut self, point: &Savepoint) {
         self.settled = self.settled.min(point.journal);
-        // Undo newest first, so every derived key ends in the state it
-        // had when the savepoint opened.
-        while self.derived_undo.len() > point.derived_undo {
-            let Some(undo) = self.derived_undo.pop() else {
+        // Undo newest first, including settlement inside a nested call.
+        while self.metadata_undo.len() > point.metadata_undo {
+            let Some(undo) = self.metadata_undo.pop() else {
                 break;
             };
-            match undo.staged {
-                Some(staged) => {
-                    self.derived.insert(undo.key.clone(), staged);
+            match undo {
+                MetadataUndo::Derived {
+                    key,
+                    staged,
+                    dropped,
+                } => {
+                    match staged {
+                        Some(staged) => {
+                            self.derived.insert(key.clone(), staged);
+                        }
+                        None => {
+                            self.derived.remove(&key);
+                        }
+                    }
+                    if dropped {
+                        self.drops.insert(key);
+                    } else {
+                        self.drops.remove(&key);
+                    }
                 }
-                None => {
-                    self.derived.remove(&undo.key);
+                MetadataUndo::Settlement { settled, retained } => {
+                    self.settled = settled;
+                    self.retained = retained;
                 }
-            }
-            if undo.dropped {
-                self.drops.insert(undo.key);
-            } else {
-                self.drops.remove(&undo.key);
             }
         }
         self.receipts.truncate(point.receipts);
@@ -1023,6 +1039,16 @@ impl Invocation {
         self.savepoints.push(point);
     }
 
+    /// Keep a settlement's cursor changes with its callback effects. A
+    /// successful nested settle may still be rolled back by an outer call.
+    pub(crate) fn push_settlement_savepoint(&mut self) {
+        self.push_savepoint();
+        self.staged.metadata_undo.push(MetadataUndo::Settlement {
+            settled: self.staged.settled,
+            retained: self.staged.retained,
+        });
+    }
+
     /// Pop a savepoint, rolling staged writes and derived changes back
     /// exactly when `rollback` is set. Dependencies always stay: reads
     /// from failed branches remain.
@@ -1265,6 +1291,12 @@ mod tests {
         let parts = vec![vec![2]];
         session.staged.stage_index(2, parts.clone(), vec![1], false);
         let original_len = session.staged.journal.len();
+        session.push_settlement_savepoint();
+        session.staged.set_settled(original_len);
+        session.pop_savepoint(true);
+        assert_eq!(session.staged.settled(), 0);
+        assert_eq!(locations(&session.staged), before);
+
         session.push_savepoint();
         let mut undo = session.staged.write_undo();
         // The first two keys are fresh in both nonempty maps. A successful

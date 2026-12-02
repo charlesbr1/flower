@@ -253,6 +253,8 @@ impl Host<'_> {
                 let Some(row) =
                     self.sql_join_shown(module, left_guard.as_deref(), &key, row, &mut evaluator)?
                 else {
+                    evaluator.limit_work(self.session.fuel_left());
+                    evaluator.reject_candidate()?;
                     continue;
                 };
                 let reference = row
@@ -277,11 +279,10 @@ impl Host<'_> {
                     // Masking, omission and NULL all suppress the probe.
                     _ => None,
                 };
+                evaluator.limit_work(self.session.fuel_left());
                 if let Some((foreign, parent)) = matched {
-                    evaluator.limit_work(self.session.fuel_left());
                     evaluator.push_joined(key, &row, foreign, parent)?;
-                } else if join.kind == flower_sql::JoinKind::Left {
-                    evaluator.limit_work(self.session.fuel_left());
+                } else {
                     evaluator.push_unmatched(key, &row)?;
                 }
             }

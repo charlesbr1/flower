@@ -101,7 +101,7 @@ impl Plan {
                 && let Some(expr) = equality(predicate, "_key")
             {
                 self.access = Path::Key(expr.clone());
-            } else if let Schema::Object { fields } = self.value {
+            } else if let Some(fields) = crate::source_fields(self.value, self.join().is_some()) {
                 let mut selected: Option<(&Index, Vec<Expr>)> = None;
                 for index in indexes {
                     if index.fields.is_empty() || index.fields.len() > 64 {

@@ -136,6 +136,15 @@ fn inner(schema: Schema) -> Schema {
     }
 }
 
+// JOIN resolves reference and index fields on the object inside a nullable
+// collection schema. Single-source binding keeps its original root schema.
+fn source_fields(schema: Schema, joined: bool) -> Option<&'static [flower_sdk::schema::Field]> {
+    match if joined { inner(schema) } else { schema } {
+        Schema::Object { fields } => Some(fields),
+        _ => None,
+    }
+}
+
 fn numeric(schema: Schema) -> bool {
     matches!(inner(schema), Schema::Number { .. } | Schema::Int { .. })
 }
@@ -269,13 +278,9 @@ impl Plan {
         let mut ast = parse::parse(statement)?;
         match (&ast.join, right) {
             (Some(join), Some(right)) => {
-                let foreign_type = match value {
-                    Schema::Object { fields } => fields
-                        .iter()
-                        .find(|f| f.name == join.foreign_key)
-                        .map(|f| inner(f.schema)),
-                    _ => None,
-                };
+                let foreign_type = source_fields(value, true)
+                    .and_then(|fields| fields.iter().find(|f| f.name == join.foreign_key))
+                    .map(|f| inner(f.schema));
                 if !matches!(foreign_type, Some(Schema::String { .. }))
                     || !matches!(right.key, Schema::String { .. })
                 {
@@ -293,7 +298,7 @@ impl Plan {
             (None, None) => {}
         }
         for source in core::iter::once(left).chain(right) {
-            if let Schema::Object { fields } = source.value
+            if let Some(fields) = source_fields(source.value, right.is_some())
                 && fields.iter().any(|f| f.name == "_key")
             {
                 return Err(invalid("SQL reserves `_key` for the collection key"));
@@ -860,6 +865,12 @@ impl Evaluator<'_> {
 }
 
 impl JoinEvaluator<'_> {
+    /// Count a driving candidate denied by row policy without passing its
+    /// hidden key or value into the evaluator.
+    pub fn reject_candidate(&mut self) -> Result<()> {
+        self.count_candidate()
+    }
+
     /// Retained input/cache bytes still available. A bounded right record read
     /// must honor both this allowance and the invocation's remaining fuel.
     pub fn remaining_input_bytes(&self) -> usize {
@@ -997,6 +1008,10 @@ impl<S> Evaluator<'_, S> {
     fn candidate(&mut self, key: &Value, row: &Value) -> Result<()> {
         key.validate()?;
         row.validate()?;
+        self.count_candidate()
+    }
+
+    fn count_candidate(&mut self) -> Result<()> {
         self.candidates = self.candidates.saturating_add(1);
         if self.candidates > self.plan.budget.candidates {
             return Err(exhausted("candidates"));

@@ -671,6 +671,63 @@ fn parent_and_policy_point_dependencies_reuse_and_repair_the_cached_answer() {
 }
 
 #[test]
+fn joins_charge_each_left_candidate_rejected_by_policy_or_inner_matching() {
+    for visible in [true, false] {
+        let child = Task {
+            owner: "work".into(),
+            project: None,
+            share_fk: true,
+            visible,
+        }
+        .encode()
+        .unwrap();
+        let key = Value::from("work");
+        // The point read charges the canonical key and row plus one 128-byte
+        // entry. Both a hidden child and an unmatched child cost one visit.
+        let input_work =
+            key.canonical_json().unwrap().len() + child.canonical_json().unwrap().len() + 128;
+        let manifest = NativeRuntime::new(&APP)
+            .manifest()
+            .unwrap()
+            .canonical_json()
+            .unwrap();
+        let mut definition: serde_json::Value = serde_json::from_str(&manifest).unwrap();
+        for plan in definition["sql"].as_array_mut().unwrap() {
+            let (statement, work) = match plan["name"].as_str() {
+                Some("small") => (STATEMENT, input_work),
+                Some("joined") => (STATEMENT, input_work + 1),
+                Some("small_left") => (OUTER, input_work),
+                Some("left") => (OUTER, input_work + 1),
+                _ => continue,
+            };
+            plan["statement"] = statement
+                .replace("t.owner = :owner", "t._key = :owner")
+                .into();
+            plan["work"] = work.into();
+        }
+        let manifest = parse_value(&serde_json::to_vec(&definition).unwrap()).unwrap();
+        let mut f = Fixture::with_app(&format!("inner-rejected-work-{visible}"), manifest, &APP);
+        write_row(&mut f, "tasks", "work", Some(child));
+        let args = params(1).encode().unwrap();
+        assert_eq!(
+            f.sql("small", args.clone()).unwrap_err().code,
+            flower_sql::SQL_BUDGET
+        );
+        assert_eq!(
+            f.sql("joined", args.clone()).unwrap(),
+            Value::Array(Vec::new())
+        );
+        if !visible {
+            assert_eq!(
+                f.sql("small_left", args.clone()).unwrap_err().code,
+                flower_sql::SQL_BUDGET
+            );
+            assert_eq!(f.sql("left", args).unwrap(), Value::Array(Vec::new()));
+        }
+    }
+}
+
+#[test]
 fn a_row_only_policy_preserves_required_right_fields() {
     let encoded = NativeRuntime::new(&APP)
         .manifest()
@@ -705,25 +762,47 @@ fn a_row_only_policy_preserves_required_right_fields() {
     assert!(bind(&definition).is_ok());
 }
 
+fn task_declaration(manifest: &mut Value) -> &mut std::collections::BTreeMap<String, Value> {
+    let Value::Object(root) = manifest else {
+        unreachable!()
+    };
+    let Some(Value::Array(collections)) = root.get_mut("collections") else {
+        unreachable!()
+    };
+    let tasks = collections
+        .iter_mut()
+        .find(|c| c.as_object().unwrap()["name"] == Value::from("tasks"))
+        .unwrap();
+    let Value::Object(tasks) = tasks else {
+        unreachable!()
+    };
+    tasks
+}
+
+#[test]
+fn nullable_task_schema_deploys_and_runs_both_indexed_joins() {
+    let mut manifest = NativeRuntime::new(&APP).manifest().unwrap();
+    task_declaration(&mut manifest)
+        .insert("value".into(), Option::<Task>::SCHEMA.to_value().unwrap());
+    let mut f = Fixture::with_app("nullable-task-joins", manifest, &APP);
+    permit(&mut f, "ada");
+    put_project(&mut f, "shared", "ada", true, "Alpha");
+    put_task(&mut f, "a", Some("shared"), true);
+    let expected = parse_value(br#"[{"id":"a","parent":"shared","name":"Alpha"}]"#).unwrap();
+    for query in ["joined", "preserved"] {
+        assert_eq!(
+            f.query(query, params(1).encode().unwrap()).unwrap(),
+            expected
+        );
+    }
+}
+
 #[test]
 fn deployment_rechecks_reference_and_required_left_index() {
     for field in ["references", "indexes"] {
         let mut f = fixture(&format!("join-redeploy-{field}"));
         let mut manifest = NativeRuntime::new(&APP).manifest().unwrap();
-        let Value::Object(root) = &mut manifest else {
-            unreachable!()
-        };
-        let Some(Value::Array(collections)) = root.get_mut("collections") else {
-            unreachable!()
-        };
-        let tasks = collections
-            .iter_mut()
-            .find(|c| c.as_object().unwrap()["name"] == Value::from("tasks"))
-            .unwrap();
-        let Value::Object(tasks) = tasks else {
-            unreachable!()
-        };
-        let Some(Value::Array(list)) = tasks.get_mut(field) else {
+        let Some(Value::Array(list)) = task_declaration(&mut manifest).get_mut(field) else {
             unreachable!()
         };
         if field == "indexes" {

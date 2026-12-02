@@ -304,6 +304,12 @@ fn rejected_pairs_spend_the_candidate_budget() {
     };
     push(&mut ev).unwrap();
     assert_eq!(push(&mut ev).unwrap_err().code, SQL_BUDGET);
+
+    let mut ev = plan.join_evaluator(&args, 0).unwrap();
+    let before = ev.work();
+    ev.reject_candidate().unwrap();
+    assert_eq!(ev.work(), before + 1);
+    assert_eq!(push(&mut ev).unwrap_err().code, SQL_BUDGET);
 }
 
 #[derive(FlowerType, Debug, PartialEq)]
@@ -459,6 +465,73 @@ fn right_key_and_redactable_value_need_independent_null_and_omission_contracts()
     assert_eq!(join["max_distinct_keys"], Value::Number(10.0));
     // Probing the right primary key cannot satisfy require_index on the left.
     assert!(plan.with_indexes(&[], false).is_err());
+}
+
+#[test]
+fn nullable_right_objects_cannot_shadow_their_primary_key() {
+    #[derive(FlowerType)]
+    struct ConflictingProject {
+        _key: String,
+    }
+    #[derive(FlowerType)]
+    struct Row {
+        id: Option<String>,
+    }
+    let bind = |right| {
+        Plan::bind_join(
+            "SELECT p._key AS id FROM tasks AS t LEFT JOIN projects AS p ON t.project = p._key LIMIT 1",
+            source::<Task>(false),
+            right,
+            <()>::SCHEMA,
+            Row::SCHEMA,
+            SqlBudget::new(1, 2000, 2000),
+        )
+    };
+    assert!(bind(source::<Option<Project>>(false)).is_ok());
+    for conflicting in [
+        source::<ConflictingProject>(false),
+        source::<Option<ConflictingProject>>(false),
+    ] {
+        let error = bind(conflicting).unwrap_err();
+        assert_eq!(error.code, SQL_INVALID);
+        assert!(error.message.contains("reserves `_key`"));
+    }
+}
+
+#[test]
+fn nullable_left_objects_bind_the_reference_and_the_driving_index() {
+    let indexed = Index {
+        name: "by_owner".into(),
+        fields: vec!["owner".into()],
+    };
+    let args = Args {
+        owner: "ada".into(),
+        limit: 3,
+    }
+    .encode()
+    .unwrap();
+    for kind in ["INNER", "LEFT"] {
+        let select = LEFT_SELECT.replace("LEFT JOIN", &format!("{kind} JOIN"));
+        let statement = format!("{select} WHERE t.owner = :owner LIMIT :limit");
+        let plan = Plan::bind_join(
+            &statement,
+            source::<Option<Task>>(false),
+            source::<Project>(true),
+            Args::SCHEMA,
+            NullableOutput::SCHEMA,
+            SqlBudget::new(10, 20_000, 20_000),
+        )
+        .unwrap()
+        .with_indexes(core::slice::from_ref(&indexed), false)
+        .unwrap();
+        assert!(matches!(
+            plan.access(&args).unwrap(),
+            Access::IndexEquality {
+                index: "by_owner",
+                ..
+            }
+        ));
+    }
 }
 
 #[test]

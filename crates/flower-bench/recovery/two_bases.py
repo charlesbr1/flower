@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import shutil
 import tempfile
+import time
 from urllib.request import Request, urlopen
 
 from drill import Archive
@@ -64,7 +65,7 @@ def verify_replacement(cluster, present, original_payment):
     }
 
 
-def run(binary, guest, root, backup_url=None, s3_env=None):
+def run(binary, guest, root, backup_url=None, s3_env=None, wait_for_collection=False):
     source = Members(binary,root/"source",3)
     source.env.update(s3_env or {})
     archive = Archive(binary,root,source.env,backup_url)
@@ -81,12 +82,22 @@ def run(binary, guest, root, backup_url=None, s3_env=None):
         assert payment["value"] == [83, 17], payment
         source.mutate("bank1","put",{"id":"audit","text":"legitimate"},"add-audit")
         deleted=source.mutate("bank0","remove","document","delete")["position"]
+        if wait_for_collection:
+            # Give the production resolver one full 60-second collection period.
+            time.sleep(65)
         second=archive.run("create","--endpoint",source.url(0),"--point","b"*32)
         assert second["previous_base_indices"] is not None, second
     finally:
         source.stop()
     shutil.rmtree(source.root)
     assert archive.run("status")["latest"]["token"] == second["token"]
+    evidence = {}
+    if wait_for_collection:
+        timeline = archive.run("timeline", "--token", second["token"], "--group", "g0")
+        collected = [e["index"] for e in timeline["events"]
+                     if e["kind"] == "collect" and deleted < e["index"] <= second["base_indices"]["g0"]]
+        assert collected, ("no transaction collection between deletion and second base", timeline)
+        evidence["collection_after_deletion"] = collected
     for selector, present in [("--before",True),("--through",False)]:
         replacement=Members(binary,root/selector[2:],3,restored=True)
         peers=replacement.root/"peers.json"
@@ -104,7 +115,7 @@ def run(binary, guest, root, backup_url=None, s3_env=None):
             replacement.start()
             observed = verify_replacement(replacement, present, payment)
             print(json.dumps({"selector": selector, "deletion_index": deleted,
-                              "positions": info["resolved"]["positions"], **observed}), flush=True)
+                              "positions": info["resolved"]["positions"], **evidence, **observed}), flush=True)
         finally:
             replacement.stop()
 
@@ -143,6 +154,8 @@ if __name__=="__main__":
     cli=argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--server",required=True,type=Path)
     cli.add_argument("--guest",required=True,type=Path)
+    cli.add_argument("--wait-for-collection", action="store_true",
+                     help="wait for periodic transaction collection after deletion and verify its archived index")
     storage=cli.add_mutually_exclusive_group()
     storage.add_argument("--backup-url", help="S3 archive URL for a dedicated test bucket")
     storage.add_argument("--local-s3", action="store_true", help="start a local Moto S3 service")
@@ -150,4 +163,4 @@ if __name__=="__main__":
     with tempfile.TemporaryDirectory(prefix="flower-two-bases-") as tmp:
         backend = local_s3() if args.local_s3 else contextlib.nullcontext((args.backup_url, {}))
         with backend as (url, s3_env):
-            run(args.server.resolve(),args.guest.resolve(),Path(tmp),url,s3_env)
+            run(args.server.resolve(),args.guest.resolve(),Path(tmp),url,s3_env,args.wait_for_collection)

@@ -132,7 +132,10 @@ entry using the preceding base and the bridge covered by the new seal.
 
 ```sh
 python3 crates/flower-bench/recovery/two_bases.py --server "$server" --guest "$guest"
+python3 crates/flower-bench/recovery/two_bases.py --server "$server" --guest "$guest" --wait-for-collection
 ```
+
+With `--wait-for-collection`, the exercise waits 65 seconds after the deletion without issuing another application write, allowing the transaction resolver to run its periodic collection. The exercise requires the archived `g0` timeline to show a `collect` entry between the deletion and the second base. It emits that entry's index with both restored targets. Each JSON line records the document and audit queries, both public balance reads before and after the duplicate retry, the new transfer's receipt, and both final balance reads. The option also works with `--local-s3`.
 
 ## Target and failure exercises
 

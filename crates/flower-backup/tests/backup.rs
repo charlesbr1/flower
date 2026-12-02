@@ -907,6 +907,131 @@ async fn segments(store: &InMemory) -> Vec<String> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn pitr_keeps_the_existing_group_and_log_when_the_archive_fails_authentication() {
+    let history = History::record(&[&[("a", "base")], &[("b", "archived")]]).await;
+    let logs = history.logs();
+    let store = Arc::new(InMemory::new());
+    history.driver(0, &store, &logs).backup_now().await.unwrap();
+    history
+        .driver(1, &store, &logs)
+        .archive_now()
+        .await
+        .unwrap();
+    let segment = ObjPath::from(segments(&store).await.pop().unwrap());
+    let mut bytes = store
+        .get(&segment)
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap()
+        .to_vec();
+    *bytes.last_mut().unwrap() ^= 1;
+    store.put(&segment, bytes.into()).await.unwrap();
+
+    let target = history.target("restore");
+    let raft = target.with_file_name("raft.redb");
+    std::fs::write(&target, b"existing group").unwrap();
+    std::fs::write(&raft, b"existing log").unwrap();
+    let offline = Driver::offline(store, &history.keystore(), kek(), builder()).unwrap();
+    assert!(matches!(
+        offline.pitr(&target, now_ms()).await,
+        Err(BackupError::Crypto(_))
+    ));
+    assert!(std::fs::read(&target).unwrap() == b"existing group");
+    assert_eq!(std::fs::read(raft).unwrap(), b"existing log");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_deployment_in_an_authenticated_archive_preserves_the_restore_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = flower_cluster::network::Registry::new();
+    let node = single_node(dir.path(), &registry).await;
+    wait_until("a leader", || node.status().leader == Some(1)).await;
+    node.establish_incarnation().await.unwrap();
+    let store = Driver::memory_store();
+    let keystore = dir.path().join("keystore.json");
+    let driver = Driver::new(
+        store.clone(),
+        &keystore,
+        kek(),
+        node.engine().clone(),
+        node.logs().clone(),
+        builder(),
+    )
+    .unwrap();
+    driver.backup_now().await.unwrap();
+    node.deploy(b"db", "app", [9u8; 32], b"wasm", &manifest())
+        .await
+        .unwrap();
+    let through = driver.archive_now().await.unwrap().to;
+    let offline = Driver::offline(
+        store,
+        &keystore,
+        kek(),
+        Arc::new(|_, _, _, _| Err("runtime cannot load this guest".to_string())),
+    )
+    .unwrap();
+    let target = restore_target(dir.path(), "restore");
+    let raft = target.with_file_name("raft.redb");
+    std::fs::write(&target, b"existing group").unwrap();
+    std::fs::write(&raft, b"existing log").unwrap();
+    let preserved = |error: BackupError| {
+        assert!(
+            matches!(error, BackupError::Engine(message) if message == "runtime cannot load this guest")
+        );
+        assert!(std::fs::read(&target).unwrap() == b"existing group");
+        assert_eq!(std::fs::read(&raft).unwrap(), b"existing log");
+    };
+    preserved(offline.restore_newest(&target).await.unwrap_err());
+    preserved(
+        offline
+            .restore_to_index(&target, through, None)
+            .await
+            .unwrap_err(),
+    );
+    // The same guest in a later base can also be rejected during runtime reload.
+    let late = driver.backup_now().await.unwrap();
+    preserved(
+        offline
+            .restore_backup(&target, &late.manifest)
+            .await
+            .unwrap_err(),
+    );
+    driver
+        .restore_backup(&target, &late.manifest)
+        .await
+        .unwrap();
+    assert!(!raft.exists());
+    GroupStore::open(&target).unwrap();
+    node.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_group_publication_puts_the_old_raft_log_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let driver = Driver::memory(
+        &dir.path().join("keystore.json"),
+        kek(),
+        Arc::new(tokio::sync::Mutex::new(fixture(dir.path()))),
+        LogStore::open(&dir.path().join("source-raft.redb")).unwrap(),
+        builder(),
+    )
+    .unwrap();
+    let backup = driver.backup_now().await.unwrap();
+    let target = restore_target(dir.path(), "restore");
+    let raft = target.with_file_name("raft.redb");
+    std::fs::create_dir(&target).unwrap();
+    std::fs::write(&raft, b"existing log").unwrap();
+    assert!(matches!(
+        driver.restore_backup(&target, &backup.manifest).await,
+        Err(BackupError::Io(_))
+    ));
+    assert!(target.is_dir());
+    assert_eq!(std::fs::read(&raft).unwrap(), b"existing log");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn archive_stops_at_the_applied_index() {
     let history = History::record(&[&[("a", "first")], &[("b", "second"), ("c", "third")]]).await;
     let logs = history.logs();

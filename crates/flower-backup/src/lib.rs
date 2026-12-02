@@ -20,10 +20,12 @@
 //! - [`driver`]: the backup driver.
 
 pub mod deployment;
+
 pub mod driver;
 pub mod error;
 pub mod manifest;
 pub mod object;
+pub mod recovery_store;
 mod transfer;
 
 pub use driver::{

@@ -431,6 +431,7 @@ dependencies = [
  "flower-openraft",
  "flower-sdk",
  "flower-server",
+ "futures",
  "hyper-util",
  "object_store",
  "rand 0.9.5",

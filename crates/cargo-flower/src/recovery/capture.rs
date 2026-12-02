@@ -1,0 +1,273 @@
+use flower_backup::driver::capture::RecoveryRange;
+use flower_cluster::types::ClusterWrite;
+use flower_engine::batch::BatchItem;
+use futures::{StreamExt, TryStreamExt, stream};
+
+use super::*;
+
+const FANOUT: usize = 4;
+type Probes = BTreeMap<String, RecoveryProbe>;
+
+async fn probe(client: &FlowerClient, name: &str) -> Result<RecoveryProbe> {
+    let v = client
+        .recovery_probe(name, &RequestOptions::default())
+        .await
+        .map_err(|e| format!("{name}: {e}"))?;
+    serde_json::from_value(v).map_err(err)
+}
+
+async fn sweep(client: &FlowerClient, groups: &BTreeMap<String, GroupId>) -> Result<Probes> {
+    stream::iter(groups.keys())
+        .map(|g| async move { Ok((g.clone(), probe(client, g).await?)) })
+        .buffer_unordered(FANOUT)
+        .try_collect()
+        .await
+}
+
+fn follows(a: &RecoveryProbe, b: &RecoveryProbe) -> Result<()> {
+    if a.group != b.group
+        || a.incarnation == 0
+        || a.incarnation != b.incarnation
+        || a.index > b.index
+    {
+        return Err(format!(
+            "{}: observed history or applied index changed incompatibly",
+            a.group
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn interacts(w: &ClusterWrite) -> bool {
+    match w {
+        ClusterWrite::Batch { items, .. } => items.iter().any(|i| match i {
+            BatchItem::Catalog { .. } | BatchItem::Placement { .. } | BatchItem::Txn { .. } => true,
+            BatchItem::Patch { .. }
+            | BatchItem::MultiPatch { .. }
+            | BatchItem::Retention { .. }
+            | BatchItem::Purge { .. }
+            | BatchItem::Staging { .. } => false,
+        }),
+        ClusterWrite::Patch { .. }
+        | ClusterWrite::MultiPatch { .. }
+        | ClusterWrite::Deploy { .. }
+        | ClusterWrite::Remove { .. }
+        | ClusterWrite::Keys { .. }
+        | ClusterWrite::Incarnation { .. } => false,
+    }
+}
+
+/// Check an inclusive dense chain before using either its contents or silence.
+pub(super) fn chain(
+    p: &RecoveryProbe,
+    after: u64,
+    through: u64,
+    segs: &[RecoverySegment],
+) -> Result<()> {
+    let mut at = after;
+    for s in segs {
+        if at.checked_add(1) != Some(s.first)
+            || s.first > s.last
+            || s.incarnation != p.incarnation
+            || s.group != p.group
+        {
+            return Err(format!(
+                "{}: archive gap or foreign history after {at}",
+                p.group
+            ));
+        }
+        at = s.last;
+    }
+    if at < through {
+        return Err(format!(
+            "{}: archive stops at {at}, needs {through}",
+            p.group
+        ));
+    }
+    Ok(())
+}
+
+async fn range(
+    client: &FlowerClient,
+    p: &RecoveryProbe,
+    after: u64,
+    to: u64,
+) -> Result<Vec<RecoverySegment>> {
+    if after == to {
+        return Ok(Vec::new());
+    }
+    let request = RecoveryRange {
+        group: p.group.clone(),
+        incarnation: p.incarnation,
+        after,
+        through: to,
+    };
+    let v = client
+        .recovery_archive(&p.group.name, json!(request), &RequestOptions::default())
+        .await
+        .map_err(|e| format!("{} [{after},{to}]: {e}", p.group))?;
+    let segs: Vec<RecoverySegment> = serde_json::from_value(v).map_err(err)?;
+    chain(p, after, to, &segs)?;
+    if segs.last().map(|s| s.last) != Some(to) {
+        return Err("unexpected archive range".into());
+    }
+    Ok(segs)
+}
+
+async fn collect(
+    a: &Archive,
+    online: &Online,
+    previous: Option<&Record>,
+    point: Option<String>,
+) -> Result<Record> {
+    let client = client(&online.endpoint, online.admin_token.clone())?;
+    let root = probe(&client, "root").await?;
+    if let Some(old) = previous {
+        follows(
+            &old.groups
+                .get("root")
+                .ok_or("missing archived root")?
+                .target,
+            &root,
+        )?;
+    }
+    let groups = configured_groups(&root)?;
+    let mut components: BTreeMap<String, Component> = BTreeMap::new();
+    for (name, id) in &groups {
+        if point.is_none()
+            && let Some(old) = previous.and_then(|r| r.groups.get(name))
+            && old.target.group == *id
+        {
+            components.insert(name.clone(), old.clone());
+            continue;
+        }
+        let v = client
+            .recovery_base(name, &RequestOptions::default())
+            .await
+            .map_err(|e| format!("{name}: {e}"))?;
+        let base: RecoveryBase = serde_json::from_value(v).map_err(err)?;
+        if base.probe.group != *id {
+            return Err(format!("{name}: group replaced during base capture"));
+        }
+        components.insert(
+            name.clone(),
+            Component {
+                target: base.probe.clone(),
+                base,
+                segments: vec![],
+            },
+        );
+    }
+    let start = now()?;
+    let low = sweep(&client, &groups).await?;
+    let low_done = now()?;
+    let mid = sweep(&client, &groups).await?;
+    let high_start = now()?;
+    let high = sweep(&client, &groups).await?;
+    let end = now()?;
+    for p in [&low["root"], &mid["root"], &high["root"]] {
+        if configured_groups(p)? != groups {
+            return Err("catalog group lifecycle changed across capture; retry".into());
+        }
+    }
+    let moving = groups
+        .keys()
+        .filter(|g| low[*g].index != high[*g].index)
+        .count();
+    let mut witness = BTreeMap::new();
+    for (name, c) in &mut components {
+        let (l, m, h) = (&low[name], &mid[name], &high[name]);
+        follows(&c.target, l)?;
+        follows(l, m)?;
+        follows(m, h)?;
+        if !m.learners.is_empty() {
+            return Err(format!("{name}: learner membership unsupported"));
+        }
+        let data = range(&client, m, c.target.index, m.index).await?;
+        let tail = range(&client, m, m.index, h.index).await?;
+        let proof: Vec<_> = data
+            .iter()
+            .filter(|s| s.last > l.index)
+            .chain(&tail)
+            .cloned()
+            .collect();
+        if moving > 1 && l.index < h.index {
+            let driver = a.driver(&m.group)?;
+            for s in &proof {
+                let seg = driver.read_recovery_segment(s).await.map_err(err)?;
+                if s.membership.iter().any(|&i| i > l.index)
+                    || seg
+                        .entries
+                        .iter()
+                        .any(|e| e.index > l.index && interacts(&e.write))
+                {
+                    return Err(format!(
+                        "{name}: inter-group transition during overlapping observations, retry"
+                    ));
+                }
+            }
+        }
+        c.segments.extend(data);
+        c.target = m.clone();
+        witness.insert(
+            name.clone(),
+            Witness {
+                low: l.index,
+                high: h.index,
+                proof,
+            },
+        );
+    }
+    let stable_utc = online.clock_error_ms.and_then(|error| {
+        if moving != 0 || !(start <= low_done && low_done <= high_start && high_start <= end) {
+            return None;
+        }
+        let from = low_done.checked_add(error)?.checked_add(1)?;
+        let to = high_start.checked_sub(error)?.checked_sub(1)?;
+        (from <= to).then_some((from, to))
+    });
+    let r = Record {
+        version: 1,
+        slot: previous.map_or(1, |r| r.slot + 1),
+        generation: a.generation.clone(),
+        point,
+        observed_from_ms: start,
+        observed_to_ms: end,
+        stable_utc,
+        clock_error_ms: online.clock_error_ms,
+        groups: components,
+        witness,
+    };
+    // Exercise all cross-group finalization and encrypted replay before
+    // publishing a target as recoverable. Work uses private offline files.
+    let layout = select::validation_layout(&r)?;
+    let dir = tempfile::tempdir().map_err(err)?;
+    a.materialize(&r, &layout, dir.path()).await?;
+    Ok(r)
+}
+
+pub(super) async fn publish(a: &Archive, online: &Online, point: Option<String>) -> Result<Record> {
+    for _ in 0..5 {
+        let slots = a.store.slots().await.map_err(err)?;
+        if point.is_some() {
+            for &slot in slots.iter().rev() {
+                let r = a.record(slot).await?;
+                if r.point == point {
+                    return Ok(r);
+                }
+            }
+        }
+        let previous = match slots.last() {
+            Some(&n) => Some(a.record(n).await?),
+            None => None,
+        };
+        if previous.is_none() && point.is_none() {
+            return Err("create an initial named point first".into());
+        }
+        let record = collect(a, online, previous.as_ref(), point.clone()).await?;
+        if a.store.append(record.slot, &record).await.map_err(err)? {
+            return Ok(record);
+        }
+    }
+    Err("concurrent collectors advanced the stream five times; retry".into())
+}

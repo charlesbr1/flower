@@ -63,6 +63,7 @@ use flower_server::listener::{ApiTls, HttpOptions};
 mod artifact;
 mod codegen;
 mod dev;
+mod recovery;
 
 /// Flower operator tooling.
 #[derive(Parser, Debug)]
@@ -258,6 +259,8 @@ enum Command {
     /// Take a full backup through a node (admin), or list and restore
     /// backups offline.
     Backup(BackupArgs),
+    /// Coordinate and restore authenticated multi-group recovery points.
+    Recovery(recovery::Args),
     /// Operate durable work queues.
     Queue {
         /// Server base URL.
@@ -2440,6 +2443,7 @@ async fn run(command: Command) -> Result<(), String> {
             Ok(())
         }
         Command::Backup(args) => run_backup(args).await,
+        Command::Recovery(args) => recovery::run(args).await,
         Command::Queue {
             endpoint,
             db,

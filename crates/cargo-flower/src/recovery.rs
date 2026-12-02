@@ -1,0 +1,309 @@
+//! Operator commands for an independently sealed recovery stream.
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use clap::Subcommand;
+use flower_backup::deployment::{self, GroupLayout, Replacement};
+use flower_backup::driver::capture::{RecoveryBase, RecoveryProbe, RecoverySegment};
+use flower_backup::object::{BackupKey, new_id};
+use flower_backup::recovery_store::{RecoveryStore, opaque_id};
+use flower_cluster::group::GroupId;
+use flower_engine::catalog::GroupStatus;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use super::{
+    BackupLocation, BackupStoreArgs, Driver, FlowerClient, GuestArgs, RequestOptions,
+    RuntimeBuilder, client, read_kek, restore_runtimes,
+};
+
+mod capture;
+mod select;
+
+type Result<T> = std::result::Result<T, String>;
+fn err(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+fn now() -> Result<u64> {
+    u64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(err)?
+            .as_millis(),
+    )
+    .map_err(err)
+}
+fn digest<T: Serialize>(value: &T) -> Result<String> {
+    Ok(
+        flower_crypto::hash::sha256(&serde_json::to_vec(value).map_err(err)?)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect(),
+    )
+}
+
+#[derive(clap::Args, Debug)]
+pub(super) struct Args {
+    #[command(flatten)]
+    store: BackupStoreArgs,
+    /// Operator-generated 128-bit archive generation, lowercase hex.
+    #[arg(long, env = "FLOWER_RECOVERY_GENERATION")]
+    generation: String,
+    #[command(flatten)]
+    guest: GuestArgs,
+    #[command(subcommand)]
+    cmd: Op,
+}
+
+#[derive(clap::Args, Debug)]
+struct Online {
+    #[arg(long, env = "FLOWER_ENDPOINT")]
+    endpoint: String,
+    #[arg(long, env = "FLOWER_ADMIN_TOKEN")]
+    admin_token: Option<String>,
+    /// Operator's upper bound on this collector's UTC clock error.
+    /// Omit to publish logical targets only.
+    #[arg(long)]
+    clock_error_ms: Option<u64>,
+}
+
+#[derive(Subcommand, Debug)]
+enum Op {
+    /// Seal a coordinated base. Retry with the same opaque request ID.
+    Create {
+        #[command(flatten)]
+        online: Online,
+        #[arg(long)]
+        point: String,
+    },
+    List,
+    /// Inspect archive coverage offline. Exit unsuccessfully on RPO breach.
+    Status {
+        #[arg(long)]
+        max_age_ms: Option<u64>,
+    },
+    /// Seal a new independent restore operation for exact replacement peers.
+    Plan {
+        #[command(flatten)]
+        target: select::Target,
+        #[arg(long)]
+        peers: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Authenticate and exercise a plan in scratch space.
+    Verify {
+        #[arg(long)]
+        plan: PathBuf,
+    },
+    /// Install or resume one member of a sealed operation.
+    #[command(visible_alias = "resume")]
+    Restore {
+        #[arg(long)]
+        plan: PathBuf,
+        #[arg(long)]
+        member: u64,
+        #[arg(long)]
+        dir: PathBuf,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Component {
+    base: RecoveryBase,
+    segments: Vec<RecoverySegment>,
+    target: RecoveryProbe,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Witness {
+    low: u64,
+    high: u64,
+    // Source authenticated spans from the first to last observation. Kept
+    // separately when a span extends beyond the target and is proof only.
+    proof: Vec<RecoverySegment>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Record {
+    version: u8,
+    slot: u64,
+    generation: String,
+    point: Option<String>,
+    observed_from_ms: u64,
+    observed_to_ms: u64,
+    stable_utc: Option<(u64, u64)>,
+    clock_error_ms: Option<u64>,
+    groups: BTreeMap<String, Component>,
+    witness: BTreeMap<String, Witness>,
+}
+
+impl Record {
+    fn token(&self) -> String {
+        format!("{}.{:020}", self.generation, self.slot)
+    }
+    fn positions(&self) -> BTreeMap<&str, u64> {
+        self.groups
+            .iter()
+            .map(|(g, c)| (g.as_str(), c.target.index))
+            .collect()
+    }
+    fn summary(&self) -> Value {
+        json!({"token":self.token(),"point":self.point,"positions":self.positions(),"observed_ms":[self.observed_from_ms,self.observed_to_ms],"stable_utc_ms": self.stable_utc})
+    }
+}
+
+struct Archive {
+    location: BackupLocation,
+    keystore: PathBuf,
+    kek: [u8; 32],
+    key: BackupKey,
+    store: RecoveryStore,
+    generation: String,
+    runtimes: RuntimeBuilder,
+}
+
+impl Archive {
+    fn open(args: &Args) -> Result<Self> {
+        let location =
+            BackupLocation::parse(args.store.backup_dir.clone(), args.store.backup_url.clone())?
+                .ok_or("missing archive location")?;
+        let kek = read_kek(&args.store.kek_file)?;
+        let key = BackupKey::open(&args.store.keystore, kek).map_err(err)?;
+        let objects: Arc<dyn object_store::ObjectStore> = match &location {
+            BackupLocation::Dir(dir) => Arc::new(
+                object_store::local::LocalFileSystem::new_with_prefix(dir)
+                    .map_err(err)?
+                    .with_fsync(true),
+            ),
+            BackupLocation::S3(_) => location.open(false)?,
+        };
+        let store = RecoveryStore::new(objects, key.clone(), &args.generation).map_err(err)?;
+        Ok(Self {
+            location,
+            keystore: args.store.keystore.clone(),
+            kek,
+            key,
+            store,
+            generation: args.generation.clone(),
+            runtimes: restore_runtimes(&args.guest)?,
+        })
+    }
+
+    fn driver(&self, g: &GroupId) -> Result<Driver> {
+        GroupId::new(&g.name, g.uid)?;
+        let (location, key) = if g.is_root() {
+            (self.location.clone(), self.keystore.clone())
+        } else {
+            let mut k = self.keystore.clone().into_os_string();
+            k.push(format!(".{}", g.name));
+            (
+                self.location.join(&format!("groups/{}", g.name)),
+                PathBuf::from(k),
+            )
+        };
+        Driver::offline(location.open(false)?, &key, self.kek, self.runtimes.clone()).map_err(err)
+    }
+
+    async fn record(&self, slot: u64) -> Result<Record> {
+        let r: Record = self.store.read(slot).await.map_err(err)?;
+        if r.version != 1 || r.generation != self.generation || r.slot != slot {
+            return Err(format!("invalid recovery record in slot {slot}"));
+        }
+        Ok(r)
+    }
+
+    async fn records(&self) -> Result<Vec<Record>> {
+        let mut records = Vec::new();
+        for slot in self.store.slots().await.map_err(err)? {
+            records.push(self.record(slot).await?);
+        }
+        Ok(records)
+    }
+
+    async fn materialize(
+        &self,
+        record: &Record,
+        layout: &Replacement,
+        scratch: &Path,
+    ) -> Result<()> {
+        for c in record.groups.values() {
+            let g = &c.target.group;
+            let dir = if g.is_root() {
+                scratch.to_owned()
+            } else {
+                scratch.join("groups").join(g.name.as_ref())
+            };
+            std::fs::create_dir_all(&dir).map_err(err)?;
+            self.driver(g)?
+                .restore_recovery_group(
+                    &dir.join("group.redb"),
+                    &c.base,
+                    &c.segments,
+                    c.target.index,
+                )
+                .await
+                .map_err(|e| format!("{g}: {e}"))?;
+        }
+        deployment::finalize(layout, scratch)
+    }
+}
+
+fn configured_groups(root: &RecoveryProbe) -> Result<BTreeMap<String, GroupId>> {
+    if !root.group.is_root() {
+        return Err("unexpected root identity".into());
+    }
+    let catalog = root.catalog.as_ref().ok_or("root probe omitted catalog")?;
+    let mut groups = BTreeMap::from([("root".into(), GroupId::root())]);
+    for g in catalog.groups.values() {
+        match g.status {
+            GroupStatus::Active => {
+                groups.insert(g.name.clone(), GroupId::new(&g.name, g.uid)?);
+            }
+            GroupStatus::Removed => (),
+            _ => return Err(format!("group {} is still being founded", g.name)),
+        }
+    }
+    Ok(groups)
+}
+
+#[derive(Serialize, Deserialize)]
+struct Plan {
+    version: u8,
+    generation: String,
+    slot: u64,
+    record_digest: String,
+    requested: Value,
+    target: Option<select::Slice>,
+    replacement: Replacement,
+}
+
+fn print(v: Value) -> Result<()> {
+    println!("{}", serde_json::to_string(&v).map_err(err)?);
+    Ok(())
+}
+
+pub(super) async fn run(args: Args) -> Result<()> {
+    let a = Archive::open(&args)?;
+    match args.cmd {
+        Op::Create { online, point } => {
+            if !opaque_id(&point) {
+                return Err("point must be 32 lowercase hex digits".into());
+            }
+            print(capture::publish(&a, &online, Some(point)).await?.summary())
+        }
+        Op::List => print(json!(
+            a.records()
+                .await?
+                .iter()
+                .map(Record::summary)
+                .collect::<Vec<_>>()
+        )),
+        Op::Status { max_age_ms } => select::status(&a, max_age_ms).await,
+        Op::Plan { target, peers, out } => select::plan(&a, target, &peers, &out).await,
+        Op::Verify { plan } => select::apply(&a, &plan, None).await,
+        Op::Restore { plan, member, dir } => select::apply(&a, &plan, Some((member, &dir))).await,
+    }
+}

@@ -1,5 +1,6 @@
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
+import { createServer as createHttpServer } from "node:http";
 import { createServer } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
@@ -95,6 +96,45 @@ async function simctl(...args) {
   return stdout.trim();
 }
 
+// bootstatus can finish while SpringBoard is still starting its first browser
+// and WebKit process. Wait for JavaScript from a harmless loopback page before
+// starting the application's lifecycle or its deadlines.
+async function waitForMobileSafari(id) {
+  const ready = Promise.withResolvers();
+  const server = createHttpServer((req, res) => {
+    if (req.method === "POST" && req.url === "/ready") {
+      res.writeHead(204).end();
+      ready.resolve(true);
+    } else {
+      res.setHeader("content-type", "text/html; charset=utf-8");
+      res.end(
+        '<!doctype html><title>Safari startup</title><script>fetch("/ready",{method:"POST"})</script>',
+      );
+    }
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  try {
+    const url = `http://127.0.0.1:${server.address().port}/`;
+    const deadline = Date.now() + 180_000;
+    do {
+      try {
+        await simctl("launch", id, "com.apple.mobilesafari");
+        await simctl("openurl", id, url);
+      } catch (error) {
+        // During the first boot the OS may time out opening an app even
+        // after migrations finish. Retry only this side-effect-free page.
+        if (!/timed out|code=60/i.test(error.stderr ?? "")) throw error;
+      }
+      if (await Promise.race([ready.promise, delay(15_000, false, { ref: false })])) return;
+    } while (Date.now() < deadline);
+    throw new Error("MobileSafari did not execute its loopback startup page");
+  } finally {
+    server.closeAllConnections();
+    server.close();
+  }
+}
+
 // Create a disposable phone even when the host already has booted simulators.
 export async function openMobileSafari(url) {
   const { runtimes } = JSON.parse(await simctl("list", "-j", "runtimes"));
@@ -119,6 +159,7 @@ export async function openMobileSafari(url) {
   };
   try {
     await simctl("bootstatus", id, "-b");
+    await waitForMobileSafari(id);
     await openTab(url);
     return {
       async reopen(next) {

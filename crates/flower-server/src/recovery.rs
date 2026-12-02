@@ -2,15 +2,12 @@
 //! Requests follow normal group routing and leader forwarding. Each pins
 //! after a linearizable leader fence, including idle groups.
 
-use std::time::Duration;
-
 use axum::Router;
-use axum::extract::{Json, State};
+use axum::extract::{Json, Query, State};
 use axum::routing::post;
 use flower_backup::driver::capture::{RecoveryBase, RecoveryProbe, RecoveryRange, RecoverySegment};
 use flower_backup::{BackupError, Driver};
-use flower_cluster::node::Node;
-use futures_util::{StreamExt, TryStreamExt, stream};
+use serde::{Deserialize, Serialize};
 
 use crate::api::{ApiError, AppState};
 
@@ -37,57 +34,63 @@ fn failure(error: BackupError) -> ApiError {
     }
 }
 
-async fn probe(State(state): State<AppState>) -> Result<Json<RecoveryProbe>, ApiError> {
-    source(&state)
-        .await?
+#[derive(Default, Deserialize)]
+struct ProbeRequest {
+    #[serde(default)]
+    attest_members: bool,
+}
+
+/// These fields belong to the live transport, never to a stored probe or its digest.
+#[derive(Serialize)]
+struct CaptureResponse<T> {
+    #[serde(flatten)]
+    capture: T,
+    recovery_protocol: u8,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    members_attested: bool,
+}
+
+async fn probe(
+    State(state): State<AppState>,
+    Query(request): Query<ProbeRequest>,
+) -> Result<Json<CaptureResponse<RecoveryProbe>>, ApiError> {
+    let source = source(&state).await?;
+    let members_attested = request.attest_members;
+    let membership = if members_attested {
+        state
+            .node
+            .attest_recovery_v2(true)
+            .await
+            .map_err(|e| ApiError::Unavailable(e.to_string()))?
+    } else {
+        None
+    };
+    let probe = source
         .recovery_probe(state.node.group())
         .await
-        .map(Json)
-        .map_err(failure)
-}
-
-/// Check every voter and learner before opening distributed history or
-/// extending it across a membership change. A legacy member can retain keys
-/// for the old archive but retire a key used solely by a distributed point.
-async fn attest_members(node: &Node) -> Result<(), ApiError> {
-    let mut membership = node.membership();
-    if membership.voter_configs.len() != 1 {
+        .map_err(failure)?;
+    if members_attested && state.node.membership().log_id != membership {
         return Err(ApiError::Unavailable(format!(
-            "{}: membership is changing",
-            node.group()
+            "{}: membership changed during the probe; retry",
+            state.node.group()
         )));
     }
-    let peers = node.peer_client();
-    membership.nodes.remove(&node.id());
-    stream::iter(membership.nodes)
-        .map(|(id, addr)| async move {
-            let refusal = |detail: &str| ApiError::Unavailable(format!(
-                "{} member {id}: cannot attest --multi-group-recovery ({detail}); enable it on every voter and learner before creating the point",
-                node.group()
-            ));
-            let info = peers.info(id, &addr, Duration::from_secs(3)).await
-                .map_err(|detail| refusal(&detail))?;
-            if info.id != id || !info.initialized || info.rejoining || !info.recovery_v1 {
-                return Err(refusal("member is unready, lacks a configured driver, or runs an older release"));
-            }
-            Ok(())
-        })
-        .buffer_unordered(4)
-        .try_collect::<Vec<_>>().await?;
-    node.ensure_leader().await.map_err(ApiError::node)?;
-    if node.membership().log_id != membership.log_id {
-        return Err(ApiError::Unavailable(format!(
-            "{}: membership changed during capability check; retry",
-            node.group()
-        )));
-    }
-    Ok(())
+    Ok(Json(CaptureResponse {
+        capture: probe,
+        recovery_protocol: 2,
+        members_attested,
+    }))
 }
 
-async fn base(State(state): State<AppState>) -> Result<Json<RecoveryBase>, ApiError> {
+async fn base(
+    State(state): State<AppState>,
+) -> Result<Json<CaptureResponse<RecoveryBase>>, ApiError> {
     let source = source(&state).await?;
-    let membership = state.node.membership().log_id;
-    attest_members(&state.node).await?;
+    let membership = state
+        .node
+        .attest_recovery_v2(true)
+        .await
+        .map_err(|e| ApiError::Unavailable(e.to_string()))?;
     let base = source
         .capture_recovery_base(state.node.group())
         .await
@@ -98,20 +101,40 @@ async fn base(State(state): State<AppState>) -> Result<Json<RecoveryBase>, ApiEr
             state.node.group()
         )));
     }
-    Ok(Json(base))
+    Ok(Json(CaptureResponse {
+        capture: base,
+        recovery_protocol: 2,
+        members_attested: true,
+    }))
 }
 
 async fn archive(
     State(state): State<AppState>,
     Json(range): Json<RecoveryRange>,
 ) -> Result<Json<Vec<RecoverySegment>>, ApiError> {
-    let segments = source(&state)
-        .await?
+    let source = source(&state).await?;
+    // Fence a known membership transition before writing any new object.
+    let membership = state.node.membership().log_id;
+    let checked = membership.is_some_and(|id| id.index > range.after);
+    if checked {
+        state
+            .node
+            .attest_recovery_v2(true)
+            .await
+            .map_err(|e| ApiError::Unavailable(e.to_string()))?;
+    }
+    let segments = source
         .capture_recovery_range(state.node.group(), &range)
         .await
         .map_err(failure)?;
-    if segments.iter().any(|s| !s.membership.is_empty()) {
-        attest_members(&state.node).await?;
+    if state.node.membership().log_id != membership
+        || (!checked && segments.iter().any(|s| !s.membership.is_empty()))
+    {
+        state
+            .node
+            .attest_recovery_v2(true)
+            .await
+            .map_err(|e| ApiError::Unavailable(e.to_string()))?;
     }
     Ok(Json(segments))
 }

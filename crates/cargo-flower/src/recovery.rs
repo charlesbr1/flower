@@ -201,6 +201,9 @@ struct Record {
     /// The drill used coordinator-native retry bindings, independently of root's clock.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     native_receipts_checked: bool,
+    /// All effective members attested the archive publication/retirement fence.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    fenced_writers: bool,
     /// Negative membership evidence for native business versus coordinator retry rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     receipt_forms: Option<receipt::Forms>,

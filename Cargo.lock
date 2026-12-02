@@ -1424,6 +1424,7 @@ dependencies = [
  "flower-redb",
  "flower-sdk",
  "foldhash",
+ "futures-util",
  "libc",
  "opentelemetry",
  "rand 0.9.5",

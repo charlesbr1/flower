@@ -255,7 +255,10 @@ async fn distributed_base_requires_every_replica_even_when_a_quorum_is_ready() {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     let base = format!("{}/v1/admin/recovery/base", c.bases[0]);
-    post_ok(&http, base.clone(), serde_json::json!({})).await;
+    let (_, component) = post_ok(&http, base.clone(), serde_json::json!({})).await;
+    assert_eq!(component["recovery_protocol"], 2);
+    assert_eq!(component["members_attested"], true);
+    assert!(component["probe"].get("recovery_protocol").is_none());
     let root = c.hosts[0].root();
     let leader = root.status().leader.unwrap();
     let replica = c
@@ -282,13 +285,18 @@ async fn distributed_base_requires_every_replica_even_when_a_quorum_is_ready() {
             .unwrap()
             .contains(&format!("member {}", replica.id()))
     );
-    // The quorum still makes progress and ordinary archive probes still work.
-    post_ok(
+    // A quorum probe remains available. A full-fleet request needs the missing replica.
+    let url = format!("{}/v1/admin/recovery/probe", c.bases[0]);
+    let (_, ordinary) = post_ok(&http, url.clone(), serde_json::json!({})).await;
+    assert_eq!(ordinary["recovery_protocol"], 2);
+    assert!(ordinary.get("members_attested").is_none());
+    let response = post(
         &http,
-        format!("{}/v1/admin/recovery/probe", c.bases[0]),
+        format!("{url}?attest_members=true"),
         serde_json::json!({}),
     )
     .await;
+    assert_eq!(response.status(), 503);
     replica.member_desk().set_recovery_ready(true);
     post_ok(&http, base, serde_json::json!({})).await;
     drop(replica);

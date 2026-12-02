@@ -9,11 +9,34 @@ const FANOUT: usize = 4;
 type Probes = BTreeMap<String, RecoveryProbe>;
 
 pub(super) async fn probe(client: &FlowerClient, name: &str) -> Result<RecoveryProbe> {
-    let v = client
-        .recovery_probe(name, &RequestOptions::default())
-        .await
-        .map_err(|e| format!("{name}: {e}"))?;
-    serde_json::from_value(v).map_err(err)
+    live_probe(client, name, false).await
+}
+
+async fn live_probe(
+    client: &FlowerClient,
+    name: &str,
+    attest_members: bool,
+) -> Result<RecoveryProbe> {
+    let options = RequestOptions::default();
+    let response = if attest_members {
+        client.recovery_attest(name, &options).await
+    } else {
+        client.recovery_probe(name, &options).await
+    }
+    .map_err(|e| format!("{name}: {e}"))?;
+    require_v2(&response, name, attest_members)?;
+    serde_json::from_value(response).map_err(err)
+}
+
+fn require_v2(response: &serde_json::Value, name: &str, attest_members: bool) -> Result<()> {
+    if response["recovery_protocol"].as_u64() != Some(2)
+        || (attest_members && response["members_attested"] != true)
+    {
+        return Err(format!(
+            "{name}: the leader did not confirm recovery protocol v2; upgrade every voter, learner and archive writer before extending coverage"
+        ));
+    }
+    Ok(())
 }
 
 async fn sweep(client: &FlowerClient, groups: &BTreeMap<String, GroupId>) -> Result<Probes> {
@@ -243,6 +266,15 @@ async fn collect(
         )?;
     }
     let groups = configured_groups(&root)?;
+    // Existing v1 records remain readable. The first new collector must
+    // attest every effective member before it uses an inherited v1 base.
+    if point.is_none() && previous.is_some_and(|r| !r.fenced_writers) {
+        stream::iter(groups.keys())
+            .map(|name| live_probe(&client, name, true))
+            .buffer_unordered(FANOUT)
+            .try_collect::<Vec<_>>()
+            .await?;
+    }
     let mut components: BTreeMap<String, Component> = BTreeMap::new();
     for (name, id) in &groups {
         if point.is_none()
@@ -252,10 +284,13 @@ async fn collect(
             components.insert(name.clone(), old.clone());
             continue;
         }
+        // A newly created group can have a different leader or deployment.
+        probe(&client, name).await?;
         let v = client
             .recovery_base(name, &RequestOptions::default())
             .await
             .map_err(|e| format!("{name}: {e}"))?;
+        require_v2(&v, name, true)?;
         let base: RecoveryBase = serde_json::from_value(v).map_err(err)?;
         if base.probe.group != *id {
             return Err(format!("{name}: group replaced during base capture"));
@@ -450,6 +485,7 @@ async fn collect(
         bridge,
         displaced_receipts: displaced.cloned(),
         native_receipts_checked: true,
+        fenced_writers: true,
         receipt_forms: Some(forms),
         component_versions: None,
         gaps_before,

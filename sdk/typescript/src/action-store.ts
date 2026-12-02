@@ -158,6 +158,10 @@ function open(): Promise<IDBDatabase> {
         req.transaction?.abort();
         return;
       }
+      // The versionchange transaction now owns the database. Its cursor can
+      // legitimately take longer than the wait for an available connection.
+      // Let its commit or abort determine this first caller's outcome.
+      clearTimeout(timer);
       const db = req.result;
       const bindings = db.createObjectStore(BINDINGS);
       if (oldVersion !== 0) {

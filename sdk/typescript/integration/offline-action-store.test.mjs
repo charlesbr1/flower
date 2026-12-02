@@ -910,16 +910,49 @@ test("upgrading a v1 sender fences the old writer and retains its exact uncertai
     return r;
   });
   const result = await b.evaluate(async (old) => {
-    const restored = await store.get(old.scope, old.id);
+    const set = window.setTimeout;
+    const clear = window.clearTimeout;
+    const cursor = IDBObjectStore.prototype.openCursor;
+    const opening = new Set();
+    let timersDuringMigration;
+    window.setTimeout = (fn, delay, ...args) => {
+      const id = set(fn, delay, ...args);
+      if (delay === 5000) opening.add(id);
+      return id;
+    };
+    window.clearTimeout = (id) => {
+      opening.delete(id);
+      clear(id);
+    };
+    IDBObjectStore.prototype.openCursor = function (...args) {
+      if (this.name === "records" && this.transaction.mode === "versionchange")
+        timersDuringMigration = opening.size;
+      return cursor.apply(this, args);
+    };
+    let restored;
+    try {
+      restored = await store.get(old.scope, old.id);
+    } finally {
+      window.setTimeout = set;
+      window.clearTimeout = clear;
+      IDBObjectStore.prototype.openCursor = cursor;
+    }
     const replay = await claim(restored, Date.now() + 8000);
     return {
       restored,
+      timersDuringMigration,
       generation: replay.generation,
       key: replay.key,
       late: !!(await finish(restored)),
     };
   }, old);
-  assert.deepEqual(result, { restored: old, generation: 3, key: old.key, late: false });
+  assert.deepEqual(result, {
+    restored: old,
+    timersDuringMigration: 0,
+    generation: 3,
+    key: old.key,
+    late: false,
+  });
   assert.equal(await a.evaluate(() => window.oldWriterRetired), true);
   assert.equal(
     await a.evaluate(

@@ -411,8 +411,17 @@ impl Host {
     /// Apply a catalog change at the root's leader.
     pub async fn change_catalog(
         &self,
-        change: CatalogChange,
+        mut change: CatalogChange,
     ) -> Result<Result<Value, Failure>, NodeError> {
+        if let CatalogChange::BeginMove {
+            bind_group_uids, ..
+        }
+        | CatalogChange::Resize {
+            bind_group_uids, ..
+        } = &mut change
+        {
+            *bind_group_uids = self.check_native_transaction_receipts;
+        }
         self.control(&GroupId::root(), ControlRequest::Catalog(change))
             .await
     }

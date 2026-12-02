@@ -195,6 +195,7 @@ pub struct Host {
     groups: RwLock<BTreeMap<Arc<str>, Hosted>>,
     pub(crate) restored_receipts_until: Option<u64>,
     pub(crate) check_native_transaction_receipts: bool,
+    pub(crate) restore_receipt_floors: BTreeMap<String, u64>,
     restore: Option<RestoredDeployment>,
     /// Restore bootstrap serves peers before permitting group duties.
     duties_enabled: std::sync::atomic::AtomicBool,
@@ -260,6 +261,7 @@ impl Host {
             groups: RwLock::new(BTreeMap::new()),
             restored_receipts_until: None,
             check_native_transaction_receipts: restore.is_some(),
+            restore_receipt_floors: BTreeMap::new(),
             restore,
             duties_enabled: std::sync::atomic::AtomicBool::new(duties_enabled),
             changing: AsyncMutex::new(()),
@@ -295,7 +297,7 @@ impl Host {
     /// Enable the immutable index on an installed replacement generation.
     /// Missing metadata refuses traffic until a wiped root has caught up.
     pub fn enable_restored_receipts(&mut self) -> Result<(), NodeError> {
-        use flower_engine::txn::{RESTORED_UNTIL, TXN_DB};
+        use flower_engine::txn::{RESTORED_RECEIPT_FLOORS, RESTORED_UNTIL, TXN_DB};
         let root = self.root();
         let read = root
             .reader()
@@ -315,6 +317,13 @@ impl Host {
         let until = read
             .meta_u64(TXN_DB, RESTORED_UNTIL)
             .map_err(NodeError::engine)?;
+        if let Some(floors) = read
+            .meta(TXN_DB, RESTORED_RECEIPT_FLOORS)
+            .map_err(NodeError::engine)?
+        {
+            self.restore_receipt_floors = serde_json::from_slice(&floors)
+                .map_err(|e| NodeError::coded("transaction_history_unavailable", e))?;
+        }
         self.restored_receipts_until = (until > 0).then_some(until);
         Ok(())
     }

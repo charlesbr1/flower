@@ -343,7 +343,12 @@ async fn collect(
     // Older collectors omitted a displaced receipt if root's unrelated
     // proposal clock was ahead. Reconstruct once before extending that proof.
     let mut full_drill = !common_anchor
-        || previous.is_none_or(|r| !r.native_receipts_checked || r.receipt_forms.is_none());
+        || previous.is_none_or(|r| {
+            !r.native_receipts_checked
+                || r.receipt_forms
+                    .as_ref()
+                    .is_none_or(|f| !f.ownership_checked)
+        });
     let catalog = mid["root"].catalog.as_ref().ok_or("missing root catalog")?;
     let displaced = previous.and_then(|r| r.displaced_receipts.as_ref());
     let mut forms = previous

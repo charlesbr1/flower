@@ -794,7 +794,11 @@ impl Audited {
     async fn primary(&mut self, a: &Archive, r: &Record) -> Result<()> {
         self.components(a, &r.groups).await?;
         self.witness(a, r).await?;
-        if r.component_versions.is_none() || !r.native_receipts_checked || r.receipt_forms.is_none()
+        if r.component_versions.is_none()
+            || !r.native_receipts_checked
+            || r.receipt_forms
+                .as_ref()
+                .is_none_or(|f| !f.ownership_checked)
         {
             validate(a, r).await?;
         }
@@ -922,6 +926,7 @@ mod tests {
             "observed_from_ms": 1, "observed_to_ms": 2, "groups": {}, "witness": {},
             "component_versions": "previously-verified-components",
             "native_receipts_checked": true,
+            "receipt_forms": {"local":"","distributed":""},
         }))
         .unwrap();
         assert_eq!(

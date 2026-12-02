@@ -69,6 +69,7 @@ pub fn is_recovery_row(name: &[u8]) -> bool {
         PREP_PREFIX,
         DONE_PREFIX,
         RESTORED_RECEIPTS,
+        RESTORED_RECEIPT_FLOORS,
     ]
     .iter()
     .any(|prefix| name.starts_with(prefix))
@@ -78,6 +79,9 @@ pub fn is_recovery_row(name: &[u8]) -> bool {
 /// replacement member hosts root. Its keys bind first database and caller key;
 /// receipts never enter transferable business rows or the public API.
 pub const RESTORED_RECEIPTS: &[u8] = b"restore_receipt_v1\0";
+/// Partition epochs through which the immutable root index checked every
+/// possible coordinator of an ordinary keyed transaction.
+pub const RESTORED_RECEIPT_FLOORS: &[u8] = b"restore_receipt_floors_v1";
 /// Restored origin of a group and root's durable agreement to open it.
 pub const RESTORE_ORIGIN: &[u8] = b"restore_origin_v1";
 pub const RESTORE_OPEN: &[u8] = b"restore_open_v1";

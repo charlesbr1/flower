@@ -234,6 +234,7 @@ fn catalog_cutover_selects_source_or_destination_and_exact_epoch() {
         change(
             &root,
             CatalogChange::BeginMove {
+                bind_group_uids: false,
                 partition: "tenant".into(),
                 destination: "east".into(),
                 op: "move".into(),

@@ -1556,11 +1556,22 @@ impl Node {
         steps: &[MultiStep],
         options: &MutationOptions,
     ) -> Result<WriteResponse, NodeError> {
+        self.transaction_at(steps, options, None).await
+    }
+
+    /// Check the exact routing epochs used by the retry-history lookup in
+    /// the writer's staged view, including moves back to the same group.
+    pub(crate) async fn transaction_at(
+        &self,
+        steps: &[MultiStep],
+        options: &MutationOptions,
+        epochs: Option<Vec<u64>>,
+    ) -> Result<WriteResponse, NodeError> {
         // Linear, before the writer or any hook sees the list.
         flower_engine::engine::check_transaction_steps(steps).map_err(NodeError::failure)?;
         let started = Instant::now();
         loop {
-            let outcome = self.transaction_once(steps, options).await;
+            let outcome = self.transaction_once(steps, options, epochs.clone()).await;
             if !txn::locked_out(&outcome) || started.elapsed() >= txn::LOCK_WAIT {
                 return outcome;
             }
@@ -1583,6 +1594,7 @@ impl Node {
         &self,
         steps: &[MultiStep],
         options: &MutationOptions,
+        epochs: Option<Vec<u64>>,
     ) -> Result<WriteResponse, NodeError> {
         self.check_storage()?;
         self.forward_unless_leading()?;
@@ -1597,6 +1609,12 @@ impl Node {
         let written = self
             .writer
             .submit(Some(queued), move |engine| {
+                if let Some(epochs) = &epochs {
+                    let read = engine.snapshot().map_err(NodeError::engine)?;
+                    for (step, &epoch) in prepare_steps.iter().zip(epochs) {
+                        txn::check_routing_epoch(&read, &step.db, epoch)?;
+                    }
+                }
                 let prepared = engine
                     .prepare_transaction_multi(&prepare_steps, &prepare_options)
                     .map_err(NodeError::failure)?;

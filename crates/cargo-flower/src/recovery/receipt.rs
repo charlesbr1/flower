@@ -87,6 +87,8 @@ pub(super) fn displaced(images: &Path) -> Result<Option<Displaced>> {
 /// requires a full offline drill. A negative match rules out this ambiguity.
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct Forms {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) ownership_checked: bool,
     local: Filter,
     distributed: Filter,
 }
@@ -199,7 +201,10 @@ impl Forms {
         layout: &flower_backup::deployment::Replacement,
     ) -> Result<Self> {
         use flower_cluster::statemachine::StateMachine;
-        let mut forms = Self::default();
+        let mut forms = Self {
+            ownership_checked: true,
+            ..Default::default()
+        };
         for g in &layout.groups {
             let file = if g.group.is_root() {
                 images.join("group.redb")

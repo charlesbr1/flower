@@ -181,6 +181,10 @@ impl MovePhase {
 /// One move of a partition between groups.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Movement {
+    /// The group identities at move admission. Older catalog images kept
+    /// only names, which remain permanently reserved in this catalog.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_uids: Option<MovementGroupIds>,
     /// The operation that began it.
     pub op: String,
     /// The partition.
@@ -201,6 +205,32 @@ pub struct Movement {
     pub started_ms: u64,
     /// When it last changed phase, ms since the epoch.
     pub updated_ms: u64,
+}
+
+/// Immutable Raft identities of the two groups in a partition move.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct MovementGroupIds {
+    #[serde(with = "uid")]
+    pub source: u64,
+    #[serde(with = "uid")]
+    pub destination: u64,
+}
+
+impl MovementGroupIds {
+    fn read(write: &WriteTxn, source: &str, destination: &str) -> Result<Self> {
+        let uid = |name| -> Result<u64> {
+            if name == ROOT_GROUP {
+                return Ok(0);
+            }
+            read_group(write, name)?
+                .map(|g| g.uid)
+                .ok_or_else(|| Error::corrupt(format!("move references unknown group {name}")))
+        };
+        Ok(Self {
+            source: uid(source)?,
+            destination: uid(destination)?,
+        })
+    }
 }
 
 /// One named partition, as the catalog lists it.
@@ -227,7 +257,12 @@ pub struct PartitionEntry {
 #[serde(tag = "change", rename_all = "snake_case")]
 pub enum CatalogChange {
     /// Balance partition counts over these active groups using durable moves.
-    Resize { groups: Vec<String>, op: String },
+    Resize {
+        groups: Vec<String>,
+        op: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        bind_group_uids: bool,
+    },
     /// Set or clear a group's preferred leader. Clearing disables placement.
     PreferLeader {
         group: String,
@@ -303,6 +338,9 @@ pub enum CatalogChange {
     },
     /// Begin moving a partition to `destination`.
     BeginMove {
+        /// Recovery-mode writers request persisted coordinator provenance.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        bind_group_uids: bool,
         /// The partition.
         partition: String,
         /// The group it moves to.
@@ -484,7 +522,11 @@ pub fn apply(write: &WriteTxn, change: &CatalogChange, now_ms: u64) -> Result<Ho
 
 fn step(write: &WriteTxn, change: &CatalogChange, now_ms: u64) -> Result<Step> {
     match change {
-        CatalogChange::Resize { groups, op } => management::resize(write, groups, op, now_ms),
+        CatalogChange::Resize {
+            groups,
+            op,
+            bind_group_uids,
+        } => management::resize(write, groups, op, now_ms, *bind_group_uids),
         CatalogChange::PreferLeader { group, node, op } => {
             management::prefer(write, group, *node, op)
         }
@@ -684,6 +726,7 @@ fn step(write: &WriteTxn, change: &CatalogChange, now_ms: u64) -> Result<Step> {
             }
         }
         CatalogChange::BeginMove {
+            bind_group_uids,
             partition,
             destination,
             op,
@@ -720,6 +763,9 @@ fn step(write: &WriteTxn, change: &CatalogChange, now_ms: u64) -> Result<Step> {
                 return conflict(format!("partition `{partition}` ran out of epochs"));
             };
             entry.movement = Some(Movement {
+                group_uids: bind_group_uids
+                    .then(|| MovementGroupIds::read(write, &entry.owner, destination))
+                    .transpose()?,
                 op: op.clone(),
                 partition: partition.clone(),
                 source: entry.owner.clone(),
@@ -962,6 +1008,7 @@ mod tests {
                 .unwrap();
         }
         let resize = CatalogChange::Resize {
+            bind_group_uids: false,
             groups: vec!["west".into(), "east".into()],
             op: "balance".into(),
         };
@@ -981,6 +1028,7 @@ mod tests {
         assert!(
             fixture
                 .apply(CatalogChange::Resize {
+                    bind_group_uids: false,
                     groups: vec!["east".into()],
                     op: "balance".into()
                 })
@@ -989,6 +1037,7 @@ mod tests {
         assert!(
             fixture
                 .apply(CatalogChange::Resize {
+                    bind_group_uids: false,
                     groups: vec!["east".into()],
                     op: "another".into()
                 })
@@ -1143,6 +1192,7 @@ mod tests {
             })
             .unwrap();
         let begin = |op: &str| CatalogChange::BeginMove {
+            bind_group_uids: false,
             partition: "acme".into(),
             destination: "west".into(),
             op: op.into(),
@@ -1203,6 +1253,7 @@ mod tests {
         // Moving back, then giving up: the source serves at the epoch
         // after the transfer's.
         let back = CatalogChange::BeginMove {
+            bind_group_uids: true,
             partition: "acme".into(),
             destination: "east".into(),
             op: "m3".into(),
@@ -1219,6 +1270,8 @@ mod tests {
         let state = catalog.catalog();
         assert_eq!(state.moves.len(), 2);
         assert_eq!(state.moves[1].phase, MovePhase::Aborted);
+        assert!(state.moves[0].group_uids.is_none());
+        assert_eq!(state.moves[1].group_uids, Some(MovementGroupIds { source: 7, destination: 7 }));
         assert_eq!(state.partitions["acme"].movement, None);
     }
 }

@@ -559,6 +559,37 @@ fn index_replies(groups: &Groups, catalog: &Catalog) -> Result<(), String> {
             Ok(())
         })?;
     }
+    // A replacement may retire a group that covered a previous deployment's
+    // ownership epochs. The new immutable index includes every retained reply
+    // at this cut. Subsequent moves still require their own native lookups.
+    let mut floors: BTreeMap<String, u64> = write
+        .meta(txn::TXN_DB, txn::RESTORED_RECEIPT_FLOORS)
+        .map_err(err)?
+        .map(|bytes| serde_json::from_slice(&bytes))
+        .transpose()
+        .map_err(|e| e.to_string())?
+        .unwrap_or_default();
+    if floors.iter().any(|(db, &floor)| {
+        floor == 0 || catalog.partitions.get(db).is_none_or(|p| p.epoch < floor)
+    }) {
+        return Err("invalid restored receipt ownership epoch".into());
+    }
+    for p in catalog
+        .partitions
+        .values()
+        .filter(|p| p.status != PartitionStatus::Retired && p.epoch > 1)
+    {
+        let floor = floors.get(&p.name).copied().unwrap_or(1);
+        flower_cluster::txn::previous_owners(catalog, &p.name, floor)?;
+        floors.insert(p.name.clone(), p.epoch);
+    }
+    write
+        .set_meta(
+            txn::TXN_DB,
+            txn::RESTORED_RECEIPT_FLOORS,
+            &serde_json::to_vec(&floors).map_err(|e| e.to_string())?,
+        )
+        .map_err(err)?;
     write
         .set_meta_u64(txn::TXN_DB, txn::RESTORED_UNTIL, latest)
         .map_err(err)?;

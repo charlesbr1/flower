@@ -136,7 +136,7 @@ cargo flower membership \
   <li><strong>Another contract</strong>: members of different contracts refuse each other's connections, and a member refuses at start to open files another contract wrote (<code>incompatible_store</code>, naming both contracts). There is no in-place upgrade across a contract change: take a backup with the old build, stop every member, and <a href="backups.html#restore">restore</a> it with the new build into fresh directories.</li>
 </ul>
 
-<p>Read the release notes for a contract change before upgrading, and keep the old binary until the new cluster serves.</p>
+<p>Read the release notes for a contract change before upgrading, and keep the old binary until the new cluster serves. For a multi-group deployment, verify an explicitly coordinated point against the destination software before retiring the source. When the source release lacks coordinated capture, its separate group backups cannot prove a common transaction cut. See <a href="recovery-contract.html">archive compatibility and rollout</a>.</p>
 
 <h2 id="timing">Raft timing and read leases</h2>
 

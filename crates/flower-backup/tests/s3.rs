@@ -457,6 +457,8 @@ async fn s3_distributed_point_survives_source_loss_and_wrong_key() {
         )
         .await
         .unwrap();
+    let identities = online.recovery_fingerprints(&base, &refs).await.unwrap();
+    assert!(identities.contains_key(&base.manifest) && identities.contains_key(&refs[0].object));
     let saved = (base.clone(), refs.clone());
     let store = RecoveryStore::new(
         objects.clone(),
@@ -525,6 +527,10 @@ async fn s3_distributed_point_survives_source_loss_and_wrong_key() {
     .unwrap();
     assert!(absent.verify_recovery_base(&base).await.is_err());
     let offline = Driver::offline(objects, &keystore, kek(), builder()).unwrap();
+    assert_eq!(
+        identities,
+        offline.recovery_fingerprints(&base, &refs).await.unwrap()
+    );
     offline.verify_recovery_base(&base).await.unwrap();
     let path = dir.path().join("restored.redb");
     offline

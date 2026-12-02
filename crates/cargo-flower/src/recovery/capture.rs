@@ -38,25 +38,6 @@ fn follows(a: &RecoveryProbe, b: &RecoveryProbe) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn interacts(w: &ClusterWrite) -> bool {
-    match w {
-        ClusterWrite::Batch { items, .. } => items.iter().any(|i| match i {
-            BatchItem::Catalog { .. } | BatchItem::Placement { .. } | BatchItem::Txn { .. } => true,
-            BatchItem::Patch { .. }
-            | BatchItem::MultiPatch { .. }
-            | BatchItem::Retention { .. }
-            | BatchItem::Purge { .. }
-            | BatchItem::Staging { .. } => false,
-        }),
-        ClusterWrite::Patch { .. }
-        | ClusterWrite::MultiPatch { .. }
-        | ClusterWrite::Deploy { .. }
-        | ClusterWrite::Remove { .. }
-        | ClusterWrite::Keys { .. }
-        | ClusterWrite::Incarnation { .. } => false,
-    }
-}
-
 /// Check an inclusive dense chain before using either its contents or silence.
 pub(super) fn chain(
     p: &RecoveryProbe,

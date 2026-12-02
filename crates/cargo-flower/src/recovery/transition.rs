@@ -16,6 +16,7 @@ enum Kind {
     Decide,
     Finish,
     Finished,
+    Collect,
     Move,
     Freeze,
     Rest,
@@ -39,8 +40,8 @@ fn event(item: &BatchItem) -> Option<(Kind, &str)> {
             TxnCommand::Decide { id, .. } => (Kind::Decide, id),
             TxnCommand::Finish { id, .. } => (Kind::Finish, id),
             TxnCommand::Finished { id, .. } => (Kind::Finished, id),
-            // Cleaning expired history can hide dependency records.
-            TxnCommand::Collect { .. } | TxnCommand::OpenRestore { .. } => (Kind::Other, ""),
+            TxnCommand::Collect { .. } => (Kind::Collect, ""),
+            TxnCommand::OpenRestore { .. } => (Kind::Other, ""),
         },
         BatchItem::Catalog { change } => match change {
             CatalogChange::AdvanceMove {
@@ -73,6 +74,31 @@ fn event(item: &BatchItem) -> Option<(Kind, &str)> {
         | BatchItem::Purge { .. }
         | BatchItem::Staging { .. } => return None,
     })
+}
+
+/// Garbage collection only removes expired, completed local history. Cutting
+/// before it retains the earlier receipts. It neither sends a protocol message
+/// nor decides a transaction. Other commands in the same Raft batch still count.
+pub(super) fn requires_joint_projection(w: &ClusterWrite) -> bool {
+    match w {
+        ClusterWrite::Batch { items, .. } => items.iter().any(|i| match i {
+            BatchItem::Txn {
+                command: TxnCommand::Collect { .. },
+            } => false,
+            BatchItem::Catalog { .. } | BatchItem::Placement { .. } | BatchItem::Txn { .. } => true,
+            BatchItem::Patch { .. }
+            | BatchItem::MultiPatch { .. }
+            | BatchItem::Retention { .. }
+            | BatchItem::Purge { .. }
+            | BatchItem::Staging { .. } => false,
+        }),
+        ClusterWrite::Patch { .. }
+        | ClusterWrite::MultiPatch { .. }
+        | ClusterWrite::Deploy { .. }
+        | ClusterWrite::Remove { .. }
+        | ClusterWrite::Keys { .. }
+        | ClusterWrite::Incarnation { .. } => false,
+    }
 }
 
 async fn events(a: &Archive, c: &Component, after: u64) -> Result<Vec<Event>> {
@@ -161,7 +187,7 @@ pub(super) async fn cut(a: &Archive, r: &mut Record, s: &select::Slice) -> Resul
         return Err("ambiguous protocol event at this boundary".into());
     }
     for (g, log) in &logs {
-        if log.iter().any(|e| {
+        if log.iter().filter(|e| e.kind != Kind::Collect).any(|e| {
             e.kind == Kind::Other
                 || e.id != pivot.id
                 || (matches!(
@@ -198,4 +224,38 @@ pub(super) async fn cut(a: &Archive, r: &mut Record, s: &select::Slice) -> Resul
         c.segments.retain(|x| x.first <= index);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flower_engine::batch::Head;
+
+    #[test]
+    fn collecting_receipts_is_local_but_a_mixed_batch_still_needs_joint_projection() {
+        let collection = BatchItem::Txn {
+            command: TxnCommand::Collect {
+                records_before_ms: 10,
+                tombstones_before_ms: 20,
+                limit: 32,
+            },
+        };
+        let finish = BatchItem::Txn {
+            command: TxnCommand::Finished {
+                id: "wire".into(),
+                groups: vec!["east".into()],
+                commits: vec![],
+            },
+        };
+        let batch = |items| ClusterWrite::Batch {
+            items,
+            follows: Head::Entry(1),
+            writer: 1,
+            seq: 1,
+            proposed_ms: 30,
+        };
+        assert_eq!(event(&collection), Some((Kind::Collect, "")));
+        assert!(!requires_joint_projection(&batch(vec![collection.clone()])));
+        assert!(requires_joint_projection(&batch(vec![collection, finish])));
+    }
 }

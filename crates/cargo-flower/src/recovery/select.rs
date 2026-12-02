@@ -241,7 +241,9 @@ async fn project_base(a: &Archive, r: &mut Record, s: &Slice) -> Result<()> {
         }
         let decoded = driver.read_recovery_segment(segment).await.map_err(err)?;
         if decoded.entries.iter().any(|e| {
-            e.index > s.through && e.index <= c.target.index && capture::interacts(&e.write)
+            e.index > s.through
+                && e.index <= c.target.index
+                && transition::requires_joint_projection(&e.write)
         }) {
             return transition::cut(a, r, s).await;
         }

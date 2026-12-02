@@ -452,7 +452,7 @@ impl Driver {
                 let envelope = if dense {
                     Segment::from_entries(group, range.incarnation, first, last, entries)
                 } else {
-                    self.recovery_slice_from_archive(group, range.incarnation, first, last)
+                    self.complete_recovery_segment(group, range.incarnation, first, last, entries)
                         .await?
                 };
                 let bytes = encode_json(&envelope)?;
@@ -512,6 +512,47 @@ impl Driver {
             Err(BackupError::NotFound(_)) if objects.is_empty() => Ok(None),
             Err(error) => Err(error.component(name)),
         }
+    }
+
+    /// Fill only the holes that Raft no longer retains. The archiver can
+    /// already hold the purged prefix while the live log holds a newer tail.
+    async fn complete_recovery_segment(
+        &self,
+        group: &GroupId,
+        incarnation: u64,
+        first: u64,
+        last: u64,
+        retained: Vec<openraft::Entry<flower_cluster::types::TypeConfig>>,
+    ) -> Result<Segment, BackupError> {
+        let mut next = first;
+        let mut holes = Vec::new();
+        for entry in &retained {
+            let index = entry.log_id.index;
+            if index < next || index > last {
+                return Err(format(format!(
+                    "{group}: invalid retained log index {index}"
+                )));
+            }
+            if next < index {
+                holes.push((next, index - 1));
+            }
+            // The caller checked the exclusive upper bound before reading Raft.
+            next = index + 1;
+        }
+        if next <= last {
+            holes.push((next, last));
+        }
+        let mut out = Segment::from_entries(group, incarnation, first, last, retained);
+        for (start, end) in holes {
+            let archived = self
+                .recovery_slice_from_archive(group, incarnation, start, end)
+                .await?;
+            out.membership.extend(archived.membership);
+            out.segment.entries.extend(archived.segment.entries);
+        }
+        out.membership.sort_unstable();
+        out.segment.entries.sort_unstable_by_key(|e| e.index);
+        Ok(out)
     }
 
     async fn recovery_slice_from_archive(

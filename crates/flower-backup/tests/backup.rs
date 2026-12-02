@@ -2629,6 +2629,46 @@ async fn distributed_capture_preserves_control_and_replays_bound_archive_after_p
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn recovery_range_joins_archived_prefix_and_retained_tail() {
+    use flower_backup::driver::capture::RecoveryRange;
+    use flower_cluster::group::GroupId;
+    use openraft::storage::RaftLogStorage;
+    let history =
+        History::record(&[&[("a", "base")], &[("b", "archived")], &[("c", "retained")]]).await;
+    let mut logs = history.logs();
+    let store = Arc::new(InMemory::new());
+    let root = GroupId::root();
+    let range = RecoveryRange {
+        group: root.clone(),
+        incarnation: history.incarnation,
+        after: history.applied(0),
+        through: history.applied(2),
+    };
+    let driver = history
+        .driver(2, &store, &logs)
+        .with_recovery_group(root.clone());
+    let direct = driver.capture_recovery_range(&root, &range).await.unwrap();
+    assert_eq!(direct.len(), 1);
+    // Compare the reconstruction to direct Raft capture without leaving the
+    // exact-span cache available to the fallback.
+    store
+        .delete(&ObjPath::from(direct[0].object.as_str()))
+        .await
+        .unwrap();
+    let archived = history
+        .driver(1, &store, &logs)
+        .with_recovery_group(root.clone());
+    assert_eq!(archived.archive_now().await.unwrap().to, history.applied(1));
+    logs.purge(log_id_at(&logs, history.applied(1)))
+        .await
+        .unwrap();
+
+    let joined = driver.capture_recovery_range(&root, &range).await.unwrap();
+    assert_eq!(joined[0].sha256, direct[0].sha256);
+    driver.read_recovery_segment(&joined[0]).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn distributed_segment_contents_remain_pinned_across_retries_and_earlier_formats() {
     use flower_backup::driver::capture::{MAX_RANGE_INDEXES, RecoveryRange};
     use flower_cluster::group::GroupId;

@@ -18,37 +18,25 @@ pub fn previous_owners(
     if floor == 0 || floor > epoch {
         return Err(format!("invalid retained ownership epoch for {db}"));
     }
-    while epoch > floor {
-        let movement = partition
-            .movement
-            .iter()
-            .chain(catalog.moves.iter().rev())
-            .find(|m| {
-                m.partition == db
-                    && match m.phase {
-                        MovePhase::Activating | MovePhase::Retiring | MovePhase::Complete => {
-                            m.epoch == epoch && m.destination == owner
-                        }
-                        MovePhase::Abandoning | MovePhase::Aborted => {
-                            m.epoch.checked_add(1) == Some(epoch) && m.source == owner
-                        }
-                        _ => false,
-                    }
-            });
-        let Some(m) = movement else {
-            // The bounded move journal may have rotated. Names cannot be
-            // recreated in a catalog. All extant groups then cover every
-            // possible coordinator only if none has been removed.
-            previous.insert("root".into());
-            previous.extend(
-                catalog
-                    .groups
-                    .values()
-                    .filter(|g| matches!(g.status, GroupStatus::Active | GroupStatus::Removed))
-                    .map(|g| g.name.clone()),
-            );
+    // Finished moves are stored in root-log order. Following them backwards
+    // visits each record at most once, even if this database moved repeatedly.
+    for m in partition.movement.iter().chain(catalog.moves.iter().rev()) {
+        if epoch <= floor {
             break;
-        };
+        }
+        let matches = m.partition == db
+            && match m.phase {
+                MovePhase::Activating | MovePhase::Retiring | MovePhase::Complete => {
+                    m.epoch == epoch && m.destination == owner
+                }
+                MovePhase::Abandoning | MovePhase::Aborted => {
+                    m.epoch.checked_add(1) == Some(epoch) && m.source == owner
+                }
+                _ => false,
+            };
+        if !matches {
+            continue;
+        }
         if let Some(uids) = &m.group_uids {
             let uid = |name: &str| {
                 if name == "root" {
@@ -69,6 +57,18 @@ pub fn previous_owners(
         owner = &m.source;
         epoch = m.source_epoch;
         previous.insert(owner.to_owned());
+    }
+    if epoch > floor {
+        // Root may already have pruned the oldest moves. Query every group
+        // that could have served, and verify any retired candidate's drain.
+        previous.insert("root".into());
+        previous.extend(
+            catalog
+                .groups
+                .values()
+                .filter(|g| matches!(g.status, GroupStatus::Active | GroupStatus::Removed))
+                .map(|g| g.name.clone()),
+        );
     }
     previous.remove(partition.owner.as_str());
     for name in &previous {
@@ -290,6 +290,39 @@ mod tests {
             .unwrap()
             .uid = 1;
         assert!(previous_owners(&c, "bank", 1).unwrap().is_empty());
+    }
+
+    #[test]
+    fn interleaved_moves_follow_each_source_epoch_to_the_requested_floor() {
+        let mut c = moved();
+        let base = c.moves.pop().unwrap();
+        for index in 0..128 {
+            let mut unrelated = base.clone();
+            unrelated.partition = "shop".into();
+            c.moves.push(unrelated);
+            let mut m = base.clone();
+            m.source_epoch = index + 1;
+            m.epoch = index + 2;
+            if index % 2 == 1 {
+                std::mem::swap(&mut m.source, &mut m.destination);
+                let ids = m.group_uids.as_mut().unwrap();
+                std::mem::swap(&mut ids.source, &mut ids.destination);
+            }
+            c.moves.push(m);
+        }
+        let partition = c.partitions.get_mut("bank").unwrap();
+        partition.owner = "a".into();
+        partition.epoch = 129;
+        assert!(previous_owners(&c, "bank", 129).unwrap().is_empty());
+        for floor in [1, 2, 128] {
+            assert_eq!(
+                previous_owners(&c, "bank", floor).unwrap(),
+                BTreeSet::from(["b".into()])
+            );
+        }
+        c.moves.drain(..2);
+        assert!(previous_owners(&c, "bank", 1).unwrap().contains("root"));
+        assert!(!previous_owners(&c, "bank", 2).unwrap().contains("root"));
     }
 
     #[test]

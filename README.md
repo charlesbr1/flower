@@ -40,6 +40,8 @@ Bundled third-party components retain their own licenses, including the
 - `crates/flower-server` — HTTP API over a cluster node: calls,
   transactions, sync, status, metrics, work-queue and timer endpoints,
   admin endpoints and the embedded admin dashboard at `/admin`.
+- [Browser SDK](sdk/typescript/README.md#record-a-mutation-offline) — typed queries,
+  subscriptions, offline views and a durable action queue backed by IndexedDB.
 - `crates/flower-client` — native client: unary, typed and declared-error
   calls, typed watches, transactions, retry with overload budgets,
   deadlines and cancellation, sync-down replicas, the offline intent

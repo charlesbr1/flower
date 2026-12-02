@@ -134,7 +134,7 @@ const queue = createActionQueue<Mutations>({
   contract: "routes-delivery-v1", session: readSession, signal: login.signal,
 });
 
-const intent = crypto.randomUUID(); // once per press of “Marquer livré”
+const intent = crypto.randomUUID(); // One ID per user gesture.
 const saved = await queue.enqueue("mark_delivered", { parcel, intent }, {
   intentId: intent, orderKey: parcel,
 });
@@ -145,11 +145,14 @@ const stop = queue.observe("mark_delivered", saved.id, (row) => {
     const refusal = row.receipt.refusal.declared("PARCEL_REASSIGNED");
     showReason(refusal?.message ?? row.receipt.refusal.code);
   }
-  if (row?.certainty === "unknown") showPending(row.reason);
+  if (row?.status === "verify" || row?.status === "blocked") showReason(row.reason);
+  if (row && ["queued", "sending", "retry", "auth"].includes(row.status)) {
+    showPending("En attente de confirmation");
+  }
 });
 ```
 
-Here `showDelivery`, `showReason` and `showPending` are application UI callbacks. `observe` starts with the current durable state, including after reload. Call `stop()` when the screen closes. `get(alias, id)` retrieves one action in the active scope. `page({limit, after})` and `observePage({limit, after}, callback)` traverse actions in local insertion order. Pass a page’s `next` as `after`. The default limit is 32 and the maximum is 100. Use `observeHead(orderKey, callback)` to show the earliest unfinished action next to its parcel even when the history screen displays another page. Page and single-action snapshots carry a generation, a machine-readable reason, the attempted delivery count and any next scheduled time (Unix milliseconds).
+Here `showDelivery`, `showReason` and `showPending` are application UI callbacks. `observe` starts with the current durable state, including after reload. Call `stop()` when the screen closes. `get(alias, id)` retrieves one action in the active scope. `page({limit, after})` and `observePage({limit, after}, callback)` traverse actions in local insertion order. Pass a page’s `next` as `after`. The default limit is 32 and the maximum is 100. Use `observeHead(orderKey, callback)` to show the earliest unfinished action next to its parcel even when the history screen displays another page. Each action in a page or single-action snapshot carries a generation, a machine-readable reason, the attempted delivery count and any next scheduled time (Unix milliseconds).
 
 Each gesture gets a random local `id`. An optional application `intentId` allows two callers recording the same gesture to recover the existing action. Keep the argument content, alias, contract, order key and precondition stable. Reordered object members can recover the same action and its original wire bytes. Incompatible reuse rejects. Explicit `null` travels as JSON null. An optional `expectedRevision: bigint` pins a u64 precondition. Getters and `toJSON` run when the user records the action. Later edits to the argument object cannot change delivery.
 
@@ -171,7 +174,7 @@ The queue obtains the current database retry identity from `GET /v1/retry?db=…
 
 After a lost response, identical redelivery can retrieve the receipt. Flower can accept a predecessor incarnation after a partition move. A restored history or retired epoch can refuse the old key. `GET /v1/retry` reports retention policy and identity. The mutation response establishes whether its receipt can still be recovered. Changing the device clock can change when a local deadline wakes the worker. Flower checks the original key against the current history and retention floor on every submission. Revoked access, a key collision or an unavailable receipt after an uncertain dispatch require verification. Application proof may also be unavailable. Leave the action visible in that case.
 
-Flower nodes built with this branch return a recorded scoped business refusal with its revision, position and `duplicate: true` on redelivery. Earlier nodes can return HTTP 500 with unknown execution for the same replay. The queue retains `verify` until the application supplies business evidence. New f1 receipts are bound to the authenticated subject and tenant across credential rotation. Upgrade all serving members before relying on this protection. A stored f1 receipt from an older node contains no owner proof. The upgraded node returns `outcome_unavailable` for matching legacy content. Keep the original key and reconcile with authorized business evidence.
+When redelivery recovers a scoped business refusal, Flower returns its original revision and position with `duplicate: true`. If Flower reports `outcome_unavailable`, the queue enters `verify`. Resolve it with authorized business evidence. New f1 receipts are bound to the authenticated subject and tenant across credential rotation. Upgrade all serving members before relying on this protection. A stored f1 receipt from an older node contains no owner proof. The upgraded node returns `outcome_unavailable` for matching legacy content. Keep the original key and reconcile with authorized business evidence.
 
 A guest can also return an error code that Flower uses for routing or admission. A current node identifies a durably recorded refusal with `receipt_recorded: true` and its commit coordinates. The queue can then display the business refusal and its details on the first response as well as on replay. Without this evidence or a matching duplicate receipt, reserved codes retain their conservative recovery semantics.
 
@@ -195,7 +198,7 @@ In this snippet `app` is a routes client using the same login. Flower authentica
 
 ### Scheduling, sessions and storage
 
-Give dependent actions the same `orderKey`, for example the parcel ID. Overlapping calls to the same queue with that order key preserve their recording order while their arguments are hashed. Across tabs, the journal’s committed insertion order establishes the sequence. The earliest unfinished action holds it until resolved. A blocked or uncertain parcel can coexist with deliveries for other parcels. Each worker considers up to 16 eligible actions per batch and submits sequentially. A scope shares four active dispatch leases across its tabs. A stalled lease can expire after eight seconds. Another tab can send the identical request while an old reply is in flight. IndexedDB generation checks fence late owners. Flower's scoped receipt protects the business effect.
+Give dependent actions the same `orderKey`, for example the parcel ID. Calls to the same queue with that order key retain their invocation order, including when an argument getter enqueues another gesture. Across tabs, the journal’s committed insertion order establishes the sequence. The earliest unfinished action holds it until resolved. A blocked or uncertain parcel can coexist with deliveries for other parcels. Each worker considers up to 16 eligible actions per batch and submits sequentially. A scope shares four active dispatch leases across its tabs. A stalled lease can expire after eight seconds. Another tab can send the identical request while an old reply is in flight. IndexedDB generation checks fence late owners. Flower's scoped receipt protects the business effect.
 
 A queue resumes on creation, network and foreground events and periodic polling while open. A closed browser resumes when the application reopens and identifies the account. `resume()` asks the worker to process eligible records. `pause()` stops this queue instance. Other open tabs can own work. Use `waiting()` or `observeWaiting(callback)` to inspect a wait shared by the scope, for example `retry_identity_uninitialized`, `authorization_wait` or `retry_after`. The gate reports its `nextAt` and consecutive `failures`. When a longer local authorization wait overlaps a shorter server deadline, `retryAfterUntil` records the server deadline. Credential renewal can release the local wait once the server deadline passes. An absent gate leaves individual action deadlines in force. Retry deadlines, backoff with jitter and server wait hints survive reload. Five consecutive unsuccessful mutation submissions exhaust the budget. A local credential failure before fetch preserves the previous certainty and attempt count. An HTTP Retry-After survives a truncated response body and credential renewal. A late authorization refusal for a retired token leaves the renewed login eligible once any server deadline passes. A lower epoch or retention floor for the same known history produces a visible `retry_identity_regressed` wait. After investigating `attempt_budget_exhausted`, call `retry(alias, id)` to allow another bounded set with the original key.
 
@@ -222,7 +225,7 @@ const screen = mountDeliveryScreen(document.getElementById("routes")!, {
 });
 ```
 
-The route comes from `watchOffline("my_route", …)`. The action list displays local gestures and “En attente de confirmation” beside a pending parcel. A parcel can leave a route through reassignment or delivery. Only the server decision or an authorized `delivery_proof` for the gesture establishes the outcome. The guest checks the principal and current assignment inside the mutation. A refused reassignment displays `PARCEL_REASSIGNED`. Call `screen.credentialsChanged()` on renewal and await `screen.logout()` on the active screen before aborting the login or switching account. This locks the journal, clears the personal view and detaches the DOM. Closing an ordinary screen retains its cache for the next visit.
+The route comes from `watchOffline("my_route", …)`. The action list displays local gestures and “En attente de confirmation” beside a pending parcel. A parcel can leave a route through reassignment or delivery. Only the server decision or an authorized `delivery_proof` for the gesture establishes the outcome. The guest checks the principal and current assignment inside the mutation. A delivery refused with `PARCEL_REASSIGNED` displays “Refusé · colis réaffecté”, including after reconciliation. Call `screen.credentialsChanged()` on renewal and await `screen.logout()` on the active screen before aborting the login or switching account. This locks the journal, clears the personal view and detaches the DOM. Closing an ordinary screen retains its cache for the next visit.
 
 If the browser cannot erase the cached route, `screen.logout()` rejects. The screen is already blank and its queue is locked. Retry `screen.logout()` after storage recovers, while the original login is still active. A successful retry completes the physical erase.
 
@@ -243,7 +246,6 @@ The SDK development checks run on Node.js 24 in CI.
 Run `npm ci`, `npm test`, `npm run check` and `npm run test:pack`. The packaging test installs the archive in an empty consumer, compiles the examples from the packaged README and `test/example.ts`, checks strict consumer types with both the minimum and development TypeScript versions under NodeNext and Bundler resolution, and imports the ESM client.
 
 For `npm run test:integration`, install the workspace Rust build tools and the `wasm32-unknown-unknown` target. Set `CHROME_BIN` to an installed Chrome executable or run `npx playwright-core install chromium` first. The harness installs the tarball in a fresh consumer, builds Flower and the example modules, checks the generated contracts and starts temporary local nodes. Browser pages import the installed ESM and exercise live updates, reconnection, cancellation, offline reloads, reassignment, access refusal and cross-tab account changes through a same-origin proxy. Playwright is a development dependency used only to drive the browser.
-
 
 ### Desktop and mobile browser checks
 

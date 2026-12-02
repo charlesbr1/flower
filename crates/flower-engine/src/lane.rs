@@ -1064,27 +1064,20 @@ fn stage_success_receipt(host: &mut Host, spec: &ReceiptSpec, value: &Value) -> 
 /// write transaction the rounds only stage, for patch extraction.
 fn rounds(host: &mut Host, write: Option<&WriteTxn>) -> OpResult<()> {
     let mut applied = 0;
-    let mut processed: HashSet<RecordChange> = HashSet::new();
-    let mut processed_index: HashSet<IndexChange> = HashSet::new();
     let mut round: u32 = 0;
     loop {
         let len = host.session.staged.journal().len();
-        if let Some(write) = write.filter(|_| len > applied) {
-            apply_slice(host, write, applied, len)?;
-        }
-        let (touches, index_touches) = gather_slice(&host.session.staged, applied, len)?;
-        applied = len;
-        let fresh: Vec<RecordChange> = touches
-            .into_iter()
-            .filter(|change| processed.insert(change.clone()))
-            .collect();
-        let fresh_index: Vec<IndexChange> = index_touches
-            .into_iter()
-            .filter(|change| processed_index.insert(change.clone()))
-            .collect();
-        if fresh.is_empty() && fresh_index.is_empty() {
+        if applied == len {
             break;
         }
+        if let Some(write) = write {
+            apply_slice(host, write, applied, len)?;
+        }
+        // A hook can restore an earlier image under different references or
+        // remove the same row twice. Settle every new journal slice. Triggers
+        // and deletion hooks keep their own firing and delivery state.
+        let (fresh, fresh_index) = gather_slice(&host.session.staged, applied, len)?;
+        applied = len;
         round += 1;
         if round > MAX_COMMIT_ROUNDS {
             return Err(OpError::from(fail(

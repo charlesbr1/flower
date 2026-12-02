@@ -61,6 +61,34 @@ mod app {
     pub fn seed_hook(ctx: &mut MutationCtx<'_, '_>, mode: String) -> Result<()> {
         Roots::set(ctx, &"r".into(), &mode)
     }
+    fn remove_restored_root(
+        ctx: &mut flower_sdk::Ctx<'_, '_>,
+        deletion: &flower_sdk::DeletedRow,
+    ) -> Result<()> {
+        let roots = flower_sdk::CollectionRef::local("roots");
+        match deletion.value.as_str() {
+            Some("first removal") => {
+                ctx.set(
+                    roots,
+                    &deletion.key,
+                    flower_sdk::Value::from("second removal"),
+                )?;
+                ctx.delete(roots, &deletion.key)
+            }
+            Some("second removal") => ctx.set(
+                roots,
+                &flower_sdk::Value::from("archive"),
+                deletion.value.clone(),
+            ),
+            _ => Ok(()),
+        }
+    }
+
+    static REPEATED_REMOVAL: flower_sdk::Retention = flower_sdk::Retention {
+        name: "remove_restored_root",
+        source: "roots",
+        retain: remove_restored_root,
+    };
     pub struct CatchInHook;
     impl flower_sdk::features::TypedTrigger for CatchInHook {
         type Source = Roots;
@@ -98,6 +126,7 @@ mod app {
         &ORDINARY,
         &SEED_HOOK,
         &CatchInHook::TRIGGER,
+        &REPEATED_REMOVAL,
     ]);
 }
 
@@ -152,6 +181,46 @@ fn indirect_fk_work_is_fatal_before_publishing_a_prefix_in_either_generation() {
         drop(engine);
         std::fs::remove_file(path).unwrap();
     }
+}
+
+#[test]
+fn a_second_removal_of_the_same_key_is_handed_to_retention() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = Engine::new(GroupStore::create(dir.path().join("db")).unwrap());
+    let rt = NativeRuntime::new(&app::APP);
+    engine
+        .deploy(
+            b"db",
+            "app",
+            [87; 32],
+            b"",
+            &rt.manifest().unwrap(),
+            Box::new(rt),
+        )
+        .unwrap();
+    let options = MutationOptions::default();
+    let seed = Value::Object([("mode".into(), Value::from("first removal"))].into());
+    engine
+        .invoke_mutation(b"db", "app", "seed_hook", &seed, &options)
+        .unwrap();
+    let direct = engine
+        .invoke_mutation(
+            b"db",
+            "app",
+            "bounded",
+            &Value::Object(Default::default()),
+            &options,
+        )
+        .unwrap();
+    assert_eq!(direct, Value::Number(1.0));
+    let read = engine.snapshot().unwrap();
+    let id = read.intern_id(b"db", b"app\0roots").unwrap().unwrap();
+    assert_eq!(
+        read.get_record(b"db", id, br#""archive""#)
+            .unwrap()
+            .as_deref(),
+        Some(br#""second removal""#.as_slice())
+    );
 }
 
 #[test]

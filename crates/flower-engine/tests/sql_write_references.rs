@@ -51,6 +51,13 @@ mod app {
     // image. Two registrations let us distinguish direct and cascaded deletes.
     fn keep(ctx: &mut Ctx<'_, '_>, deletion: &DeletedRow) -> Result<()> {
         let id = String::decode(deletion.key.clone())?;
+        if deletion.collection == "children" && id == "restored" {
+            return ctx.set(
+                CollectionRef::local("children"),
+                &deletion.key,
+                deletion.value.clone(),
+            );
+        }
         if deletion.collection == "parents"
             && id == "c"
             && ctx
@@ -164,6 +171,19 @@ mod app {
         }
         Ok(direct)
     }
+    #[mutation]
+    pub fn touch_retained_child(ctx: &mut MutationCtx<'_, '_>, delete_parent: bool) -> Result<()> {
+        if delete_parent {
+            DELETE.run(
+                ctx,
+                &Group {
+                    group: "outside".into(),
+                },
+            )?;
+        }
+        Children::set(ctx, &"restored".into(), &Child { parent: "c".into() })
+    }
+
     fn settle(ctx: &mut MutationCtx<'_, '_>) -> Result<()> {
         ctx.host_op(flower_sdk::HostOp::Settle, Value::Array(Vec::new()))?;
         Ok(())
@@ -172,6 +192,9 @@ mod app {
     #[mutation]
     pub fn revert_after_settle(ctx: &mut MutationCtx<'_, '_>) -> Result<()> {
         settle(ctx)?;
+        if Audit::get(ctx, &"keep_nested".into())?.is_some() {
+            return Ok(());
+        }
         Err(flower_sdk::fail("revert", "undo this nested call"))
     }
 
@@ -194,6 +217,9 @@ mod app {
         }
         let args = Value::Object(Default::default());
         let reverted = ctx.try_mutation("app", "revert_after_settle", &args);
+        if matches!(reverted, Ok(flower_sdk::CallOutcome::Success(_))) {
+            return Ok(false);
+        }
         assert!(
             matches!(reverted, Ok(flower_sdk::CallOutcome::Failure(failure)) if failure.code == "revert")
         );
@@ -212,6 +238,7 @@ mod app {
         &DELETE,
         &SEED,
         &CLEAR,
+        &TOUCH_RETAINED_CHILD,
         &REVERT_AFTER_SETTLE,
         &SETTLED_DELETE,
         &CHILD_COUNT,
@@ -265,6 +292,31 @@ fn seeded() -> (tempfile::TempDir, Engine) {
 }
 
 #[test]
+fn a_cascaded_row_restored_by_retention_rechecks_its_parent() {
+    let (_dir, mut engine) = seeded();
+    let options = MutationOptions::default();
+    let args = |delete_parent| obj(vec![("delete_parent", Value::Bool(delete_parent))]);
+    engine
+        .invoke_mutation(b"db", "app", "touch_retained_child", &args(false), &options)
+        .unwrap();
+    // The guest stages the child's original image. The cascade removes it,
+    // then retention writes that same image again after the parent is gone.
+    let requested = args(true);
+    let prepared =
+        engine.prepare_mutation(b"db", "app", "touch_retained_child", &requested, &options);
+    assert_eq!(prepared.unwrap_err().code, "foreign_key_violation");
+    let committed =
+        engine.invoke_mutation(b"db", "app", "touch_retained_child", &requested, &options);
+    assert_eq!(committed.unwrap_err().code, "foreign_key_violation");
+    assert!(row(&engine, "parents", "c").is_some());
+    assert_eq!(
+        row(&engine, "children", "restored"),
+        Some(obj(vec![("parent", s("c"))]))
+    );
+    assert_eq!(row(&engine, "audit", "archive/parents/c"), None);
+}
+
+#[test]
 fn aborted_settlement_preserves_pending_deletion_hooks() {
     use flower_engine::engine::PrepareOutcome;
 
@@ -285,6 +337,60 @@ fn aborted_settlement_preserves_pending_deletion_hooks() {
         panic!("expected successful nested rollback to prepare");
     };
     assert_eq!(prepared.outcome.unwrap(), Value::Bool(true));
+    // A durable participant also fences the branch read only by the nested
+    // call which was rolled back, and the original index selection.
+    use flower_engine::{
+        engine::MultiStep,
+        storage::{
+            SnapshotTable,
+            keys::{encode_index_key, encode_record_key},
+        },
+    };
+    let (held, reads) = engine
+        .prepare_transaction_multi_locked(
+            &[MultiStep {
+                db: b"db".to_vec(),
+                module: "app".into(),
+                method: "settled_delete".into(),
+                args: args(false),
+            }],
+            &options,
+        )
+        .unwrap();
+    let PrepareOutcome::Patch(held) = held else {
+        panic!("expected participant patch");
+    };
+    assert_eq!(held.outcome.unwrap(), Value::Array(vec![Value::Bool(true)]));
+    let snapshot = engine.snapshot().unwrap();
+    let audit = snapshot
+        .intern_id(b"db", qualify_collection("app", "audit").as_bytes())
+        .unwrap()
+        .unwrap();
+    let group = snapshot
+        .intern_id(
+            b"db",
+            qualify_index("app", "parents", "by_group").as_bytes(),
+        )
+        .unwrap()
+        .unwrap();
+    for (key, conflict) in [
+        (br#""keep_nested""#.as_slice(), true),
+        (br#""unrelated""#, false),
+    ] {
+        let row = encode_record_key(b"db", audit, key).unwrap();
+        assert_eq!(reads.touched_by(SnapshotTable::Records, &row), conflict);
+    }
+    for (value, conflict) in [
+        (br#""outside""#.as_slice(), true),
+        (br#""unrelated""#, false),
+    ] {
+        let entry = encode_index_key(b"db", group, &[value], br#""new""#).unwrap();
+        assert_eq!(
+            reads.touched_by(SnapshotTable::IndexEntries, &entry),
+            conflict
+        );
+    }
+    drop(snapshot);
     assert_eq!(
         delete(&mut engine, true).unwrap_err().code,
         "retention_blocked"

@@ -190,6 +190,19 @@ faults, archive lag, first successful transaction and per-stage tables.
 [Individual observations](results/observations.jsonl) include rejected quiet
 reruns and their host samples.
 
+## Replay length
+
+Compare a named base with two incremental targets from the same archive. The
+source is deleted before planning. Each target starts three new members,
+checks both balances, retries the original transfer and commits a new one.
+Elapsed recovery time is measured from each plan start. Run with two and
+eight data groups under the same benchmark reservation.
+
+```sh
+python3 crates/flower-bench/recovery/replay_cost.py --server "$server" --guest "$guest" --groups 2 --out replay-2.json
+python3 crates/flower-bench/recovery/replay_cost.py --server "$server" --guest "$guest" --groups 8 --out replay-8.json
+```
+
 ## Source-loss validation
 
 The [release review](results/review.md) and its [machine-readable results](results/review.json) record the current recovery paths, fault exercises and public API receipts.

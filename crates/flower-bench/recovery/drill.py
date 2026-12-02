@@ -4,6 +4,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import http.client
 import json
+import os
 import socket
 from pathlib import Path
 import secrets
@@ -34,6 +35,40 @@ class Archive:
     def run(self, *args):
         raw = command(self.argv(*args), self.env)
         return json.loads(raw) if raw.strip() else None
+
+    def measure(self, *args):
+        """RSS and logical scratch high-water sampled during one offline command."""
+        from exercise import process_sample
+        peak_rss = peak_tmp = 0
+        with tempfile.TemporaryDirectory(dir=self.root, prefix="cli-tmp-") as tmp:
+            env = dict(self.env, TMPDIR=tmp, TMP=tmp, TEMP=tmp)
+            with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as error:
+                proc = subprocess.Popen(self.argv(*args), env=env, stdin=subprocess.DEVNULL,
+                                        stdout=output, stderr=error)
+                try:
+                    deadline = CLOCK() + 180
+                    while proc.poll() is None:
+                        if CLOCK() > deadline:
+                            raise TimeoutError(f"{args[0]} timed out")
+                        try:
+                            peak_rss = max(peak_rss, process_sample([proc.pid]).get("rss_bytes", 0))
+                            peak_tmp = max(peak_tmp, bytes_below(Path(tmp)))
+                        except (FileNotFoundError, ProcessLookupError, OSError):
+                            # Scratch can vanish during a final successful rename.
+                            pass
+                        time.sleep(.025)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait()
+                if proc.returncode:
+                    error.seek(0)
+                    raise RuntimeError(f"{args[0]} exited {proc.returncode}: {error.read()[-2000:]!r}")
+                output.seek(0)
+                data = output.read()
+        return dict(sampled_peak_rss_bytes=peak_rss, sampled_temporary_bytes=peak_tmp,
+                    result=json.loads(data) if data else None)
+
 
 
 def rejected(argv, env, why):
@@ -75,8 +110,42 @@ def validate_docs(cluster, deleted):
         }
 
 
+def client_history(cluster):
+    retry = [cluster.binary, "retry", "--endpoint", cluster.url(0), "--db", "bank0"]
+    scoped = command([*retry, "id", "--intent", "must-stay-in-old-history"], cluster.env).strip()
+    session = json.loads(command([*retry, "open", "--module", "bank"], cluster.env))["session"]
+    session_id = command([*retry, "session-id", "--module", "bank", "--session", session,
+                          "--sequence", "1"], cluster.env).strip()
+    assert scoped.startswith("f1:") and session_id.startswith("f2:")
+    return [scoped, session_id], sync_history(cluster)
+
+
+def sync_history(cluster):
+    histories = {}
+    for g, member in [("root", 0), ("g0", 0), ("g1", 1)]:
+        batch = cluster.api(f"/v1/sync?group={g}&since=0&limit=1", member=member)
+        histories[g] = batch["incarnation"]
+        assert histories[g] != 0
+    return histories
+
+
+def assert_history_changed(cluster, source_history):
+    identities, old = source_history
+    restored = sync_history(cluster)
+    assert all(restored[g] != history for g, history in old.items())
+    for key in identities:
+        try:
+            cluster.mutate("bank0", "add", {"name": "forbidden", "by": 1}, key)
+        except RuntimeError as err:
+            assert "wrong_history" in str(err), err
+        else:
+            raise AssertionError("an old scoped identity was accepted")
+    assert cluster.query("bank0", "counter", "forbidden") == 0
+    return restored
+
+
 def bootstrap_target(args, archive, root, name, selection, failed_at, expected,
-                     deleted, original_owners):
+                     deleted, original_owners, source_history):
     destination = Members(args.server, root / name, 3, restored=True)
     peers = root / f"{name}-peers.json"
     peers.write_text(json.dumps(destination.peers()))
@@ -129,6 +198,7 @@ def bootstrap_target(args, archive, root, name, selection, failed_at, expected,
         ready = CLOCK()
         for i in range(3):
             verify_bank(destination, expected, i)
+        restored_histories = assert_history_changed(destination, source_history)
         assert owners(destination) == original_owners
         assert destination.query("rootdb", "counter", "root-row") == 11
         if name != "named":
@@ -156,7 +226,7 @@ def bootstrap_target(args, archive, root, name, selection, failed_at, expected,
         return dict(plan_seconds=planned-start, verify_seconds=verified-planned,
                     install_seconds=installed-verified, bootstrap_seconds=ready-installed,
                     restore_to_first_transfer_seconds=first-start, source_loss_to_first_transfer_seconds=first-failed_at,
-                    restored_balance=expected, retained_bytes=bytes_below(archive.objects))
+                    restored_balance=expected, sync_incarnations=restored_histories, retained_bytes=bytes_below(archive.objects))
     finally:
         destination.stop()
 
@@ -175,6 +245,7 @@ def drill(args, root):
         source.mutate("rootdb", "add", {"name": "root-row", "by": 11}, "unpartitioned-root")
         source.mutate("bank0", "add", {"name": "balance", "by": 100}, "deposit")
         source.mutate("bank0", "put", {"id": "victim", "text": "retain this exact text"}, "victim")
+        source_history = client_history(source)
         locations = owners(source)
         first = ("create", "--endpoint", source.url(0), "--point", named)
         with ThreadPoolExecutor(2) as pool:
@@ -238,10 +309,13 @@ def drill(args, root):
             ("after-move", ["--token", moved], [83, 17], True, moved_locations)])
     for name, selection, expected, deleted, placement in targets:
         results[name] = bootstrap_target(args, archive, root, name, selection, failed_at,
-                                         expected, deleted, placement)
+                                         expected, deleted, placement, source_history)
         print(f"{name} passed", flush=True)
         if args.out:
             args.out.write_text(json.dumps(results, indent=2) + "\n")
+    for group in source_history[1]:
+        ids = [r["sync_incarnations"][group] for r in results.values() if "sync_incarnations" in r]
+        assert len(set(ids)) == len(ids), f"independent operations reused {group} history"
     return results
 
 

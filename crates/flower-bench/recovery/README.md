@@ -25,7 +25,9 @@ processes are killed and their directories deleted before planning.
 Each target gets a fresh plan, addresses, identities and member processes.
 The operator verifies the archive, installs the plan and starts the cluster.
 Public calls inspect the root-only database, physical placement via the
-catalog, both balances and the exact affected document text. The retry has
+catalog, both balances and the exact affected document text. Old scoped IDs from retry epochs and sessions must produce
+`wrong_history`, and every group must expose a new replication incarnation
+through the public sync API. The retry with a plain idempotency key has
 to return the two original balances with a duplicate indication. A distinct
 transfer must commit. The members are then stopped and restarted from disk,
 a voter is lost, and it rejoins after a new transfer. Elapsed times in the
@@ -56,15 +58,22 @@ and durability equal.
 archive interval. The root base, and on the one-group run its offline restore
 and public follow-up read, are checked. `--archive-interval-ms 250` instead
 enables the explicit multi-group contract and runs a separate collector
-during the same writes. Set `--base-ms` for the coordinated base cadence.
+during the same writes. Use `--capture-idle` for exactly the same server
+configuration and fsync-enabled backup store with the collector stopped.
+Set `--base-ms` for the coordinated base cadence.
 `--storage-outage` replaces the test store directory with a regular file for
 the middle third of offered operations, then returns the objects. The run
-requires the collector to make progress after storage returns.
+polls the archive until a new token covers every participant position of the
+last transfer acknowledged during the outage. The collector must survive.
 
 Each report includes the binary identities, operation counts, latency
 percentiles and useful calls per second. Kernel CPU, read/write I/O and
 sampled aggregate resident memory cover the workload window on macOS and
-Linux. The active run kills the source and checks the latest cut on independent
+Linux. The verifier and installer use an isolated temporary directory for
+sampled scratch usage and report their own kernel RSS. Capture pin hold times
+measure time holding the per-group engine mutex to pin a read view. Offline
+phase timings break down validation, transfer from the object store,
+installation and replay. The active run kills the source and checks the latest cut on independent
 members, verifies both sides of the last retained transfer and its retry,
 then times the first new publicly confirmed transfer from source failure.
 `recovered_transfer_ack_age_ms` is measured on the workload client's

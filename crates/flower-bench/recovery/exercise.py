@@ -296,21 +296,21 @@ def bench(args, root):
     kek, keys = root / "kek", root / "keys"
     kek.write_bytes(secrets.token_bytes(32))
     store = ["--backup-dir", files, "--keystore", keys, "--kek-file", kek]
-    if args.archive_interval_ms:
+    if args.archive_interval_ms or args.capture_idle:
         from drill import Archive
     opts = [*store, "--backup-archive-ms", "250"] if args.legacy_backup else []
     cluster = Members(args.server, root / "members", 3 if args.groups else 1, opts)
     result, samples, tx_times = {}, {}, []
     archive = collector = None
     try:
-        if args.archive_interval_ms:
+        if args.archive_interval_ms or args.capture_idle:
             archive = Archive(args.server, root, cluster.env)
             cluster.options.extend(["--multi-group-recovery", "--backup-dir", str(archive.objects),
                                     "--keystore", str(archive.key), "--kek-file", str(archive.kek),
                                     "--backup-archive-ms", "250"])
         cluster.start()
         cluster.create(args.groups, args.guest)
-        if archive:
+        if archive and not args.capture_idle:
             point = timed(samples, "initial_base", lambda: archive.run(
                 "create", "--endpoint", cluster.url(0), "--point", secrets.token_hex(16)))
             result["initial_base_ms"] = summary(samples.pop("initial_base"))["p50_ms"]
@@ -323,7 +323,10 @@ def bench(args, root):
                         env=cluster.env, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
         saved_store = root / "store-unmounted"
         outage_start = returned_at = None
-        before_outage = set()
+        caught_up = {}
+        caught_up_event = threading.Event()
+        outage_positions = {}
+        previous_transfer = None
         groups = max(args.groups, 2)
         pids = [child.pid for child in cluster.children.values()]
         initial_indices = cluster.applied(args.groups)
@@ -333,7 +336,6 @@ def bench(args, root):
         started = CLOCK()
         for i in range(args.count):
             if archive and args.storage_outage and i == args.count // 3:
-                before_outage = {r["token"] for r in archive.run("list")}
                 archive.objects.rename(saved_store)
                 archive.objects.touch()
                 outage_start = CLOCK()
@@ -341,6 +343,24 @@ def bench(args, root):
                 archive.objects.unlink()
                 saved_store.rename(archive.objects)
                 returned_at = CLOCK()
+                # The last transfer confirmed while writes to the archive path
+                # failed gives an unambiguous catch-up goal on both groups.
+                outage_positions = previous_transfer["positions"]
+                assert all(outage_positions[g] > 0 for g in ("g0", "g1"))
+                def observed():
+                    try:
+                        def find():
+                            if collector.poll() is not None:
+                                raise ValueError(f"archive daemon stopped: {collector.returncode}")
+                            return next((r for r in archive.run("list") if all(
+                                r["positions"].get(g, -1) >= pos for g, pos in outage_positions.items())), None)
+                        covered = until("retained all transfer positions after storage returned", find)
+                        caught_up.update(token=covered["token"], ms=(CLOCK()-returned_at)*1000)
+                    except Exception as error:
+                        caught_up["error"] = str(error)
+                    finally:
+                        caught_up_event.set()
+                threading.Thread(target=observed, daemon=True).start()
                 result["store_outage_ms"] = (returned_at-outage_start)*1000
                 result["confirmed_transfers_during_outage"] = i - args.count // 3
             due = started + i / args.rate
@@ -355,6 +375,7 @@ def bench(args, root):
             assert timed(samples, "fresh_query", lambda: cluster.query(
                 db, "counter", "local")) == i // groups + 1
             tx = timed(samples, "transfer", lambda: cluster.transfer(f"wire-{i}", 1))
+            previous_transfer = tx
             tx_times.append(CLOCK())
             assert tx["value"] == [-i - 1, i + 1] and not tx.get("duplicate")
             # Watch a hosted replica from its public endpoint.
@@ -391,14 +412,13 @@ def bench(args, root):
                 finally:
                     restored.stop()
             result["legacy_bytes"] = bytes_below(files)
-        if archive:
+        if archive and not args.capture_idle:
             if returned_at is not None:
-                def progress():
-                    if collector.poll() is not None:
-                        raise ValueError(f"archive daemon exited during storage outage: {collector.returncode}")
-                    return {r["token"] for r in archive.run("list")} - before_outage
-                until("archive resumed after storage outage", progress)
-                result["catchup_checked_ms"] = (CLOCK()-returned_at)*1000
+                assert caught_up_event.wait(40), "no archive progress after store returned"
+                if "error" in caught_up:
+                    raise RuntimeError(caught_up["error"])
+                result.update(catchup_checked_ms=caught_up["ms"], catchup_token=caught_up["token"],
+                              catchup_positions=outage_positions)
             failure = CLOCK()
             failure_utc_ms = time.time_ns() // 1_000_000
             cluster.stop()
@@ -412,6 +432,10 @@ def bench(args, root):
             result["targets_published_under_load"] = sum(
                 token != result["initial_base_token"] for token in status["admissible"])
             result["archive_bytes"] = bytes_below(archive.objects)
+            if args.base_ms == 3600000:
+                result["entries_since_initial_base"] = {
+                    group: index-point["positions"][group] for group, index in status["latest"]["positions"].items()
+                }
             destination = Members(args.server, root / "fresh", cluster.size, restored=True)
             plan = root / "plan.json"
             peers = root / "peers.json"
@@ -421,12 +445,13 @@ def bench(args, root):
                 archive.run("plan", "--latest", "--peers", peers, "--out", plan)
                 result["plan_ms"] = (CLOCK() - begin) * 1000
                 begin = CLOCK()
-                archive.run("verify", "--plan", plan)
+                result["verification"] = archive.measure("verify", "--plan", plan)
                 result["verify_ms"] = (CLOCK() - begin) * 1000
                 begin = CLOCK()
+                result["member_installations"] = []
                 for i in range(destination.size):
-                    archive.run("restore", "--plan", plan, "--member", str(i+1),
-                                "--dir", destination.directory(i))
+                    result["member_installations"].append(archive.measure(
+                        "restore", "--plan", plan, "--member", str(i+1), "--dir", destination.directory(i)))
                 result["install_ms"] = (CLOCK() - begin) * 1000
                 begin = CLOCK()
                 destination.start()
@@ -464,6 +489,8 @@ def main():
     parser.add_argument("--rate", type=float, default=12, help="offered iterations per second")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--legacy-backup", action="store_true")
+    modes.add_argument("--capture-idle", action="store_true",
+                       help="identical fsync-enabled source/store as continuous mode with no collector")
     modes.add_argument("--archive-interval-ms", type=int, help="continuous checkpoint interval")
     parser.add_argument("--storage-outage", action="store_true", help="unmount test archive for middle third of offered iterations")
     parser.add_argument("--base-ms", type=int, default=3600000, help="full base cadence")
@@ -477,7 +504,7 @@ def main():
     args.server, args.guest = args.server.resolve(strict=True), args.guest.resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="flower-recovery-") as tmp:
         result = bench(args, Path(tmp))
-    result.update(archive_interval_ms=args.archive_interval_ms, server_sha256=hashlib.sha256(args.server.read_bytes()).hexdigest(),
+    result.update(archive_interval_ms=args.archive_interval_ms, capture_idle=args.capture_idle, server_sha256=hashlib.sha256(args.server.read_bytes()).hexdigest(),
                   guest_sha256=hashlib.sha256(args.guest.read_bytes()).hexdigest(), groups=args.groups,
                   legacy_backup=args.legacy_backup, iterations=args.count, offered_hz=args.rate)
     report = json.dumps(result, indent=2)

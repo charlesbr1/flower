@@ -35,14 +35,22 @@ async function fixture(t) {
   t.after(() => assign(parcel, "archive"));
   return { mounts, proxy, browser, parcel, intent };
 }
-async function twoTabs(browser, proxy) {
+async function twoTabs(browser, proxy, expectedKey) {
   const a = await browser.open(true);
   const b = await a.context().newPage();
   await b.goto(proxy.url);
   await Promise.all([startQueue(a, { session: renewed }), startQueue(b, { session: renewed })]);
-  await a.context().setOffline(false);
+  const replay = expectedKey ? proxy.delayNextMutation(tokens.actionRenewed) : undefined;
   proxy.offline(false);
-  await Promise.all([a, b].map((page) => page.evaluate(() => window.q.resume())));
+  await a.context().setOffline(false);
+  const resumed = Promise.all([a, b].map((page) => page.evaluate(() => window.q.resume())));
+  if (replay) {
+    const arrived = await replay.arrived;
+    replay.release();
+    assert.equal(arrived.key, expectedKey);
+    assert.equal(arrived.matched, true);
+  }
+  await resumed;
   return [a, b];
 }
 function diagnostic(t, name, effects, proxy) {
@@ -98,6 +106,8 @@ test(
     assert.equal(rejected.receipt.metadata.duplicate, false);
     const effects = await count(parcel);
     assert.equal(effects, 0);
+    assert.equal(proxy.mutationCount, 1);
+    assert.equal(proxy.duplicateCount, 0);
     await assertNoSecrets(page);
     diagnostic(t, "reassigned before first send", effects, proxy);
   },
@@ -106,13 +116,16 @@ test(
 async function mountExample(page, session = sessionAlice) {
   return page.evaluate(async (session) => {
     const { mountDeliveryScreen } = await import("/sdk/mark-delivered.js");
-    const app = document.body.appendChild(document.createElement("main"));
+    const app =
+      document.querySelector("main") ?? document.body.appendChild(document.createElement("main"));
+    window.screenSession = session;
+    window.screenLogin = new AbortController();
     window.screenHandle = mountDeliveryScreen(app, {
       endpoint: new URL("/a", location.origin),
       db: "sdk",
       module: "routes",
-      session: () => session,
-      signal: new AbortController().signal,
+      session: () => window.screenSession,
+      signal: window.screenLogin.signal,
     });
   }, session);
 }
@@ -140,7 +153,7 @@ test(
   { timeout: 60_000 },
   async (t) => {
     const { proxy, browser, parcel, action, key } = await loseCommitted(t);
-    const [a, b] = await twoTabs(browser, proxy);
+    const [a, b] = await twoTabs(browser, proxy, key);
     const [first, second] = await Promise.all(
       [a, b].map((page) => until(page, action.id, ["confirmed"])),
     );
@@ -150,6 +163,8 @@ test(
     assert.match(key, /^f1:/);
     const effects = await count(parcel);
     assert.equal(effects, 1);
+    assert.equal(proxy.mutationCount, 2);
+    assert.equal(proxy.duplicateCount, 1);
     diagnostic(t, "lost receipt and two tabs", effects, proxy);
     await assertNoSecrets(a);
     // Positive control: same payload, different request ID, assignment restored.
@@ -180,6 +195,7 @@ async function expire() {
     });
     const output = await response.json();
     assert.equal(output.ok, true, `operator ${operation.operation} returned ${output.code}`);
+    return output.retention;
   };
   await control({ operation: "rotate", epoch_ms: 3600000, keep_epochs: 3 });
   await control({
@@ -188,7 +204,11 @@ async function expire() {
     current_epoch: identity.epoch + 1,
     min_epoch: identity.epoch + 1,
   });
-  await control({ operation: "collect", limit: 256 });
+  let page;
+  do {
+    page = await control({ operation: "collect", limit: 256 });
+    assert.equal(typeof page.complete, "boolean");
+  } while (!page.complete);
   assert.equal((await status()).min_epoch, identity.epoch + 1);
 }
 
@@ -197,13 +217,13 @@ for (const incident of ["expired", "revoked"]) {
     `after commit and ${incident} recovery, two tabs expose uncertainty until authorized business proof`,
     { timeout: 60_000 },
     async (t) => {
-      const { proxy, browser, parcel, intent, action } = await loseCommitted(t);
+      const { proxy, browser, parcel, intent, action, key } = await loseCommitted(t);
       if (incident === "expired") await expire();
       else {
         await auth(tokens.actionRenewed, null);
         t.after(() => auth(tokens.actionRenewed, driver));
       }
-      const [a, b] = await twoTabs(browser, proxy);
+      const [a, b] = await twoTabs(browser, proxy, key);
       const [first, second] = await Promise.all(
         [a, b].map((page) => until(page, action.id, ["verify"])),
       );
@@ -211,6 +231,7 @@ for (const incident of ["expired", "revoked"]) {
       assert.equal(first.reason, second.reason);
       if (incident === "expired") assert.match(first.reason, /epoch_retired/);
       const before = proxy.mutationCount;
+      assert.equal(before, 2);
       await a.evaluate(() => window.q.resume());
       const verify = await until(a, action.id, ["verify"]);
       assert.equal(verify.certainty, "unknown");
@@ -237,6 +258,7 @@ for (const incident of ["expired", "revoked"]) {
       assert.equal(reconciled.proof, `routes.delivery_proof/${intent}`);
       assert.deepEqual(reconciled.receipt.value, { parcel, driver, intent });
       assert.equal(proxy.mutationCount, before);
+      assert.equal(await count(parcel), 1);
     },
   );
 }
@@ -398,7 +420,7 @@ test(
   "changing the server history under the same mount cannot rebind the pinned delivery",
   { timeout: 45_000 },
   async (t) => {
-    const { browser, mounts, proxy, parcel, action } = await loseCommitted(t);
+    const { browser, mounts, proxy, parcel, intent, action } = await loseCommitted(t);
     const other = routes(tokens.dispatcher, process.env.FLOWER_SECONDARY_ENDPOINT);
     await call(other, "mutate", "assign", { parcel, driver });
     mounts["/a"] = process.env.FLOWER_SECONDARY_ENDPOINT;
@@ -408,6 +430,19 @@ test(
     assert.equal(blocked.certainty, "unknown");
     assert.equal(await count(parcel), 1);
     assert.equal(await call(other, "query", "delivery_count", { parcel, driver }), 0);
+    // Both histories can answer the same user's query with identical business data.
+    // Only the query token can distinguish that the replacement did not execute this action.
+    const replacement = routes(tokens.actionRenewed, process.env.FLOWER_SECONDARY_ENDPOINT);
+    const otherDelivery = await call(replacement, "mutate", method, { parcel, intent });
+    assert.deepEqual(otherDelivery, { parcel, intent, driver });
+    const before = proxy.mutationCount;
+    await mountExample(page, renewed);
+    await page.getByRole("button", { name: "Rechercher la preuve de livraison" }).click();
+    await page.getByText("La preuve provient d’un autre historique Flower.").waitFor();
+    assert.equal((await until(page, action.id, ["verify"])).reason, "wrong_history");
+    assert.equal(await page.getByText("Livraison vérifiée").count(), 0);
+    assert.equal(proxy.mutationCount, before);
+    assert.equal(await count(parcel), 1);
   },
 );
 
@@ -474,6 +509,31 @@ test(
     assert.equal(await count(parcel), 0);
   },
 );
+
+test("a retired delivery screen cannot reopen a watch or clear its successor", async (t) => {
+  const { browser, parcel } = await fixture(t);
+  const page = browser.page;
+  await mountExample(page);
+  await page.getByText("Tournée confirmée par Flower").waitFor();
+  await page.getByRole("listitem").filter({ hasText: parcel }).waitFor();
+  await page.evaluate(async (next) => {
+    window.oldScreen = window.screenHandle;
+    window.screenSession = next;
+    // A renewal callback can already be queued when the login changes scope.
+    await window.oldScreen.credentialsChanged();
+  }, karim);
+  assert.equal(await page.locator("main").textContent(), "");
+  await mountExample(page, karim);
+  await page.getByText("Tournée confirmée par Flower").waitFor();
+  await page.evaluate(async () => {
+    await window.oldScreen.credentialsChanged();
+    window.oldScreen.close();
+  });
+  assert.equal(await page.getByText("Tournée confirmée par Flower").count(), 1);
+  assert.equal(await page.getByRole("listitem").filter({ hasText: parcel }).count(), 0);
+  await page.evaluate(() => window.screenLogin.abort());
+  assert.equal(await page.locator("main").textContent(), "");
+});
 
 test("Flower serializes a delivery racing the dispatcher's reassignment", async (t) => {
   const parcel = `race-${randomUUID()}`;

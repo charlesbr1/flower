@@ -169,11 +169,29 @@ test(
           } while (finished.length < n && Date.now() < deadline);
           assert.equal(finished.length, n, `drain stalled at ${finished.length} / ${n}`);
           if (lost) {
-            assert.equal((await lost).reply.ok, true);
+            const firstSend = await lost;
+            assert.equal(firstSend.reply.ok, true);
+            assert.equal(firstSend.reply.duplicate, false);
+            assert.equal(firstSend.matched, true);
             assert.ok(proxy.replayDelayMs >= 990, "redelivery preceded the gateway retry floor");
           }
           const latencies = finished.map((s) => s - start);
           const duration = Math.max(...latencies);
+          // Outside the timed interval, check that each input has its own durable decision.
+          const decided = await a.evaluate(async () => {
+            const delivered = [];
+            let after;
+            do {
+              const { items, next } = await window.q.page({ after, limit: 100 });
+              for (const row of items) {
+                if (row.receipt?.state === "confirmed") delivered.push(row.receipt.value.parcel);
+              }
+              after = next;
+            } while (after !== undefined);
+            return delivered;
+          });
+          assert.equal(decided.length, n);
+          assert.deepEqual(new Set(decided), new Set(parcels));
           const effects = (await count()) - before;
           assert.equal(effects, n);
           assert.equal(proxy.mutationCount - writes, n + Number(fault));

@@ -20,6 +20,7 @@ export interface DeliveryQueries {
 }
 
 type Action = ActionSnapshot<"mark_delivered", Delivery, Refusal>;
+const contract = "routes-delivery-v1";
 export interface DeliveryScreenOptions {
   endpoint: string | URL;
   db: string;
@@ -44,33 +45,39 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
     ...(session.organization !== undefined && { organization: session.organization }),
   };
   let open = true;
+  function currentSession() {
+    if (!open || options.signal.aborted) return undefined;
+    try {
+      const current = options.session();
+      if (current?.account === scope.account && current.organization === scope.organization)
+        return current;
+    } catch {
+      // An unavailable login cannot authorize this screen.
+    }
+    return undefined;
+  }
   const notice = element("output");
   const route = element("ul");
   const updated = element("p");
   const actions = element("ul");
   const older = element("button", "Actions suivantes");
   const first = element("button", "Premières actions");
-  root.replaceChildren(
-    element("h2", "Ma tournée"),
-    updated,
-    route,
-    element("h2", "Mes actions"),
-    actions,
-    first,
-    older,
-    notice,
-  );
   const app = createClient<DeliveryQueries, DeliveryMutations>({
     endpoint: options.endpoint,
     db: options.db,
     module: options.module,
-    credentials: () => options.session()?.credentials,
+    credentials: () => {
+      const current = currentSession();
+      if (!current) throw new Error("Session fermée");
+      return current.credentials;
+    },
   });
   const queue = createActionQueue<DeliveryMutations>({
     ...options,
-    contract: "routes-delivery-v1",
+    session: currentSession,
+    contract,
     onError: () => {
-      notice.textContent = "Le journal local est indisponible.";
+      if (active()) notice.textContent = "Le journal local est indisponible.";
     },
   });
   let parcels: string[] = [];
@@ -80,14 +87,47 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
   const recording = new Set<string>();
   let stop = () => {};
   let watch: OfflineSubscription<string[]> | undefined;
+  function active() {
+    if (currentSession()) return true;
+    close();
+    return false;
+  }
   function showError() {
-    if (open) notice.textContent = "Opération interrompue. Consultez le journal local.";
+    if (active()) notice.textContent = "Opération interrompue. Consultez le journal local.";
   }
   function parcelOf(row: Action) {
-    return row.argsJson ? (JSON.parse(row.argsJson) as { parcel?: string })?.parcel : undefined;
+    if (row.contract !== contract || row.alias !== "mark_delivered" || !row.argsJson) return;
+    const args = JSON.parse(row.argsJson) as { parcel?: unknown; intent?: unknown } | null;
+    if (
+      typeof args?.parcel === "string" &&
+      typeof args.intent === "string" &&
+      args.intent === row.intentId
+    )
+      return args.parcel;
+  }
+  function matchesGesture(
+    value: Delivery | null,
+    parcel: string,
+    intent?: string,
+  ): value is Delivery {
+    return (
+      !!value &&
+      value.parcel === parcel &&
+      value.intent === intent &&
+      typeof value.driver === "string"
+    );
   }
   function label(row: Action) {
-    if (row.status === "confirmed") return row.proof ? "Livraison vérifiée" : "Livraison confirmée";
+    const parcel = parcelOf(row);
+    if (parcel === undefined) return "À vérifier · action incompatible";
+    if (row.status === "confirmed") {
+      if (
+        row.receipt?.state !== "confirmed" ||
+        !matchesGesture(row.receipt.value, parcel, row.intentId)
+      )
+        return "À vérifier · reçu illisible";
+      return row.proof ? "Livraison vérifiée" : "Livraison confirmée";
+    }
     if (row.status === "rejected")
       return row.reason === "PARCEL_REASSIGNED"
         ? "Refusé · colis réaffecté"
@@ -100,15 +140,27 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
       : "En attente de confirmation";
   }
   async function checkProof(row: Action) {
-    if (!row.intentId) return;
+    const parcel = parcelOf(row);
+    if (!active() || !row.intentId || parcel === undefined) return;
     const result = await app.query(
       "delivery_proof",
       { intent: row.intentId },
       { signal: options.signal },
     );
-    if (!open) return;
-    const proof = result.ok ? result.value : null;
-    if (!proof || proof.intent !== row.intentId || proof.parcel !== parcelOf(row)) {
+    if (!active()) return;
+    if (!result.ok || !result.readToken) {
+      notice.textContent = "Impossible de vérifier la preuve de livraison auprès de Flower.";
+      return;
+    }
+    // The query token names the history that actually evaluated the proof.
+    // A replacement behind the same URL can contain the same business IDs.
+    const history = BigInt(result.readToken.incarnation).toString(16).padStart(16, "0");
+    if (!row.requestId?.startsWith(`f1:${history}:`)) {
+      notice.textContent = "La preuve provient d’un autre historique Flower.";
+      return;
+    }
+    const proof = result.value;
+    if (!matchesGesture(proof, parcel, row.intentId)) {
       notice.textContent = "Aucune preuve de livraison disponible pour ce geste.";
       return;
     }
@@ -118,6 +170,18 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
       value: proof,
       source: `routes.delivery_proof/${proof.intent}`,
     });
+  }
+  function observeParcel(parcel: string) {
+    stopHeads.get(parcel)?.();
+    heads.delete(parcel);
+    stopHeads.set(
+      parcel,
+      queue.observeHead(parcel, (head) => {
+        if (!active()) return;
+        heads.set(parcel, head);
+        render();
+      }),
+    );
   }
   function render() {
     route.replaceChildren(
@@ -129,26 +193,25 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
           const button = element("button", "Marquer livré");
           button.disabled = !heads.has(parcel) || recording.has(parcel);
           button.onclick = async () => {
-            if (recording.has(parcel)) return;
+            if (!active() || recording.has(parcel)) return;
             recording.add(parcel);
             button.disabled = true;
             const intent = crypto.randomUUID();
             try {
-              const action = await queue.enqueue(
+              await queue.enqueue(
                 "mark_delivered",
                 { parcel, intent },
                 { intentId: intent, orderKey: parcel },
               );
-              if (open) {
-                notice.textContent = `${parcel} · En attente de confirmation`;
-                if (action.status === "queued" && stopHeads.has(parcel)) heads.set(parcel, action);
-                render();
-              }
+              if (!active()) return;
+              notice.textContent = `${parcel} · Geste enregistré sur cet appareil.`;
+              // Read the committed head. Another tab may already have decided it.
+              if (stopHeads.has(parcel)) observeParcel(parcel);
             } catch {
               showError();
             } finally {
               recording.delete(parcel);
-              if (open) render();
+              if (active()) render();
             }
           };
           li.append(button);
@@ -159,7 +222,7 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
     actions.replaceChildren(
       ...page.map((row) => {
         const li = element("li", `${parcelOf(row) ?? row.id} · ${label(row)} `);
-        if (row.certainty === "unknown" && row.intentId) {
+        if (row.certainty === "unknown" && row.intentId && parcelOf(row) !== undefined) {
           const button = element("button", "Rechercher la preuve de livraison");
           button.onclick = () => void checkProof(row).catch(showError);
           li.append(button);
@@ -169,8 +232,10 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
     );
   }
   function openPage(after?: number) {
+    if (!active()) return;
     stop();
     stop = queue.observePage({ limit: 32, ...(after !== undefined && { after }) }, (result) => {
+      if (!active()) return;
       page = result.items;
       older.disabled = result.next === undefined;
       older.onclick = () => openPage(result.next);
@@ -179,6 +244,7 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
     });
   }
   function openRoute() {
+    if (!active()) return;
     watch?.cancel();
     watch = app.watchOffline(
       "my_route",
@@ -188,7 +254,10 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
         version: "routes-v1",
         signal: options.signal,
         onState(view) {
-          parcels = view.kind === "empty" ? [] : view.snapshot.value;
+          if (!active()) return;
+          const value = view.kind === "empty" ? [] : view.snapshot.value;
+          const valid = Array.isArray(value) && value.every((parcel) => typeof parcel === "string");
+          parcels = valid ? value : [];
           for (const [parcel, stop] of stopHeads) {
             if (parcels.includes(parcel)) continue;
             stop();
@@ -196,17 +265,11 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
             heads.delete(parcel);
           }
           for (const parcel of parcels) {
-            if (!stopHeads.has(parcel))
-              stopHeads.set(
-                parcel,
-                queue.observeHead(parcel, (head) => {
-                  heads.set(parcel, head);
-                  render();
-                }),
-              );
+            if (!stopHeads.has(parcel)) observeParcel(parcel);
           }
-          updated.textContent =
-            view.kind === "empty"
+          updated.textContent = !valid
+            ? "Tournée illisible."
+            : view.kind === "empty"
               ? "Aucune tournée enregistrée."
               : view.kind === "cached"
                 ? `Dernière tournée enregistrée · ${new Date(view.confirmedAt).toLocaleString()}`
@@ -217,23 +280,40 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
       },
     );
   }
-  first.onclick = () => openPage();
-  openPage();
-  openRoute();
   function close() {
+    if (!open) return;
     open = false;
     queue.lock();
     app.invalidateIdentity();
     watch?.cancel();
     for (const stopHead of stopHeads.values()) stopHead();
     stop();
-    root.replaceChildren();
+    if (route.parentNode === root) root.replaceChildren();
     options.signal.removeEventListener("abort", close);
   }
+  root.replaceChildren(
+    element("h2", "Ma tournée"),
+    updated,
+    route,
+    element("h2", "Mes actions"),
+    actions,
+    first,
+    older,
+    notice,
+  );
   options.signal.addEventListener("abort", close, { once: true });
+  first.onclick = () => openPage();
+  try {
+    openPage();
+    openRoute();
+  } catch (error) {
+    close();
+    throw error;
+  }
   return {
     close,
     async credentialsChanged() {
+      if (!active()) return;
       openRoute();
       await queue.credentialsChanged();
     },

@@ -106,7 +106,8 @@ export async function startQueue(
               const put = IDBObjectStore.prototype.put;
               IDBObjectStore.prototype.put = function (value, ...keys) {
                 const result = put.call(this, value, ...keys);
-                if (value?.data?.receipt) {
+                if (this.name === "records" && value?.data?.receipt) {
+                  IDBObjectStore.prototype.put = put;
                   this.transaction.abort();
                   window.boundary = true;
                 }
@@ -175,6 +176,7 @@ export async function until(page, id, statuses) {
 export async function assertNoSecrets(page) {
   const inventory = await page.evaluate(async () => {
     const data = [
+      document.body.textContent,
       Object.entries(localStorage),
       Object.entries(sessionStorage),
       window.messages,
@@ -203,7 +205,7 @@ export async function assertNoSecrets(page) {
       const cache = await caches.open(name);
       for (const request of await cache.keys()) {
         const response = await cache.match(request);
-        data.push(request.url, await response.text());
+        data.push(request.url, [...request.headers], [...response.headers], await response.text());
       }
     }
     return JSON.stringify(data, (_, value) => (typeof value === "bigint" ? String(value) : value));

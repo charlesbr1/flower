@@ -37,6 +37,53 @@ test("query sends the v1 envelope with the current app credentials and signal", 
   await assert.rejects(app.query("count", [NaN]), /JSON value/);
 });
 
+test("causal queries forward only the supplied database token and preserve its exact counters", async () => {
+  const token = {
+    version: 1,
+    database: "café",
+    group: "東京",
+    incarnation: "1",
+    revision: "18446744073709551615",
+    position: "9007199254740993",
+  };
+  const sent = [];
+  const app = createClient({
+    ...address,
+    db: token.database,
+    fetch: async (_url, init) => {
+      sent.push(new Headers(init.headers).get("x-flower-at-least"));
+      return success();
+    },
+  });
+  assert.equal((await app.query("count", {}, { atLeast: token })).ok, true);
+  await app.query("count", {});
+  assert.deepEqual(sent, [Buffer.from(JSON.stringify(token)).toString("base64url"), null]);
+  for (const invalid of [
+    null,
+    { ...token, database: "another" },
+    { ...token, revision: "01" },
+    { ...token, group: "\ud800" },
+    { ...token, incarnation: "0" },
+    { ...token, group: "é".repeat(4096) },
+  ]) {
+    await assert.rejects(app.query("count", {}, { atLeast: invalid }), TypeError);
+  }
+  assert.equal(sent.length, 2);
+
+  const changed = await app.query(
+    "count",
+    {},
+    {
+      get atLeast() {
+        app.invalidateIdentity();
+        return token;
+      },
+    },
+  );
+  assert.equal(changed.error.code, "client_identity_changed");
+  assert.equal(sent.length, 2);
+});
+
 test("prepared intent fixes key and bytes before sending, with explicit replay only", async () => {
   const calls = [];
   const args = { amount: 2 };
@@ -76,6 +123,32 @@ test("prepared intent fixes key and bytes before sending, with explicit replay o
   assert.equal(direct.idempotencyKey, "chosen");
   assert.equal(JSON.parse(calls[2]).idempotency_key, "chosen");
   assert.notEqual(app.prepareMutation("tip", args).idempotencyKey, intent.idempotencyKey);
+});
+
+test("immediate, prepared and repeated deliveries preserve exact revision preconditions", async () => {
+  const bodies = [];
+  const app = createClient({
+    ...address,
+    fetch: async (_url, init) => {
+      bodies.push(init.body);
+      return success();
+    },
+  });
+  const options = { expectedRevision: 18446744073709551615n, idempotencyKey: "chosen" };
+  const prepared = app.prepareMutation("write", {}, options);
+  await app.mutate("write", {}, options);
+  options.expectedRevision = 0n;
+  await prepared.send();
+  await prepared.send();
+  assert.equal(new Set(bodies).size, 1);
+  assert.match(bodies[0], /"expected_revision":18446744073709551615[,}]/);
+  await app.mutate("write", {}, options);
+  assert.equal(JSON.parse(bodies[3]).expected_revision, 0);
+  for (const invalid of [-1n, 1n << 64n, 2, null]) {
+    assert.throws(() => app.prepareMutation("write", {}, { expectedRevision: invalid }), TypeError);
+    await assert.rejects(app.mutate("write", {}, { expectedRevision: invalid }), TypeError);
+  }
+  assert.equal(bodies.length, 4);
 });
 
 test("abort before dispatch and interruption while reading a response retain certainty", async () => {
@@ -307,6 +380,8 @@ test("changing account in a request option cannot send an old action with the ne
     ["mutate", "signal"],
     ["mutate", "idempotencyKey"],
     ["prepareMutation", "idempotencyKey"],
+    ["prepareMutation", "expectedRevision"],
+    ["mutate", "expectedRevision"],
   ]) {
     await t.test(`${method} reads ${option}`, async () => {
       let account = "Alice";
@@ -328,6 +403,7 @@ test("changing account in a request option cannot send an old action with the ne
             account = "Karim";
             app.invalidateIdentity();
           }
+          if (option === "expectedRevision") return 0n;
           return option === "signal" ? signal : key;
         },
       });

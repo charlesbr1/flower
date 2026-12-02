@@ -51,9 +51,9 @@ Run the following from the SDK directory on a machine with Chromium, Rust, the W
 
 ```sh
 npm ci
-npm pack --silent --pack-destination "$ARTIFACTS"
+archive=$(npm pack --silent --pack-destination "$ARTIFACTS")
 for series in 1 2; do
-  BENCH_PASSES=10 node bench/inactive.mjs "$BASE_TGZ" "$ARTIFACTS/flower-local-browser-0.3.0.tgz" > "$ARTIFACTS/inactive-$series.json"
+  BENCH_PASSES=10 node bench/inactive.mjs "$BASE_TGZ" "$ARTIFACTS/$archive" > "$ARTIFACTS/inactive-$series.json"
 done
 BENCH_PASSES=3 BENCH_JSON="$ARTIFACTS/active.json" FLOWER_BENCH_FILE="$PWD/integration/action-benchmark.mjs" npm run test:integration
 ```

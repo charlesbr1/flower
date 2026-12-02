@@ -20,7 +20,7 @@ import {
 } from "./action-store.js";
 import type { Alias, Args, Contract } from "./client.js";
 import { normalizeEndpoint } from "./endpoint.js";
-import { freezeArgs, type Json } from "./json.js";
+import { encodeExpectedRevision, freezeArgs, type Json } from "./json.js";
 import { type OfflineScope, scopeKey } from "./offline-key.js";
 import { type CallMetadata, httpInfo } from "./protocol.js";
 
@@ -473,13 +473,7 @@ export function createActionQueue<M extends Contract<M>>(
     try {
       const argsJson = freezeArgs(args);
       const { intentId, expectedRevision } = opts;
-      if (
-        expectedRevision !== undefined &&
-        (typeof expectedRevision !== "bigint" ||
-          expectedRevision < 0n ||
-          expectedRevision > 0xffffffffffffffffn)
-      )
-        throw new TypeError("Expected a u64 revision");
+      const precondition = encodeExpectedRevision(expectedRevision);
       const input = {
         scope,
         id: crypto.randomUUID(),
@@ -488,7 +482,7 @@ export function createActionQueue<M extends Contract<M>>(
         contract,
         ...(intentId !== undefined && { intentId }),
         ...(orderKey !== undefined && { orderKey }),
-        ...(expectedRevision !== undefined && { precondition: expectedRevision.toString() }),
+        ...(precondition !== null && { precondition }),
       };
       const [probe, digest] = await Promise.all([
         actionStore.probeScope(scope, owner),

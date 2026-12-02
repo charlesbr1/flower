@@ -178,3 +178,8 @@ for values below 170%, 40% and 4% respectively. A sampled total of 200% or
 other Flower/compiler CPU of 12% triggers a rerun, up to `--noise-retries`
 times. Retained observations crossing either threshold carry that flag in
 the host data.
+
+The [measured release report](results/report.md) includes the host, revisions,
+faults, archive lag, first successful transaction and per-stage tables.
+[Individual observations](results/observations.jsonl) include rejected quiet
+reruns and their host samples.

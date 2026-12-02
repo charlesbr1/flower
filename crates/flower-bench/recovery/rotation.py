@@ -3,15 +3,15 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import datetime
-from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 from pathlib import Path
+import socket
 import subprocess
 import tempfile
 import time
 
 from drill import Archive
-from exercise import Members
+from exercise import Members, until
 
 
 def check_slow_status(archive, observation_ms):
@@ -19,24 +19,23 @@ def check_slow_status(archive, observation_ms):
     deadline_ms = time.time_ns() // 1_000_000 + 900
     limit = deadline_ms - observation_ms
 
-    class SlowProbe(BaseHTTPRequestHandler):
-        def do_POST(self):
-            time.sleep(max(0, deadline_ms - time.time_ns() // 1_000_000) / 1000 + 0.05)
-            self.send_error(400, "live group unavailable")
-
-        def log_message(self, *args):
-            pass
-
-    with HTTPServer(("127.0.0.1", 0), SlowProbe) as server, ThreadPoolExecutor(1) as pool:
-        server.timeout = 10
-        endpoint = f"http://127.0.0.1:{server.server_port}"
-        call = pool.submit(subprocess.run, archive.argv("status", "--endpoint", endpoint,
-                           "--max-age-ms", str(limit)), env=archive.env, text=True,
-                           capture_output=True, timeout=20)
-        server.handle_request()
+    with ThreadPoolExecutor(1) as pool:
+        with socket.create_server(("127.0.0.1", 0)) as listener:
+            listener.settimeout(10)
+            endpoint = f"http://127.0.0.1:{listener.getsockname()[1]}"
+            call = pool.submit(subprocess.run, archive.argv("status", "--endpoint", endpoint,
+                               "--max-age-ms", str(limit)), env=archive.env, text=True,
+                               capture_output=True, timeout=20)
+            connection, _ = listener.accept()
+            with connection:
+                connection.settimeout(5)
+                assert connection.recv(1), "expected a live probe"
+                time.sleep(max(0, deadline_ms - time.time_ns() // 1_000_000) / 1000 + 0.05)
+                released_ms = time.time_ns() // 1_000_000
         result = call.result()
     report = json.loads(result.stdout)
     assert report["groups"]["root"]["blocked"], report
+    assert report["age_ms"] >= released_ms - observation_ms, report
     assert result.returncode and report["rpo_exceeded"] and report["age_ms"] > limit, report
 
 
@@ -59,6 +58,7 @@ def main():
             source.start()
             source.create(0,guest)
             source.mutate("bank0","add",{"name":"balance","by":19},"fund")
+            until("root recovery history", lambda: source.api("/v1/admin/recovery/probe?group=root", {}))
             a=archive.run("create","--endpoint",source.url(0),"--clock-error-ms","0","--point","e"*32)
             until_ms=int(time.time()*1000)+5
             time.sleep(.025)

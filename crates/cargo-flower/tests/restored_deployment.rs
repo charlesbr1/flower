@@ -203,8 +203,57 @@ async fn following(dir: &Path, http: &str) -> SyncClient {
     client
 }
 
+// Finalization leaves verified images available even if this platform cannot publish a member.
+fn assert_install_refused(parent: &Path, plan: &Replacement, images: &Path) {
+    let dest = parent.join("member-1");
+    let reason = format!(
+        "coordinated member installation is unsupported on {}",
+        std::env::consts::OS
+    );
+    assert!(
+        deployment::install(plan, images, 1, &dest)
+            .unwrap_err()
+            .contains(&reason)
+    );
+    assert!(
+        matches!(deployment::ReplayScratch::open(parent, plan, 1), Err(e) if e.contains(&reason))
+    );
+    for op in ["restore", "resume"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_cargo-flower"))
+            .current_dir(parent)
+            .args([
+                "recovery",
+                "--generation",
+                &"1".repeat(32),
+                "--backup-dir",
+                "unused",
+                "--keystore",
+                "unused",
+                "--kek-file",
+                "unused",
+                op,
+                "--plan",
+                "unused",
+                "--member",
+                "1",
+                "--dir",
+                "member-1",
+            ])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let diagnostic = String::from_utf8_lossy(&output.stderr);
+        assert!(diagnostic.contains(&reason), "{diagnostic}");
+    }
+    let entries = fs::read_dir(parent)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect::<Vec<_>>();
+    assert_eq!(entries, [images.file_name().unwrap()]);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn replacement_deployment_quorums_exclude_other_restores_then_serve_after_a_member_returns() {
+async fn finalized_images_obey_member_installation_and_quorum_requirements() {
     let tmp = tempfile::tempdir().unwrap();
     let sockets = (0..6)
         .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
@@ -217,6 +266,14 @@ async fn replacement_deployment_quorums_exclude_other_restores_then_serve_after_
     let directory = tmp.path().join("images");
     images(&plan, &directory);
     deployment::finalize(&plan, &directory).unwrap();
+    if !cfg!(any(
+        target_vendor = "apple",
+        target_os = "linux",
+        target_os = "android"
+    )) {
+        assert_install_refused(tmp.path(), &plan, &directory);
+        return;
+    }
     let nodes = (1..=3)
         .map(|id| {
             let dest = tmp.path().join(format!("member-{id}"));

@@ -396,6 +396,9 @@ fn print(v: Value) -> Result<()> {
 }
 
 pub(super) async fn run(args: Args) -> Result<()> {
+    if matches!(args.cmd, Op::Restore { .. }) {
+        deployment::check_install_support()?;
+    }
     let a = Archive::open(&args)?;
     match args.cmd {
         Op::Create { online, point } => {

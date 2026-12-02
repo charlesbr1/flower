@@ -12,19 +12,20 @@ use flower_cluster::statemachine::{CLUSTER_DB, StateMachine};
 use flower_engine::catalog::Catalog;
 use flower_engine::engine::Engine;
 use flower_engine::storage::keys::{decode_record_suffix, encode_db};
-use flower_engine::storage::{ReadTxn, SnapshotTable};
+use flower_engine::storage::{GroupStore, ReadTxn, SnapshotTable};
 use flower_engine::txn::is_recovery_row;
 use futures::{StreamExt, TryStreamExt, stream};
-use object_store::{ObjectStoreExt, path::Path as ObjPath};
+use object_store::{ObjectStoreExt, PutMode, path::Path as ObjPath};
 use openraft::EntryPayload;
 use serde::{Deserialize, Serialize};
 
 use super::{Driver, encode_json, now_ms};
 use crate::error::BackupError;
+use crate::key_use::Publication;
 use crate::manifest::{
     BackupManifest, LogSegment, MANIFEST_VERSION, SEGMENT_VERSION, SegmentEntry,
 };
-use crate::object::new_id;
+use crate::object::{ZSTD_LEVEL, new_id, object_name};
 use flower_crypto::hash::sha256;
 
 /// Every object in this namespace is a sealed stream. Historical retention
@@ -40,6 +41,17 @@ const SEGMENT_INDEXES: u64 = 32;
 /// Maximum number of Raft positions one admin archive request can cover.
 /// Catch up across larger gaps by requesting successive bounded ranges.
 pub const MAX_RANGE_INDEXES: u64 = 8192;
+
+/// Observe an accepted applying batch during offline replay. The read transaction
+/// is pinned immediately before this Raft entry; each item has its native verdict.
+pub type RecoveryBatchObserver<'a> = dyn FnMut(
+        u64,
+        &ReadTxn,
+        &[flower_engine::batch::BatchItem],
+        &[flower_engine::batch::Applied],
+    ) -> Result<(), BackupError>
+    + Send
+    + 'a;
 
 /// One linearizable observation, including the actual applied membership.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -321,9 +333,15 @@ impl Driver {
         let dbs = StateMachine::replicated_databases_in(&read).map_err(BackupError::engine)?;
         let expiry_clock = StateMachine::expiry_clock_in(&read).map_err(BackupError::engine)?;
         let head = StateMachine::head_in(&read).map_err(BackupError::engine)?;
-        let controls = self.upload_controls(&read).await?;
+        let mut publication = self.publication();
+        let controls = self.upload_controls(&read, &mut publication).await?;
         let (objects, _, _) = self
-            .upload_views(read, dbs, &format!("{RECOVERY_PREFIX}/view"))
+            .upload_views(
+                read,
+                dbs,
+                &format!("{RECOVERY_PREFIX}/view"),
+                &mut publication,
+            )
             .await?;
         let views = BackupManifest {
             version: MANIFEST_VERSION,
@@ -344,7 +362,8 @@ impl Driver {
             controls,
         })?;
         let manifest = format!("{RECOVERY_PREFIX}/base/{}", new_id());
-        self.put_sealed(&manifest, &bytes).await?;
+        self.put_sealed(&manifest, &bytes, &mut publication).await?;
+        publication.finish().await;
         Ok(RecoveryBase {
             probe,
             pin_wait_ns,
@@ -354,7 +373,11 @@ impl Driver {
         })
     }
 
-    async fn upload_controls(&self, read: &ReadTxn) -> Result<Vec<ControlPage>, BackupError> {
+    async fn upload_controls(
+        &self,
+        read: &ReadTxn,
+        publication: &mut Publication<'_>,
+    ) -> Result<Vec<ControlPage>, BackupError> {
         let scope = encode_db(CLUSTER_DB).map_err(BackupError::engine)?;
         let mut after = None;
         let mut pages = Vec::new();
@@ -379,7 +402,7 @@ impl Driver {
             if !selected.is_empty() {
                 let bytes = encode_json(&selected)?;
                 let object = format!("{RECOVERY_PREFIX}/control/{}", new_id());
-                let stored = self.put_object(&object, true, &bytes).await?;
+                let stored = self.put_object(&object, true, &bytes, publication).await?;
                 pages.push(ControlPage {
                     compressed_len: stored.sealed_input,
                     object,
@@ -423,6 +446,7 @@ impl Driver {
             .ok_or_else(|| refused("missing source log"))?;
         let history = format!("{RECOVERY_PREFIX}/segment/{:016x}", range.incarnation);
         let mut after = range.after;
+        let mut publication = self.publication();
         let mut refs = Vec::new();
         while after < range.through {
             let first = after + 1;
@@ -453,7 +477,7 @@ impl Driver {
                 let envelope = if dense {
                     Segment::from_entries(group, range.incarnation, first, last, entries)
                 } else {
-                    self.recovery_slice_from_archive(group, range.incarnation, first, last)
+                    self.complete_recovery_segment(group, range.incarnation, first, last, entries)
                         .await?
                 };
                 let bytes = encode_json(&envelope)?;
@@ -482,12 +506,68 @@ impl Driver {
             };
             Self::validate_recovery_segment(&reference, envelope)?;
             if new_object {
-                self.put_object(&reference.object, true, &bytes).await?;
+                self.store_recovery_segment(&reference, &bytes, &mut publication)
+                    .await?;
             }
             refs.push(reference);
             after = last;
         }
+        publication.finish().await;
         Ok(refs)
+    }
+
+    /// Repeated captures of identical Raft entries must retain the original
+    /// object version, including when two collectors upload at the same time.
+    async fn store_recovery_segment(
+        &self,
+        reference: &RecoverySegment,
+        bytes: &[u8],
+        publication: &mut Publication<'_>,
+    ) -> Result<(), BackupError> {
+        let path = ObjPath::from(reference.object.as_str());
+        // Avoid another upload if an earlier attempt lost its response.
+        match self.store.head(&path).await {
+            Ok(_) => return self.read_recovery_segment(reference).await.map(|_| ()),
+            Err(object_store::Error::NotFound { .. }) => {}
+            Err(error) => return Err(super::store_error(error).component(&reference.object)),
+        }
+        let created = if bytes.len() <= self.part_bytes {
+            let compressed =
+                zstd::stream::encode_all(bytes, ZSTD_LEVEL).map_err(super::io_error)?;
+            let version = publication.version().await?;
+            let mut sealer = self
+                .key
+                .sealer_for(version, crate::object::FRAME_LEN)
+                .map_err(BackupError::Crypto)?;
+            sealer.write(&compressed).map_err(BackupError::Crypto)?;
+            let sealed = sealer.finish().map_err(BackupError::Crypto)?;
+            self.store
+                .put_opts(&path, sealed.into(), PutMode::Create.into())
+                .await
+                .map(|_| ())
+        } else {
+            // Multipart completion has no portable create-only option. Seal
+            // and stream to a unique staging key, then publish by conditional
+            // copy. Historical orphan GC handles a crash before cleanup.
+            let temp = object_name("obj");
+            self.put_object(&temp, true, bytes, publication).await?;
+            let copied = self
+                .store
+                .copy_if_not_exists(&ObjPath::from(temp.as_str()), &path)
+                .await;
+            if let Err(error) = self.delete(&temp).await {
+                tracing::warn!(object = %temp, %error, "recovery staging object awaits orphan collection");
+            }
+            copied
+        };
+        match created {
+            Ok(()) => Ok(()),
+            Err(
+                object_store::Error::AlreadyExists { .. }
+                | object_store::Error::Precondition { .. },
+            ) => self.read_recovery_segment(reference).await.map(|_| ()),
+            Err(error) => Err(super::store_error(error).component(&reference.object)),
+        }
     }
 
     /// Reuse an already durable segment after Raft releases the interval.
@@ -513,6 +593,47 @@ impl Driver {
             Err(BackupError::NotFound(_)) if objects.is_empty() => Ok(None),
             Err(error) => Err(error.component(name)),
         }
+    }
+
+    /// Fill only the holes that Raft no longer retains. The archiver can
+    /// already hold the purged prefix while the live log holds a newer tail.
+    async fn complete_recovery_segment(
+        &self,
+        group: &GroupId,
+        incarnation: u64,
+        first: u64,
+        last: u64,
+        retained: Vec<openraft::Entry<flower_cluster::types::TypeConfig>>,
+    ) -> Result<Segment, BackupError> {
+        let mut next = first;
+        let mut holes = Vec::new();
+        for entry in &retained {
+            let index = entry.log_id.index;
+            if index < next || index > last {
+                return Err(format(format!(
+                    "{group}: invalid retained log index {index}"
+                )));
+            }
+            if next < index {
+                holes.push((next, index - 1));
+            }
+            // The caller checked the exclusive upper bound before reading Raft.
+            next = index + 1;
+        }
+        if next <= last {
+            holes.push((next, last));
+        }
+        let mut out = Segment::from_entries(group, incarnation, first, last, retained);
+        for (start, end) in holes {
+            let archived = self
+                .recovery_slice_from_archive(group, incarnation, start, end)
+                .await?;
+            out.membership.extend(archived.membership);
+            out.segment.entries.extend(archived.segment.entries);
+        }
+        out.membership.sort_unstable();
+        out.segment.entries.sort_unstable_by_key(|e| e.index);
+        Ok(out)
     }
 
     async fn recovery_slice_from_archive(
@@ -663,7 +784,15 @@ impl Driver {
         {
             return Err(format(format!("invalid recovery base {}", base.manifest)));
         }
-        Self::check_value_format(&image.views)?;
+        let local = flower_cluster::compat::compatibility().value_format;
+        if let Some(source) = image.views.value_format
+            && source != local
+        {
+            return Err(refused(format!(
+                "recovery base {} for group {} uses value format {source}, local format is {local}",
+                base.manifest, base.probe.group
+            )));
+        }
         Ok(image)
     }
 
@@ -773,6 +902,20 @@ impl Driver {
         segments: &[RecoverySegment],
         through: u64,
     ) -> Result<RecoveryTimings, BackupError> {
+        self.replay_recovery_group(path, base, segments, through, None)
+            .await
+    }
+
+    /// Replay the same history as restore; optionally inspect applied batch
+    /// outcomes in order. Stale batches produce no observer notification.
+    pub async fn replay_recovery_group(
+        &self,
+        path: &Path,
+        base: &RecoveryBase,
+        segments: &[RecoverySegment],
+        through: u64,
+        mut observe: Option<&mut RecoveryBatchObserver<'_>>,
+    ) -> Result<RecoveryTimings, BackupError> {
         let mut times = RecoveryTimings::default();
         let mut boundary = std::time::Instant::now();
         let mut lap = || {
@@ -837,13 +980,23 @@ impl Driver {
             );
         }
         times.download_ns += lap();
-        let mut engine = self.build_views(
-            &staged,
+        let store = GroupStore::create(&staged).map_err(BackupError::engine)?;
+        let claimed = store
+            .claim_contract(flower_cluster::compat::storage_contract())
+            .map_err(BackupError::engine)?;
+        flower_cluster::compat::check_store(&staged, claimed).map_err(BackupError::Refused)?;
+        let dbs = Self::apply_views(
+            &store,
             views,
             image.views.expiry_clock,
             image.views.head,
             Some(base.probe.incarnation),
         )?;
+        let mut engine = Engine::new(store);
+        for db in &dbs {
+            engine.set_replicated(db);
+            self.reload_db(&mut engine, db)?;
+        }
         times.install_ns += lap();
         for page in image.controls {
             let bytes = self
@@ -886,13 +1039,23 @@ impl Driver {
                 .into_iter()
                 .take_while(|e| e.index <= through)
             {
-                Self::replay_entry(
+                let batch = match (&mut observe, &entry.write) {
+                    (Some(observer), flower_cluster::types::ClusterWrite::Batch { items, .. }) => {
+                        let before = engine.store().begin_read().map_err(BackupError::engine)?;
+                        Some((observer, before, items))
+                    }
+                    _ => None,
+                };
+                let applied = Self::replay_entry(
                     &self.build_runtime,
                     &mut engine,
                     &entry.write,
                     entry.index,
                     entry.index,
                 )?;
+                if let (Some((observer, before, items)), Some(applied)) = (batch, applied) {
+                    observer(entry.index, &before, items, &applied)?;
+                }
             }
             times.replay_ns += lap();
         }

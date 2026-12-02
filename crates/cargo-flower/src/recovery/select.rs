@@ -109,7 +109,10 @@ fn select<'a>(records: &'a [IndexEntry], target: &Target) -> Result<&'a IndexEnt
     for r in records {
         if let Some(error) = r.clock_error_ms {
             let end = r.observed_to_ms.saturating_add(error);
-            if end < r.observed_from_ms.saturating_sub(error) || end < watermark {
+            if end < r.observed_from_ms.saturating_sub(error)
+                || r.observed_from_ms.saturating_add(error) < watermark
+                || end < watermark
+            {
                 regressed = true;
             }
             watermark = watermark.max(r.observed_to_ms.saturating_sub(error));
@@ -198,25 +201,125 @@ pub(super) fn validation_layout(r: &Record) -> Result<Replacement> {
     layout(r, peers, new_id(), digest(r)?)
 }
 
-async fn project(a: &Archive, r: &mut Record, s: &Slice) -> Result<()> {
-    match project_base(a, r, s).await {
-        Ok(()) => Ok(()),
-        Err(first) => {
-            if let Some(alternate) = r.bridge.take() {
-                r.groups = alternate;
-                project_base(a, r, s)
-                    .await
-                    .map_err(|e| format!("primary route: {first}; previous base: {e}"))
-            } else if !r.gaps_before.is_empty() {
-                Err(format!("{first}; gap before base: {:?}", r.gaps_before))
-            } else {
-                Err(first)
-            }
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Route {
+    CurrentBase,
+    PreviousBase,
+}
+
+/// A sliced plan binds the chosen full base and every group's inclusive
+/// position. A later installer must reproduce that exact recipe.
+#[derive(Debug, Serialize, Deserialize)]
+pub(super) struct Projection {
+    route: Route,
+    positions: BTreeMap<String, u64>,
+}
+
+impl Projection {
+    fn new(route: Route, r: &Record) -> Self {
+        Self {
+            route,
+            positions: r
+                .groups
+                .iter()
+                .map(|(g, c)| (g.clone(), c.target.index))
+                .collect(),
         }
+    }
+
+    async fn apply(&self, a: &Archive, r: &mut Record, s: Option<&Slice>) -> Result<()> {
+        if self.route == Route::PreviousBase {
+            r.groups = r
+                .bridge
+                .take()
+                .ok_or("restore plan's preceding base route is missing")?;
+        }
+        if self.positions.len() != r.groups.len()
+            || s.is_some_and(|s| self.positions.get(&s.group) != Some(&s.through))
+        {
+            return Err("unbound group or target in sealed projection".into());
+        }
+        for (name, c) in &mut r.groups {
+            let at = *self
+                .positions
+                .get(name)
+                .ok_or("group missing from sealed projection")?;
+            if !(c.base.probe.index..=c.target.index).contains(&at) {
+                return Err(format!(
+                    "{name}: sealed position {at} outside the archived route"
+                ));
+            }
+            if s.is_none() && at != c.target.index {
+                return Err(format!("{name}: full point disagrees with sealed position"));
+            }
+            capture::chain(&c.target, c.base.probe.index, c.target.index, &c.segments)?;
+            // The plan attests the decision from this exact route. Authenticate
+            // the excluded suffix used in its proof. Installation replays and
+            // authenticates the included prefix without resolving a new target.
+            let driver = a.driver(&c.target.group)?;
+            for seg in c.segments.iter().filter(|seg| seg.last > at) {
+                if seg
+                    .membership
+                    .iter()
+                    .any(|&i| i > at && i <= c.target.index)
+                {
+                    return Err(format!(
+                        "{name}: sealed projection omits a membership change"
+                    ));
+                }
+                driver.read_recovery_segment(seg).await.map_err(err)?;
+            }
+            c.target.index = at;
+            c.segments.retain(|seg| seg.first <= at);
+        }
+        Ok(())
     }
 }
 
-async fn project_base(a: &Archive, r: &mut Record, s: &Slice) -> Result<()> {
+/// V1 recorded a selector without its resolved vector. Storage availability
+/// must never decide its meaning at install time. Check every historical
+/// route whose immutable index bounds could have satisfied the selector.
+async fn restore_v1_slice(a: &Archive, r: &mut Record, s: &Slice) -> Result<()> {
+    let mut verified: Option<Record> = None;
+    for (route, groups) in std::iter::once(&r.groups)
+        .chain(r.bridge.as_ref())
+        .enumerate()
+    {
+        if !groups
+            .get(&s.group)
+            .is_some_and(|c| (c.base.probe.index..=c.target.index).contains(&s.through))
+        {
+            continue;
+        }
+        let mut candidate = r.clone();
+        candidate.groups = groups.clone();
+        if route > 0 {
+            candidate.bridge = None;
+        }
+        let mut historical = candidate.clone();
+        project_base(a, &mut historical, s, transition::EventView::LoggedV1).await?;
+        project_base(a, &mut candidate, s, transition::EventView::Applied).await?;
+        let positions = candidate.positions();
+        if historical.positions() != positions
+            || verified
+                .as_ref()
+                .is_some_and(|prior| prior.positions() != positions)
+        {
+            return Err("historical projection disagrees with applied recovery positions".into());
+        }
+        verified.get_or_insert(candidate);
+    }
+    *r = verified.ok_or("no archived route contains this selector")?;
+    Ok(())
+}
+
+async fn project_base(
+    a: &Archive,
+    r: &mut Record,
+    s: &Slice,
+    view: transition::EventView,
+) -> Result<()> {
     let c = r
         .groups
         .get_mut(&s.group)
@@ -227,7 +330,11 @@ async fn project_base(a: &Archive, r: &mut Record, s: &Slice) -> Result<()> {
             s.group, s.through, c.base.probe.index, c.target.index
         ));
     }
+    if view == transition::EventView::Applied && s.through == c.target.index {
+        return Ok(());
+    }
     let driver = a.driver(&c.target.group)?;
+    let mut joint = false;
     for segment in c.segments.iter().filter(|x| x.last > s.through) {
         if segment
             .membership
@@ -245,9 +352,16 @@ async fn project_base(a: &Archive, r: &mut Record, s: &Slice) -> Result<()> {
                 && e.index <= c.target.index
                 && transition::requires_joint_projection(&e.write)
         }) {
-            return transition::cut(a, r, s).await;
+            joint = true;
         }
     }
+    if joint && transition::cut(a, r, s, view).await? {
+        return Ok(());
+    }
+    let c = r
+        .groups
+        .get_mut(&s.group)
+        .ok_or("unknown group for selected prefix")?;
     c.target.index = s.through;
     c.segments.retain(|x| x.first <= s.through);
     if r.groups["root"]
@@ -282,7 +396,7 @@ async fn available_edge<'a>(
         }
         .await;
         match checked {
-            Ok(()) => return Some(entry.token.clone()),
+            Ok(_) => return Some(entry.token.clone()),
             Err(e) => {
                 let reason = format!("{}: {e}", entry.token);
                 if !gaps.contains(&reason) {
@@ -292,6 +406,45 @@ async fn available_edge<'a>(
         }
     }
     None
+}
+
+/// Validate and finalize the chosen route before sealing it. A full base and
+/// its predecessor can reach the same token using independent stored objects.
+async fn prepare(
+    a: &Archive,
+    source: &Record,
+    record_digest: &str,
+    slice: Option<&Slice>,
+    peers: &BTreeMap<u64, String>,
+    requested: &Value,
+    route: Route,
+) -> Result<(Record, Plan, Value)> {
+    let mut selected = source.clone();
+    if route == Route::PreviousBase {
+        selected.groups = selected.bridge.take().ok_or("no previous base route")?;
+    }
+    if let Some(s) = slice {
+        project_base(a, &mut selected, s, transition::EventView::Applied).await?;
+    }
+    let projection = Projection::new(route, &selected);
+    let operation = new_id();
+    let binding = digest(&(record_digest, slice, &projection, peers, &operation))?;
+    let replacement = layout(&selected, peers.clone(), operation, binding)?;
+    let plan = Plan {
+        version: 2,
+        generation: a.generation.clone(),
+        slot: source.slot,
+        record_digest: record_digest.to_owned(),
+        requested: requested.clone(),
+        target: slice.cloned(),
+        projection: Some(projection),
+        replacement,
+    };
+    let scratch = a.scratch()?;
+    let timings = a
+        .materialize(&selected, &plan.replacement, scratch.path())
+        .await?;
+    Ok((selected, plan, timings))
 }
 
 pub(super) async fn plan(a: &Archive, mut target: Target, peers: &Path, out: &Path) -> Result<()> {
@@ -323,8 +476,8 @@ pub(super) async fn plan(a: &Archive, mut target: Target, peers: &Path, out: &Pa
             if r.token() != entry.token {
                 return Err("publication changed during latest search; retry".into());
             }
-            match validate(a, &r).await {
-                Ok(()) => {
+            match Audited::default().certified(a, &r).await {
+                Ok(_) => {
                     found = Some((r, hash));
                     break;
                 }
@@ -359,29 +512,29 @@ pub(super) async fn plan(a: &Archive, mut target: Target, peers: &Path, out: &Pa
             })
         })
         .transpose()?;
-    let mut selected = r.clone();
-    if let Some(s) = &slice {
-        project(a, &mut selected, s).await?;
-    }
     let peers: BTreeMap<u64, String> =
         serde_json::from_slice(&std::fs::read(peers).map_err(err)?).map_err(err)?;
-    let operation = new_id();
-    let binding = digest(&(&record_digest, &slice, &peers, &operation))?;
-    let replacement = layout(&selected, peers, operation, binding)?;
-    let plan = Plan {
-        version: 1,
-        generation: a.generation.clone(),
-        slot: r.slot,
-        record_digest,
-        requested: requested.clone(),
-        target: slice,
-        replacement,
+    let build = |route| {
+        prepare(
+            a,
+            &r,
+            &record_digest,
+            slice.as_ref(),
+            &peers,
+            &requested,
+            route,
+        )
     };
-    // Verify every object and finalize in isolation before issuing the plan.
-    let scratch = a.scratch()?;
-    let timings = a
-        .materialize(&selected, &plan.replacement, scratch.path())
-        .await?;
+    let (selected, plan, timings) = match build(Route::CurrentBase).await {
+        Ok(prepared) => prepared,
+        Err(first) if r.bridge.is_some() => build(Route::PreviousBase)
+            .await
+            .map_err(|other| format!("primary route: {first}; previous base: {other}"))?,
+        Err(e) if !r.gaps_before.is_empty() => {
+            return Err(format!("{e}; gap before base: {:?}", r.gaps_before));
+        }
+        Err(e) => return Err(e),
+    };
     let mut audited = Audited::default();
     let oldest = available_edge(a, records.iter(), &mut audited, &mut gaps).await;
     let latest = available_edge(a, records.iter().rev(), &mut audited, &mut gaps).await;
@@ -409,7 +562,7 @@ pub(super) async fn plan(a: &Archive, mut target: Target, peers: &Path, out: &Pa
         .and_then(|f| f.sync_all())
         .map_err(err)?;
     print(
-        json!({"requested":requested,"timings":timings,"resolved":resolved(&selected,plan.target.as_ref()),"gaps":gaps,"within_token":r.token(),"oldest":oldest,"latest":latest,"operation":plan.replacement.operation}),
+        json!({"requested":requested,"route":plan.projection.as_ref().map(|p| &p.route),"timings":timings,"resolved":resolved(&selected,plan.target.as_ref()),"gaps":gaps,"within_token":r.token(),"oldest":oldest,"latest":latest,"operation":plan.replacement.operation}),
     )
 }
 
@@ -432,7 +585,7 @@ pub(super) async fn apply(a: &Archive, path: &Path, dest: Option<(u64, &Path)>) 
         }
         plan
     };
-    if plan.version != 1 || plan.generation != a.generation {
+    if !matches!(plan.version, 1 | 2) || plan.generation != a.generation {
         return Err("foreign restore plan".into());
     }
     let (mut r, record_digest) = a.bound_record(plan.slot).await?;
@@ -440,8 +593,21 @@ pub(super) async fn apply(a: &Archive, path: &Path, dest: Option<(u64, &Path)>) 
         return Err("global manifest changed since planning".into());
     }
     verify_witness(a, &r).await?;
-    if let Some(s) = &plan.target {
-        project(a, &mut r, s).await?;
+    match (plan.version, &plan.target, &plan.projection) {
+        (2, s, Some(projection)) => {
+            let binding = digest(&(
+                &record_digest, s, projection, &plan.replacement.peers, &plan.replacement.operation,
+            ))?;
+            if binding != plan.replacement.plan_digest {
+                return Err("replacement identity disagrees with sealed projection".into());
+            }
+            projection.apply(a, &mut r, s.as_ref()).await?;
+        }
+        (1, Some(s), None) => restore_v1_slice(a, &mut r, s).await.map_err(|e| {
+            format!("cannot certify version 1 sliced plan: {e}; create a new plan for an explicit target")
+        })?,
+        (1, None, None) => (),
+        _ => return Err("invalid restore plan projection".into()),
     }
     plan.replacement.validate()?;
     let timings = if let Some((id, d)) = dest {
@@ -476,6 +642,7 @@ pub(super) async fn status(
 ) -> Result<()> {
     let mut audited = Audited::default();
     let mut admissible = Vec::new();
+    let mut degraded_routes = Vec::new();
     let mut gaps = Vec::new();
     let mut last = None;
     let mut prior_slot = 0;
@@ -486,12 +653,16 @@ pub(super) async fn status(
         prior_slot = slot;
         let checked = async {
             let r = a.record(slot).await?;
-            audited.certified(a, &r).await?;
-            Ok::<_, String>(r)
+            let fallback = audited.certified(a, &r).await?;
+            Ok::<_, String>((r, fallback))
         }
         .await;
         match checked {
-            Ok(r) => {
+            Ok((r, fallback)) => {
+                if let Some(reason) = fallback {
+                    degraded_routes
+                        .push(json!({"slot":r.slot,"route":"previous_base","reason":reason}));
+                }
                 if !r.gaps_before.is_empty() {
                     gaps.push(json!({"before_slot":slot,"groups":r.gaps_before}));
                 }
@@ -543,7 +714,7 @@ pub(super) async fn status(
         }
     }
     print(
-        json!({"latest":last.as_ref().map(Record::summary),"admissible":admissible,"gaps":gaps,"age_ms":age,"age_error":age_error,"rpo_exceeded":missed,"groups":per_group}),
+        json!({"oldest":admissible.first(),"latest":last.as_ref().map(Record::summary),"admissible":admissible,"degraded_routes":degraded_routes,"gaps":gaps,"age_ms":age,"age_error":age_error,"rpo_exceeded":missed,"groups":per_group}),
     )?;
     if missed {
         return Err("archive cannot attest the configured recovery age objective".into());
@@ -600,16 +771,38 @@ impl Audited {
         }
         Ok(())
     }
-    async fn certified(&mut self, a: &Archive, r: &Record) -> Result<()> {
-        self.record(a, r).await?;
-        if r.component_versions.is_none() || !r.native_receipts_checked {
+    async fn certified(&mut self, a: &Archive, r: &Record) -> Result<Option<String>> {
+        match self.primary(a, r).await {
+            Ok(()) => Ok(None),
+            Err(first) => {
+                let Some(bridge) = &r.bridge else {
+                    return Err(first);
+                };
+                let mut other = r.clone();
+                other.groups = bridge.clone();
+                other.bridge = None;
+                // Capturing a bridge checked its component hashes. Exercise the
+                // reconstructed state before advertising a surviving fallback.
+                validate(a, &other)
+                    .await
+                    .map_err(|e| format!("primary route: {first}; previous base: {e}"))?;
+                Ok(Some(first))
+            }
+        }
+    }
+
+    async fn primary(&mut self, a: &Archive, r: &Record) -> Result<()> {
+        self.components(a, &r.groups).await?;
+        self.witness(a, r).await?;
+        if r.component_versions.is_none()
+            || !r.native_receipts_checked
+            || r.receipt_forms
+                .as_ref()
+                .is_none_or(|f| !f.ownership_checked)
+        {
             validate(a, r).await?;
         }
         Ok(())
-    }
-    async fn record(&mut self, a: &Archive, r: &Record) -> Result<()> {
-        self.components(a, &r.groups).await?;
-        self.witness(a, r).await
     }
     async fn components(
         &mut self,
@@ -671,6 +864,10 @@ impl Audited {
         Ok(())
     }
 }
+pub(super) async fn verify_publication(a: &Archive, r: &Record) -> Result<()> {
+    Audited::default().certified(a, r).await.map(|_| ())
+}
+
 pub(super) async fn verify_components(
     a: &Archive,
     groups: &BTreeMap<String, Component>,
@@ -722,12 +919,14 @@ mod tests {
             unreachable!()
         };
         let archive = Archive::open(&args).unwrap();
-        // An older record may vouch for object versions without ever checking
-        // native receipt provenance. A missing root exposes a skipped full drill.
+        // The previous certificate checked coordinator rows only. A missing
+        // root exposes a skipped cross-protocol receipt drill.
         let record: Record = serde_json::from_value(serde_json::json!({
             "version": 1, "slot": 0, "generation": args.generation,
             "observed_from_ms": 1, "observed_to_ms": 2, "groups": {}, "witness": {},
             "component_versions": "previously-verified-components",
+            "native_receipts_checked": true,
+            "receipt_forms": {"local":"","distributed":""},
         }))
         .unwrap();
         assert_eq!(
@@ -781,6 +980,21 @@ mod tests {
         history[1].observed_from_ms = 9;
         history[1].observed_to_ms = 10;
         assert!(select(&history, &at(15)).is_err());
+    }
+
+    #[test]
+    fn later_observation_start_cannot_precede_the_previous_finish_beyond_uncertainty() {
+        let mut history = [observation(1, 100, 120, "a"), observation(2, 90, 150, "b")];
+        history[1].stable_utc = Some((130, 140));
+        assert!(
+            select(&history, &at(135))
+                .err()
+                .unwrap()
+                .contains("regressed")
+        );
+        history[1].observed_from_ms = 119;
+        history[1].clock_error_ms = Some(1);
+        assert_eq!(select(&history, &at(135)).unwrap().slot, 2);
     }
 
     #[test]

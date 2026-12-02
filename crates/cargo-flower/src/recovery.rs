@@ -96,11 +96,22 @@ enum Op {
         #[arg(long, default_value_t = 3600000)]
         base_ms: u64,
     },
+    /// List sealed publications in archive order.
     List,
     /// Rotate the group's backup data key, retaining earlier versions.
     Rotate {
         #[arg(long)]
         group: String,
+    },
+    /// Reclaim abandoned write intents after stopping every group archive writer.
+    ReclaimKeyUses {
+        #[arg(long)]
+        group: String,
+        #[arg(long)]
+        version: u32,
+        /// Every writer has stopped and its outstanding store requests have drained.
+        #[arg(long, required = true)]
+        writers_stopped: bool,
     },
     /// Reseal at most this many immutable objects under the current version.
     Reseal {
@@ -190,6 +201,12 @@ struct Record {
     /// The drill used coordinator-native retry bindings, independently of root's clock.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     native_receipts_checked: bool,
+    /// All effective members attested the archive publication/retirement fence.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    fenced_writers: bool,
+    /// Negative membership evidence for native business versus coordinator retry rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    receipt_forms: Option<receipt::Forms>,
     /// Store-version digest after authenticating the complete replay route.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     component_versions: Option<String>,
@@ -207,6 +224,40 @@ impl Component {
 }
 
 impl Record {
+    fn check_groups(&self) -> Result<()> {
+        if !self.groups.contains_key("root") || self.witness.keys().ne(self.groups.keys()) {
+            return Err("missing root or mismatched recovery witness groups".into());
+        }
+        let check_route = |groups: &BTreeMap<String, Component>| -> Result<()> {
+            for (name, c) in groups {
+                let id = GroupId::new(name, c.target.group.uid)?;
+                if c.target.group != id
+                    || c.base.probe.group != id
+                    || c.target.incarnation == 0
+                    || c.target.incarnation != c.base.probe.incarnation
+                    || !(c.base.probe.index..=c.target.index).contains(&c.floor())
+                {
+                    return Err(format!(
+                        "{name}: inconsistent group identity, history or recovery bounds"
+                    ));
+                }
+            }
+            Ok(())
+        };
+        check_route(&self.groups)?;
+        if let Some(bridge) = &self.bridge {
+            if bridge.len() != self.groups.len()
+                || bridge
+                    .iter()
+                    .any(|(name, c)| self.groups.get(name).is_none_or(|p| p.target != c.target))
+            {
+                return Err("previous base route ends in a different recovery vector".into());
+            }
+            check_route(bridge)?;
+        }
+        Ok(())
+    }
+
     fn token(&self) -> String {
         if self.publication.is_empty() {
             return format!("{}.{:020}", self.generation, self.slot);
@@ -311,7 +362,7 @@ impl Archive {
         if r.version != 1 || r.generation != self.generation || r.slot != slot {
             return Err(format!("invalid recovery record in slot {slot}"));
         }
-        Ok(())
+        r.check_groups()
     }
 
     async fn bound_record(&self, slot: u64) -> Result<(Record, String)> {
@@ -387,6 +438,8 @@ struct Plan {
     record_digest: String,
     requested: Value,
     target: Option<select::Slice>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    projection: Option<select::Projection>,
     replacement: Replacement,
 }
 
@@ -429,6 +482,33 @@ pub(super) async fn run(args: Args) -> Result<()> {
             let current = key.rotate().map_err(err)?;
             print(json!({"group":group,"previous":previous,"current":current}))
         }
+        Op::ReclaimKeyUses {
+            group,
+            version,
+            writers_stopped,
+        } => {
+            if !writers_stopped {
+                return Err(
+                    "stop all archive writers and drain their object-store requests first".into(),
+                );
+            }
+            let (loc, key) = a.location_for(&group)?;
+            if !key.is_file() {
+                return Err(format!("{group}: no existing backup keystore"));
+            }
+            let driver = Driver::offline(
+                loc.open_with_fsync(false, true)?,
+                &key,
+                a.kek,
+                a.runtimes.clone(),
+            )
+            .map_err(err)?;
+            let reclaimed = driver
+                .reclaim_recovery_key_uses(version)
+                .await
+                .map_err(err)?;
+            print(json!({"group": group, "version": version, "reclaimed_key_uses": reclaimed}))
+        }
         Op::Reseal { group, budget } => {
             let (loc, key) = a.location_for(&group)?;
             if budget == 0 || !key.is_file() {
@@ -460,5 +540,48 @@ pub(super) async fn run(args: Args) -> Result<()> {
         Op::Plan { target, peers, out } => select::plan(&a, target, &peers, &out).await,
         Op::Verify { plan } => select::apply(&a, &plan, None).await,
         Op::Restore { plan, member, dir } => select::apply(&a, &plan, Some((member, &dir))).await,
+    }
+}
+
+#[cfg(test)]
+mod record_tests {
+    use super::*;
+
+    #[test]
+    fn archived_routes_require_the_same_groups_identity_and_terminal_probe() {
+        let probe = json!({"group":{"name":"root","uid":0},"incarnation":5,
+                           "index":4,"voters":[1],"learners":[],"catalog":null});
+        let c = json!({"target":probe,"segments":[],
+                       "base":{"probe":probe,"manifest":"base","sha256":vec![0; 32]}});
+        let record: Record = serde_json::from_value(json!({
+            "version":1,"slot":1,"generation":"archive","observed_from_ms":0,"observed_to_ms":1,
+            "groups":{"root":c}, "bridge":{"root":c}, "witness":{"root":{"low":4,"high":4,"proof":[]}}
+        })).unwrap();
+        record.check_groups().unwrap();
+        let mut missing = record.clone();
+        missing.witness.clear();
+        assert!(missing.check_groups().is_err());
+        let mut foreign = record.clone();
+        foreign
+            .groups
+            .get_mut("root")
+            .unwrap()
+            .base
+            .probe
+            .incarnation += 1;
+        assert!(foreign.check_groups().is_err());
+        let mut outside = record.clone();
+        outside.groups.get_mut("root").unwrap().floor = Some(3);
+        assert!(outside.check_groups().is_err());
+        let mut wrong = record;
+        wrong
+            .bridge
+            .as_mut()
+            .unwrap()
+            .get_mut("root")
+            .unwrap()
+            .target
+            .voters = vec![2];
+        assert!(wrong.check_groups().is_err());
     }
 }

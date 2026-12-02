@@ -9,11 +9,34 @@ const FANOUT: usize = 4;
 type Probes = BTreeMap<String, RecoveryProbe>;
 
 pub(super) async fn probe(client: &FlowerClient, name: &str) -> Result<RecoveryProbe> {
-    let v = client
-        .recovery_probe(name, &RequestOptions::default())
-        .await
-        .map_err(|e| format!("{name}: {e}"))?;
-    serde_json::from_value(v).map_err(err)
+    live_probe(client, name, false).await
+}
+
+async fn live_probe(
+    client: &FlowerClient,
+    name: &str,
+    attest_members: bool,
+) -> Result<RecoveryProbe> {
+    let options = RequestOptions::default();
+    let response = if attest_members {
+        client.recovery_attest(name, &options).await
+    } else {
+        client.recovery_probe(name, &options).await
+    }
+    .map_err(|e| format!("{name}: {e}"))?;
+    require_v2(&response, name, attest_members)?;
+    serde_json::from_value(response).map_err(err)
+}
+
+fn require_v2(response: &serde_json::Value, name: &str, attest_members: bool) -> Result<()> {
+    if response["recovery_protocol"].as_u64() != Some(2)
+        || (attest_members && response["members_attested"] != true)
+    {
+        return Err(format!(
+            "{name}: the leader did not confirm recovery protocol v2; upgrade every voter, learner and archive writer before extending coverage"
+        ));
+    }
+    Ok(())
 }
 
 async fn sweep(client: &FlowerClient, groups: &BTreeMap<String, GroupId>) -> Result<Probes> {
@@ -190,7 +213,7 @@ fn needs_full_drill(
                     | BatchItem::Placement { .. }
                     | BatchItem::Staging { .. }
                     | BatchItem::Txn {
-                        command: TxnCommand::Collect { .. }
+                        command: TxnCommand::Collect { .. } | TxnCommand::DrainReceipts { .. }
                     }
             )
         }),
@@ -243,6 +266,15 @@ async fn collect(
         )?;
     }
     let groups = configured_groups(&root)?;
+    // Existing v1 records remain readable. The first new collector must
+    // attest every effective member before it uses an inherited v1 base.
+    if point.is_none() && previous.is_some_and(|r| !r.fenced_writers) {
+        stream::iter(groups.keys())
+            .map(|name| live_probe(&client, name, true))
+            .buffer_unordered(FANOUT)
+            .try_collect::<Vec<_>>()
+            .await?;
+    }
     let mut components: BTreeMap<String, Component> = BTreeMap::new();
     for (name, id) in &groups {
         if point.is_none()
@@ -252,10 +284,13 @@ async fn collect(
             components.insert(name.clone(), old.clone());
             continue;
         }
+        // A newly created group can have a different leader or deployment.
+        probe(&client, name).await?;
         let v = client
             .recovery_base(name, &RequestOptions::default())
             .await
             .map_err(|e| format!("{name}: {e}"))?;
+        require_v2(&v, name, true)?;
         let base: RecoveryBase = serde_json::from_value(v).map_err(err)?;
         if base.probe.group != *id {
             return Err(format!("{name}: group replaced during base capture"));
@@ -307,9 +342,18 @@ async fn collect(
     let mut messages = Messages::default();
     // Older collectors omitted a displaced receipt if root's unrelated
     // proposal clock was ahead. Reconstruct once before extending that proof.
-    let mut full_drill = !common_anchor || previous.is_none_or(|r| !r.native_receipts_checked);
+    let mut full_drill = !common_anchor
+        || previous.is_none_or(|r| {
+            !r.native_receipts_checked
+                || r.receipt_forms
+                    .as_ref()
+                    .is_none_or(|f| !f.ownership_checked)
+        });
     let catalog = mid["root"].catalog.as_ref().ok_or("missing root catalog")?;
     let displaced = previous.and_then(|r| r.displaced_receipts.as_ref());
+    let mut forms = previous
+        .and_then(|r| r.receipt_forms.clone())
+        .unwrap_or_default();
     for (name, c) in &mut components {
         let (l, m, h) = (&low[name], &mid[name], &high[name]);
         follows(&c.target, l)?;
@@ -340,7 +384,10 @@ async fn collect(
             }
             for entry in decoded.entries {
                 let included = entry.index <= m.index;
-                full_drill |= included && needs_full_drill(&entry.write, catalog, displaced);
+                if included && !full_drill {
+                    full_drill = needs_full_drill(&entry.write, catalog, displaced)
+                        || forms.observe(&entry.write)?;
+                }
                 if moving > 1 && !at_boundary && entry.index > l.index {
                     messages.observe(name, &entry.write, included)?;
                 }
@@ -443,6 +490,8 @@ async fn collect(
         bridge,
         displaced_receipts: displaced.cloned(),
         native_receipts_checked: true,
+        fenced_writers: true,
+        receipt_forms: Some(forms),
         component_versions: None,
         gaps_before,
     };
@@ -460,6 +509,7 @@ async fn collect(
         let dir = a.scratch()?;
         a.materialize(&r, &layout, dir.path()).await?;
         r.displaced_receipts = receipt::displaced(dir.path())?;
+        r.receipt_forms = Some(receipt::Forms::from_images(dir.path(), &layout)?);
     } else if let Some(prev) = predecessor {
         // Authenticate the additions between the two store-version observations.
         for (name, c) in &r.groups {
@@ -484,8 +534,7 @@ pub(super) async fn publish(a: &Archive, online: &Online, point: Option<String>)
             for &slot in slots.iter().rev() {
                 let r = a.record(slot).await?;
                 if r.point == point {
-                    select::verify_components(a, &r.groups).await?;
-                    select::verify_witness(a, &r).await?;
+                    select::verify_publication(a, &r).await?;
                     return Ok(r);
                 }
             }

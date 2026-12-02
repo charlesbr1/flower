@@ -4007,6 +4007,9 @@ async fn serve_node(mut args: ServeArgs) -> Result<(), String> {
         }
     }
     drop(root);
+    if multi_group_recovery {
+        host.enable_native_transaction_receipts();
+    }
     if replacement.is_some() {
         host.enable_restored_receipts().map_err(|e| e.to_string())?;
     }

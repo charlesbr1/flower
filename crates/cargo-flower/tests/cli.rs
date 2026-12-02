@@ -13,6 +13,66 @@ use common::{Server as Booted, bin};
 // together on CI can exhaust the client's deployment timeout.
 static SERVER_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+#[test]
+fn reclaim_key_uses_requires_quiescence_and_preserves_other_versions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let objects = tmp.path().join("objects");
+    let keys = tmp.path().join("archive.keys");
+    let kek = tmp.path().join("archive.kek");
+    std::fs::write(&kek, [7; 32]).unwrap();
+    let key = flower_backup::object::BackupKey::open(&keys, [7; 32]).unwrap();
+    key.seal_current(b"test").unwrap();
+    assert_eq!(key.rotate().unwrap(), 2);
+    let pending = objects.join("flower-recovery-key-use/v1/pending");
+    let intent = |v: &str| {
+        let dir = pending.join(v);
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("a".repeat(32));
+        std::fs::write(&marker, []).unwrap();
+        marker
+    };
+    let abandoned = intent("1");
+    let current = intent("2");
+    let command = || {
+        let mut cmd = Command::new(bin());
+        cmd.args(["recovery", "--backup-dir"])
+            .arg(&objects)
+            .arg("--keystore")
+            .arg(&keys)
+            .arg("--kek-file")
+            .arg(&kek)
+            .args([
+                "--generation",
+                &"a".repeat(32),
+                "reclaim-key-uses",
+                "--group",
+                "root",
+                "--version",
+                "1",
+            ]);
+        cmd
+    };
+    let refused = command().output().unwrap();
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("--writers-stopped"));
+    assert!(abandoned.exists());
+    for count in [1, 0] {
+        let result = command().arg("--writers-stopped").output().unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(
+            report,
+            serde_json::json!({"group":"root", "version":1, "reclaimed_key_uses":count})
+        );
+        assert!(!abandoned.exists());
+        assert!(current.exists());
+    }
+}
+
 fn manifest_v1() -> serde_json::Value {
     serde_json::json!({
         "collections": [{

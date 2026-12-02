@@ -75,6 +75,7 @@ use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
 use openraft::EntryPayload;
 
 use crate::error::BackupError;
+use crate::key_use::Publication;
 use crate::manifest::{
     BackupManifest, LogSegment, MANIFEST_VERSION, ManifestObject, SEGMENT_VERSION, SegmentEntry,
 };
@@ -496,6 +497,7 @@ impl Driver {
         secret: &str,
     ) -> Result<Arc<dyn ObjectStore>, BackupError> {
         let store = object_store::aws::AmazonS3Builder::new()
+            .with_copy_if_not_exists(object_store::aws::S3CopyIfNotExists::Multipart)
             .with_bucket_name(bucket)
             .with_region(region)
             .with_access_key_id(key_id)
@@ -556,7 +558,8 @@ impl Driver {
             .or_else(|| get("AWS_REGION"))
             .or_else(|| get("AWS_DEFAULT_REGION"))
             .unwrap_or_else(|| "us-east-1".to_string());
-        let mut builder = AmazonS3Builder::new();
+        let mut builder = AmazonS3Builder::new()
+            .with_copy_if_not_exists(object_store::aws::S3CopyIfNotExists::Multipart);
         for name in [
             "AWS_WEB_IDENTITY_TOKEN_FILE",
             "AWS_ROLE_ARN",
@@ -626,6 +629,7 @@ impl Driver {
         allow_http: bool,
     ) -> Result<Arc<dyn ObjectStore>, BackupError> {
         let builder = object_store::aws::AmazonS3Builder::new()
+            .with_copy_if_not_exists(object_store::aws::S3CopyIfNotExists::Multipart)
             .with_bucket_name(bucket)
             .with_region(region)
             .with_access_key_id(key_id)
@@ -670,8 +674,9 @@ impl Driver {
         let incarnation = StateMachine::incarnation_in(&read).map_err(BackupError::engine)?;
         let head = StateMachine::head_in(&read).map_err(BackupError::engine)?;
         let backup_id = new_id();
+        let mut publication = self.publication();
         let (objects, plaintext_bytes, ciphertext_bytes) = self
-            .upload_views(read, dbs, &format!("{PREFIX}/obj"))
+            .upload_views(read, dbs, &format!("{PREFIX}/obj"), &mut publication)
             .await?;
         let views = objects.len();
         let manifest = BackupManifest {
@@ -687,8 +692,9 @@ impl Driver {
             objects,
         };
         let manifest_name = object_name("manifest");
-        self.put_sealed(&manifest_name, &encode_json(&manifest)?)
+        self.put_sealed(&manifest_name, &encode_json(&manifest)?, &mut publication)
             .await?;
+        publication.finish().await;
         Ok(BackupSummary {
             backup_id,
             manifest: manifest_name,
@@ -697,46 +703,6 @@ impl Driver {
             plaintext_bytes,
             ciphertext_bytes,
         })
-    }
-
-    /// Encode registered databases from one pinned group read. The caller
-    /// chooses the collection so distributed and historical retention are
-    /// independent even when both use the same group keystore.
-    async fn upload_views(
-        &self,
-        mut read: ReadTxn,
-        dbs: Vec<Vec<u8>>,
-        object_prefix: &str,
-    ) -> Result<(Vec<ManifestObject>, u64, u64), BackupError> {
-        let mut objects = Vec::with_capacity(dbs.len());
-        let mut plaintext_bytes = 0u64;
-        let mut ciphertext_bytes = 0u64;
-        for db in dbs {
-            let (pinned, encoded) = tokio::task::spawn_blocking(move || {
-                let encoded = encode_snapshot_in(&read, &db);
-                (read, encoded)
-            })
-            .await
-            .map_err(|error| BackupError::Engine(error.to_string()))?;
-            read = pinned;
-            let (meta, payload) = encoded.map_err(BackupError::engine)?;
-            plaintext_bytes += payload.len() as u64;
-            let name = format!("{}/{}", object_prefix, new_id());
-            let uploaded = self.put_object(&name, true, &payload).await?;
-            ciphertext_bytes += uploaded.stored;
-            objects.push(ManifestObject {
-                name,
-                db: meta.db,
-                revision: meta.revision,
-                applied_log: meta.applied_log,
-                incarnation: meta.incarnation,
-                key_version: uploaded.version,
-                plaintext_sha256: sha256(&payload).to_vec(),
-                compressed_len: uploaded.sealed_input,
-                ciphertext_len: uploaded.stored,
-            });
-        }
-        Ok((objects, plaintext_bytes, ciphertext_bytes))
     }
 
     /// Archive newly committed entries of the group's current history
@@ -782,6 +748,7 @@ impl Driver {
                 bytes: 0,
             });
         }
+        let mut publication = self.publication();
         let from = self.archive_position(incarnation).await?;
         let mut since = from;
         let first = logs
@@ -793,8 +760,13 @@ impl Driver {
         }
         if since >= applied {
             if since > from {
-                self.put_sealed(&archive_position_name(incarnation), &since.to_be_bytes())
-                    .await?;
+                self.put_sealed(
+                    &archive_position_name(incarnation),
+                    &since.to_be_bytes(),
+                    &mut publication,
+                )
+                .await?;
+                publication.finish().await;
             }
             return Ok(ArchiveSummary {
                 from,
@@ -881,14 +853,20 @@ impl Driver {
                     &segment_name(incarnation, segment.first_index, segment.last_index),
                     true,
                     &encoded,
+                    &mut publication,
                 )
                 .await?;
             archived += segment.entries.len();
             bytes += uploaded.stored;
         }
         let to = end - 1;
-        self.put_sealed(&archive_position_name(incarnation), &to.to_be_bytes())
-            .await?;
+        self.put_sealed(
+            &archive_position_name(incarnation),
+            &to.to_be_bytes(),
+            &mut publication,
+        )
+        .await?;
+        publication.finish().await;
         Ok(ArchiveSummary {
             from,
             to,
@@ -1240,7 +1218,7 @@ impl Driver {
         write: &ClusterWrite,
         position: u64,
         index: u64,
-    ) -> Result<(), BackupError> {
+    ) -> Result<Option<Vec<flower_engine::batch::Applied>>, BackupError> {
         match write {
             ClusterWrite::Patch {
                 patch, proposed_ms, ..
@@ -1308,7 +1286,7 @@ impl Driver {
                 drop(read);
                 if refused {
                     advance_clock(engine, *proposed_ms, index)?;
-                    return Ok(());
+                    return Ok(None);
                 }
                 if !matches!(active, Some(bytes) if bytes.as_slice() == identity.as_slice()) {
                     let runtime =
@@ -1386,6 +1364,7 @@ impl Driver {
                         reload_modules(build_runtime, engine, &db)?;
                     }
                 }
+                return Ok(applied);
             }
             // As live apply does: the catalog row changes, or a
             // rejected change records nothing; either way the entry is
@@ -1412,7 +1391,7 @@ impl Driver {
                 txn.commit().map_err(BackupError::engine)?;
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Enforce retention by time: keep every point of the last `window`
@@ -1544,7 +1523,17 @@ impl Driver {
     /// segment, archive-position and manifest headers through 8-byte
     /// range reads. The current version never retires.
     pub async fn retire_versions(&self) -> Result<Vec<u32>, BackupError> {
+        let current = self.key.current().map_err(BackupError::Crypto)?;
+        let versions = self.key.versions().map_err(BackupError::Crypto)?;
         let mut referenced = HashSet::new();
+        // Close before inventorying. A later rotation can add a new current
+        // version while we scan, so only consider versions older than this
+        // snapshot's current one.
+        for &version in versions.iter().filter(|&&v| v < current) {
+            if crate::key_use::close_version(self.store.as_ref(), version).await? {
+                referenced.insert(version);
+            }
+        }
         for (name, manifest) in self.list_all_manifests().await? {
             for object in &manifest.objects {
                 referenced.insert(object.key_version);
@@ -1560,11 +1549,9 @@ impl Driver {
         // A distributed plan pins its components' plaintext identities across
         // key rotation. Positions, group captures and global commits all use
         // sealed streams under this group's key in a separate namespace.
-        let current = self.key.current().map_err(BackupError::Crypto)?;
-        let versions = self.key.versions().map_err(BackupError::Crypto)?;
         if versions
             .iter()
-            .any(|v| *v != current && !referenced.contains(v))
+            .any(|v| *v < current && !referenced.contains(v))
         {
             for name in self.list(capture::RECOVERY_PREFIX).await? {
                 referenced.insert(self.peek_object_version(&name).await?);
@@ -1572,7 +1559,7 @@ impl Driver {
         }
         let mut retired = Vec::new();
         for version in versions {
-            if version != current
+            if version < current
                 && !referenced.contains(&version)
                 && self.key.retire(version).map_err(BackupError::Crypto)?
             {
@@ -1580,6 +1567,19 @@ impl Driver {
             }
         }
         Ok(retired)
+    }
+
+    /// Reclaim pending distributed write intents for a superseded data key.
+    /// All writers sharing this group archive and their outstanding store
+    /// requests must be stopped before invoking this offline operation.
+    pub async fn reclaim_recovery_key_uses(&self, version: u32) -> Result<usize, BackupError> {
+        let current = self.key.current().map_err(BackupError::Crypto)?;
+        if version == 0 || version >= current {
+            return Err(BackupError::Refused(format!(
+                "expected a superseded key version below current version {current}"
+            )));
+        }
+        crate::key_use::reclaim(self.store.as_ref(), version).await
     }
 
     /// Copy up to `budget` objects forward under the current
@@ -1593,6 +1593,7 @@ impl Driver {
     /// leaves every published name restorable; reruns and
     /// [`Driver::gc_orphans`] converge.
     pub async fn reencrypt(&self, budget: usize) -> Result<ReencryptSummary, BackupError> {
+        let mut publication = self.publication();
         let current = self.key.current().map_err(BackupError::Crypto)?;
         let mut moved = 0usize;
         let mut manifests_done = 0usize;
@@ -1617,7 +1618,9 @@ impl Driver {
             for position in stale {
                 let object = &manifest.objects[position];
                 let new_name = object_name("obj");
-                let uploaded = self.reseal(&object.name, &new_name).await?;
+                let uploaded = self
+                    .reseal(&object.name, &new_name, &mut publication)
+                    .await?;
                 next.objects[position].name = new_name;
                 next.objects[position].key_version = uploaded.version;
                 next.objects[position].ciphertext_len = uploaded.stored;
@@ -1626,7 +1629,8 @@ impl Driver {
             }
             next.supersedes = Some(name.clone());
             let next_name = object_name("manifest");
-            self.put_sealed(&next_name, &encode_json(&next)?).await?;
+            self.put_sealed(&next_name, &encode_json(&next)?, &mut publication)
+                .await?;
             for object in &replaced {
                 self.delete(object).await?;
             }
@@ -1642,7 +1646,7 @@ impl Driver {
                     continue;
                 }
                 // Resealing in place is one atomic overwrite.
-                self.reseal(&seg_name, &seg_name).await?;
+                self.reseal(&seg_name, &seg_name, &mut publication).await?;
                 moved += 1;
                 segments_done += 1;
             }
@@ -1653,7 +1657,7 @@ impl Driver {
                     break;
                 }
                 if self.peek_object_version(&name).await? != current {
-                    self.reseal(&name, &name).await?;
+                    self.reseal(&name, &name, &mut publication).await?;
                     moved += 1;
                 }
             }
@@ -1663,8 +1667,9 @@ impl Driver {
             if self.peek_object_version(&name).await? == current {
                 continue;
             }
-            self.reseal(&name, &name).await?;
+            self.reseal(&name, &name, &mut publication).await?;
         }
+        publication.finish().await;
         Ok(ReencryptSummary {
             moved_objects: moved,
             manifests: manifests_done,
@@ -2240,64 +2245,22 @@ impl Driver {
             .tempdir_in(restore_dir(group_path))
             .map_err(io_error)?;
         let ready = staging.path().join("group.redb");
-        let mut engine = self.build_views(&ready, views, expiry_clock, head, replay)?;
-        let result = finish(&mut engine)?;
-        drop(engine);
-        publish_restore(staging, &ready, group_path)?;
-        Ok(result)
-    }
-
-    /// Rebuild one staged group, leaving publication and replay to the caller.
-    fn build_views(
-        &self,
-        ready: &Path,
-        views: Vec<SpooledView>,
-        expiry_clock: u64,
-        head: Option<Head>,
-        replay: Option<u64>,
-    ) -> Result<Engine, BackupError> {
-        let store = GroupStore::create(ready).map_err(BackupError::engine)?;
+        let store = GroupStore::create(&ready).map_err(BackupError::engine)?;
         // The member that opens it checks what it was written under.
         store
             .claim_contract(flower_cluster::compat::storage_contract())
             .map_err(BackupError::engine)?
             .map_err(|_| BackupError::Refused("a new group file holds rows".to_string()))?;
-        if let Some(incarnation) = replay {
-            // Registering labels each database with it.
-            let txn = store.begin_write().map_err(BackupError::engine)?;
-            StateMachine::adopt_history(&txn, incarnation).map_err(BackupError::engine)?;
-            txn.commit().map_err(BackupError::engine)?;
-        }
-        let mut dbs = Vec::with_capacity(views.len());
-        for SpooledView { meta, mut file } in views {
-            let mut payload = Vec::new();
-            file.read_to_end(&mut payload).map_err(io_error)?;
-            apply_snapshot(&store, &meta, &payload).map_err(BackupError::engine)?;
-            StateMachine::register_database(&store, &meta.db).map_err(BackupError::engine)?;
-            dbs.push(meta.db);
-        }
-        // The fresh `$cluster` holds no incarnation (it never backs
-        // up) and no clock: positions and labels reset (a replayed
-        // history's labels at the end of replay), and receipts expire
-        // from the backup's clock rather than from zero. The head is
-        // the cut's, for replay; without replay, a new history's.
-        let txn = store.begin_write().map_err(BackupError::engine)?;
-        match replay {
-            Some(_) => StateMachine::restart_positions(&txn),
-            None => StateMachine::restart_history(&txn),
-        }
-        .map_err(BackupError::engine)?;
-        StateMachine::advance_expiry_clock(&txn, expiry_clock).map_err(BackupError::engine)?;
-        head.unwrap_or(Head::Entry(0))
-            .record(&txn)
-            .map_err(BackupError::engine)?;
-        txn.commit().map_err(BackupError::engine)?;
+        let dbs = Self::apply_views(&store, views, expiry_clock, head, replay)?;
         let mut engine = Engine::new(store);
         for db in &dbs {
             engine.set_replicated(db);
             self.reload_db(&mut engine, db)?;
         }
-        Ok(engine)
+        let result = finish(&mut engine)?;
+        drop(engine);
+        publish_restore(staging, &ready, group_path)?;
+        Ok(result)
     }
 
     /// Reload every deployed module's runtime from installed code.
@@ -2493,6 +2456,47 @@ impl Driver {
         Ok(newest(self.list_manifests().await?))
     }
 
+    /// Restore the rows, history and replay position of an empty claimed group.
+    fn apply_views(
+        store: &GroupStore,
+        views: Vec<SpooledView>,
+        expiry_clock: u64,
+        head: Option<Head>,
+        replay: Option<u64>,
+    ) -> Result<Vec<Vec<u8>>, BackupError> {
+        if let Some(incarnation) = replay {
+            // Registering labels each database with it.
+            let txn = store.begin_write().map_err(BackupError::engine)?;
+            StateMachine::adopt_history(&txn, incarnation).map_err(BackupError::engine)?;
+            txn.commit().map_err(BackupError::engine)?;
+        }
+        let mut dbs = Vec::with_capacity(views.len());
+        for SpooledView { meta, mut file } in views {
+            let mut payload = Vec::new();
+            file.read_to_end(&mut payload).map_err(io_error)?;
+            apply_snapshot(store, &meta, &payload).map_err(BackupError::engine)?;
+            StateMachine::register_database(store, &meta.db).map_err(BackupError::engine)?;
+            dbs.push(meta.db);
+        }
+        // The fresh `$cluster` holds no incarnation (it never backs
+        // up) and no clock: positions and labels reset (a replayed
+        // history's labels at the end of replay), and receipts expire
+        // from the backup's clock rather than from zero. The head is
+        // the cut's, for replay; without replay, a new history's.
+        let txn = store.begin_write().map_err(BackupError::engine)?;
+        match replay {
+            Some(_) => StateMachine::restart_positions(&txn),
+            None => StateMachine::restart_history(&txn),
+        }
+        .map_err(BackupError::engine)?;
+        StateMachine::advance_expiry_clock(&txn, expiry_clock).map_err(BackupError::engine)?;
+        head.unwrap_or(Head::Entry(0))
+            .record(&txn)
+            .map_err(BackupError::engine)?;
+        txn.commit().map_err(BackupError::engine)?;
+        Ok(dbs)
+    }
+
     /// Download, open, decompress and verify every view in a manifest,
     /// spooling each payload to an unnamed temporary file beside
     /// `group_path` as its frames arrive: all are checked before a
@@ -2502,16 +2506,6 @@ impl Driver {
         manifest: &BackupManifest,
         group_path: &Path,
     ) -> Result<Vec<SpooledView>, BackupError> {
-        Self::check_value_format(manifest)?;
-        let dir = restore_dir(group_path);
-        let mut views = Vec::with_capacity(manifest.objects.len());
-        for object in &manifest.objects {
-            views.push(self.download_view(dir, object).await?);
-        }
-        Ok(views)
-    }
-
-    fn check_value_format(manifest: &BackupManifest) -> Result<(), BackupError> {
         let local = flower_cluster::compat::compatibility().value_format;
         if let Some(source) = manifest.value_format
             && source != local
@@ -2520,7 +2514,12 @@ impl Driver {
                 "backup value format {source} does not match local value format {local}"
             )));
         }
-        Ok(())
+        let dir = restore_dir(group_path);
+        let mut views = Vec::with_capacity(manifest.objects.len());
+        for object in &manifest.objects {
+            views.push(self.download_view(dir, object).await?);
+        }
+        Ok(views)
     }
 
     async fn download_view(
@@ -2583,6 +2582,51 @@ impl Driver {
         aead::peek_stream_version(&bytes).map_err(BackupError::Crypto)
     }
 
+    fn publication(&self) -> Publication<'_> {
+        Publication::new(self.store.as_ref(), &self.key)
+    }
+
+    /// Encode registered databases from one pinned group read. The caller
+    /// chooses the collection so distributed and historical retention are
+    /// independent even when both use the same group keystore.
+    async fn upload_views(
+        &self,
+        mut read: ReadTxn,
+        dbs: Vec<Vec<u8>>,
+        object_prefix: &str,
+        publication: &mut Publication<'_>,
+    ) -> Result<(Vec<ManifestObject>, u64, u64), BackupError> {
+        let mut objects = Vec::with_capacity(dbs.len());
+        let mut plaintext_bytes = 0u64;
+        let mut ciphertext_bytes = 0u64;
+        for db in dbs {
+            let (pinned, encoded) = tokio::task::spawn_blocking(move || {
+                let encoded = encode_snapshot_in(&read, &db);
+                (read, encoded)
+            })
+            .await
+            .map_err(|error| BackupError::Engine(error.to_string()))?;
+            read = pinned;
+            let (meta, payload) = encoded.map_err(BackupError::engine)?;
+            plaintext_bytes += payload.len() as u64;
+            let name = format!("{}/{}", object_prefix, new_id());
+            let uploaded = self.put_object(&name, true, &payload, publication).await?;
+            ciphertext_bytes += uploaded.stored;
+            objects.push(ManifestObject {
+                name,
+                db: meta.db,
+                revision: meta.revision,
+                applied_log: meta.applied_log,
+                incarnation: meta.incarnation,
+                key_version: uploaded.version,
+                plaintext_sha256: sha256(&payload).to_vec(),
+                compressed_len: uploaded.sealed_input,
+                ciphertext_len: uploaded.stored,
+            });
+        }
+        Ok((objects, plaintext_bytes, ciphertext_bytes))
+    }
+
     /// Seal and upload an object, compressed first when `compress`, in
     /// parts once it outgrows one.
     async fn put_object(
@@ -2590,10 +2634,12 @@ impl Driver {
         name: &str,
         compress: bool,
         bytes: &[u8],
+        publication: &mut Publication<'_>,
     ) -> Result<Uploaded, BackupError> {
         let mut upload = Upload::begin(
             self.store.as_ref(),
             &self.key,
+            publication.version().await?,
             name,
             self.part_bytes,
             compress,
@@ -2603,8 +2649,13 @@ impl Driver {
     }
 
     /// Seal and upload an object's plaintext.
-    async fn put_sealed(&self, name: &str, plaintext: &[u8]) -> Result<Uploaded, BackupError> {
-        self.put_object(name, false, plaintext).await
+    async fn put_sealed(
+        &self,
+        name: &str,
+        plaintext: &[u8],
+        publication: &mut Publication<'_>,
+    ) -> Result<Uploaded, BackupError> {
+        self.put_object(name, false, plaintext, publication).await
     }
 
     /// Download and open an object, decompressed when `compressed`.
@@ -2624,9 +2675,21 @@ impl Driver {
     /// may be its own name: it goes up as it opens, so neither copy is
     /// ever whole in memory. `to` changes only when the upload
     /// completes, after the last byte of `from` was read.
-    async fn reseal(&self, from: &str, to: &str) -> Result<Uploaded, BackupError> {
+    async fn reseal(
+        &self,
+        from: &str,
+        to: &str,
+        publication: &mut Publication<'_>,
+    ) -> Result<Uploaded, BackupError> {
         let mut download = Download::begin(self.store.as_ref(), &self.key, from).await?;
-        let mut upload = Upload::begin(self.store.as_ref(), &self.key, to, self.part_bytes, false)?;
+        let mut upload = Upload::begin(
+            self.store.as_ref(),
+            &self.key,
+            publication.version().await?,
+            to,
+            self.part_bytes,
+            false,
+        )?;
         loop {
             match download.next().await {
                 Ok(Some(bytes)) => upload.write(&bytes).await?,

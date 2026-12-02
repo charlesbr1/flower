@@ -234,6 +234,7 @@ fn catalog_cutover_selects_source_or_destination_and_exact_epoch() {
         change(
             &root,
             CatalogChange::BeginMove {
+                bind_group_uids: false,
                 partition: "tenant".into(),
                 destination: "east".into(),
                 op: "move".into(),
@@ -627,4 +628,168 @@ fn an_unrelated_root_clock_cannot_expire_the_east_coordinators_only_receipt() {
         read.meta_u64(txn::TXN_DB, txn::RESTORED_UNTIL).unwrap(),
         restored_until(&reply)
     );
+}
+
+fn reservation(group: &Group) -> u64 {
+    Catalog::read(&group.engine.store().begin_read().unwrap())
+        .unwrap()
+        .groups["east"]
+        .receipt_drain
+        .as_ref()
+        .unwrap()
+        .revision
+}
+
+fn drain_outcome(group: &Group) -> txn::DrainOutcome {
+    let read = group.engine.store().begin_read().unwrap();
+    serde_json::from_slice(
+        &read
+            .meta(txn::TXN_DB, txn::RECEIPT_DRAIN_ROW)
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap()
+}
+
+fn reserve() -> CatalogChange {
+    CatalogChange::ReserveReceiptDrain {
+        group: "east".into(),
+        op: "retire".into(),
+    }
+}
+
+fn finish(revision: u64, terminal: Option<u64>) -> CatalogChange {
+    CatalogChange::FinishReceiptDrain {
+        group: "east".into(),
+        op: "retire".into(),
+        uid: 42,
+        revision,
+        terminal,
+    }
+}
+
+#[test]
+fn receipt_drain_replays_the_old_refusal_and_fences_delayed_starts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (_, root, mut east) = fixture(tmp.path());
+    let mut retained = east_keyed_record("previous-key");
+    retained.complete = true;
+    retained.decision = Some(Decision::Abort);
+    retained.completed_ms = Some(10);
+    east.deliver(TxnCommand::Begin {
+        record: Box::new(retained),
+    })
+    .unwrap();
+    change(&root, reserve());
+    let first = reservation(&root);
+    let seal = |revision| TxnCommand::DrainReceipts { uid: 42, revision };
+    east.deliver(seal(first)).unwrap();
+    let denied = drain_outcome(&east);
+    assert!(
+        denied
+            .refusal
+            .as_ref()
+            .unwrap()
+            .contains("retained idempotency keys")
+    );
+    change(&root, finish(first, None));
+    east.deliver(TxnCommand::Collect {
+        records_before_ms: 11,
+        tombstones_before_ms: 0,
+        limit: 1,
+    })
+    .unwrap();
+    change(&root, reserve());
+    let second = reservation(&root);
+    assert!(second > first);
+    east.deliver(seal(first)).unwrap();
+    assert_eq!(drain_outcome(&east), denied);
+    let tx = root.engine.store().begin_write().unwrap();
+    assert!(
+        catalog::apply(&tx, &finish(first, Some(99)), 100)
+            .unwrap()
+            .is_err()
+    );
+    assert!(
+        catalog::apply(
+            &tx,
+            &CatalogChange::CreatePartition {
+                group: "east".into(),
+                partition: "new".into(),
+                op: "stale-placement".into(),
+            },
+            100
+        )
+        .unwrap()
+        .is_err()
+    );
+    drop(tx);
+    east.deliver(seal(second)).unwrap();
+    let proof = drain_outcome(&east);
+    assert_eq!(proof.refusal, None);
+    assert!(proof.position > denied.position);
+    assert!(east.deliver(seal(first)).is_err());
+    assert!(
+        east.deliver(TxnCommand::Begin {
+            record: Box::new(east_keyed_record("delayed"))
+        })
+        .unwrap_err()
+        .contains("sealed for removal")
+    );
+    change(&root, finish(second, Some(proof.position)));
+    let catalog = Catalog::read(&root.engine.store().begin_read().unwrap()).unwrap();
+    assert!(catalog.groups["east"].receipt_drain_proven());
+}
+
+#[test]
+fn receipt_drain_intermediate_cut_reopens_and_completed_proof_survives() {
+    for stage in 0..3 {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (mut plan, root, mut east) = fixture(dir);
+        change(&root, reserve());
+        let revision = reservation(&root);
+        let mut terminal = None;
+        if stage > 0 {
+            east.deliver(TxnCommand::DrainReceipts { uid: 42, revision })
+                .unwrap();
+            let proof = drain_outcome(&east);
+            let write = east.engine.store().begin_write().unwrap();
+            write
+                .set_meta_u64(txn::TXN_DB, RESTORE_THROUGH, proof.position)
+                .unwrap();
+            write.commit().unwrap();
+            terminal = Some(proof.position);
+        }
+        if stage == 2 {
+            change(&root, finish(revision, terminal));
+            plan.groups.retain(|group| group.group.is_root());
+        }
+        drop((root, east));
+        finalize(&plan, dir).unwrap();
+        let root = GroupStore::open(dir.join(GROUP_FILE)).unwrap();
+        let catalog = Catalog::read(&root.begin_read().unwrap()).unwrap();
+        let entry = &catalog.groups["east"];
+        if stage == 2 {
+            assert!(entry.receipt_drain_proven());
+            assert_eq!(entry.receipt_drain.as_ref().unwrap().terminal, terminal);
+        } else {
+            assert_eq!(entry.status, GroupStatus::Active);
+            assert!(entry.receipt_drain.is_none());
+            let mut east = Group::open(42, &dir.join("groups/east").join(GROUP_FILE)).unwrap();
+            assert!(
+                east.engine
+                    .store()
+                    .begin_read()
+                    .unwrap()
+                    .meta(txn::TXN_DB, txn::RECEIPT_DRAIN_ROW)
+                    .unwrap()
+                    .is_none()
+            );
+            east.deliver(TxnCommand::Begin {
+                record: Box::new(east_keyed_record("new-history")),
+            })
+            .unwrap();
+        }
+    }
 }

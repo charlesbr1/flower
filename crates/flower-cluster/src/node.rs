@@ -1114,13 +1114,16 @@ impl Node {
             Self::reset_applied_positions(&engine)?;
         }
         let raft = files(&raft_path).map_err(|error| NodeError::coded("raft_log", error))?;
-        let logs = LogStore::from_database(raft, Some(&raft_path))
+        let logs = LogStore::open_before_recovery(raft, Some(&raft_path))
             .map_err(|error| NodeError::coded("raft_log", error))?;
         let claimed = logs
             .claim_contract(compat::storage_contract())
             .map_err(|error| NodeError::coded("raft_log", error))?;
         compat::check_store(&raft_path, claimed)
             .map_err(|message| NodeError::coded(compat::INCOMPATIBLE_STORE, message))?;
+        Self::check_log_origin(&logs, origin, id)?;
+        logs.recover_images()
+            .map_err(|error| NodeError::coded("raft_log", error))?;
         StateMachine::resume_install(&mut engine, runtimes, &logs)
             .map_err(|error| NodeError::coded("install", error))?;
         let raft_log = |error| NodeError::coded("raft_log", error);
@@ -1140,6 +1143,55 @@ impl Node {
         let lost_tail = !logs.take_clean_shutdown().map_err(raft_log)?
             && logs.uncommit_own_vote(id).map_err(raft_log)?;
         Ok((engine, logs, amnesiac, lost_tail))
+    }
+
+    fn check_log_origin(
+        logs: &LogStore,
+        expected: Option<crate::group::ExpectedOrigin>,
+        id: NodeId,
+    ) -> Result<(), NodeError> {
+        let stored = logs
+            .restored_member()
+            .map_err(|e| NodeError::coded("raft_log", e))?;
+        let mismatch = || {
+            NodeError::coded(
+                "restore_origin",
+                "Raft log belongs to another member or restore, or lacks proof of ownership; reinstall this voter from its sealed plan in a fresh directory",
+            )
+        };
+        let Some(expected) = expected else {
+            return if stored.is_none() {
+                Ok(())
+            } else {
+                Err(mismatch())
+            };
+        };
+        let mut binding = [0; 40];
+        binding[..32].copy_from_slice(&expected.digest);
+        binding[32..].copy_from_slice(&id.to_be_bytes());
+        if let Some(stored) = stored {
+            return if stored == binding {
+                Ok(())
+            } else {
+                Err(mismatch())
+            };
+        }
+        if logs
+            .has_raft_state()
+            .map_err(|e| NodeError::coded("raft_log", e))?
+        {
+            let image = logs
+                .current_image()
+                .map_err(|e| NodeError::coded("raft_log", e))?
+                .ok_or_else(mismatch)?;
+            let found = StateMachine::snapshot_restore_origin(&image)
+                .map_err(|e| NodeError::coded("restore_origin", e))?;
+            if found.as_deref() != Some(expected.digest.as_slice()) {
+                return Err(mismatch());
+            }
+        }
+        logs.bind_restored_member(&binding)
+            .map_err(|e| NodeError::coded("raft_log", e))
     }
 
     fn check_origin(
@@ -1231,6 +1283,53 @@ impl Node {
             .await
             .map_err(NodeError::initialize)?;
         self.rejoin.settle(&self.raft, &self.logs).await;
+        Ok(())
+    }
+
+    /// Found a group after the restore controller verified every voter, or
+    /// finish an interrupted first election. Record the founding permission
+    /// before initializing so a second crash (even after appending the first
+    /// leader blank) cannot leave every voter barred from campaigning.
+    pub async fn found_restored_group(
+        &self,
+        members: BTreeMap<NodeId, BasicNode>,
+    ) -> Result<(), NodeError> {
+        let log_error = |e| NodeError::coded("raft_log", e);
+        if !self.is_initialized().await? {
+            self.logs.arm_restore_founder().map_err(log_error)?;
+            return self.initialize_nodes(members).await;
+        }
+        if !self.rejoining() {
+            return Ok(());
+        }
+        if !self.logs.restoring_founder().map_err(log_error)? {
+            // Recover an interrupted founder that predates the permission
+            // mark only when it retains the exact planned genesis entry.
+            if self.logs.last_log_index().map_err(log_error)? != Some(0) {
+                return Ok(());
+            }
+            let genesis = self.logs.read_entries(0, 1).map_err(log_error)?;
+            let expected =
+                openraft::Membership::new(vec![members.keys().copied().collect()], members);
+            if !matches!(genesis.as_slice(), [entry]
+                if entry.log_id == openraft::LogId::default()
+                    && matches!(&entry.payload, openraft::EntryPayload::Membership(m) if *m == expected))
+            {
+                return Ok(());
+            }
+            self.logs.arm_restore_founder().map_err(log_error)?;
+        }
+        // Keep withholding votes for non-bootstrap candidates and serving no
+        // local reads or sync until a quorum confirms the leader and this
+        // member has applied the fence. Settling clears both marks atomically.
+        self.raft.runtime_config().elect(true);
+        while self.rejoining() {
+            if self.read_barrier().await.is_ok() {
+                self.rejoin.settle(&self.raft, &self.logs).await;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
         Ok(())
     }
 
@@ -1495,11 +1594,22 @@ impl Node {
         steps: &[MultiStep],
         options: &MutationOptions,
     ) -> Result<WriteResponse, NodeError> {
+        self.transaction_at(steps, options, None).await
+    }
+
+    /// Check the exact routing epochs used by the retry-history lookup in
+    /// the writer's staged view, including moves back to the same group.
+    pub(crate) async fn transaction_at(
+        &self,
+        steps: &[MultiStep],
+        options: &MutationOptions,
+        epochs: Option<Vec<u64>>,
+    ) -> Result<WriteResponse, NodeError> {
         // Linear, before the writer or any hook sees the list.
         flower_engine::engine::check_transaction_steps(steps).map_err(NodeError::failure)?;
         let started = Instant::now();
         loop {
-            let outcome = self.transaction_once(steps, options).await;
+            let outcome = self.transaction_once(steps, options, epochs.clone()).await;
             if !txn::locked_out(&outcome) || started.elapsed() >= txn::LOCK_WAIT {
                 return outcome;
             }
@@ -1522,6 +1632,7 @@ impl Node {
         &self,
         steps: &[MultiStep],
         options: &MutationOptions,
+        epochs: Option<Vec<u64>>,
     ) -> Result<WriteResponse, NodeError> {
         self.check_storage()?;
         self.forward_unless_leading()?;
@@ -1536,6 +1647,12 @@ impl Node {
         let written = self
             .writer
             .submit(Some(queued), move |engine| {
+                if let Some(epochs) = &epochs {
+                    let read = engine.snapshot().map_err(NodeError::engine)?;
+                    for (step, &epoch) in prepare_steps.iter().zip(epochs) {
+                        txn::check_routing_epoch(&read, &step.db, epoch)?;
+                    }
+                }
                 let prepared = engine
                     .prepare_transaction_multi(&prepare_steps, &prepare_options)
                     .map_err(NodeError::failure)?;
@@ -3038,7 +3155,7 @@ impl Node {
     /// its original is still committing, so this waits (bounded) for the
     /// committed receipt. Receipts written before they recorded either,
     /// and refusals, answer with the current revision and position 0.
-    async fn done_response(
+    pub(crate) async fn done_response(
         &self,
         db: &[u8],
         options: &MutationOptions,
@@ -3066,6 +3183,16 @@ impl Node {
                 (revision, 0)
             }
         };
+        Self::outcome_response(done, revision, position, duplicate)
+    }
+
+    /// Render coordinates already established by a proposal or a durable read.
+    pub(crate) fn outcome_response(
+        done: Result<Value, Failure>,
+        revision: u64,
+        position: u64,
+        duplicate: bool,
+    ) -> Result<WriteResponse, NodeError> {
         let mut response = match done {
             Ok(value) => {
                 let bytes = render(&value).map_err(NodeError::engine)?;

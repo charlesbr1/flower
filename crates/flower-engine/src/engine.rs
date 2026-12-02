@@ -1408,6 +1408,12 @@ fn rederive(
     Standing::Stands(certificate)
 }
 
+/// The outcome and committed position of a transaction receipt after reauthorization.
+pub struct TransactionReceipt {
+    pub result: HostResult<Value>,
+    pub committed: Option<Committed>,
+}
+
 /// One pinned snapshot plus the catalog committed for it, for callers
 /// that decide access and evaluate against exactly the same state: a
 /// watch hub reauthorizes every subscriber and refreshes their shared
@@ -1466,6 +1472,40 @@ impl ReadView {
             args,
             &options.presented(timestamp),
         )
+    }
+
+    /// Reauthorize a submitted retry step on a snapshot that serves its
+    /// database. A stale router cannot authorize against a frozen old owner.
+    pub fn authorize_transaction_step(
+        &self,
+        step: &MultiStep,
+        call: &CallOptions,
+    ) -> HostResult<Authorized> {
+        serving(&self.read, &step.db)?;
+        self.authorize(&step.db, &step.module, &step.method, &step.args, call)
+    }
+
+    /// Reauthorize and read a durable caller receipt stored with the first
+    /// database of a transaction that used to fit in one group. An absent
+    /// receipt needs no authorization because it exposes no outcome.
+    pub fn transaction_receipt(
+        &self,
+        first: &MultiStep,
+        key: &[u8],
+        call: &CallOptions,
+    ) -> HostResult<Option<TransactionReceipt>> {
+        let now = call.timestamp_ms.unwrap_or_else(now_ms);
+        let Some(receipt) = Engine::durable_receipt(&self.read, &first.db, key, now)? else {
+            return Ok(None);
+        };
+        let principal = self.authorize_transaction_step(first, call)?;
+        if receipt_owner(principal.principal())? != receipt.owner {
+            return Err(foreign_receipt());
+        }
+        Ok(Some(TransactionReceipt {
+            result: receipt.result,
+            committed: receipt.committed,
+        }))
     }
 
     /// [`ReadView::authorize`], also returning the certificate of what

@@ -138,6 +138,54 @@ fn validate_catalog(replacement: &Replacement, catalog: &Catalog) -> Result<(), 
     Ok(())
 }
 
+/// A tentative removal is rolled back when founding the replacement. Its
+/// group must still exist. A sealed group with no matching root reservation
+/// would be a cut through the middle of the wrong removal.
+fn validate_receipt_drains(groups: &Groups, catalog: &Catalog) -> Result<(), String> {
+    for entry in catalog.groups.values() {
+        let reservation = entry.receipt_drain.as_ref();
+        if let Some(proof) = reservation
+            && (proof.uid != entry.uid
+                || proof.revision == 0
+                || proof.revision > catalog.revision
+                || match entry.status {
+                    GroupStatus::Removed => !entry.receipt_drain_proven(),
+                    GroupStatus::Active => proof.terminal.is_some(),
+                    _ => true,
+                })
+        {
+            return Err(format!("invalid root receipt drain for {}", entry.name));
+        }
+        let Some(group) = groups.get(&entry.name) else {
+            continue;
+        };
+        let read = group.engine.store().begin_read().map_err(err)?;
+        let Some(bytes) = read
+            .meta(txn::TXN_DB, txn::RECEIPT_DRAIN_ROW)
+            .map_err(err)?
+        else {
+            continue;
+        };
+        let outcome: txn::DrainOutcome =
+            serde_json::from_slice(&bytes).map_err(|_| "invalid group receipt drain")?;
+        if outcome.uid != group.uid
+            || outcome.revision == 0
+            || outcome.revision > catalog.revision
+            || outcome.position == 0
+            || outcome.position > group.source_index
+            || (outcome.refusal.is_none()
+                && reservation.is_none_or(|r| r.revision != outcome.revision))
+            || reservation.is_some_and(|r| outcome.revision > r.revision)
+        {
+            return Err(format!(
+                "group {} receipt drain is outside the root reservation cut",
+                entry.name
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn settle_transaction(
     groups: &mut Groups,
     coordinator: &str,
@@ -469,7 +517,7 @@ fn check_controls(groups: &Groups, name: &str) -> Result<(), String> {
 /// Bind complete replies to their first logical database, independently of
 /// where the restored catalog routes it or how many groups the steps now use.
 /// Only root holds the redundant index, inside its private control database.
-fn index_replies(groups: &Groups) -> Result<(), String> {
+fn index_replies(groups: &Groups, catalog: &Catalog) -> Result<(), String> {
     use flower_cluster::txn::{restored_receipt_key, restored_until};
     let root = &groups["root"];
     let write = root.engine.store().begin_write().map_err(err)?;
@@ -497,6 +545,28 @@ fn index_replies(groups: &Groups) -> Result<(), String> {
                 .ok_or("restore receipt lacks first database")?;
             let key = flower_engine::hex::decode(caller_key).ok_or("invalid restore caller key")?;
             let address = restored_receipt_key(first.db.as_bytes(), &key);
+            // Local multi-database transactions retain the ordinary caller
+            // key in their first business database. A source may have accepted
+            // two outcomes across a route change. Independent proposal clocks
+            // cannot prove that a retained local reply and 2PC reply are disjoint.
+            let placement = catalog.partitions.get(&first.db);
+            let owner = placement.map_or("root", |p| p.owner.as_str());
+            if !placement.is_some_and(|p| p.status == PartitionStatus::Retired)
+                && let Some(owner) = groups.get(owner)
+            {
+                let read = owner.engine.store().begin_read().map_err(err)?;
+                let identity = flower_engine::retry::unscoped_identity_key(&key);
+                if let Some(bytes) = read
+                    .get_receipt(first.db.as_bytes(), &identity)
+                    .map_err(err)?
+                    && flower_engine::retry::Receipt::decode(&bytes)
+                        .map_err(err)?
+                        .result
+                        .is_some()
+                {
+                    return Err("caller key identifies retained local and distributed outcomes for the same database".into());
+                }
+            }
             // This is a conservative fast-path bound. The public lookup checks
             // the individual receipt's own deadline, including after a long restore.
             latest = latest.max(restored_until(&receipt));
@@ -537,6 +607,37 @@ fn index_replies(groups: &Groups) -> Result<(), String> {
             Ok(())
         })?;
     }
+    // A replacement may retire a group that covered a previous deployment's
+    // ownership epochs. The new immutable index includes every retained reply
+    // at this cut. Subsequent moves still require their own native lookups.
+    let mut floors: BTreeMap<String, u64> = write
+        .meta(txn::TXN_DB, txn::RESTORED_RECEIPT_FLOORS)
+        .map_err(err)?
+        .map(|bytes| serde_json::from_slice(&bytes))
+        .transpose()
+        .map_err(|e| e.to_string())?
+        .unwrap_or_default();
+    if floors.iter().any(|(db, &floor)| {
+        floor == 0 || catalog.partitions.get(db).is_none_or(|p| p.epoch < floor)
+    }) {
+        return Err("invalid restored receipt ownership epoch".into());
+    }
+    for p in catalog
+        .partitions
+        .values()
+        .filter(|p| p.status != PartitionStatus::Retired && p.epoch > 1)
+    {
+        let floor = floors.get(&p.name).copied().unwrap_or(1);
+        flower_cluster::txn::previous_owners(catalog, &p.name, floor)?;
+        floors.insert(p.name.clone(), p.epoch);
+    }
+    write
+        .set_meta(
+            txn::TXN_DB,
+            txn::RESTORED_RECEIPT_FLOORS,
+            &serde_json::to_vec(&floors).map_err(|e| e.to_string())?,
+        )
+        .map_err(err)?;
     write
         .set_meta_u64(txn::TXN_DB, txn::RESTORED_UNTIL, latest)
         .map_err(err)?;
@@ -560,6 +661,7 @@ pub fn finalize(replacement: &Replacement, images: &Path) -> Result<(), String> 
     let catalog =
         Catalog::read(&groups["root"].engine.store().begin_read().map_err(err)?).map_err(err)?;
     validate_catalog(replacement, &catalog)?;
+    validate_receipt_drains(&groups, &catalog)?;
     let names = groups.keys().cloned().collect::<Vec<_>>();
     for name in &names {
         check_controls(&groups, name)?;
@@ -595,7 +697,7 @@ pub fn finalize(replacement: &Replacement, images: &Path) -> Result<(), String> 
     for p in catalog.partitions.values() {
         settle_partition(&groups, p)?;
     }
-    index_replies(&groups)?;
+    index_replies(&groups, &catalog)?;
     let origin = replacement.origin()?;
     for (name, group) in groups {
         let read = group.engine.store().begin_read().map_err(err)?;
@@ -627,6 +729,12 @@ pub fn finalize(replacement: &Replacement, images: &Path) -> Result<(), String> 
         write
             .delete_meta(txn::TXN_DB, txn::RESTORE_OPEN)
             .map_err(err)?;
+        write
+            .delete_meta(txn::TXN_DB, txn::RECEIPT_DRAIN_ROW)
+            .map_err(err)?;
+        if name == "root" {
+            catalog::reset_receipt_drains(&write, &catalog).map_err(err)?;
+        }
         let group_origin =
             flower_cluster::group::GroupId::new(&name, group.uid)?.restore_origin(origin);
         write

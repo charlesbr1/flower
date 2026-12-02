@@ -32,6 +32,11 @@
 //! what no coordinator can commit (it has no record, or no longer
 //! exists). Participants never commit on their own.
 
+mod history;
+mod retirement;
+pub use history::previous_owners;
+pub use retirement::{Retirement, RetirementPhase};
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, PoisonError, Weak};
 use std::time::Duration;
@@ -268,6 +273,8 @@ pub enum TxnRequest {
     AuthorizeRestored {
         step: StepWire,
         options: Box<CallWire>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        check_native: Option<String>,
     },
     /// Prepare these steps (to a participant).
     Prepare(Box<PrepareRequest>),
@@ -283,11 +290,16 @@ pub enum TxnRequest {
         /// The transaction.
         id: String,
     },
-    /// The coordinator's record (to the coordinator).
+    /// The coordinator's record (to the coordinator). Older binaries see
+    /// the optional retirement envelope as a harmless lookup of an empty ID.
     Coordinator {
         /// The transaction.
         id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retirement: Option<Box<Retirement>>,
     },
+    /// Look up a retained caller key at a previous owner of its first database.
+    CoordinatorByKey { key: String },
     /// Abort it if it has not decided (to the coordinator, from an
     /// operator): the coordinator may always abort an undecided
     /// transaction, and the first decision applied wins.
@@ -373,15 +385,34 @@ pub(crate) async fn answer(
             }
             applied(node.txn_command(TxnCommand::OpenRestore { origin }).await?)
         }
-        TxnRequest::AuthorizeRestored { step, options } => {
+        TxnRequest::AuthorizeRestored {
+            step,
+            options,
+            check_native,
+        } => {
             node.forward_unless_leading()?;
             node.read_barrier().await?;
             let step = step.step()?;
             let call = options.call_options()?;
             node.with_reader(move |reader| {
                 let view = reader.view().map_err(NodeError::failure)?;
-                view.authorize(&step.db, &step.module, &step.method, &step.args, &call)
+                view.authorize_transaction_step(&step, &call)
                     .map_err(NodeError::failure)?;
+                if let Some(key) = check_native {
+                    let key = flower_engine::hex::decode(&key).ok_or_else(|| {
+                        NodeError::coded("transaction_history_conflict", "invalid caller key")
+                    })?;
+                    if view
+                        .transaction_receipt(&step, &key, &call)
+                        .map_err(NodeError::failure)?
+                        .is_some()
+                    {
+                        return Err(NodeError::coded(
+                            "transaction_history_conflict",
+                            "retained local and distributed outcomes for the same database",
+                        ));
+                    }
+                }
                 Ok(())
             })
             .await?;
@@ -393,9 +424,16 @@ pub(crate) async fn answer(
             node.forward_unless_leading()?;
             json(&node.participant_state(&id).await?)
         }
-        TxnRequest::Coordinator { id } => {
+        TxnRequest::Coordinator { id, retirement } => {
+            if let Some(request) = retirement {
+                return applied(node.apply_retirement(*request).await?);
+            }
             node.forward_unless_leading()?;
             json(&node.coordinator_record(&id).await?)
+        }
+        TxnRequest::CoordinatorByKey { key } => {
+            node.forward_unless_leading()?;
+            json(&node.coordinator_by_key(&key).await?)
         }
         TxnRequest::Records => {
             node.forward_unless_leading()?;
@@ -503,13 +541,16 @@ impl Host {
 
     /// Where each step's database is served, grouped: `None` when they
     /// all live in one group.
-    fn plan(&self, steps: &[MultiStep]) -> Result<Option<Plan>, NodeError> {
-        let catalog = self.cached_catalog();
+    fn plan(
+        &self,
+        catalog: &flower_engine::catalog::Catalog,
+        steps: &[MultiStep],
+    ) -> Result<Option<Plan>, NodeError> {
         let mut by_group: BTreeMap<GroupId, Vec<PlacedDb>> = BTreeMap::new();
         let mut order: Vec<GroupId> = Vec::new();
         for (index, step) in steps.iter().enumerate() {
             let db = String::from_utf8_lossy(&step.db).into_owned();
-            let route = self.route_in(&catalog, &db).ok_or_else(|| {
+            let route = self.route_in(catalog, &db).ok_or_else(|| {
                 NodeError::coded(
                     flower_engine::placement::PARTITION_MOVED,
                     format!("partition `{db}` names no listed group"),
@@ -570,6 +611,19 @@ impl Host {
         let Some(record) = receipt.filter(|r| now_ms() < restored_until(r)) else {
             return Ok(None);
         };
+        self.authorize_coordinator_retry(&record, steps, options)
+            .await?;
+        let mut response = answer_of(&record)?;
+        response.duplicate = true;
+        Ok(Some(response))
+    }
+
+    async fn authorize_coordinator_retry(
+        &self,
+        record: &CoordinatorRecord,
+        steps: &[MultiStep],
+        options: &MutationOptions,
+    ) -> Result<(), NodeError> {
         let mut named = vec![None; steps.len()];
         for p in &record.participants {
             for db in &p.dbs {
@@ -594,7 +648,17 @@ impl Host {
                 "transaction key belongs to different databases",
             ));
         }
-        for (index, step) in steps.iter().enumerate() {
+        self.authorize_retry_steps(steps.iter().enumerate(), options, record.key.as_deref())
+            .await
+    }
+
+    async fn authorize_retry_steps<'a>(
+        &self,
+        steps: impl Iterator<Item = (usize, &'a MultiStep)>,
+        options: &MutationOptions,
+        check_native: Option<&str>,
+    ) -> Result<(), NodeError> {
+        for (index, step) in steps {
             let db = String::from_utf8_lossy(&step.db);
             let owner = self
                 .route(&db)
@@ -613,6 +677,7 @@ impl Host {
                     TxnRequest::AuthorizeRestored {
                         step,
                         options: Box::new(CallWire::of(&options.call)?),
+                        check_native: check_native.filter(|_| index == 0).map(str::to_owned),
                     },
                 )
                 .await?
@@ -620,9 +685,7 @@ impl Host {
                 return Err(NodeError::coded(&code, message));
             }
         }
-        let mut response = answer_of(&record)?;
-        response.duplicate = true;
-        Ok(Some(response))
+        Ok(())
     }
 
     /// Run a multi-database transaction from this host. Steps that all
@@ -645,16 +708,37 @@ impl Host {
         {
             return Ok(answer);
         }
-        let Some(plan) = self.plan(steps)? else {
+        let catalog = self.cached_catalog();
+        let plan = self.plan(&catalog, steps)?;
+        if self.check_native_transaction_receipts
+            && let Some(reply) = self
+                .moved_transaction(&catalog, steps, options, plan.is_none())
+                .await?
+        {
+            return Ok(reply);
+        }
+        let Some(plan) = plan else {
             let group = match steps.first() {
                 Some(step) => self
-                    .route(&String::from_utf8_lossy(&step.db))
+                    .route_in(&catalog, &String::from_utf8_lossy(&step.db))
                     .map(|route| route.group)
                     .unwrap_or_else(GroupId::root),
                 None => GroupId::root(),
             };
             let node = crate::partitions::hosted(self, &group)
                 .ok_or(NodeError::Forward { leader: None })?;
+            if self.check_native_transaction_receipts && options.idempotency_key.is_some() {
+                let epochs = steps
+                    .iter()
+                    .map(|s| {
+                        catalog
+                            .partitions
+                            .get(String::from_utf8_lossy(&s.db).as_ref())
+                            .map_or(0, |p| p.epoch)
+                    })
+                    .collect();
+                return node.transaction_at(steps, options, Some(epochs)).await;
+            }
             return node.transaction(steps, options).await;
         };
         let coordinator_group = GroupId::new(&plan.participants[0].group, plan.participants[0].uid)
@@ -673,14 +757,68 @@ impl Host {
             .idempotency_key
             .as_ref()
             .map(|key| flower_engine::hex::encode(key));
-        // A retry with the same key finds what the first attempt began,
-        // and answers its outcome: nothing runs again.
-        if let Some(caller_key) = &key
-            && let Some(record) = coordinator.coordinator_by_key(caller_key).await?
-        {
-            let mut response = self.finish_coordination(&coordinator_group, record).await?;
-            response.duplicate = true;
-            return Ok(response);
+        if let Some(caller_key) = &key {
+            // The coordinator lookup also establishes a linearizable read
+            // for the local receipt stored in the first business database.
+            let record = coordinator.coordinator_by_key(caller_key).await?;
+            if self.check_native_transaction_receipts
+                && let Some(raw_key) = &options.idempotency_key
+            {
+                // A formerly colocated transaction can now span groups. Its
+                // native receipt takes precedence over an unrelated 2PC record
+                // with identical caller bytes at the same Raft coordinator.
+                let first = steps[0].clone();
+                let raw_key = raw_key.clone();
+                let call = options.call.clone();
+                let local = coordinator
+                    .with_reader(move |reader| {
+                        let view = reader.view().map_err(NodeError::failure)?;
+                        let Some(receipt) = view
+                            .transaction_receipt(&first, &raw_key, &call)
+                            .map_err(NodeError::failure)?
+                        else {
+                            return Ok(None);
+                        };
+                        // This row and authorization come from the same committed
+                        // read. Historical rows without coordinates use position zero.
+                        let (revision, position) = match receipt.committed {
+                            Some(c) => (c.revision, c.position),
+                            None => (view.revision(&first.db).map_err(NodeError::failure)?, 0),
+                        };
+                        Ok(Some((receipt.result, revision, position)))
+                    })
+                    .await?;
+                if let Some((result, revision, position)) = local {
+                    if record
+                        .as_ref()
+                        .and_then(|r| r.participants.first())
+                        .is_some_and(|p| {
+                            p.dbs
+                                .iter()
+                                .any(|db| db.steps.contains(&0) && db.db.as_bytes() == steps[0].db)
+                        })
+                    {
+                        return Err(NodeError::coded(
+                            "transaction_history_conflict",
+                            "retained local and distributed outcomes for the same database",
+                        ));
+                    }
+                    self.authorize_retry_steps(steps.iter().enumerate().skip(1), options, None)
+                        .await?;
+                    return crate::node::Node::outcome_response(result, revision, position, true);
+                }
+            }
+            if let Some(record) = record {
+                if self.check_native_transaction_receipts {
+                    // The native coordinator keys by caller bytes. It can hold
+                    // a transaction of another database that now routes here.
+                    self.authorize_coordinator_retry(&record, steps, options)
+                        .await?;
+                }
+                let mut response = self.finish_coordination(&coordinator_group, record).await?;
+                response.duplicate = true;
+                return Ok(response);
+            }
         }
         let id = flower_engine::hex::encode(&rand::random::<[u8; 16]>());
         let record = CoordinatorRecord {
@@ -715,10 +853,15 @@ impl Host {
     ) -> Result<WriteResponse, NodeError> {
         let coordinator =
             crate::partitions::hosted(self, group).ok_or(NodeError::Forward { leader: None })?;
+        let first = (self.check_native_transaction_receipts && record.key.is_some())
+            .then(|| (steps[0].db.clone(), record.participants[0].dbs[0].epoch));
         let begun = coordinator
-            .txn_command(TxnCommand::Begin {
-                record: Box::new(record.clone()),
-            })
+            .txn_command_at(
+                TxnCommand::Begin {
+                    record: Box::new(record.clone()),
+                },
+                first,
+            )
             .await?
             .map_err(NodeError::failure)?;
         let _ = begun;
@@ -1224,6 +1367,7 @@ impl Host {
                 &group,
                 TxnRequest::Coordinator {
                     id: record.id.clone(),
+                    retirement: None,
                 },
             )
             .await

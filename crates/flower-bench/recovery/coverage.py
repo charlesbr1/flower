@@ -61,21 +61,47 @@ def exercise(server, guest, root):
     peers.write_text(json.dumps(source.peers()))
     receipt = root / "restore.json"
     plan = lambda *selection: archive.argv("plan", *selection, "--peers", peers, "--out", receipt)
+    current_plan = root / "current.plan"
+    fallback_plan = root / "fallback.plan"
+    archive.run("plan", "--token", last, "--peers", peers, "--out", current_plan)
     intact = views[2].read_bytes()
+    views[2].write_bytes(intact[:-1])
+    status = archive.run("status")
+    assert status["admissible"] == [first, middle, last], status
+    assert status["latest"]["token"] == last
+    assert any(g["slot"] == 3 and views[2].name in g["reason"]
+               for g in status["degraded_routes"]), status
+    repeated = archive.run("create", "--endpoint", source.url(0), "--point", sealed[-1]["point"])
+    assert repeated["token"] == last
+    rejected(archive.argv("verify", "--plan", current_plan), archive.env, "missing sealed primary")
+    fallback = archive.run("plan", "--latest", "--peers", peers, "--out", fallback_plan)
+    assert fallback["resolved"]["token"] == last and fallback["route"] == "previous_base", fallback
+    archive.run("verify", "--plan", fallback_plan)
+
+    # Reversing which base is readable must never switch a previously issued plan.
+    previous = views[1].read_bytes()
+    views[2].write_bytes(intact)
+    views[1].unlink()
+    archive.run("verify", "--plan", current_plan)
+    timeline = archive.run("timeline", "--token", last, "--group", "root")
+    assert timeline["route"] == "current_base" and views[1].name in timeline["previous_route_error"]
+    assert timeline["from"] == sealed[-1]["base_indices"]["root"]
+    rejected(archive.argv("verify", "--plan", fallback_plan), archive.env, "missing sealed predecessor")
+    # Break both routes to the last token. The middle token still has its own predecessor.
     views[2].write_bytes(intact[:-1])
     status = archive.run("status")
     assert status["admissible"] == [first, middle], status
     assert status["latest"]["token"] == middle
     assert any(g.get("slot") == 3 and views[2].name in g["reason"] for g in status["gaps"])
-    detail = rejected(plan("--token", last), archive.env, "corrupt latest target")
-    assert views[2].name in detail and not receipt.exists()
+    detail = rejected(plan("--token", last), archive.env, "both latest routes corrupt")
+    assert views[2].name in detail and views[1].name in detail and not receipt.exists(), detail
     selected = archive.run("plan", "--latest", "--peers", peers, "--out", receipt)
     assert selected["resolved"]["token"] == middle
     assert selected["oldest"] == first and selected["latest"] == middle, selected
     archive.run("verify", "--plan", receipt)
 
-    # Restore the view and remove the middle publication itself. The first
-    # and last have independently recoverable coordinated bases.
+    # Restore the views and remove the middle publication itself.
+    views[1].write_bytes(previous)
     views[2].write_bytes(intact)
     directory = archive.objects / "flower-recovery" / "v1" / "global" / archive.generation
     second = directory / f"{2:020}"
@@ -88,7 +114,9 @@ def exercise(server, guest, root):
     rejected(plan("--token", middle), archive.env, "missing publication")
     assert not receipt.exists()
     return {"changed_old_view_blocks_tick": True, "missing_old_view_blocks_tick": True,
-            "truncated_view": "detected", "latest_fallback": 2,
+            "latest_via_previous_base": 3, "sealed_routes_did_not_switch": True,
+            "named_retry_survived_primary_loss": True, "timeline_reported_shorter_route": True,
+            "both_routes_damaged_fallback": 2,
             "missing_publication": 2, "independent_points_available": [1, 3]}
 
 
@@ -133,63 +161,121 @@ def warm_collector(server, guest, root):
             source.stop()
 
 
-def mixed_rollout(server, legacy, guest, root):
+def incompatible_learner(source, binary, enabled, directory):
+    # A fresh v1 peer would otherwise pass the compatibility and empty-dir
+    # checks. Confirm the refusal precedes its learner entry and log transfer.
+    candidate = Members(binary, directory, 4, enabled)
+    candidate.env = source.env
+    candidate.launch(3)
+    try:
+        until("uninitialized candidate serves status", lambda: candidate.api("/v1/status", member=3))
+        members = source.peers()
+        members["4"] = candidate.peers()["4"]
+        old = source.api("/v1/admin/membership")["membership"]
+        try:
+            source.api("/v1/admin/membership", {"members": members})
+        except RuntimeError as error:
+            assert "node 4" in str(error) and "recovery protocol v2" in str(error), error
+        else:
+            raise AssertionError("the old learner was admitted")
+        new = source.api("/v1/admin/membership")["membership"]
+        assert old["nodes"] == new["nodes"] and old["log_id"] == new["log_id"]
+    finally:
+        candidate.stop()
+
+
+def mixed_rollout(server, legacy, guest, root, recovery_v1=False):
     root.mkdir()
     source = Members(server, root / "source", 3)
     archive = Archive(server, root, source.env)
     shared = ["--backup-dir", archive.objects, "--keystore", archive.key, "--kek-file", archive.kek]
     enabled = [*shared, "--multi-group-recovery"]
     point = secrets.token_hex(16)
+    initial = None
     try:
-        # Keep a historical voter live on exactly the same peer channel and
-        # shared store as the new majority. No compatibility mock is involved.
+        if recovery_v1:
+            # Establish the signed predecessor with the real v1 collector and
+            # three v1 writers. Its sealed record lacks the fence attestation.
+            source.binary, source.options = str(legacy), enabled
+            source.start()
+            source.create(0, guest)
+            archive.binary = str(legacy)
+            initial = archive.run("create", "--endpoint", source.url(0), "--point", secrets.token_hex(16))
+            archive.binary = str(server)
+            refused = rejected(archive.argv("tick", "--endpoint", source.url(0)), archive.env, "v1 leader")
+            assert "leader did not confirm recovery protocol v2" in refused, refused
+            source.stop()
         source.binary, source.options = str(server), enabled
         source.launch(0)
         source.launch(1)
-        source.binary, source.options = str(legacy), shared
+        source.binary, source.options = str(legacy), enabled if recovery_v1 else shared
         source.launch(2)
         source.binary, source.options = str(server), enabled
         for member in range(3):
             until("mixed member ready", lambda: source.api("/health/ready", member=member))
-        source.create(0, guest)
+        if not recovery_v1:
+            source.create(0, guest)
         if source.api("/v1/status")["leader"] == 3:
             source.api("/v1/admin/leadership", {"to": 1})
         until("updated leader", lambda: source.api("/v1/status")["leader"] in [1, 2])
-        source.api("/v1/admin/recovery/probe", {})
-        detail = rejected(archive.argv("create", "--endpoint", source.url(0), "--point", point),
-                          archive.env, "generation on mixed fleet")
-        assert "member 3" in detail and "--multi-group-recovery" in detail, detail
+        assert source.api("/v1/admin/recovery/probe", {})["recovery_protocol"] == 2
+        for args in [["create", "--endpoint", source.url(0), "--point", point]] + (
+                [["tick", "--endpoint", source.url(0)]] if recovery_v1 else []):
+            detail = rejected(archive.argv(*args), archive.env, "capture on mixed fleet")
+            assert "member 3" in detail and "--multi-group-recovery" in detail, detail
         assert source.api("/v1/admin/backup", {}, member=2)["backup_id"]
         put = source.mutate("bank0", "add", {"name": "balance", "by": 3}, "mixed-write", member=2)
         assert put["value"] == 3
-        assert not list((archive.objects / "flower-recovery" / "v1" / "global").rglob("*"))
+        slots = [p for p in (archive.objects / "flower-recovery" / "v1" / "global").rglob("*") if p.is_file()]
+        assert len(slots) == int(recovery_v1), slots
         old = source.children[2]
         old.kill()
         old.wait()
         source.launch(2)
         until("upgraded voter ready", lambda: source.api("/health/ready", member=2))
+        proof = until("upgraded fleet attestation", lambda: source.api("/v1/admin/recovery/probe?attest_members=true", {}))
+        assert proof["recovery_protocol"] == 2 and proof["members_attested"]
+        if initial:
+            assert archive.run("status")["latest"]["token"] == initial["token"]
+            tick = archive.run("tick", "--endpoint", source.url(0))
+            assert tick["positions"]["root"] > initial["positions"]["root"]
+            incompatible_learner(source, legacy, enabled, root / "old-candidate")
         ready = until("new point after rollout", lambda: archive.run(
             "create", "--endpoint", source.url(0), "--point", point))
     finally:
         source.stop()
     assert archive.run("status")["latest"]["token"] == ready["token"]
-    return {"old_voter": 3, "refused_generation": True, "legacy_backup": True,
-            "upgraded_generation": True}
+    result = {"old_voter": 3, "refused_generation": True, "legacy_backup": True,
+              "upgraded_generation": True}
+    if initial:
+        result.update(v1_leader_refused=True, v1_voter_refused_increment=True,
+                      v1_record_readable=True, v1_learner_refused_before_log=True, first_upgraded_increment=tick["positions"],
+                      v1_positions=initial["positions"])
+    return result
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--server", required=True, type=Path)
     parser.add_argument("--guest", required=True, type=Path)
-    parser.add_argument("--legacy-server", type=Path, help="also exercise a live mixed-version fleet")
+    parser.add_argument("--legacy-server", type=Path, help="exercise a voter predating distributed recovery")
+    parser.add_argument("--v1-server", type=Path, help="exercise a recovery-enabled v1 writer and its existing signed archive")
+    parser.add_argument("--mixed-only", action="store_true", help="run only the specified rolling upgrade scenarios")
     args = parser.parse_args()
+    if args.mixed_only and not (args.legacy_server or args.v1_server):
+        parser.error("--mixed-only requires --legacy-server or --v1-server")
     with tempfile.TemporaryDirectory(prefix="flower-coverage-") as tmp:
         server, guest = args.server.resolve(strict=True), args.guest.resolve(strict=True)
-        result = exercise(server, guest, Path(tmp))
-        result["warm_collector"] = warm_collector(server, guest, Path(tmp) / "warm")
+        result = {}
+        if not args.mixed_only:
+            result = exercise(server, guest, Path(tmp))
+            result["warm_collector"] = warm_collector(server, guest, Path(tmp) / "warm")
         if args.legacy_server:
             result["mixed_rollout"] = mixed_rollout(server, args.legacy_server.resolve(strict=True),
                                                    guest, Path(tmp) / "rollout")
+        if args.v1_server:
+            result["v1_rollout"] = mixed_rollout(server, args.v1_server.resolve(strict=True),
+                                                 guest, Path(tmp) / "v1-rollout", recovery_v1=True)
     print(json.dumps(result))
 
 

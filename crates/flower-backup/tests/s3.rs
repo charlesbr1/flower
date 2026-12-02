@@ -30,10 +30,31 @@ const SECRET_KEY: &str = "testadmin-secret";
 const BUCKET: &str = "flowertest";
 const REGION: &str = "us-east-1";
 
+/// A storage response lost at a selected conditional-PUT boundary. The
+/// after case executes the real signed S3 request before closing its socket.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PutFault {
+    Before,
+    After,
+}
+
+#[derive(Default)]
+struct Faults(std::sync::Mutex<Option<(&'static str, PutFault)>>);
+
+impl Faults {
+    fn arm(&self, path: &'static str, fault: PutFault) {
+        assert!(self.0.lock().unwrap().replace((path, fault)).is_none());
+    }
+}
+
 /// Serve s3s over a filesystem root with the bucket pre-created and
 /// return the endpoint URL. The server task lives until the test's
 /// runtime drops.
 async fn serve_s3(root: &std::path::Path) -> String {
+    serve_with_faults(root, Arc::default()).await
+}
+
+async fn serve_with_faults(root: &std::path::Path, faults: Arc<Faults>) -> String {
     std::fs::create_dir_all(root.join(BUCKET)).unwrap();
     let fs = FileSystem::new(root).unwrap();
     let mut builder = S3ServiceBuilder::new(fs);
@@ -47,8 +68,42 @@ async fn serve_s3(root: &std::path::Path) -> String {
             let Ok((socket, _)) = listener.accept().await else {
                 break;
             };
+            let (service, faults) = (service.clone(), faults.clone());
+            let intercept = hyper::service::service_fn(
+                move |request: hyper::Request<hyper::body::Incoming>| {
+                    let fault = if request.method() == hyper::Method::PUT {
+                        faults
+                            .0
+                            .lock()
+                            .unwrap()
+                            .take_if(|(pattern, _)| request.uri().path().contains(*pattern))
+                            .map(|(_, fault)| fault)
+                    } else {
+                        None
+                    };
+                    let service = service.clone();
+                    async move {
+                        if fault == Some(PutFault::Before) {
+                            return Ok(hyper::Response::builder()
+                                .status(403)
+                                .body(Default::default())
+                                .unwrap());
+                        }
+                        let response = hyper::service::Service::call(&service, request)
+                            .await
+                            .map_err(std::io::Error::other)?;
+                        if fault == Some(PutFault::After) && response.status().is_success() {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::ConnectionAborted,
+                                "injected lost storage acknowledgement",
+                            ));
+                        }
+                        Ok(response)
+                    }
+                },
+            );
             let conn = http
-                .serve_connection(TokioIo::new(socket), service.clone())
+                .serve_connection(TokioIo::new(socket), intercept)
                 .into_owned();
             tokio::spawn(async move {
                 let _ = conn.await;
@@ -346,7 +401,8 @@ async fn s3_distributed_point_survives_source_loss_and_wrong_key() {
     use flower_cluster::group::GroupId;
     use flower_cluster::network::Registry;
     let dir = tempfile::tempdir().unwrap();
-    let endpoint = serve_s3(&dir.path().join("bucket-root")).await;
+    let faults = Arc::new(Faults::default());
+    let endpoint = serve_with_faults(&dir.path().join("bucket-root"), faults.clone()).await;
     let objects =
         Driver::s3_with_endpoint(BUCKET, REGION, ACCESS_KEY, SECRET_KEY, &endpoint, true).unwrap();
     let root = GroupId::root();
@@ -373,6 +429,10 @@ async fn s3_distributed_point_survives_source_loss_and_wrong_key() {
         .deploy(b"db", "app", [9; 32], b"wasm", &manifest())
         .await
         .unwrap();
+    for kind in ["/flower-recovery/v1/view/", "/flower-recovery/v1/base/"] {
+        faults.arm(kind, PutFault::Before);
+        assert!(online.capture_recovery_base(&root).await.is_err());
+    }
     let base = online.capture_recovery_base(&root).await.unwrap();
     source
         .mutate(
@@ -404,8 +464,45 @@ async fn s3_distributed_point_survives_source_loss_and_wrong_key() {
         &"e".repeat(32),
     )
     .unwrap();
-    assert!(store.append(0, &saved).await.unwrap());
-    assert!(!store.append(0, &saved).await.unwrap());
+    for (path, operation) in [
+        ("/flower-recovery/v1/global/", None),
+        ("/flower-recovery/v1/plan/", Some("1".repeat(32))),
+    ] {
+        faults.arm(path, PutFault::Before);
+        if let Some(op) = operation.as_ref() {
+            assert!(store.write_plan(op, &saved).await.is_err());
+            assert!(store.read_plan::<serde_json::Value>(op).await.is_err());
+        } else {
+            assert!(store.append(0, &saved).await.is_err());
+            assert!(store.slots().await.unwrap().is_empty());
+        }
+        // A dropped PUT reply may be retried by the SDK. No caller assumes
+        // success: an independent storage reader checks the durable identity.
+        faults.arm(path, PutFault::After);
+        let reopened = RecoveryStore::new(
+            objects.clone(),
+            BackupKey::open(&keystore, kek()).unwrap(),
+            &"e".repeat(32),
+        )
+        .unwrap();
+        if let Some(op) = operation.as_ref() {
+            let _ = store.write_plan(op, &saved).await;
+            assert_eq!(
+                reopened.read_plan::<serde_json::Value>(op).await.unwrap(),
+                serde_json::to_value(&saved).unwrap()
+            );
+            assert!(reopened.write_plan(op, &0).await.is_err());
+        } else {
+            let _ = store.append(0, &saved).await;
+            assert_eq!(
+                reopened.read::<serde_json::Value>(0).await.unwrap(),
+                serde_json::to_value(&saved).unwrap()
+            );
+            assert!(!reopened.append(0, &0).await.unwrap());
+            assert_eq!(reopened.slots().await.unwrap(), vec![0]);
+        }
+        assert!(faults.0.lock().unwrap().is_none(), "fault never triggered");
+    }
     drop(online);
     source.shutdown().await.unwrap();
     drop(registry);

@@ -543,7 +543,10 @@ impl Driver {
         &self,
         reference: &RecoverySegment,
     ) -> Result<LogSegment, BackupError> {
-        let bytes = self.get_object(&reference.object, true).await?;
+        let bytes = self
+            .get_object(&reference.object, true)
+            .await
+            .map_err(|e| e.component(&reference.object))?;
         Self::decode_recovery_segment(reference, &bytes)
     }
 
@@ -570,7 +573,10 @@ impl Driver {
     /// every required view and control page. Full restore additionally opens
     /// all frames, hashes the uncompressed payloads and executes the replay.
     pub async fn verify_recovery_base(&self, base: &RecoveryBase) -> Result<(), BackupError> {
-        let bytes = self.get_sealed(&base.manifest).await?;
+        let bytes = self
+            .get_sealed(&base.manifest)
+            .await
+            .map_err(|e| e.component(&base.manifest))?;
         let image = Self::decode_recovery_base(base, &bytes)?;
         let components = image
             .views
@@ -644,7 +650,10 @@ impl Driver {
             ));
         }
         times.validation_ns += lap();
-        let bytes = self.get_sealed(&base.manifest).await?;
+        let bytes = self
+            .get_sealed(&base.manifest)
+            .await
+            .map_err(|e| e.component(&base.manifest))?;
         times.download_ns += lap();
         let image = Self::decode_recovery_base(base, &bytes)?;
         let mut covered = base.probe.index;
@@ -675,7 +684,14 @@ impl Driver {
         let staging = tempfile::tempdir_in(dir).map_err(super::io_error)?;
         let staged = staging.path().join("group.redb");
         times.install_ns += lap();
-        let views = self.download_views(&image.views, &staged).await?;
+        let mut views = Vec::with_capacity(image.views.objects.len());
+        for object in &image.views.objects {
+            views.push(
+                self.download_view(staging.path(), object)
+                    .await
+                    .map_err(|e| e.component(&object.name))?,
+            );
+        }
         times.download_ns += lap();
         let mut engine = self.install_views(
             &staged,
@@ -686,7 +702,10 @@ impl Driver {
         )?;
         times.install_ns += lap();
         for page in image.controls {
-            let bytes = self.get_object(&page.object, true).await?;
+            let bytes = self
+                .get_object(&page.object, true)
+                .await
+                .map_err(|e| e.component(&page.object))?;
             times.download_ns += lap();
             if sha256(&bytes) != page.sha256 {
                 return Err(format(format!("invalid control page {}", page.object)));
@@ -711,7 +730,10 @@ impl Driver {
             times.install_ns += lap();
         }
         for r in segments {
-            let bytes = self.get_object(&r.object, true).await?;
+            let bytes = self
+                .get_object(&r.object, true)
+                .await
+                .map_err(|e| e.component(&r.object))?;
             times.download_ns += lap();
             let segment = Self::decode_recovery_segment(r, &bytes)?;
             times.validation_ns += lap();

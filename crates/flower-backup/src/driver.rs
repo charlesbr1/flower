@@ -2444,39 +2444,46 @@ impl Driver {
         };
         let mut views = Vec::with_capacity(manifest.objects.len());
         for object in &manifest.objects {
-            let spool = Spool {
-                file: BufWriter::new(tempfile::tempfile_in(dir).map_err(io_error)?),
-                digest: Hasher::default(),
-            };
-            let mut decoder = zstd::stream::write::Decoder::new(spool).map_err(io_error)?;
-            let mut download =
-                Download::begin(self.store.as_ref(), &self.key, &object.name).await?;
-            while let Some(bytes) = download.next().await? {
-                decoder.write_all(&bytes).map_err(io_error)?;
-            }
-            decoder.flush().map_err(io_error)?;
-            let Spool { file, digest } = decoder.into_inner();
-            if digest.finish().as_slice() != object.plaintext_sha256.as_slice() {
-                return Err(BackupError::Format(format!(
-                    "integrity mismatch for {}",
-                    object.name
-                )));
-            }
-            let mut file = file
-                .into_inner()
-                .map_err(|error| io_error(error.into_error()))?;
-            file.rewind().map_err(io_error)?;
-            views.push(SpooledView {
-                meta: SnapshotMeta {
-                    db: object.db.clone(),
-                    revision: object.revision,
-                    applied_log: object.applied_log,
-                    incarnation: object.incarnation,
-                },
-                file,
-            });
+            views.push(self.download_view(dir, object).await?);
         }
         Ok(views)
+    }
+
+    async fn download_view(
+        &self,
+        dir: &Path,
+        object: &ManifestObject,
+    ) -> Result<SpooledView, BackupError> {
+        let spool = Spool {
+            file: BufWriter::new(tempfile::tempfile_in(dir).map_err(io_error)?),
+            digest: Hasher::default(),
+        };
+        let mut decoder = zstd::stream::write::Decoder::new(spool).map_err(io_error)?;
+        let mut download = Download::begin(self.store.as_ref(), &self.key, &object.name).await?;
+        while let Some(bytes) = download.next().await? {
+            decoder.write_all(&bytes).map_err(io_error)?;
+        }
+        decoder.flush().map_err(io_error)?;
+        let Spool { file, digest } = decoder.into_inner();
+        if digest.finish().as_slice() != object.plaintext_sha256.as_slice() {
+            return Err(BackupError::Format(format!(
+                "integrity mismatch for {}",
+                object.name
+            )));
+        }
+        let mut file = file
+            .into_inner()
+            .map_err(|error| io_error(error.into_error()))?;
+        file.rewind().map_err(io_error)?;
+        Ok(SpooledView {
+            meta: SnapshotMeta {
+                db: object.db.clone(),
+                revision: object.revision,
+                applied_log: object.applied_log,
+                incarnation: object.incarnation,
+            },
+            file,
+        })
     }
 
     /// Read one history's archive position, zero when never archived.

@@ -32,6 +32,12 @@ export interface WatchSubscription<T> {
   cancel(): void;
 }
 
+// The host emits this 503 when reauthorization changes an existing stream's principal.
+// Application errors and authorization hooks are free to choose their own error codes.
+export function isWatchScopeChanged<E>(error: CallError<E>): boolean {
+  return error.origin === "host" && error.status === 503 && error.code === "watch_scope_changed";
+}
+
 function snapshot<T>(text: string, reset: boolean): WatchSnapshot<T> {
   const body = parseWireObject(text);
   if (!Object.hasOwn(body, "value")) throw new TypeError("Watch snapshot has no value");
@@ -215,10 +221,21 @@ function waitForHeaders(pending: Promise<Response>, request: AbortController) {
   });
 }
 
+export function unavailableCredentialsError(): CallError<never> {
+  return {
+    kind: "authorization",
+    code: "client_credentials_unavailable",
+    message: "Application credentials are unavailable",
+    execution: "not_started",
+    retryable: false,
+  };
+}
+
 export function startWatch<T, E>(
   open: (signal: AbortSignal) => Promise<Response>,
   identity: AbortSignal,
   options: WatchOptions<T, E>,
+  onAccessRefused?: () => void,
 ): WatchSubscription<T> {
   let latest: WatchSnapshot<T> | undefined;
   let observer: WatchOptions<T, E> | undefined = options;
@@ -231,6 +248,7 @@ export function startWatch<T, E>(
     latest = undefined;
     observer = undefined;
     connect = undefined;
+    onAccessRefused = undefined;
     identity.removeEventListener("abort", retire);
     external?.removeEventListener("abort", cancel);
     controller.abort();
@@ -252,18 +270,7 @@ export function startWatch<T, E>(
   function retire() {
     if (identity.reason === credentialsUnavailable && !signal.aborted && !external?.aborted) {
       latest = undefined;
-      notify((listener) =>
-        listener.onError?.(
-          {
-            kind: "authorization",
-            code: "client_credentials_unavailable",
-            message: "Application credentials are unavailable",
-            execution: "not_started",
-            retryable: false,
-          },
-          false,
-        ),
-      );
+      notify((listener) => listener.onError?.(unavailableCredentialsError(), false));
     }
     cancel();
   }
@@ -283,7 +290,10 @@ export function startWatch<T, E>(
           void response?.body?.cancel().catch(() => {});
           throw request.signal.reason;
         }
-        if (response?.status === 401 || response?.status === 403) latest = undefined;
+        if (response?.status === 401 || response?.status === 403) {
+          latest = undefined;
+          onAccessRefused?.();
+        }
         error = await consume<T, E>(response, request.signal, (update) => {
           if (signal.aborted) return;
           latest = update;
@@ -301,8 +311,7 @@ export function startWatch<T, E>(
         error.kind === "authorization" ||
         error.status === 401 ||
         error.status === 403 ||
-        // HubMessage::scope_changed is a host 503. A query can declare the same code.
-        (error.status === 503 && error.origin === "host" && error.code === "watch_scope_changed");
+        isWatchScopeChanged(error);
       // An intermediary may send its own 502/503 page before Flower answers.
       const gatewayFailure =
         error.kind === "invalid-response" &&

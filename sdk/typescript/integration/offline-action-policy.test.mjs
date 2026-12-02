@@ -534,7 +534,7 @@ test("a credential failure before fetch preserves certainty, cancellation and th
     window.mode = "lost";
     const second = await q.enqueue("deliver", { seq: 2 });
     await q.credentialsChanged();
-    q.pause();
+    await drain();
     const lost = await q.get("deliver", second.id);
     window.offset += 120000;
     installRevokingCredential();
@@ -600,15 +600,17 @@ test("renewal releases the authentication waits beyond the first scheduler batch
     const before = (await q.page()).items.filter((r) => r.status === "auth").length;
     login.credentials = "renewed";
     await q.credentialsChanged();
-    q.pause();
+    const pausedSends = calls.length;
+    await drain();
     await drain();
     return {
       before,
+      pausedSends,
       sends: calls.length,
       confirmed: (await q.page()).items.filter((r) => r.status === "confirmed").length,
     };
   });
-  assert.deepEqual(result, { before: 17, sends: 17, confirmed: 17 });
+  assert.deepEqual(result, { before: 17, pausedSends: 0, sends: 17, confirmed: 17 });
 });
 
 test("renewing credentials keeps just the server floor of a longer local authorization wait", async (t) => {
@@ -910,6 +912,20 @@ test("after a lost response, a denial from the retired token preserves the key a
     ];
   });
   assert.deepEqual(result, ["retry", "unknown", "retry_after", 2, "confirmed", true, 1, "renewed"]);
+});
+
+test("renewing credentials on a paused queue waits for explicit resume", async (t) => {
+  const page = await policyPage(t);
+  const result = await page.evaluate(async () => {
+    q.pause();
+    const row = await q.enqueue("deliver", { seq: 1 });
+    login.credentials = "renewed";
+    await q.credentialsChanged();
+    const paused = [calls.length, (await q.get("deliver", row.id)).status];
+    await q.resume();
+    return [paused, calls.map((c) => c.credential), (await q.get("deliver", row.id)).status];
+  });
+  assert.deepEqual(result, [[0, "queued"], ["renewed"], "confirmed"]);
 });
 
 test("an explicit pause supersedes earlier renewal, and resume waits for the replacement worker", async (t) => {

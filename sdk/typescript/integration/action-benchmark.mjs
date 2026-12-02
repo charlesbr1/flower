@@ -147,7 +147,7 @@ test(
           const writes = proxy.mutationCount,
             dupes = proxy.duplicateCount,
             probes = proxy.retryCount;
-          const lost = fault ? proxy.dropNextMutation(tokens.alice) : undefined;
+          const lost = fault ? proxy.timeoutNextMutation(tokens.alice) : undefined;
           const start = await a.evaluate(() => performance.timeOrigin + performance.now());
           await Promise.all(
             [a, b].map((p) =>
@@ -165,7 +165,10 @@ test(
             ).flat();
           } while (finished.length < n && Date.now() < deadline);
           assert.equal(finished.length, n, `drain stalled at ${finished.length} / ${n}`);
-          if (lost) assert.equal((await lost).reply.ok, true);
+          if (lost) {
+            assert.equal((await lost).reply.ok, true);
+            assert.ok(proxy.replayDelayMs >= 990, "redelivery preceded the gateway retry floor");
+          }
           const latencies = finished.map((s) => s - start);
           const duration = Math.max(...latencies);
           const effects = (await count()) - before;
@@ -189,6 +192,7 @@ test(
             effectsPerSec: (n * 1000) / duration,
             requests: proxy.mutationCount - writes,
             duplicates: proxy.duplicateCount - dupes,
+            ...(fault && { replayDelayMs: proxy.replayDelayMs }),
             identityGets: proxy.retryCount - probes,
             effects,
           };

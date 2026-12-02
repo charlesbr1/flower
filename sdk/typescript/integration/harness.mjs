@@ -24,6 +24,8 @@ export async function harness(
   let duplicateCount = 0;
   let retryCount = 0;
   let mutationFault;
+  let gatewayTimeout;
+  let replayDelayMs;
   const scripts = (await readdir(new URL(".", entry)))
     .filter((name) => /^[\w-]+\.js$/.test(name))
     .map((name) => `/sdk/${name}`);
@@ -88,6 +90,10 @@ export async function harness(
       mutationFault = undefined;
       try {
         const body = await text(req);
+        if (gatewayTimeout && JSON.parse(body).idempotency_key === gatewayTimeout.key) {
+          replayDelayMs = performance.now() - gatewayTimeout.sentAt;
+          gatewayTimeout = undefined;
+        }
         const response = await fetch(new URL(path, endpoint), {
           method: "POST",
           headers: Object.fromEntries(
@@ -115,6 +121,17 @@ export async function harness(
             key: envelope.idempotency_key,
             matched: envelope.credentials === fault.credential,
           });
+          if (fault.timeout) {
+            gatewayTimeout = { key: envelope.idempotency_key, sentAt: performance.now() };
+            res.writeHead(504, { "content-type": "application/json", "retry-after": "1" }).end(
+              JSON.stringify({
+                ok: false,
+                code: "gateway_timeout",
+                message: "Gateway timed out awaiting Flower",
+              }),
+            );
+            return;
+          }
           if (fault.drop) {
             res.destroy();
             return;
@@ -196,6 +213,16 @@ export async function harness(
       const arrived = Promise.withResolvers();
       mutationFault = { drop: true, credential, arrived };
       return arrived.promise;
+    },
+    timeoutNextMutation(credential) {
+      assert.equal(mutationFault, undefined);
+      const arrived = Promise.withResolvers();
+      replayDelayMs = undefined;
+      mutationFault = { timeout: true, credential, arrived };
+      return arrived.promise;
+    },
+    get replayDelayMs() {
+      return replayDelayMs;
     },
     delayNextMutation(credential) {
       assert.equal(mutationFault, undefined);

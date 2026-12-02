@@ -321,8 +321,12 @@ export function classifyReply(
 ): ActionDecision {
   const result = decodeCall<Json, ActionRefusal>(raw, response, true);
   const metadata = result.ok ? result : result.error;
+  const wait =
+    !result.ok && result.error.retryAfterMs != null
+      ? { retryAfterMs: result.error.retryAfterMs }
+      : {};
   const wrongDb = metadata.readToken && metadata.readToken.database !== db;
-  if (wrongDb) return { state: "retry", uncertain: true, reason: "invalid_response" };
+  if (wrongDb) return { state: "retry", uncertain: true, reason: "invalid_response", ...wait };
   if (result.ok) {
     if (!hasReceipt(result)) return { state: "retry", uncertain: true, reason: "invalid_response" };
     return {
@@ -334,7 +338,6 @@ export function classifyReply(
     };
   }
   const error = result.error;
-  const wait = error.retryAfterMs == null ? {} : { retryAfterMs: error.retryAfterMs };
   if (error.kind === "authorization" || response.status === 401 || response.status === 403) {
     // An auth gateway can use a non-JSON body. In that case the status gives
     // actionable access advice but cannot establish nonexecution.
@@ -343,7 +346,7 @@ export function classifyReply(
   }
   if (error.code && unsafeReceipt.has(error.code)) {
     const uncertain = previouslyUncertain || error.code === "outcome_unavailable";
-    return { state: uncertain ? "verify" : "blocked", uncertain, reason: error.code };
+    return { state: uncertain ? "verify" : "blocked", uncertain, reason: error.code, ...wait };
   }
   if (error.code && transientAdmission.has(error.code)) {
     return { state: "retry", uncertain: previouslyUncertain, reason: error.code, ...wait };
@@ -358,6 +361,7 @@ export function classifyReply(
       state: "rejected",
       uncertain: false,
       reason: error.code,
+      ...wait,
       metadata: receipt(error),
       refusal: {
         code: error.code,

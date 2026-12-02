@@ -223,7 +223,8 @@ test("scoped refusals never trigger an automatic re-key or masquerade as a decid
       duplicate: false,
     };
     assert.deepEqual(reply(body, 422, true), { state: "verify", uncertain: true, reason: code });
-    const first = reply(body, 422, false);
+    const first = reply(body, 422, false, { "retry-after": "9" });
+    assert.equal(first.retryAfterMs, 9000n);
     assert.equal(first.state, code === "outcome_unavailable" ? "verify" : "blocked");
   }
   const full = {
@@ -267,7 +268,7 @@ test("a decided correlated outcome resolves a past unknown with all receipt coun
     metadata: expected,
   });
   const refusal = reply(
-    `{"ok":false,"code":"REASSIGNED","message":"Parcel reassigned","details":{"parcel":"x"},${meta}}`,
+    `{"ok":false,"code":"REASSIGNED","message":"Parcel reassigned","details":{"parcel":"x"},"retry_after_ms":301,${meta}}`,
     422,
     true,
   );
@@ -275,6 +276,7 @@ test("a decided correlated outcome resolves a past unknown with all receipt coun
     state: "rejected",
     uncertain: false,
     reason: "REASSIGNED",
+    retryAfterMs: 301n,
     metadata: expected,
     refusal: { code: "REASSIGNED", message: "Parcel reassigned", details: { parcel: "x" } },
   });

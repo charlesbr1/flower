@@ -103,6 +103,16 @@ enum Op {
         #[arg(long)]
         group: String,
     },
+    /// Reclaim abandoned write intents after stopping every group archive writer.
+    ReclaimKeyUses {
+        #[arg(long)]
+        group: String,
+        #[arg(long)]
+        version: u32,
+        /// Every writer has stopped and its outstanding store requests have drained.
+        #[arg(long, required = true)]
+        writers_stopped: bool,
+    },
     /// Reseal at most this many immutable objects under the current version.
     Reseal {
         #[arg(long)]
@@ -465,6 +475,33 @@ pub(super) async fn run(args: Args) -> Result<()> {
             }
             let current = key.rotate().map_err(err)?;
             print(json!({"group":group,"previous":previous,"current":current}))
+        }
+        Op::ReclaimKeyUses {
+            group,
+            version,
+            writers_stopped,
+        } => {
+            if !writers_stopped {
+                return Err(
+                    "stop all archive writers and drain their object-store requests first".into(),
+                );
+            }
+            let (loc, key) = a.location_for(&group)?;
+            if !key.is_file() {
+                return Err(format!("{group}: no existing backup keystore"));
+            }
+            let driver = Driver::offline(
+                loc.open_with_fsync(false, true)?,
+                &key,
+                a.kek,
+                a.runtimes.clone(),
+            )
+            .map_err(err)?;
+            let reclaimed = driver
+                .reclaim_recovery_key_uses(version)
+                .await
+                .map_err(err)?;
+            print(json!({"group": group, "version": version, "reclaimed_key_uses": reclaimed}))
         }
         Op::Reseal { group, budget } => {
             let (loc, key) = a.location_for(&group)?;

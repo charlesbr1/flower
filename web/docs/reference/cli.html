@@ -132,7 +132,7 @@ cargo flower timer --db D [--admin-token T] &lt;subcommand&gt; …</code></pre>
     <tr><td><code>backup --endpoint URL [status]</code></td><td>Take a full backup through a member now, or print its backup status.</td></tr>
     <tr><td><code>recovery create</code>, <code>tick</code>, <code>watch</code></td><td>Publish a coordinated point, a certified increment, or run the collector at a configurable cadence.</td></tr>
     <tr><td><code>recovery list</code>, <code>status</code>, <code>timeline</code>, <code>plan</code>, <code>verify</code></td><td>Inspect coverage and select a point, a civil instant, an exact token or the newest recoverable cut. See <a href="../guides/backups.html#distributed">coordinated recovery</a>.</td></tr>
-    <tr><td><code>recovery restore</code>, <code>resume</code>, <code>rotate</code>, <code>reseal</code></td><td>Install a sealed replacement plan, resume an interrupted member or maintain its escrowed archive keys. See <a href="../guides/operations.html#recover-deployment">recovery operations</a>.</td></tr>
+    <tr><td><code>recovery restore</code>, <code>resume</code>, <code>rotate</code>, <code>reseal</code>, <code>reclaim-key-uses</code></td><td>Install a sealed replacement plan, resume an interrupted member or maintain its escrowed archive keys. See <a href="../guides/operations.html#recover-deployment">recovery operations</a>.</td></tr>
     <tr><td><code>backup list</code>, <code>backup restore</code></td><td>Offline: list backups, restore a stopped node; see <a href="#backup">below</a>.</td></tr>
     <tr><td><code>metrics</code>, <code>raft</code>, <code>activity</code></td><td>Print a member's metrics, Raft metrics and recent activity as JSON.</td></tr>
   </tbody>

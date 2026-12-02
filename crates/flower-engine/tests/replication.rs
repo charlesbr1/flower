@@ -665,8 +665,7 @@ fn legacy_content_only_f1_receipts_require_business_proof() {
             .prepare_mutation(b"db", "app", "put", &args, &options)
             .unwrap(),
     );
-    // Install the exact format previously persisted by older nodes, including
-    // a genuine committed location. That format contained no principal binding.
+    // A committed log position proves where the receipt was stored, not who owns it.
     let mut patch = flower_engine::patch::decode_patch(&first.patch).unwrap();
     let stored = &mut patch.receipts[0].1;
     let mut receipt = flower_engine::retry::Receipt::decode(stored).unwrap();

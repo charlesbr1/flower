@@ -5,7 +5,6 @@ import {
   actionBody,
   classifyReply,
   decodeRetryIdentity,
-  freezeArgs,
   intentDigest,
   isActionDecision,
   isActionMetadata,
@@ -16,6 +15,7 @@ import {
   usableIdentity,
 } from "../dist/action-protocol.js";
 import { createClient } from "../dist/index.js";
+import { freezeArgs } from "../dist/json.js";
 
 const fixtures = JSON.parse(
   readFileSync(

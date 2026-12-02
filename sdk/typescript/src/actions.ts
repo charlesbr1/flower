@@ -4,7 +4,6 @@ import {
   actionBody,
   classifyReply,
   decodeRetryIdentity,
-  freezeArgs,
   intentDigest,
   networkFailure,
   type RetryIdentity,
@@ -12,10 +11,16 @@ import {
   scopedKey,
   usableIdentity,
 } from "./action-protocol.js";
-import { type ActionGate, actionLimits, actionStore, type StoredAction } from "./action-store.js";
+import {
+  type ActionGate,
+  type ActionPageOptions,
+  actionLimits,
+  actionStore,
+  type StoredAction,
+} from "./action-store.js";
 import type { Alias, Args, Contract } from "./client.js";
 import { normalizeEndpoint } from "./endpoint.js";
-import type { Json } from "./json.js";
+import { freezeArgs, type Json } from "./json.js";
 import { type OfflineScope, scopeKey } from "./offline-key.js";
 import { type CallMetadata, httpInfo } from "./protocol.js";
 
@@ -82,10 +87,9 @@ type Snapshot<M extends Contract<M>, K extends Alias<M>> = ActionSnapshot<
   M[K]["errors"]
 >;
 type Listed<M extends Contract<M>> = { [K in Alias<M>]: Snapshot<M, K> }[Alias<M>];
-export interface ActionPageOptions {
-  after?: number;
-  limit?: number;
-}
+
+export type { ActionPageOptions } from "./action-store.js";
+
 interface ActionPage<M extends Contract<M>> {
   items: Listed<M>[];
   next?: number;
@@ -648,13 +652,12 @@ export function createActionQueue<M extends Contract<M>>(
       decision = classifyReply(raw, response, db, prior);
     } catch {
       decision = started
-        ? networkFailure(prior)
+        ? networkFailure()
         : { state: "auth", reason: "credentials_unavailable", uncertain: prior };
     }
     if (!current()) return;
     if (!started && worker.aborted) {
-      // This living owner can prove it never called fetch. A crash would leave
-      // the original claim uncertain; a different generation cannot settle it.
+      // Only the current owner can prove it paused before calling fetch.
       await change(claim, {
         status: row.certainty === "never-sent" ? "queued" : "retry",
         certainty: row.certainty,
@@ -669,8 +672,7 @@ export function createActionQueue<M extends Contract<M>>(
       (decision.state === "verify" && decision.reason === "access_denied");
     const renewed = denied && generation !== credentialGeneration && credentials() !== undefined;
     const auth = denied && !renewed;
-    // The superseded token's denial cannot speak for the new login. Keep any
-    // earlier uncertainty and the same f1, including on the renewed attempt.
+    // A denial for the old token preserves the request ID and any prior uncertainty.
     if (renewed) decision = { ...decision, state: "retry", reason: "credentials_renewed" };
     const attempts = renewed ? 0 : started ? claim.attempts : row.attempts;
     const nextAt = renewed ? Date.now() : delay(Math.max(1, attempts), decision.retryAfterMs ?? 0n);

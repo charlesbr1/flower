@@ -138,7 +138,7 @@ const intent = crypto.randomUUID(); // once per press of “Marquer livré”
 const saved = await queue.enqueue("mark_delivered", { parcel, intent }, {
   intentId: intent, orderKey: parcel,
 });
-// The IndexedDB write has committed. The UI can now say “En attente de confirmation”.
+// Show the pending state only after the IndexedDB write commits.
 const stop = queue.observe("mark_delivered", saved.id, (row) => {
   if (row?.receipt?.state === "confirmed") showDelivery(row.receipt.value);
   if (row?.receipt?.state === "rejected") {

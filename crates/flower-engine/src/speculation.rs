@@ -143,9 +143,8 @@ impl Speculator {
 
 impl PrepareMutation for Speculator {
     fn replay_receipt(&self, db: &[u8], options: &MutationOptions) -> Result<Option<Receipt>> {
-        // The source staged transaction holds the store's writer lock for
-        // this entire wave. This overlay reads the same committed base as
-        // the immediately preceding authorization/admission (begin_overlay).
+        // The staged transaction holds the writer lock, so this overlay sees the
+        // same committed receipts as the preceding authorization check.
         let read = self
             .speculation
             .shared

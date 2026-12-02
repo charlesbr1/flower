@@ -4769,16 +4769,13 @@ impl Engine {
             .map(|bytes| Receipt::decode(&bytes))
             .transpose()
             .map_err(Failure::from)?;
-        // A session's durable row already pins its authenticated owner. An f1
-        // has no session row, so bind the content digest to the same stable
-        // subject/tenant as an ordinary receipt. Apply compares this exact
-        // fingerprint too, including when two preparations missed the receipt.
+        // Session rows identify their owner. Standalone f1 receipts bind the subject
+        // and tenant to the content digest so apply can verify the same owner.
         let fingerprint = if crate::retention::session_of(&retry.identity.intent).is_some() {
             retry.fingerprint
         } else {
             use sha2::{Digest, Sha256};
-            // Old f1 receipts kept only the content digest, even for an
-            // authenticated writer. There is no proof of who may read one.
+            // A content-only fingerprint cannot establish who may read this receipt.
             if stored
                 .as_ref()
                 .is_some_and(|r| r.fingerprint == retry.fingerprint)

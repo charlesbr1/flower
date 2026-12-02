@@ -4,7 +4,7 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { chromium, devices, firefox } from "playwright-core";
 
-export const playwrightTargets = [
+const playwrightTargets = [
   "chrome",
   "firefox",
   "chrome-android-emulated",

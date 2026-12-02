@@ -8,8 +8,6 @@ import {
   parseWireObject,
 } from "./protocol.js";
 
-export { freezeArgs } from "./json.js";
-
 export interface RetryIdentity {
   incarnation: string;
   epoch: string;
@@ -244,7 +242,7 @@ function json(value: unknown): value is Json {
   return true;
 }
 
-export function isActionRefusal(value: unknown): value is ActionRefusal {
+function isActionRefusal(value: unknown): value is ActionRefusal {
   return (
     record(value) &&
     typeof value.code === "string" &&
@@ -303,13 +301,12 @@ function receipt(from: CallMetadata): CallMetadata {
   };
 }
 
-export function networkFailure(_previouslyUncertain?: boolean): ActionDecision {
-  // Called after crossing the fetch boundary, including an AbortError or a lost body.
+// Once fetch starts, a transport failure cannot rule out a server commit.
+export function networkFailure(): ActionDecision {
   return { state: "retry", uncertain: true, reason: "network_failure" };
 }
 
-// Some server versions decorate all 422 responses (including scoped receipt
-// refusals) as application/decided. These reserved codes have stronger semantics.
+// An HTTP 422 alone does not prove that Flower recorded one of these outcomes.
 const unsafeReceipt = new Set([
   "wrong_history",
   "epoch_not_admitted",
@@ -327,9 +324,8 @@ const unsafeReceipt = new Set([
   "transaction_too_large",
 ]);
 
-// Engine::commit_patch can refuse a replicated entry before writing its
-// receipt. The log position identifies that entry, not a decided mutation.
-// When one of these conditions clears, the unchanged f1 can be submitted again.
+// A replicated entry can fail admission without recording a receipt.
+// Retry these failures with the original request ID.
 const transientAdmission = new Set([
   "receipt_budget_exceeded",
   "queue_purging",
@@ -376,10 +372,8 @@ export function classifyReply(
     return { state: uncertain ? "verify" : "auth", uncertain, reason: "access_denied", ...wait };
   }
   const failureEnvelope = response.status === 422 || response.status === 200;
-  // Both the apply path and Node::done_response set duplicate only after
-  // reading a matching stored outcome. A guest can choose a code also used
-  // for admission. Older peers categorize queue_purging and overloaded by
-  // code alone; the HTTP layer maps transaction_too_large to 413 by name.
+  // A matching receipt proves a guest refusal even when its code also names
+  // an admission error. Some nodes choose the HTTP status from that code.
   const replay =
     error.duplicate === true &&
     ((failureEnvelope &&

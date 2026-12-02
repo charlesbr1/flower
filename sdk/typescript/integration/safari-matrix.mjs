@@ -96,9 +96,7 @@ async function simctl(...args) {
   return stdout.trim();
 }
 
-// bootstatus can finish while SpringBoard is still starting its first browser
-// and WebKit process. Wait for JavaScript from a harmless loopback page before
-// starting the application's lifecycle or its deadlines.
+// After bootstatus returns, wait for Safari to execute JavaScript before timing the test.
 async function waitForMobileSafari(id) {
   const ready = Promise.withResolvers();
   const server = createHttpServer((req, res) => {

@@ -11,7 +11,7 @@ import { parseSortedJson } from "./json.js";
 import { decimalCounter } from "./protocol.js";
 
 /** Only data crossing this boundary may be written to the journal. */
-export interface ActionInput {
+interface ActionInput {
   scope: string;
   id: string;
   alias: string;
@@ -23,7 +23,7 @@ export interface ActionInput {
   orderKey?: string;
 }
 
-export type ActionStatus =
+type ActionStatus =
   | "queued"
   | "sending"
   | "retry"
@@ -116,7 +116,7 @@ export interface ActionGate {
   retryAfterUntil?: number;
 }
 
-export interface ScopeProbe {
+interface ScopeProbe {
   generation: string;
   identity?: RetryIdentity;
   gate?: ActionGate;
@@ -158,9 +158,7 @@ function open(): Promise<IDBDatabase> {
         req.transaction?.abort();
         return;
       }
-      // The versionchange transaction now owns the database. Its cursor can
-      // legitimately take longer than the wait for an available connection.
-      // Let its commit or abort determine this first caller's outcome.
+      // The connection timeout bounds lock acquisition. Migration ends at commit or abort.
       clearTimeout(timer);
       const db = req.result;
       const bindings = db.createObjectStore(BINDINGS);
@@ -425,9 +423,7 @@ function valid(r: StoredAction) {
   return r.certainty !== "decided" && r.receipt === undefined && r.proof === undefined;
 }
 
-// Accidental corruption protection, not an authentication boundary. JSON produced by
-// the application cannot contain BigInt; the internal metadata can. Check all fields,
-// including the uncertainty marker (losing it could make a replay unsafe).
+// Checksum the entire stored action, including its delivery certainty, to detect corruption.
 function fingerprint(r: StoredAction) {
   return fingerprintText(JSON.stringify(r, (_, v) => (typeof v === "bigint" ? `#bigint:${v}` : v)));
 }
@@ -616,8 +612,7 @@ function numberDamagedPages(bindings: IDBObjectStore, scopes: IDBObjectStore) {
   };
 }
 
-// A pre-v3 accounting value had no integrity stamp. Verify it against the
-// actual rows before using it as a new authority for admission or eviction.
+// Verify unstamped scope totals against stored rows before enforcing capacity limits.
 function auditLegacyScopes(bindings: IDBObjectStore, scopes: IDBObjectStore) {
   const scan = scopes.openCursor();
   scan.onsuccess = async () => {
@@ -946,9 +941,8 @@ export const actionStore = {
       const replacement = pack(next, head);
       if (e.reserved !== undefined) replacement.reserved = e.reserved;
       const m = await meta(tx, r.scope);
-      // Keep at most four live claims even if many tabs fetched the same due
-      // page before any of them took the write lock. Expired claims free slots
-      // without changing their rows' uncertainty or permitting stale completion.
+      // Count active leases under the write lock across tabs. Expiry frees a slot
+      // without resolving the outstanding action.
       const now = Date.now();
       const leases = (m.dispatches ?? []).filter(
         (l) =>
@@ -1083,10 +1077,6 @@ export const actionStore = {
       } else m.gate = mergeGate(previous, gate, Date.now());
       saveScope(tx, scope, m);
     });
-  },
-
-  identity(scope: string): Promise<RetryIdentity | undefined> {
-    return transaction("readonly", async (tx) => (await meta(tx, scope)).identity);
   },
 
   remember(

@@ -693,7 +693,8 @@ test("late identity probes cannot restore a purged scope or rewind its learned h
       undefined,
       probe.generation,
     );
-    return { saved, gate: await store.gate("alice"), identity: await store.identity("alice") };
+    const { gate, identity } = await store.probeScope("alice");
+    return { saved, gate, identity };
   }, old);
   assert.deepEqual(stale, { saved: false, gate: undefined, identity: undefined });
   const fresh = await b.evaluate(() => store.probeScope("alice"));

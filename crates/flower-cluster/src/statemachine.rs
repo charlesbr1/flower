@@ -2487,8 +2487,7 @@ mod tests {
         assert!(!applied.items[0].receipt_recorded);
         assert!(applied.items[1].receipt_recorded);
 
-        // A second proposal of that same command now has a stale precondition.
-        // On both Raft encodings, apply answered with the receipt it found first.
+        // Both Raft encodings must replay the receipt even after the precondition changes.
         let direct = openraft::Entry {
             log_id: LogId::new(openraft::CommittedLeaderId::new(1, 1), 3),
             payload: EntryPayload::Normal(ClusterWrite::Patch {

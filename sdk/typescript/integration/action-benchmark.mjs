@@ -1,6 +1,8 @@
 // Run through integration/run.sh with FLOWER_BENCH_FILE=$PWD/integration/action-benchmark.mjs.
 import assert from "node:assert/strict";
-import { writeFile } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import { chromium } from "playwright-core";
 import { harness } from "./harness.mjs";
@@ -66,8 +68,19 @@ test(
   { timeout: 1_800_000 },
   async (t) => {
     const proxy = await harness(t);
-    const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN });
-    t.after(() => browser.close());
+    const profiles = await mkdtemp(join(tmpdir(), "flower-actions-bench-"));
+    let context;
+    t.after(async () => {
+      await context?.close();
+      await rm(profiles, { recursive: true, force: true });
+    });
+    async function openProfile(path) {
+      context = await chromium.launchPersistentContext(path, {
+        executablePath: process.env.CHROME_BIN,
+      });
+      await context.addInitScript(instrument);
+      return context.newPage();
+    }
     const tokens = JSON.parse(process.env.FLOWER_ROUTE_TOKENS);
     const { createClient } = await import(process.env.FLOWER_TEST_ENTRY);
     const dispatch = createClient({
@@ -96,9 +109,8 @@ test(
             assert.ok(r.ok, r.error?.message);
           }
           const before = await count();
-          const context = await browser.newContext();
-          await context.addInitScript(instrument);
-          const writer = await context.newPage();
+          const profile = join(profiles, scope);
+          const writer = await openProfile(profile);
           await configure(writer, proxy.url, tokens.alice, scope);
           const commits = await writer.evaluate(async (parcels) => {
             const times = [];
@@ -122,9 +134,12 @@ test(
           }, parcels);
           assert.equal(commits.unbounded, 0);
           assert.ok(commits.rows <= n * 3);
-          await writer.close();
-          const a = await context.newPage();
+          assert.ok(commits.reads <= 3 * n + 1);
+          await context.close();
+          const coldStart = performance.now();
+          const a = await openProfile(profile);
           const opening = await configure(a, proxy.url, tokens.alice, scope);
+          const browserReopenMs = performance.now() - coldStart;
           assert.equal(opening.count, Math.min(n, 16));
           assert.ok(opening.read <= 17);
           const b = await context.newPage();
@@ -164,6 +179,7 @@ test(
             enqueueP50Ms: percentile(commits.times, 0.5),
             enqueueP95Ms: percentile(commits.times, 0.95),
             reopenMs: opening.ms,
+            browserReopenMs,
             enqueueRows: commits.rows,
             enqueueRequests: commits.reads,
             pageRows: opening.read,

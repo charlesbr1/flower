@@ -10,6 +10,11 @@ cd "$(dirname "$0")/../../.."
 temp=$(mktemp -d)
 servers=()
 test_suite=${1:-integration}
+sql_examples=false
+# These fixtures ship with the branches that expose the two guest contracts.
+if [[ -f crates/flower-engine/tests/fixtures/sql_joins.rs && -f web/docs/examples/snippets/tests/sql_writes.rs ]]; then
+  sql_examples=true
+fi
 cleanup() {
   for server in "${servers[@]-}"; do
     if [[ -n "$server" ]]; then
@@ -21,6 +26,10 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 1' INT TERM
+if [[ "$test_suite" == "--sql" && "$sql_examples" != true ]]; then
+  echo "The SQL browser test needs the reactive joins and bounded set-writes examples in this checkout." >&2
+  exit 2
+fi
 
 # Install exactly what an application receives. The consumer has no development
 # dependencies and resolves the SDK by its public package name.
@@ -92,7 +101,7 @@ if [[ "$test_suite" != "--browsers" ]]; then
 fi
 export FLOWER_TEST_ENTRY
 FLOWER_TEST_ENTRY=$(cd "$temp/consumer" && node --input-type=module -e 'console.log(import.meta.resolve("@flower-local/browser"))')
-if [[ "$test_suite" == "--sql" || ( "$test_suite" == "integration" && -z "${FLOWER_BENCH_FILE:-}" ) ]]; then
+if [[ "$sql_examples" == true && ( "$test_suite" == "--sql" || ( "$test_suite" == "integration" && -z "${FLOWER_BENCH_FILE:-}" ) ) ]]; then
   "$cli" build --locked --package sql-queries --out-dir "$temp"
   "$cli" build --locked --manifest-path web/docs/examples/Cargo.toml --package doc-snippets --out-dir "$temp"
   for package in sql-queries doc-snippets; do

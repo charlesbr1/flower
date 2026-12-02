@@ -23,9 +23,9 @@ pub mod deployment;
 
 pub mod driver;
 pub mod error;
+mod key_use;
 pub mod manifest;
 pub mod object;
-mod key_use;
 pub mod recovery_store;
 mod transfer;
 

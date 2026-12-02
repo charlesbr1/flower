@@ -1352,7 +1352,13 @@ mod tests {
         assert_eq!(state.moves.len(), 2);
         assert_eq!(state.moves[1].phase, MovePhase::Aborted);
         assert!(state.moves[0].group_uids.is_none());
-        assert_eq!(state.moves[1].group_uids, Some(MovementGroupIds { source: 7, destination: 7 }));
+        assert_eq!(
+            state.moves[1].group_uids,
+            Some(MovementGroupIds {
+                source: 7,
+                destination: 7
+            })
+        );
         assert_eq!(state.partitions["acme"].movement, None);
     }
 }

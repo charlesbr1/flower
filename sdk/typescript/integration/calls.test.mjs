@@ -86,7 +86,8 @@ test(
       assert.equal(replay.readToken, wire.read_token);
     }
     assert.equal(deliveries.length, 2);
-    assert.equal(deliveries[0], deliveries[1]);
+    // The envelopes contain a bearer token. Keep failure diagnostics credential-free.
+    assert.ok(deliveries[0] === deliveries[1], "replay changed the request envelope");
     assert.equal(JSON.parse(deliveries[0]).idempotency_key, intent.idempotencyKey);
     assert.equal(await tips(), before + 7);
   },

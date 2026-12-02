@@ -9,6 +9,14 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./actions": {
+      "types": "./dist/actions.d.ts",
+      "import": "./dist/actions.js"
+    },
+    "./examples/mark-delivered": {
+      "types": "./dist/mark-delivered.d.ts",
+      "import": "./dist/mark-delivered.js"
     }
   },
   "types": "./dist/index.d.ts",

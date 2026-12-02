@@ -4,6 +4,7 @@ import argparse
 import datetime
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 import time
 
@@ -47,6 +48,13 @@ def main():
             live=archive.run("status","--endpoint",source.url(0))
             assert live["groups"]["root"]["live_lag_entries"]>=0
             assert len(archive.run("list"))==2
+            # Query offline so source availability cannot mask a stale archive.
+            age = archive.run("status")["age_ms"]
+            archive.run("status", "--max-age-ms", str(max(5000, age + 60000)))
+            stale = subprocess.run(archive.argv("status", "--max-age-ms", "0"),
+                                   env=archive.env, capture_output=True, text=True, timeout=30)
+            assert stale.returncode and json.loads(stale.stdout)["rpo_exceeded"]
+
         finally:
             source.stop()
         rotated=archive.run("rotate","--group","root")
@@ -62,7 +70,7 @@ def main():
         archive.run("restore","--plan",plan,"--member","1","--dir",member)
         archive.run("resume","--plan",plan,"--member","1","--dir",member)
         print(json.dumps({"selected_utc":iso,"positions":a["positions"],"rotation":rotated,
-                          "reseal_passes":passes,"resumed_member":1}))
+                          "reseal_passes":passes,"resumed_member":1,"rpo_alarm":True}))
 
 
 if __name__=="__main__":

@@ -264,10 +264,43 @@ async fn project_base(a: &Archive, r: &mut Record, s: &Slice) -> Result<()> {
     Ok(())
 }
 
+async fn available_edge<'a>(
+    a: &Archive,
+    entries: impl Iterator<Item = &'a IndexEntry>,
+    audited: &mut Audited,
+    gaps: &mut Vec<String>,
+) -> Option<String> {
+    for entry in entries {
+        let checked = async {
+            let r = a.record(entry.slot).await?;
+            if r.token() != entry.token {
+                return Err("publication changed during coverage scan".into());
+            }
+            audited.certified(a, &r).await
+        }
+        .await;
+        match checked {
+            Ok(()) => return Some(entry.token.clone()),
+            Err(e) => {
+                let reason = format!("{}: {e}", entry.token);
+                if !gaps.contains(&reason) {
+                    gaps.push(reason);
+                }
+            }
+        }
+    }
+    None
+}
+
 pub(super) async fn plan(a: &Archive, mut target: Target, peers: &Path, out: &Path) -> Result<()> {
     let mut records = Vec::new();
     let mut gaps = Vec::new();
+    let mut previous_slot = 0;
     for slot in a.store.slots().await.map_err(err)? {
+        if slot > previous_slot + 1 {
+            gaps.push(format!("missing slots {}..{}", previous_slot + 1, slot - 1));
+        }
+        previous_slot = slot;
         match a.record(slot).await {
             Ok(r) => records.push(IndexEntry::new(r)?),
             Err(e) => gaps.push(format!("slot {slot}: {e}")),
@@ -347,6 +380,9 @@ pub(super) async fn plan(a: &Archive, mut target: Target, peers: &Path, out: &Pa
     let timings = a
         .materialize(&selected, &plan.replacement, scratch.path())
         .await?;
+    let mut audited = Audited::default();
+    let oldest = available_edge(a, records.iter(), &mut audited, &mut gaps).await;
+    let latest = available_edge(a, records.iter().rev(), &mut audited, &mut gaps).await;
     a.store
         .write_plan(&plan.replacement.operation, &plan)
         .await
@@ -371,7 +407,7 @@ pub(super) async fn plan(a: &Archive, mut target: Target, peers: &Path, out: &Pa
         .and_then(|f| f.sync_all())
         .map_err(err)?;
     print(
-        json!({"requested":requested,"timings":timings,"resolved":resolved(&selected,plan.target.as_ref()),"gaps":gaps,"within_token":r.token(),"oldest":records[0].token(),"latest":records.last().unwrap().token(),"operation":plan.replacement.operation}),
+        json!({"requested":requested,"timings":timings,"resolved":resolved(&selected,plan.target.as_ref()),"gaps":gaps,"within_token":r.token(),"oldest":oldest,"latest":latest,"operation":plan.replacement.operation}),
     )
 }
 
@@ -438,10 +474,7 @@ pub(super) async fn status(
         prior_slot = slot;
         let checked = async {
             let r = a.record(slot).await?;
-            audited.record(a, &r).await?;
-            if r.component_versions.is_none() {
-                validate(a, &r).await?;
-            }
+            audited.certified(a, &r).await?;
             Ok::<_, String>(r)
         }
         .await;
@@ -543,6 +576,13 @@ impl Audited {
                 .await
                 .map_err(|e| format!("{} {}: {e}", seg.group, seg.object))?;
             self.remember(hash);
+        }
+        Ok(())
+    }
+    async fn certified(&mut self, a: &Archive, r: &Record) -> Result<()> {
+        self.record(a, r).await?;
+        if r.component_versions.is_none() {
+            validate(a, r).await?;
         }
         Ok(())
     }

@@ -71,6 +71,7 @@ def exercise(server, guest, root):
     assert views[2].name in detail and not receipt.exists()
     selected = archive.run("plan", "--latest", "--peers", peers, "--out", receipt)
     assert selected["resolved"]["token"] == middle
+    assert selected["oldest"] == first and selected["latest"] == middle, selected
     archive.run("verify", "--plan", receipt)
 
     # Restore the view and remove the middle publication itself. The first

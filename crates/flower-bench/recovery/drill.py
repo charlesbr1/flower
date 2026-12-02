@@ -10,6 +10,7 @@ import secrets
 import subprocess
 import shutil
 import tempfile
+import time
 
 from exercise import CLOCK, Members, bytes_below, command, until
 
@@ -188,7 +189,13 @@ def drill(args, root):
             until("lost reply has committed once", lambda: source.query("bank0", "counter", "balance") == 83)
             verify_bank(source, [83, 17])
             source.mutate("bank1", "put", {"id": "legitimate", "text": "audited entry"}, "legitimate")
-            before = target_token(archive.run("tick", "--endpoint", source.url(0)))
+            predelete = archive.run("tick", "--endpoint", source.url(0), "--clock-error-ms", "1")
+            # Two observations of an unchanged vector bound a real UTC plateau.
+            time.sleep(.10)
+            other = archive.run("tick", "--endpoint", source.url(0), "--clock-error-ms", "1")
+            assert predelete["positions"] == other["positions"]
+            utc_target = (predelete["observed_ms"][1] + other["observed_ms"][0]) // 2
+            before = target_token(other)
             deletion = source.mutate("bank0", "remove", "victim", "accidental-delete")
             deleting_position = f"g0@{deletion['position']}"
             after = target_token(archive.run("tick", "--endpoint", source.url(0)))
@@ -210,6 +217,19 @@ def drill(args, root):
     archive.run("list")
     archive.run("status")
     results = {}
+    if not args.named_only:
+        peers = root / "date-peers.json"
+        peers.write_text(json.dumps({str(i+1): f"127.0.0.1:{port}"
+                                    for i, port in enumerate(source.raft)}))
+        date = archive.run("plan", "--peers", peers, "--out", root/"date-plan",
+                           "--at-ms", str(utc_target))
+        assert date["resolved"]["positions"] == predelete["positions"]
+        rejected(archive.argv("plan", "--peers", peers, "--out", root/"ambiguous-plan",
+                              "--at-ms", "0"), archive.env, "uncertified UTC date")
+        rejected(archive.argv("plan", "--peers", peers, "--out", root/"missing-plan",
+                              "--token", "missing"), archive.env, "unavailable exact token")
+        assert not (root/"ambiguous-plan").exists() and not (root/"missing-plan").exists()
+        results["civil_time"] = dict(utc_ms=utc_target, resolved_positions=date["resolved"]["positions"])
     targets = [("named", ["--point", named], [100, 0], False, locations)]
     if not args.named_only:
         targets.extend([

@@ -315,6 +315,8 @@ def bench(args, root):
                 "create", "--endpoint", cluster.url(0), "--point", secrets.token_hex(16)))
             result["initial_base_ms"] = summary(samples.pop("initial_base"))["p50_ms"]
             result["initial_base_token"] = point["token"]
+            if "pin" in point:
+                result["pin"] = point["pin"]
             with (root / "collector.log").open("w") as log:
                 collector = subprocess.Popen(archive.argv("watch", "--endpoint", cluster.url(0),
                         "--interval-ms", str(args.archive_interval_ms), "--base-ms", str(args.base_ms)),
@@ -398,11 +400,17 @@ def bench(args, root):
                 until("archive resumed after storage outage", progress)
                 result["catchup_checked_ms"] = (CLOCK()-returned_at)*1000
             failure = CLOCK()
+            failure_utc_ms = time.time_ns() // 1_000_000
             cluster.stop()
             collector.terminate()
             collector.wait(timeout=10)
             status = archive.run("status")
             result["coverage_status"] = status
+            result["failure_utc_ms"] = failure_utc_ms
+            lo, hi = status["latest"]["observed_ms"]
+            result["latest_cut_age_at_failure_ms"] = [failure_utc_ms-hi, failure_utc_ms-lo]
+            result["targets_published_under_load"] = sum(
+                token != result["initial_base_token"] for token in status["admissible"])
             result["archive_bytes"] = bytes_below(archive.objects)
             destination = Members(args.server, root / "fresh", cluster.size, restored=True)
             plan = root / "plan.json"

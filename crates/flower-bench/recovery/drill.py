@@ -4,7 +4,6 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import http.client
 import json
-import os
 import socket
 from pathlib import Path
 import secrets
@@ -333,7 +332,7 @@ def main():
     parser.add_argument("--server", required=True, type=Path)
     parser.add_argument("--guest", required=True, type=Path)
     parser.add_argument("--out", type=Path)
-    parser.add_argument("--named-only", action="store_true", help="exercise the named-point milestone")
+    parser.add_argument("--named-only", action="store_true", help="exercise only named-point recovery")
     args = parser.parse_args()
     args.server, args.guest = args.server.resolve(strict=True), args.guest.resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="flower-drill-") as tmp:

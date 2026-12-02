@@ -193,7 +193,7 @@ pub struct Host {
     admission: Admission,
     settings: HostSettings,
     groups: RwLock<BTreeMap<Arc<str>, Hosted>>,
-    pub(crate) restored_receipts_until: Option<u64>,
+    pub(crate) has_restored_receipts: bool,
     pub(crate) check_native_transaction_receipts: bool,
     pub(crate) restore_receipt_floors: BTreeMap<String, u64>,
     restore: Option<RestoredDeployment>,
@@ -238,8 +238,8 @@ impl Host {
         Self::open_deployment(id, dir, runtimes, transport, settings, None).await
     }
 
-    /// Open with peer transport available but all scheduled work held until
-    /// the replacement deployment proves a quorum in every required group.
+    /// Hold a replacement's scheduled work until its caller has checked every
+    /// local image and, on first startup, opened the deployment through Raft.
     pub async fn open_deployment(
         id: NodeId,
         dir: &Path,
@@ -248,7 +248,7 @@ impl Host {
         settings: HostSettings,
         restore: Option<RestoredDeployment>,
     ) -> Result<Host, NodeError> {
-        let duties_enabled = restore.as_ref().is_none_or(|r| !r.founding);
+        let duties_enabled = restore.is_none();
         let (events, _) = broadcast::channel(64);
         let host = Host {
             id,
@@ -259,7 +259,7 @@ impl Host {
             admission: Admission::new(settings.admission.clone()),
             settings,
             groups: RwLock::new(BTreeMap::new()),
-            restored_receipts_until: None,
+            has_restored_receipts: false,
             check_native_transaction_receipts: restore.is_some(),
             restore_receipt_floors: BTreeMap::new(),
             restore,
@@ -324,7 +324,7 @@ impl Host {
             self.restore_receipt_floors = serde_json::from_slice(&floors)
                 .map_err(|e| NodeError::coded("transaction_history_unavailable", e))?;
         }
-        self.restored_receipts_until = (until > 0).then_some(until);
+        self.has_restored_receipts = until != 0;
         Ok(())
     }
 
@@ -579,7 +579,7 @@ impl Host {
         })
     }
 
-    /// Release a bootstrap hold after all required groups proved readiness.
+    /// Start scheduled work after verifying the local replacement and its opening.
     pub async fn enable_duties(&self) {
         let _changing = self.changing.lock().await;
         if self

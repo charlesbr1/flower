@@ -1,6 +1,6 @@
 use super::*;
 use flower_engine::catalog::PartitionStatus;
-use std::io::Write;
+use std::io::{Read, Write};
 
 #[derive(clap::Args, Debug, Serialize)]
 #[command(group(clap::ArgGroup::new("target").args(["point","token","latest","at_ms","at_utc"]).required(true)))]
@@ -36,7 +36,6 @@ pub(super) struct Slice {
 struct IndexEntry {
     slot: u64,
     token: String,
-    point: Option<String>,
     observed_from_ms: u64,
     observed_to_ms: u64,
     stable_utc: Option<(u64, u64)>,
@@ -46,12 +45,16 @@ struct IndexEntry {
 
 impl IndexEntry {
     fn new(record: Record) -> Result<Self> {
-        let targets: Vec<_> = record.groups.iter().map(|(g, c)| (g, &c.target)).collect();
+        // An applied index in one group incarnation identifies its catalog and membership.
+        let targets: Vec<_> = record
+            .groups
+            .values()
+            .map(|c| (&c.target.group, c.target.incarnation, c.target.index))
+            .collect();
         Ok(Self {
             cut: digest(&targets)?,
             token: record.token(),
             slot: record.slot,
-            point: record.point,
             observed_from_ms: record.observed_from_ms,
             observed_to_ms: record.observed_to_ms,
             stable_utc: record.stable_utc,
@@ -66,20 +69,11 @@ impl IndexEntry {
 
 fn select<'a>(records: &'a [IndexEntry], target: &Target) -> Result<&'a IndexEntry> {
     let latest = records.last().ok_or("no published recovery targets")?;
-    if target.latest {
-        return Ok(latest);
-    }
     if let Some(token) = &target.token {
         return records
             .iter()
             .find(|r| r.token() == token)
             .ok_or_else(|| format!("unavailable recovery token {token}"));
-    }
-    if let Some(point) = &target.point {
-        return records
-            .iter()
-            .find(|r| r.point.as_ref() == Some(point))
-            .ok_or_else(|| format!("unknown point {point}"));
     }
     let at = match (&target.at_utc, target.at_ms) {
         (Some(t), None) => utc_ms(t)?,
@@ -447,11 +441,96 @@ async fn prepare(
     Ok((selected, plan, timings))
 }
 
+fn requested_slice(target: &Target, groups: &BTreeMap<String, Component>) -> Result<Option<Slice>> {
+    target
+        .before
+        .as_ref()
+        .or(target.through.as_ref())
+        .map(|text| {
+            let (group, index) = text.split_once('@').ok_or("expected group@index")?;
+            let i: u64 = index.parse().map_err(err)?;
+            let tip = groups
+                .get(group)
+                .ok_or_else(|| format!("{group}: group absent from target"))?
+                .target
+                .index;
+            if i > tip {
+                return Err(format!(
+                    "{group}: entry {i} is beyond the archived target {tip}"
+                ));
+            }
+            let through = if target.before.is_some() {
+                i.checked_sub(1).ok_or("no position before index zero")?
+            } else {
+                i
+            };
+            Ok::<_, String>(Slice {
+                group: group.into(),
+                through,
+            })
+        })
+        .transpose()
+}
+
+fn read_document(path: &Path) -> Result<Vec<u8>> {
+    const LIMIT: u64 = 16 << 20;
+    let meta = std::fs::metadata(path).map_err(err)?;
+    if !meta.is_file() || meta.len() > LIMIT {
+        return Err(format!(
+            "{}: expected a regular file of at most 16 MiB",
+            path.display()
+        ));
+    }
+    let file = std::fs::File::open(path).map_err(err)?;
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(LIMIT + 1).read_to_end(&mut bytes).map_err(err)?;
+    if bytes.len() as u64 > LIMIT {
+        return Err(format!(
+            "{}: document exceeded 16 MiB while reading",
+            path.display()
+        ));
+    }
+    Ok(bytes)
+}
+
+fn parse_peers(bytes: &[u8]) -> Result<BTreeMap<u64, String>> {
+    let value = flower_crypto::jwt::parse_json(bytes)
+        .map_err(|e| format!("invalid peers JSON: {}", e.root_cause()))?;
+    let Value::Object(entries) = value else {
+        return Err("expected a peer map".into());
+    };
+    let mut peers = BTreeMap::new();
+    for (name, value) in entries {
+        let id = name
+            .parse::<u64>()
+            .map_err(|_| format!("invalid peer ID {name}"))?;
+        let Value::String(addr) = value else {
+            return Err(format!("peer {id}: expected a socket address"));
+        };
+        if peers.insert(id, addr).is_some() {
+            return Err(format!("duplicate peer ID {id}"));
+        }
+    }
+    Ok(peers)
+}
+
 pub(super) async fn plan(a: &Archive, mut target: Target, peers: &Path, out: &Path) -> Result<()> {
+    match out.symlink_metadata() {
+        Ok(_) => return Err(format!("{}: plan output already exists", out.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        Err(e) => return Err(err(e)),
+    }
+    let parent = out
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let peers = parse_peers(&read_document(peers)?)?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(err)?;
     let mut records = Vec::new();
     let mut gaps = Vec::new();
     let mut previous_slot = 0;
-    for slot in a.store.slots().await.map_err(err)? {
+    let slots = a.store.slots().await.map_err(err)?;
+    for &slot in &slots {
         if slot > previous_slot + 1 {
             gaps.push(format!("missing slots {}..{}", previous_slot + 1, slot - 1));
         }
@@ -469,14 +548,23 @@ pub(super) async fn plan(a: &Archive, mut target: Target, peers: &Path, out: &Pa
         target.through = Some(suffix.into());
         target.token = Some(token.into());
     }
-    let (r, record_digest) = if target.latest {
+    let mut audited = Audited::default();
+    let (r, record_digest) = if let Some(name) = &target.point {
+        match a.bound_point(name).await? {
+            Some(pair) => pair,
+            None => a
+                .legacy_point(name, &slots)
+                .await?
+                .ok_or_else(|| format!("unknown point {name}"))?,
+        }
+    } else if target.latest {
         let mut found = None;
         for entry in records.iter().rev() {
             let (r, hash) = a.bound_record(entry.slot).await?;
             if r.token() != entry.token {
                 return Err("publication changed during latest search; retry".into());
             }
-            match Audited::default().certified(a, &r).await {
+            match audited.certified(a, &r).await {
                 Ok(_) => {
                     found = Some((r, hash));
                     break;
@@ -494,26 +582,7 @@ pub(super) async fn plan(a: &Archive, mut target: Target, peers: &Path, out: &Pa
         pair
     };
     verify_witness(a, &r).await?;
-    let slice = target
-        .before
-        .as_ref()
-        .or(target.through.as_ref())
-        .map(|text| {
-            let (group, index) = text.split_once('@').ok_or("expected group@index")?;
-            let i: u64 = index.parse().map_err(err)?;
-            let through = if target.before.is_some() {
-                i.checked_sub(1).ok_or("no position before index zero")?
-            } else {
-                i
-            };
-            Ok::<_, String>(Slice {
-                group: group.into(),
-                through,
-            })
-        })
-        .transpose()?;
-    let peers: BTreeMap<u64, String> =
-        serde_json::from_slice(&std::fs::read(peers).map_err(err)?).map_err(err)?;
+    let slice = requested_slice(&target, &r.groups)?;
     let build = |route| {
         prepare(
             a,
@@ -535,13 +604,8 @@ pub(super) async fn plan(a: &Archive, mut target: Target, peers: &Path, out: &Pa
         }
         Err(e) => return Err(e),
     };
-    let mut audited = Audited::default();
     let oldest = available_edge(a, records.iter(), &mut audited, &mut gaps).await;
     let latest = available_edge(a, records.iter().rev(), &mut audited, &mut gaps).await;
-    a.store
-        .write_plan(&plan.replacement.operation, &plan)
-        .await
-        .map_err(err)?;
     let locator = Locator {
         version: 1,
         generation: a.generation.clone(),
@@ -549,11 +613,6 @@ pub(super) async fn plan(a: &Archive, mut target: Target, peers: &Path, out: &Pa
         digest: digest(&plan)?,
     };
     let bytes = serde_json::to_vec_pretty(&locator).map_err(err)?;
-    let parent = out
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(err)?;
     temp.write_all(&bytes).map_err(err)?;
     temp.as_file().sync_all().map_err(err)?;
     temp.persist_noclobber(out).map_err(err)?;
@@ -561,16 +620,24 @@ pub(super) async fn plan(a: &Archive, mut target: Target, peers: &Path, out: &Pa
     std::fs::File::open(parent)
         .and_then(|f| f.sync_all())
         .map_err(err)?;
+    // Reserve the locator before publishing. An uncertain store response then
+    // leaves the operator the exact identity to verify.
+    a.store
+        .write_plan(&plan.replacement.operation, &plan)
+        .await
+        .map_err(|e| {
+            format!(
+                "could not confirm plan publication: {e}; verify the locator at {}",
+                out.display()
+            )
+        })?;
     print(
         json!({"requested":requested,"route":plan.projection.as_ref().map(|p| &p.route),"timings":timings,"resolved":resolved(&selected,plan.target.as_ref()),"gaps":gaps,"within_token":r.token(),"oldest":oldest,"latest":latest,"operation":plan.replacement.operation}),
     )
 }
 
 pub(super) async fn apply(a: &Archive, path: &Path, dest: Option<(u64, &Path)>) -> Result<()> {
-    if std::fs::metadata(path).map_err(err)?.len() > 16 << 20 {
-        return Err("oversized plan".into());
-    }
-    let bytes = std::fs::read(path).map_err(err)?;
+    let bytes = read_document(path)?;
     let plan: Plan = if bytes.starts_with(flower_crypto::aead::STREAM_MAGIC) {
         let key = BackupKey::open(&a.keystore, a.kek).map_err(err)?;
         serde_json::from_slice(&key.open_sealed(&bytes).map_err(err)?).map_err(err)?
@@ -628,7 +695,8 @@ pub(super) async fn apply(a: &Archive, path: &Path, dest: Option<(u64, &Path)>) 
 /// Use the earliest possible observation to bound data loss. A clock rollback
 /// on the collector or an operator clock behind the observation cannot attest
 /// that the archive meets its freshness objective.
-fn coverage_age(start: u64, end: u64, uncertainty: u64, now: u64) -> Result<u64> {
+fn coverage_age(start: u64, end: u64, uncertainty: Option<u64>, now: u64) -> Result<u64> {
+    let uncertainty = uncertainty.ok_or("collector supplied no UTC clock error bound")?;
     if end < start || now < end.saturating_sub(uncertainty) {
         return Err("UTC clocks disagree with the recovery observation".into());
     }
@@ -682,7 +750,7 @@ pub(super) async fn status(
         Some(r) => match coverage_age(
             r.observed_from_ms,
             r.observed_to_ms,
-            r.clock_error_ms.unwrap_or(0),
+            r.clock_error_ms,
             inspected_at,
         ) {
             Ok(ms) => (Some(ms), None),
@@ -882,9 +950,14 @@ pub(super) async fn verify_witness(a: &Archive, r: &Record) -> Result<()> {
 fn utc_ms(s: &str) -> Result<u64> {
     let t = chrono::DateTime::parse_from_rfc3339(s)
         .map_err(|_| "use an RFC 3339 timestamp with Z or an explicit UTC offset")?;
-    if t.timestamp_subsec_nanos() >= 1_000_000_000
-        || !t.timestamp_subsec_nanos().is_multiple_of(1_000_000)
-    {
+    // Chrono discards digits beyond nanoseconds when parsing RFC 3339.
+    let extra_precision = s.split_once('.').is_some_and(|(_, tail)| {
+        tail.bytes()
+            .take_while(u8::is_ascii_digit)
+            .skip(3)
+            .any(|b| b != b'0')
+    });
+    if extra_precision || t.timestamp_subsec_nanos() >= 1_000_000_000 {
         return Err("unsupported leap second or sub-millisecond precision".into());
     }
     t.timestamp_millis()
@@ -919,8 +992,7 @@ mod tests {
             unreachable!()
         };
         let archive = Archive::open(&args).unwrap();
-        // The previous certificate checked coordinator rows only. A missing
-        // root exposes a skipped cross-protocol receipt drill.
+        // A coordinator-only certificate still requires a valid root image.
         let record: Record = serde_json::from_value(serde_json::json!({
             "version": 1, "slot": 0, "generation": args.generation,
             "observed_from_ms": 1, "observed_to_ms": 2, "groups": {}, "witness": {},
@@ -942,7 +1014,6 @@ mod tests {
         IndexEntry {
             slot,
             token: format!("token-{slot}"),
-            point: None,
             observed_from_ms: from,
             observed_to_ms: to,
             stable_utc: None,
@@ -999,12 +1070,38 @@ mod tests {
 
     #[test]
     fn recovery_age_alarm_accounts_for_uncertainty_and_clock_rollback() {
-        assert_eq!(coverage_age(100, 110, 0, 130).unwrap(), 30);
-        assert_eq!(coverage_age(100, 110, 5, 130).unwrap(), 35);
-        assert_eq!(coverage_age(100, 110, 5, 105).unwrap(), 10);
-        assert!(coverage_age(100, 110, 5, 104).is_err());
-        assert!(coverage_age(110, 100, 0, 130).is_err());
-        assert!(coverage_age(100, 110, 0, 99).is_err());
+        assert!(coverage_age(100, 110, None, 130).is_err());
+        assert_eq!(coverage_age(100, 110, Some(0), 130).unwrap(), 30);
+        assert_eq!(coverage_age(100, 110, Some(5), 130).unwrap(), 35);
+        assert_eq!(coverage_age(100, 110, Some(5), 105).unwrap(), 10);
+        assert!(coverage_age(100, 110, Some(5), 104).is_err());
+        assert!(coverage_age(110, 100, Some(0), 130).is_err());
+        assert!(coverage_age(100, 110, Some(0), 99).is_err());
+    }
+
+    #[test]
+    fn operator_documents_are_bounded_regular_files() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(read_document(dir.path()).is_err());
+        let path = dir.path().join("peers.json");
+        std::fs::write(&path, b"{}").unwrap();
+        assert_eq!(read_document(&path).unwrap(), b"{}");
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len((16 << 20) + 1)
+            .unwrap();
+        assert!(read_document(&path).is_err());
+    }
+
+    #[test]
+    fn peer_map_requires_one_address_per_logical_member() {
+        assert_eq!(
+            parse_peers(br#"{"2":"127.0.0.1:8123"}"#).unwrap()[&2],
+            "127.0.0.1:8123"
+        );
+        assert!(parse_peers(br#"{"2":"a","2":"b"}"#).is_err());
+        assert!(parse_peers(br#"{"2":"a","02":"b"}"#).is_err());
+        assert!(parse_peers(br#"{"2":1}"#).is_err());
     }
 
     #[test]
@@ -1014,6 +1111,8 @@ mod tests {
             utc_ms("2026-10-25T02:30:00+01:00").unwrap()
         );
         assert_eq!(utc_ms("1970-01-01T00:00:00.001Z").unwrap(), 1);
+        assert!(utc_ms("1970-01-01T00:00:00.00100000001Z").is_err());
+        assert_eq!(utc_ms("1970-01-01T00:00:00.00100000000Z").unwrap(), 1);
         assert!(utc_ms("2026-10-25T02:30:00").is_err());
         assert!(utc_ms("2026-10-25T02:30:00.000001Z").is_err());
     }

@@ -4,14 +4,31 @@ The operator selects a named point, a certified UTC instant, an inclusive group 
 
 ## Release acceptance
 
-Runtime `168654b459ee4ac155ac26930adc96f62c3012ed` was built in release mode. The primary exercise used a signed S3 service on loopback with root and two data groups, including a group on a voter subset. A relay dropped the original transfer response after the server committed. The source directories were deleted before either replacement was planned. Each row below used three fresh processes. Account reads entered through different members.
+Runtime `6ff202894eab01fa4ff4e5b4dd6f86358af74a6e` was built in release mode. The primary exercise used a signed S3 service on loopback with root and two data groups, including a group on a voter subset. A relay dropped the original transfer response after the server committed. The source directories were deleted before either replacement was planned. Each row below used three fresh processes. Account reads entered through different members.
 
 | Requested target | Document | Legitimate audit write | Before retry | After the same key | After a new transfer |
 |---|---|---|---|---|---|
-| Before deletion at g0@13 | Original content | Present | 83 / 17 | 83 / 17, duplicate | 81 / 19 |
-| Through deletion at g0@13 | Absent | Present | 83 / 17 | 83 / 17, duplicate | 81 / 19 |
+| Before deletion at g0@14 | Original content | Present | 83 / 17 | 83 / 17, duplicate | 81 / 19 |
+| Through deletion at g0@14 | Absent | Present | 83 / 17 | 83 / 17, duplicate | 81 / 19 |
 
 The confirmed source transfer and both retries returned the same two amounts. The fresh transfers each returned HTTP 200. The [machine-readable review results](review.json) include the group vectors and the receipts.
+
+## Operator and storage regressions
+
+| Scenario | Verified outcome |
+|---|---|
+| An operator retries a named point after a lost response | A sealed name binding identifies the slot and exact manifest. An unrelated damaged slot leaves that point accessible. A missing or reused bound slot cannot move its name to a later cut. |
+| Two planners use the same local filename | One locator and one remote plan are published. An occupied filename preserves the original and creates no remote object. A delayed or uncertain publication can be checked using its reserved locator. |
+| Uncertain time or ambiguous replacement input | An entry beyond the archive and a sub-millisecond instant are rejected. An undeclared UTC error bound cannot satisfy a recovery-age alarm. Duplicate voter IDs are rejected before materialization. |
+| Interrupted or concurrent historical backup maintenance | Expiration and bounded resealing coordinate on each source manifest. A successor remains restorable after an interrupted cleanup. A manifest-only base can rotate, and an incorrect or superseded KEK leaves escrow unchanged. |
+| Restart of a previously opened replacement | A missing or foreign local voter image keeps HTTP and scheduled work closed. Resuming an interrupted member install preserves files outside its private staging tree. |
+| A partition moves again immediately after recovery | A cut before cutover retains source authority and permits the next move to the same destination. A source already thawed during abort also accepts the new move. |
+| Group retirement follows an unkeyed commit | The sealed group keeps its coordinator until replicated collection. After source loss a new replacement replays the original keyed transfer and confirms a fresh transfer. |
+| An ordinary key is reused after collection and a router clock rolls back | The historical coordinator's replicated binding identifies the current transaction. The first outcome was [1,1], the next was [2,2], and the retry returned [2,2] without another debit. |
+
+The archive collector shares its S3 connection pool across group prefixes and the watch loop reuses its HTTP client. For overlapping surveys the collector tracks five transaction phases per side with bounded per-phase state. A 16 MiB budget bounds the retained identities and phase records. The dependency check matched the pairwise oracle on 27,000 three-event schedules. Live keyed lookup walks the retained placement history once. The performance tables below identify the revision used for each measurement.
+
+The local SQL integration restored a distributed UPDATE and DELETE, reconnected two LEFT JOIN watches and returned the original row counts [2,2] on retry. A new DELETE affected two rows. The [machine-readable results](review.json) identify the exact integration build.
 
 ## Findings and regression coverage
 
@@ -20,7 +37,7 @@ The confirmed source transfer and both retries returned the same two amounts. Th
 | Retained Raft entries and archived entries each covered only part of a gap | The collector joins contiguous ranges from the same incarnation. The reconstructed bytes match the control with the entire range retained. |
 | A concurrent upload could reseal the same digest under the same object name | Conditional creation preserves the winning object on retries. The local and S3 tests include single PUT, multipart promotion, and a lost upload acknowledgement. |
 | Key retirement could pass an upload that had already sealed with the old DEK | A store-visible intent spans a complete backup operation. Retirement closes superseded versions, checks outstanding writes and then inventories stored objects. Delayed historical views, unpublished manifests, distributed appends and stale escrow copies were exercised. An abandoned intent can be reclaimed offline after the writers have stopped. The CLI refused an invalid request and preserved unrelated objects. |
-| Recovery could start with a different operation’s or voter’s Raft journal | An installed member checks the durable journal binding before replay. A prior unbound journal requires a verifiable local snapshot. A compatible restart and the foreign journal case were exercised with real processes. |
+| Recovery could start with a different operation’s or voter’s Raft journal | An installed member checks the durable journal binding before replay. A prior unbound journal requires a matching snapshot and the original intact voter volume. A compatible restart and the foreign journal case were exercised with real processes. |
 | SIGKILL after the founder persisted genesis left all candidates disabled | The founder can resume its initial election and waits for a quorum before opening. The process test killed it at the durable boundary and recovered a three-process deployment. |
 | Rejected or repeated Raft proposals could appear as decision or cutover boundaries | Offline timeline and slicing use native apply results. Targeted tests included a stale batch, an unknown transaction, repeated decisions, same-batch catalog retries and a repeated freeze. |
 | UTC selection overlooked a later observation starting earlier than the previous survey’s finish | An interval that exceeds the collectors’ clock uncertainties returns an ambiguity diagnostic. Explicit tokens remain usable. |
@@ -38,13 +55,13 @@ The confirmed source transfer and both retries returned the same two amounts. Th
 | before cutover | 15 / 17 / 8 | 83 / 17 | g1, epoch 1 |
 | after cutover | 16 / 17 / 8 | 83 / 17 | g0, epoch 2 |
 
-Each replacement served fresh reads, checked the owner and epoch, and committed a new transfer. The disk-full, client-device, timer, queue and SQL integration records from earlier revisions are preserved in the [original acceptance results](acceptance.json). The transaction/placement and archive drills above exercise the paths changed by this review.
+Each replacement served fresh reads, checked the owner and epoch, and committed a new transfer. The disk-full, client-device, timer and queue records from earlier revisions are preserved in the [original acceptance results](acceptance.json). The transaction/placement and archive drills above exercise the paths changed by this review.
 
 ## Availability and compatibility
 
 An unproved historical group removal can leave too little evidence to identify a live caller key. A plan or transaction that depends on that missing history reports a refusal. Recover an earlier certified target retaining that group, or reestablish its quorum when the group still exists. Moved keys whose older epochs were already certified by a restore can continue through the remaining healthy owners. External actions that already took place still require application-level reconciliation.
 
-The backup store must preserve the empty key-use and retirement objects as well as ciphertext. Upgrade all writers before overlapping key retirement with backup, distribute one authoritative escrow per group and drain outstanding requests before reclaiming abandoned intents. Each active backup operation adds one intent creation, one fence lookup and one intent removal. The stored per-operation counts are independent of wall-clock benchmark results.
+The backup store must preserve the empty key-use and retirement objects as well as ciphertext. Upgrade all writers before overlapping key retirement with backup, distribute one authoritative escrow per group and drain outstanding requests before reclaiming abandoned intents. Each protected publication creates an intent, checks the version fence and releases the intent after confirmation. A named base also persists its name binding. Expiring or resealing a historical manifest uses a separate reservation. The stored per-operation counts are independent of wall-clock benchmark results.
 
 ## Reproduction
 
@@ -67,4 +84,4 @@ The [performance tables](report.md) and [raw observations](observations.jsonl) c
 | Continuous archive and prefix selection | `fc3ff42ec66da5a74842e13a0c55a45a784b3b71` |
 | Operator recovery | `0cda0769ed1aaeda7a39b9f6caafcca2155f168a` |
 | Earlier integrated acceptance | `348cc242bc710e19e677590ba3d0b05e37e13f44` |
-| Reviewed runtime | `168654b459ee4ac155ac26930adc96f62c3012ed` |
+| Reviewed runtime | `6ff202894eab01fa4ff4e5b4dd6f86358af74a6e` |

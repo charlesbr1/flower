@@ -233,7 +233,13 @@ pub struct DrainOutcome {
     pub refusal: Option<String>,
 }
 
-fn receipt_drain_refusal(read: &ReadTxn) -> Result<Option<&'static str>> {
+/// A sealed group cannot start another coordinator or prepare. Before dropping
+/// its log, retain the decisions that explain commit tombstones on other groups.
+pub fn sealed_retirement_refusal(read: &ReadTxn) -> Result<Option<&'static str>> {
+    receipt_drain_refusal(read, true)
+}
+
+fn receipt_drain_refusal(read: &ReadTxn, retain_commits: bool) -> Result<Option<&'static str>> {
     use crate::storage::{
         SnapshotTable,
         keys::{decode_record_suffix, encode_db},
@@ -265,6 +271,11 @@ fn receipt_drain_refusal(read: &ReadTxn) -> Result<Option<&'static str>> {
                 }
                 if !record.complete {
                     return Ok(Some("unfinished coordinator; wait for the resolver"));
+                }
+                if retain_commits && record.decision == Some(Decision::Commit) {
+                    return Ok(Some(
+                        "committed coordinator history; wait for history collection and retry the same removal operation",
+                    ));
                 }
             }
         }
@@ -662,7 +673,7 @@ impl crate::engine::Engine {
                             uid: *uid,
                             revision: *revision,
                             position,
-                            refusal: receipt_drain_refusal(&staged.read())
+                            refusal: receipt_drain_refusal(&staged.read(), false)
                                 .map_err(Failure::from)?
                                 .map(str::to_owned),
                         };

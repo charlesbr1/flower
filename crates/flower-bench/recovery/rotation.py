@@ -9,7 +9,7 @@ import tempfile
 import time
 
 from drill import Archive
-from exercise import Members, command
+from exercise import Members
 
 
 def main():

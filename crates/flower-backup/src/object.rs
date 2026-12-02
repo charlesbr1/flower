@@ -196,6 +196,16 @@ impl BackupKey {
         self.lock()?.versions()
     }
 
+    /// Confirm the supplied KEK before mutating shared archive coordination state.
+    pub(crate) fn authenticated_current(&self) -> Result<u32, CryptoError> {
+        let store = self.lock()?;
+        let current = store.current()?;
+        if current != 0 {
+            store.get(current)?;
+        }
+        Ok(current)
+    }
+
     /// The current version for new writes.
     pub fn current(&self) -> Result<u32, CryptoError> {
         self.lock()?.current()

@@ -167,12 +167,14 @@ test(
     assert.equal(proxy.duplicateCount, 1);
     diagnostic(t, "lost receipt and two tabs", effects, proxy);
     await assertNoSecrets(a);
+    const args = { parcel, intent: first.receipt.value.intent };
+    const otherOwner = await routes(tokens.karim).mutate(method, args, { idempotencyKey: key });
+    assert.equal(otherOwner.ok, false);
+    assert.equal(otherOwner.error.code, "identity_conflict");
+    assert.equal(await count(parcel), 1);
     // Positive control: same payload, different request ID, assignment restored.
     // This would have been two effects even though the business proof is identical.
-    await call(routes(tokens.actionRenewed), "mutate", method, {
-      parcel,
-      intent: first.receipt.value.intent,
-    });
+    await call(routes(tokens.actionRenewed), "mutate", method, args);
     assert.equal(await count(parcel), 2);
     t.diagnostic("positive control: two distinct executions of the identical gesture count as 2");
   },

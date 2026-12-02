@@ -16,3 +16,4 @@ export type {
   Origin,
   ReadToken,
 } from "./protocol.js";
+export type { WatchOptions, WatchSnapshot, WatchSubscription } from "./watch.js";

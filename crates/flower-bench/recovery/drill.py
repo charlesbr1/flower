@@ -17,7 +17,7 @@ from exercise import CLOCK, Members, bytes_below, command, until
 
 
 class Archive:
-    def __init__(self, binary, root, env):
+    def __init__(self, binary, root, env, backup_url=None):
         self.binary = str(binary)
         self.root = root
         self.env = env
@@ -26,10 +26,12 @@ class Archive:
         self.key = root / "archive.keys"
         self.objects = root / "objects"
         self.kek.write_bytes(secrets.token_bytes(32))
-        self.objects.mkdir()
+        self.store_args = ["--backup-url", backup_url] if backup_url else ["--backup-dir", self.objects]
+        if not backup_url:
+            self.objects.mkdir()
 
     def argv(self, *args):
-        return [self.binary, "recovery", "--backup-dir", self.objects, "--keystore", self.key,
+        return [self.binary, "recovery", *self.store_args, "--keystore", self.key,
                 "--kek-file", self.kek, "--generation", self.generation, *args]
 
     def run(self, *args):

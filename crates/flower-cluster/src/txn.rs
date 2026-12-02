@@ -570,6 +570,19 @@ impl Host {
         let Some(record) = receipt.filter(|r| now_ms() < restored_until(r)) else {
             return Ok(None);
         };
+        self.authorize_coordinator_retry(&record, steps, options)
+            .await?;
+        let mut response = answer_of(&record)?;
+        response.duplicate = true;
+        Ok(Some(response))
+    }
+
+    async fn authorize_coordinator_retry(
+        &self,
+        record: &CoordinatorRecord,
+        steps: &[MultiStep],
+        options: &MutationOptions,
+    ) -> Result<(), NodeError> {
         let mut named = vec![None; steps.len()];
         for p in &record.participants {
             for db in &p.dbs {
@@ -594,14 +607,11 @@ impl Host {
                 "transaction key belongs to different databases",
             ));
         }
-        self.authorize_restored_steps(steps.iter().enumerate(), options)
-            .await?;
-        let mut response = answer_of(&record)?;
-        response.duplicate = true;
-        Ok(Some(response))
+        self.authorize_retry_steps(steps.iter().enumerate(), options)
+            .await
     }
 
-    async fn authorize_restored_steps<'a>(
+    async fn authorize_retry_steps<'a>(
         &self,
         steps: impl Iterator<Item = (usize, &'a MultiStep)>,
         options: &MutationOptions,
@@ -706,7 +716,7 @@ impl Host {
                     })
                     .await?;
                 if let Some(local) = local {
-                    self.authorize_restored_steps(steps.iter().enumerate().skip(1), options)
+                    self.authorize_retry_steps(steps.iter().enumerate().skip(1), options)
                         .await?;
                     let decided = crate::node::Decided::Replayed(local.result, local.committed);
                     return coordinator
@@ -715,6 +725,12 @@ impl Host {
                 }
             }
             if let Some(record) = record {
+                if self.check_native_transaction_receipts {
+                    // The native coordinator keys by caller bytes. It can hold
+                    // a transaction of another database that now routes here.
+                    self.authorize_coordinator_retry(&record, steps, options)
+                        .await?;
+                }
                 let mut response = self.finish_coordination(&coordinator_group, record).await?;
                 response.duplicate = true;
                 return Ok(response);

@@ -75,6 +75,13 @@ def exercise(server, guest, root, local_first, legacy_server=None):
                 step["args"]["name"] = "unrelated"
             saved = restored.api("/v1/transaction", unrelated)
             assert saved["value"] == [-1, 1] and not saved.get("duplicate")
+            wrong_steps = dict(unrelated, steps=[*unrelated["steps"], dict(unrelated["steps"][0], db="bank0")])
+            try:
+                restored.api("/v1/transaction", wrong_steps)
+            except RuntimeError as err:
+                assert "idempotency_mismatch" in str(err), err
+            else:
+                raise AssertionError("coordinator replay accepted a different step list")
         reply = restored.transfer("carry", 7)
         assert reply["duplicate"] and reply["value"] == first["value"], (reply, first)
         assert (reply["revision"], reply["position"]) == (first["revision"], first["position"])

@@ -5,11 +5,13 @@ Read plans and scoped endpoints use the invocation's pinned snapshot, staged
 writes, access policies and fuel. Write plans run inside a mutation of the
 module that declares them.
 
-`SqlQuery` and `SqlEndpoint` accept `FlowerType` parameter objects, including
-`Value`. Their `explain_typed` methods return the access path and resource
-ceilings in a `SqlExplain`, with the full response in `raw`. Parser diagnostics
-report zero-based UTF-8 byte offsets with an exclusive `end_byte`. An error
-at end of input has an empty span. Evaluator budget errors identify the
+Named plans declare a closed parameter object or use `()` for no parameters.
+A scoped endpoint also accepts a dynamic `Value` object at execution.
+Read plans and endpoints offer `explain_typed`, which returns the access path
+and resource ceilings in a `SqlExplain`, with the full response in `raw`.
+When a parser diagnostic identifies a location, it reports zero-based UTF-8
+byte offsets with an exclusive `end_byte`. An end-of-input span is empty.
+Statement-size and token-count errors have no span. Evaluator budget errors identify the
 exhausted dimension in `details.budget`.
 
 ## Indexed writes inside a Rust mutation
@@ -108,8 +110,9 @@ callback effects. Rolling back a nested call also restores the pending trigger
 and retention work for writes that preceded it. Selection sees earlier writes
 in the same mutation. A missing key or empty index bucket registers a read
 dependency for conflict detection.
-Each row goes through ordinary write admission, field policy, validation and
-index maintenance. Untargeted hidden fields retain their stored values.
+Each target goes through the operation’s ordinary admission and index
+maintenance. UPDATE checks field policies and validates the resulting row.
+Untargeted hidden fields retain their stored values.
 
 Candidates count physical committed and staged entries, including hidden rows
 and entries shadowed by the overlay. The fourth argument bounds distinct
@@ -308,8 +311,8 @@ The planner extracts field/literal or field/parameter equality from required
 does not select an access path. Every candidate still passes the full predicate
 after redaction, and sorting/limiting stays in logical value order.
 
-1. A whole-key equality selects a point lookup when logical equality matches
-   canonical byte equality. Scalar strings/enums, booleans and numbers qualify,
+1. For SELECT, a whole-key equality selects a point lookup by encoded key.
+   Scalar strings/enums, booleans and numbers qualify,
    as do tuples of those types. Decimal keys, including decimal tuple elements,
    keep the scan path because distinct strings such as `"07"` and `"7"` compare
    equal numerically. A staged replacement/deletion takes precedence over the
@@ -320,6 +323,11 @@ after redaction, and sorting/limiting stays in logical value order.
    empty result. This coverage proof works for optional/nullable fields too:
    missing or null components cannot satisfy their required equality. A partial
    prefix is not sufficient, even if the trailing schema fields are required.
+   Numeric reads probe one physical encoding. Signed zeros can occupy different
+   keys or index buckets even though they compare equal. With the default JSON
+   decoder, distinct primary keys can also decode to the same nonzero number.
+   A numeric equality read can therefore omit a row a full scan would match.
+   Write plans require the stricter proof described above.
 3. Point lookups take priority. When several complete equality indexes qualify,
    the index name breaks ties deterministically, independently of catalog order.
    SQL considers indexes with at most 64 components. Otherwise it selects the
@@ -423,8 +431,10 @@ order.
   An input-gathering budget failure conservatively charges the plan's full work
   ceiling: a partially decoded scan cannot be retried for free by catching it.
 - Maximum declarations are 10,000 candidates, 64MiB and 10,000,000 work units.
-  `SQL_BUDGET` fails the statement without returning partial rows. Syntax/binding
-  failures use `SQL_INVALID`; parameter contract failures use `INVALID_ARGUMENT`.
+  `SQL_BUDGET` fails the statement without returning partial rows. Invalid
+  syntax or binding in a named plan rejects deployment with `invalid_manifest`.
+  At a request-time endpoint these failures use `SQL_INVALID`. Parameter
+  contract failures use `INVALID_ARGUMENT`.
 
 Full scans record a whole-collection dependency. Point lookups record the exact
 key, including absence. Equality reads record the whole index bucket plus every
@@ -441,7 +451,8 @@ deletions at the same pinned snapshot as the rest of the invocation.
 
 Implementation locations: `flower-sdk/src/sql.rs` declares handles and manifests;
 `flower-sql` parses, binds, explains and evaluates; `flower-engine/src/host/sql.rs`
-executes reads; the engine manifest loader rebinds at deployment.
+executes reads and `host/sql/write.rs` stages writes. The engine manifest loader
+rebinds named plans at deployment.
 
 ## Compatibility and deployment
 

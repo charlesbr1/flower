@@ -5,7 +5,7 @@ use futures::{StreamExt, TryStreamExt, stream};
 
 use super::*;
 
-const FANOUT: usize = 4;
+pub(super) const FANOUT: usize = 4;
 type Probes = BTreeMap<String, RecoveryProbe>;
 
 pub(super) async fn probe(client: &FlowerClient, name: &str) -> Result<RecoveryProbe> {

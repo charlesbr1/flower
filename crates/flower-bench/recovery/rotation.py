@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Exercise the operator's key rotation, UTC selection and resume commands."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import datetime
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 from pathlib import Path
 import subprocess
@@ -10,6 +12,32 @@ import time
 
 from drill import Archive
 from exercise import Members
+
+
+def check_slow_status(archive, observation_ms):
+    """The freshness alarm includes the time spent waiting for live probes."""
+    deadline_ms = time.time_ns() // 1_000_000 + 900
+    limit = deadline_ms - observation_ms
+
+    class SlowProbe(BaseHTTPRequestHandler):
+        def do_POST(self):
+            time.sleep(max(0, deadline_ms - time.time_ns() // 1_000_000) / 1000 + 0.05)
+            self.send_error(400, "live group unavailable")
+
+        def log_message(self, *args):
+            pass
+
+    with HTTPServer(("127.0.0.1", 0), SlowProbe) as server, ThreadPoolExecutor(1) as pool:
+        server.timeout = 10
+        endpoint = f"http://127.0.0.1:{server.server_port}"
+        call = pool.submit(subprocess.run, archive.argv("status", "--endpoint", endpoint,
+                           "--max-age-ms", str(limit)), env=archive.env, text=True,
+                           capture_output=True, timeout=20)
+        server.handle_request()
+        result = call.result()
+    report = json.loads(result.stdout)
+    assert report["groups"]["root"]["blocked"], report
+    assert result.returncode and report["rpo_exceeded"] and report["age_ms"] > limit, report
 
 
 def main():
@@ -47,6 +75,7 @@ def main():
             assert selected["resolved"]["positions"]==a["positions"]
             live=archive.run("status","--endpoint",source.url(0))
             assert live["groups"]["root"]["live_lag_entries"]>=0
+            check_slow_status(archive, b["observed_ms"][0])
             assert len(archive.run("list"))==2
             # Query offline so source availability cannot mask a stale archive.
             age = archive.run("status")["age_ms"]

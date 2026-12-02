@@ -703,6 +703,29 @@ fn coverage_age(start: u64, end: u64, uncertainty: Option<u64>, now: u64) -> Res
     Ok(now - start.saturating_sub(uncertainty))
 }
 
+async fn group_status(p: &RecoveryProbe, high: u64, client: Option<&FlowerClient>) -> Value {
+    let mut row = json!({
+        "recoverable_index": p.index,
+        "last_observed": high,
+        "observed_lag_entries": high - p.index,
+    });
+    if let Some(client) = client {
+        match capture::probe(client, &p.group.name).await {
+            Ok(live)
+                if live.group == p.group
+                    && live.incarnation == p.incarnation
+                    && live.index >= p.index =>
+            {
+                row["live_index"] = json!(live.index);
+                row["live_lag_entries"] = json!(live.index - p.index);
+            }
+            Ok(_) => row["blocked"] = json!("source history changed"),
+            Err(e) => row["blocked"] = json!(e),
+        }
+    }
+    row
+}
+
 pub(super) async fn status(
     a: &Archive,
     max_age: Option<u64>,
@@ -745,6 +768,18 @@ pub(super) async fn status(
             Err(e) => gaps.push(json!({"slot":slot,"reason":e})),
         }
     }
+    let mut per_group = BTreeMap::new();
+    if let Some(r) = &last {
+        use futures::{StreamExt, stream};
+        per_group = stream::iter(&r.witness)
+            .map(|(name, w)| async move {
+                let row = group_status(&r.groups[name].target, w.high, client).await;
+                (name, row)
+            })
+            .buffer_unordered(capture::FANOUT)
+            .collect()
+            .await;
+    }
     let inspected_at = now()?;
     let (age, age_error) = match &last {
         Some(r) => match coverage_age(
@@ -759,28 +794,6 @@ pub(super) async fn status(
         None => (None, None),
     };
     let missed = max_age.is_some_and(|limit| age.is_none_or(|v| v > limit));
-    let mut per_group = BTreeMap::new();
-    if let Some(r) = &last {
-        for (name, w) in &r.witness {
-            let p = &r.groups[name].target;
-            let mut row = json!({"recoverable_index":p.index,"last_observed":w.high,"observed_lag_entries":w.high-p.index});
-            if let Some(client) = client {
-                match capture::probe(client, name).await {
-                    Ok(live)
-                        if live.group == p.group
-                            && live.incarnation == p.incarnation
-                            && live.index >= p.index =>
-                    {
-                        row["live_index"] = json!(live.index);
-                        row["live_lag_entries"] = json!(live.index - p.index);
-                    }
-                    Ok(_) => row["blocked"] = json!("source history changed"),
-                    Err(e) => row["blocked"] = json!(e),
-                }
-            }
-            per_group.insert(name, row);
-        }
-    }
     print(
         json!({"oldest":admissible.first(),"latest":last.as_ref().map(Record::summary),"admissible":admissible,"degraded_routes":degraded_routes,"gaps":gaps,"age_ms":age,"age_error":age_error,"rpo_exceeded":missed,"groups":per_group}),
     )?;

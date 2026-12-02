@@ -598,7 +598,9 @@ export const actionStore = {
           l.until > now && !(l.id === r.id && l.birth === r.birth && l.generation === r.generation),
       );
       if (next.status === "sending" && next.nextAt !== undefined) {
-        if (leases.length >= actionLimits.dispatches) return undefined;
+        // A peer may have received Retry-After after this worker read its batch.
+        if ((m.gate && m.gate.nextAt > now) || leases.length >= actionLimits.dispatches)
+          return undefined;
         leases.push({
           id: next.id,
           birth: next.birth,

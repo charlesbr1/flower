@@ -613,6 +613,9 @@ test("competing tabs share four dispatch slots and recover expired owners withou
 test("late gate clears and shorter failures cannot replace newer persisted advice", async (t) => {
   const [a, b] = await pages(t, 2);
   const now = Date.now();
+  const candidate = await a.evaluate(() =>
+    store.enqueue(makeInput("late-claim", { scope: "scope" })),
+  );
   const first = { reason: "authorization_wait", nextAt: now + 50_000, failures: 1 };
   const hard = { reason: "retry_after", nextAt: now + 100_000, failures: 2 };
   await a.evaluate((g) => store.setGate("scope", g), first);
@@ -621,10 +624,15 @@ test("late gate clears and shorter failures cannot replace newer persisted advic
   await a.evaluate((g) => store.setGate("scope", undefined, undefined, g), read);
   await a.evaluate((g) => store.setGate("scope", g), first);
   assert.deepEqual(await a.evaluate(() => store.gate("scope")), hard);
+  assert.equal(await a.evaluate((row) => claim(row, Date.now() + 8000), candidate), undefined);
   const longer = { reason: "authorization_wait", nextAt: now + 150_000, failures: 3 };
   await a.evaluate((g) => store.setGate("scope", g), longer);
   const retained = await b.evaluate(() => store.gate("scope"));
   assert.deepEqual(retained, { ...longer, reason: "retry_after" });
   await b.evaluate((g) => store.setGate("scope", undefined, undefined, g), retained);
   assert.equal(await b.evaluate(() => store.gate("scope")), undefined);
+  assert.equal(
+    (await a.evaluate((row) => claim(row, Date.now() + 8000), candidate)).status,
+    "sending",
+  );
 });

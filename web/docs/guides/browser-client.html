@@ -15,7 +15,7 @@
 
 <pre><code class="language-typescript" data-include="../../sdk/typescript/test/example.ts#offline_shop"></code></pre>
 
-<p><code>empty</code> means this view has no usable local result. <code>cached</code> carries the last known snapshot and the device time when it arrived. Permissions or records may have changed since then. <code>confirmed</code> carries a full server response. Replace the whole display even when the response is an empty list or a valid <code>null</code>. On a first offline visit there is nothing to restore. New queries and mutations still need a connection.</p>
+<p><code>empty</code> means this view has no usable local result. <code>cached</code> carries the last known snapshot and the device time when it arrived. Permissions or records may have changed since then. <code>confirmed</code> carries a full server response. Replace the whole display even when the response is an empty list or a valid <code>null</code>. On a first offline visit there is nothing to restore. A new query or immediate mutation receipt requires a connection. Applications can also record a mutation in the SDK’s durable action queue while offline.</p>
 
 <h2 id="sign-out">Close a view or sign out</h2>
 <p>When leaving the page, call <code>cancel()</code> on the subscription returned by <code>watchShop</code>. Its saved result remains available for the same scope. When signing out or switching accounts, retire the client identity and await erasure of the old scope before opening views for the next account.</p>

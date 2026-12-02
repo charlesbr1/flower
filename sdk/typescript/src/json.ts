@@ -74,6 +74,14 @@ export function freezeArgs(args: unknown): string {
   return serialize({ args }).slice('{"args":'.length, -1);
 }
 
+export function encodeExpectedRevision(value: bigint | undefined): string | null {
+  if (value === undefined) return null;
+  if (typeof value !== "bigint" || value < 0n || value > 0xffffffffffffffffn) {
+    throw new TypeError("Expected a u64 revision");
+  }
+  return value.toString();
+}
+
 /** Insert only previously validated JSON tokens. Credentials are captured afresh by the caller. */
 export function frozenMutationBody(
   db: string,

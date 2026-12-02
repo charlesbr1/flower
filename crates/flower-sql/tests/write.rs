@@ -616,3 +616,38 @@ fn a_redeployed_null_column_cannot_grant_byte_equality_to_its_parameter() {
         assert!(bind("_key = :match").is_err());
     }
 }
+
+#[test]
+fn nullable_unit_after_redeployment_uses_the_other_operands_comparison_type() {
+    use flower_sdk::schema::Schema;
+
+    const OLD: Schema = v::object(&[v::field("amount", Schema::DecimalU64)]);
+    const CURRENT: Schema = v::object(&[v::field("amount", Option::<()>::SCHEMA)]);
+    const PARAMS: Schema = v::object(&[v::field("n", Schema::DecimalU64)]);
+    let row = |amount| Value::Object(BTreeMap::from([("amount".into(), amount)]));
+    let args = Value::Object(BTreeMap::from([("n".into(), Value::from("7"))]));
+    let key = Value::from("a");
+    for (old_value, comparisons) in [
+        ("007", ["amount = :n", ":n = amount"]),
+        ("10", ["amount > :n", ":n < amount"]),
+    ] {
+        let old_row = row(Value::from(old_value));
+        assert!(OLD.is(&old_row));
+        for comparison in comparisons {
+            let plan = WritePlan::bind(
+                &format!("DELETE FROM tasks WHERE _key = 'a' AND {comparison}"),
+                String::SCHEMA,
+                CURRENT,
+                PARAMS,
+                budget(),
+                1,
+                &[],
+            )
+            .unwrap();
+            assert_eq!(plan.access(&args).unwrap(), Access::PrimaryKey(&key));
+            let mut rows = plan.selector(&args, 0).unwrap();
+            assert!(rows.matches(&key, &old_row).unwrap(), "{comparison}");
+            assert!(!rows.matches(&key, &row(Value::Null)).unwrap());
+        }
+    }
+}

@@ -696,7 +696,7 @@ impl Evaluator<'_> {
                     {
                         let cost = weight(a_value).saturating_add(weight(b_value));
                         self.spend(cost)?;
-                        let schema = self.plan.expr_schema(a)?.0;
+                        let schema = inner(self.plan.expr_schema(a)?.0);
                         let schema = if schema == Schema::Null {
                             self.plan.expr_schema(b)?.0
                         } else {

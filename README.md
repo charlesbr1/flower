@@ -33,8 +33,9 @@ Bundled third-party components retain their own licenses, including the
   descriptors, contexts, modules and policies. No runtime dependencies.
 - `crates/flower-sdk-macros` — derive/attribute macros expanding on the
   compiler host.
-- `crates/flower-sql` — SQL parser, schema binder, logical ordering, bounded reads
-  and indexed set writes. Guests use the SDK's `SqlQuery` and `SqlWrite` handles.
+- `crates/flower-sql` — SQL parser, schema binder, logical ordering and explain
+  output for bounded reads, reactive foreign-key joins and indexed set writes.
+  Guests use the SDK's `SqlQuery` and `SqlWrite` handles.
 - `crates/flower-protocol` — shared wire contracts, version/capability
   negotiation, structured problems, ordering tokens and sync coverage validation.
 - `crates/flower-engine` — engine core: wasmtime execution, evaluator,
@@ -50,8 +51,6 @@ Bundled third-party components retain their own licenses, including the
 - `crates/flower-server` — HTTP API over a cluster node: calls,
   transactions, sync, status, metrics, work-queue and timer endpoints,
   admin endpoints and the embedded admin dashboard at `/admin`.
-- [Browser SDK](sdk/typescript/README.md#record-a-mutation-offline) — typed queries,
-  subscriptions, offline views and a durable action queue backed by IndexedDB.
 - `crates/flower-client` — native client: unary, typed and declared-error
   calls, typed watches, transactions, retry with overload budgets,
   deadlines and cancellation, sync-down replicas, the offline intent
@@ -63,9 +62,9 @@ Bundled third-party components retain their own licenses, including the
   sync-down and offline intents. Scoped typed handles, persisted commands,
   typed transactions and lease handles are described in its
   [API and migration guide](crates/flower-client/README.md).
-- `sdk/typescript` — typed browser client for queries, mutations and live
-  watches. A browser can also save a personal query result in IndexedDB
-  and reopen it offline. [Browser SDK guide](sdk/typescript/README.md)
+- `sdk/typescript` — the browser SDK calls typed queries and mutations, watches
+  for changes, saves personal views in IndexedDB and retries queued mutations
+  across reloads. [Browser SDK guide](sdk/typescript/README.md)
 - `crates/flower-worker` — native queue workers with fixed or adaptive
   concurrency and concurrent claimers over a `QueueClient` trait, the
   `reconcile` worker for external values, and an in-memory queue

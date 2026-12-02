@@ -133,6 +133,19 @@ impl BackupKey {
             .map_err(|_| CryptoError::Store("keystore lock poisoned".to_string()))
     }
 
+    pub(crate) fn ensure_current(&self) -> Result<u32, CryptoError> {
+        self.lock()?.ensure_current()
+    }
+
+    pub(crate) fn sealer_for(
+        &self,
+        version: u32,
+        frame_len: usize,
+    ) -> Result<StreamSealer, CryptoError> {
+        let key = self.lock()?.get(version)?;
+        StreamSealer::new(&key, version, frame_len)
+    }
+
     /// Start a sealed stream under the current version, creating
     /// version 1 on an empty store, with frames of `frame_len` bytes.
     /// Returns the sealing version plus the sealer.

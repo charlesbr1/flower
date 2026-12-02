@@ -172,12 +172,14 @@ impl RecoveryStore {
         if plain.len() > MAX_RECORD {
             return Err(BackupError::Format("recovery record exceeds 16 MiB".into()));
         }
-        let (_, sealed) = self.key.seal_current(&plain).map_err(BackupError::Crypto)?;
-        match self
+        let (version, sealed) = self.key.seal_current(&plain).map_err(BackupError::Crypto)?;
+        let pin = crate::key_use::KeyUse::begin(self.objects.as_ref(), version).await?;
+        let created = self
             .objects
             .put_opts(path, sealed.into(), PutMode::Create.into())
-            .await
-        {
+            .await;
+        pin.finish_create(&created, path).await;
+        match created {
             Ok(_) => Ok(true),
             Err(
                 object_store::Error::AlreadyExists { .. }

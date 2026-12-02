@@ -2674,6 +2674,164 @@ async fn recovery_range_joins_archived_prefix_and_retained_tail() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn retirement_waits_for_historical_views_and_their_unpublished_manifest() {
+    for pause in ["flower-backup/v1/obj/", "flower-backup/v1/manifest/"] {
+        let dir = tempfile::tempdir().unwrap();
+        let keystore = dir.path().join("archive.keys");
+        let store = Arc::new(Hooked::default());
+        let keys = BackupKey::open(&keystore, kek()).unwrap();
+        let driver = Driver::new(
+            store.clone(),
+            &keystore,
+            kek(),
+            Arc::new(tokio::sync::Mutex::new(fixture(dir.path()))),
+            LogStore::open(&dir.path().join("raft.redb")).unwrap(),
+            builder(),
+        )
+        .unwrap();
+        let manager = Driver::offline(store.clone(), &keystore, kek(), builder()).unwrap();
+        store.pause_next_put(pause);
+        let (backup, ()) = tokio::join!(driver.backup_now(), async {
+            store.paused.notified().await;
+            let pending = ObjPath::from("flower-recovery-key-use/v1/pending/1");
+            assert_eq!(
+                store
+                    .list(Some(&pending))
+                    .try_collect::<Vec<_>>()
+                    .await
+                    .unwrap()
+                    .len(),
+                1
+            );
+            if pause.contains("manifest") {
+                let views = ObjPath::from("flower-backup/v1/obj");
+                assert_eq!(
+                    store
+                        .list(Some(&views))
+                        .try_collect::<Vec<_>>()
+                        .await
+                        .unwrap()
+                        .len(),
+                    1
+                );
+                assert!(manager.list_backups().await.unwrap().is_empty());
+            }
+            assert_eq!(keys.rotate().unwrap(), 2);
+            assert!(manager.retire_versions().await.unwrap().is_empty());
+            store.resume.notify_one();
+        });
+        assert_eq!(backup.unwrap().objects, 1);
+        assert!(manager.retire_versions().await.unwrap().is_empty());
+        manager
+            .restore_latest(&dir.path().join("restored.redb"))
+            .await
+            .unwrap();
+        manager.reencrypt(8).await.unwrap();
+        assert_eq!(manager.retire_versions().await.unwrap(), [1]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn retirement_preserves_a_global_publication_in_flight_during_rotation() {
+    use flower_backup::recovery_store::RecoveryStore;
+    let dir = tempfile::tempdir().unwrap();
+    let keystore = dir.path().join("archive.keys");
+    let store = Arc::new(Hooked::default());
+    let keys = BackupKey::open(&keystore, kek()).unwrap();
+    let archive = RecoveryStore::new(store.clone(), keys.clone(), &"a".repeat(32)).unwrap();
+    let manager = Driver::offline(store.clone(), &keystore, kek(), builder()).unwrap();
+    store.pause_next_put("flower-recovery/v1/global/");
+    let (published, retired) = tokio::join!(archive.append(1, &37u64), async {
+        store.paused.notified().await;
+        assert_eq!(keys.rotate().unwrap(), 2);
+        let retired = manager.retire_versions().await.unwrap();
+        store.resume.notify_one();
+        retired
+    });
+    assert!(published.unwrap());
+    assert_eq!(archive.read::<u64>(1).await.unwrap(), 37);
+    assert!(retired.is_empty(), "{retired:?}");
+    manager.reencrypt(1).await.unwrap();
+    assert_eq!(manager.retire_versions().await.unwrap(), [1]);
+    assert_eq!(archive.read::<u64>(1).await.unwrap(), 37);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn retired_key_fences_a_stale_escrow_copy_and_cancelled_writes_remain_pinned() {
+    use flower_backup::recovery_store::RecoveryStore;
+    let dir = tempfile::tempdir().unwrap();
+    let keystore = dir.path().join("archive.keys");
+    let stale = dir.path().join("other-member.keys");
+    let store = Arc::new(Hooked::default());
+    let keys = BackupKey::open(&keystore, kek()).unwrap();
+    keys.seal_current(b"initialize").unwrap();
+    std::fs::copy(&keystore, &stale).unwrap();
+    let generation = "c".repeat(32);
+    let source = RecoveryStore::new(
+        store.clone(),
+        BackupKey::open(&stale, kek()).unwrap(),
+        &generation,
+    )
+    .unwrap();
+    let manager = Driver::offline(store.clone(), &keystore, kek(), builder()).unwrap();
+    store.pause_next_put("flower-recovery/v1/global/");
+    let source = Arc::new(source);
+    let pending = {
+        let source = source.clone();
+        tokio::spawn(async move { source.append(1, &37u64).await })
+    };
+    store.paused.notified().await;
+    pending.abort();
+    assert!(pending.await.unwrap_err().is_cancelled());
+    assert_eq!(keys.rotate().unwrap(), 2);
+    assert!(manager.retire_versions().await.unwrap().is_empty());
+    manager.gc_orphans().await.unwrap();
+    assert!(manager.retire_versions().await.unwrap().is_empty());
+    // The test service has cancelled its only request. Quiescent recovery
+    // can now reclaim precisely the old version's indeterminate write.
+    let foreign = ObjPath::from(format!(
+        "flower-recovery-key-use/v1/pending/1/{}",
+        "f".repeat(32)
+    ));
+    store
+        .put(&foreign, "keep unrelated contents".into())
+        .await
+        .unwrap();
+    assert!(
+        manager
+            .reclaim_recovery_key_uses(1)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("unexpected key-use marker")
+    );
+    assert_eq!(
+        store
+            .get(&foreign)
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap()
+            .as_ref(),
+        b"keep unrelated contents"
+    );
+    store.delete(&foreign).await.unwrap();
+    assert!(manager.reclaim_recovery_key_uses(2).await.is_err());
+    assert_eq!(manager.reclaim_recovery_key_uses(1).await.unwrap(), 1);
+    assert_eq!(manager.retire_versions().await.unwrap(), [1]);
+    let refusal = source.append(1, &37u64).await.unwrap_err();
+    assert!(
+        refusal.to_string().contains("closed for new publications"),
+        "{refusal}"
+    );
+    assert!(source.slots().await.unwrap().is_empty());
+    let updated = RecoveryStore::new(store, keys, &generation).unwrap();
+    assert!(updated.append(1, &38u64).await.unwrap());
+    assert_eq!(updated.read::<u64>(1).await.unwrap(), 38);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn concurrent_recovery_range_preserves_the_first_sealed_object() {
     use flower_backup::driver::capture::RecoveryRange;
     use flower_cluster::group::GroupId;

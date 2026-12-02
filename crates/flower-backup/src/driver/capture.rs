@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{Driver, encode_json, now_ms};
 use crate::error::BackupError;
+use crate::key_use::Publication;
 use crate::manifest::{
     BackupManifest, LogSegment, MANIFEST_VERSION, SEGMENT_VERSION, SegmentEntry,
 };
@@ -332,9 +333,15 @@ impl Driver {
         let dbs = StateMachine::replicated_databases_in(&read).map_err(BackupError::engine)?;
         let expiry_clock = StateMachine::expiry_clock_in(&read).map_err(BackupError::engine)?;
         let head = StateMachine::head_in(&read).map_err(BackupError::engine)?;
-        let controls = self.upload_controls(&read).await?;
+        let mut publication = self.publication();
+        let controls = self.upload_controls(&read, &mut publication).await?;
         let (objects, _, _) = self
-            .upload_views(read, dbs, &format!("{RECOVERY_PREFIX}/view"))
+            .upload_views(
+                read,
+                dbs,
+                &format!("{RECOVERY_PREFIX}/view"),
+                &mut publication,
+            )
             .await?;
         let views = BackupManifest {
             version: MANIFEST_VERSION,
@@ -354,7 +361,8 @@ impl Driver {
             controls,
         })?;
         let manifest = format!("{RECOVERY_PREFIX}/base/{}", new_id());
-        self.put_sealed(&manifest, &bytes).await?;
+        self.put_sealed(&manifest, &bytes, &mut publication).await?;
+        publication.finish().await;
         Ok(RecoveryBase {
             probe,
             pin_wait_ns,
@@ -364,7 +372,11 @@ impl Driver {
         })
     }
 
-    async fn upload_controls(&self, read: &ReadTxn) -> Result<Vec<ControlPage>, BackupError> {
+    async fn upload_controls(
+        &self,
+        read: &ReadTxn,
+        publication: &mut Publication<'_>,
+    ) -> Result<Vec<ControlPage>, BackupError> {
         let scope = encode_db(CLUSTER_DB).map_err(BackupError::engine)?;
         let mut after = None;
         let mut pages = Vec::new();
@@ -389,7 +401,7 @@ impl Driver {
             if !selected.is_empty() {
                 let bytes = encode_json(&selected)?;
                 let object = format!("{RECOVERY_PREFIX}/control/{}", new_id());
-                let stored = self.put_object(&object, true, &bytes).await?;
+                let stored = self.put_object(&object, true, &bytes, publication).await?;
                 pages.push(ControlPage {
                     compressed_len: stored.sealed_input,
                     object,
@@ -433,6 +445,7 @@ impl Driver {
             .ok_or_else(|| refused("missing source log"))?;
         let history = format!("{RECOVERY_PREFIX}/segment/{:016x}", range.incarnation);
         let mut after = range.after;
+        let mut publication = self.publication();
         let mut refs = Vec::new();
         while after < range.through {
             let first = after + 1;
@@ -492,11 +505,13 @@ impl Driver {
             };
             Self::validate_recovery_segment(&reference, envelope)?;
             if new_object {
-                self.store_recovery_segment(&reference, &bytes).await?;
+                self.store_recovery_segment(&reference, &bytes, &mut publication)
+                    .await?;
             }
             refs.push(reference);
             after = last;
         }
+        publication.finish().await;
         Ok(refs)
     }
 
@@ -506,6 +521,7 @@ impl Driver {
         &self,
         reference: &RecoverySegment,
         bytes: &[u8],
+        publication: &mut Publication<'_>,
     ) -> Result<(), BackupError> {
         let path = ObjPath::from(reference.object.as_str());
         // Avoid another upload if an earlier attempt lost its response.
@@ -517,10 +533,13 @@ impl Driver {
         let created = if bytes.len() <= self.part_bytes {
             let compressed =
                 zstd::stream::encode_all(bytes, ZSTD_LEVEL).map_err(super::io_error)?;
-            let (_, sealed) = self
+            let version = publication.version().await?;
+            let mut sealer = self
                 .key
-                .seal_current(&compressed)
+                .sealer_for(version, crate::object::FRAME_LEN)
                 .map_err(BackupError::Crypto)?;
+            sealer.write(&compressed).map_err(BackupError::Crypto)?;
+            let sealed = sealer.finish().map_err(BackupError::Crypto)?;
             self.store
                 .put_opts(&path, sealed.into(), PutMode::Create.into())
                 .await
@@ -530,7 +549,7 @@ impl Driver {
             // and stream to a unique staging key, then publish by conditional
             // copy. Historical orphan GC handles a crash before cleanup.
             let temp = object_name("obj");
-            self.put_object(&temp, true, bytes).await?;
+            self.put_object(&temp, true, bytes, publication).await?;
             let copied = self
                 .store
                 .copy_if_not_exists(&ObjPath::from(temp.as_str()), &path)

@@ -29,6 +29,8 @@ pub use flower_engine::txn::RESTORE_ORIGIN;
 pub(crate) struct ExpectedOrigin {
     pub digest: [u8; 32],
     pub installed: bool,
+    /// An opened member must also hold the committed activation in its root.
+    pub require_open: bool,
 }
 
 /// A group's identity: its name and the uid the catalog gave it.

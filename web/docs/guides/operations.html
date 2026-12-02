@@ -173,13 +173,17 @@ rec resume --plan before.plan --member 1 --dir "$MEMBER1"
 rec restore --plan before.plan --member 2 --dir "$MEMBER2"
 rec restore --plan before.plan --member 3 --dir "$MEMBER3"</code></pre>
 
-<p>Each install stages on the destination filesystem, fsyncs and publishes the member directory by atomic no-replace rename. This path supports Linux, Android and Apple filesystems with the required directory operations. A foreign directory stops installation. After SIGKILL or disk exhaustion, free space and repeat with the same plan and member number. Its replay journal reclaims unfinished private images on retry. Another intentional restoration of the same point needs a new plan and directories.</p>
+<p>The installer copies this member's voter images into a private directory on the destination filesystem and flushes its files and directories. It publishes the complete directory with an atomic no-replace rename, flushes the parent, then commits the installed marker at the final path. <code>serve</code> requires that marker. On a fresh member it checks the root image and each planned local voter's image and group ID. Linux, Android and Apple filesystems with these directory operations support installation.</p>
+
+<p>After SIGKILL or disk exhaustion, free space and run <code>resume</code> with the same plan, member number and final directory. The installer reconstructs the verified source images and compares any staged copies byte for byte. It replaces a damaged copy before committing the installed marker. A foreign destination stops the operation. Give each intentional restoration of the same point a new plan and fresh directories.</p>
 
 <pre><code class="language-bash">"$FLOWER" serve --dir "$MEMBER1" --id 1 --raft "$RAFT1" --http "$HTTP1"
 "$FLOWER" serve --dir "$MEMBER2" --id 2 --raft "$RAFT2" --http "$HTTP2"
 "$FLOWER" serve --dir "$MEMBER3" --id 3 --raft "$RAFT3" --http "$HTTP3"</code></pre>
 
 <p>Run the recovery-aware binary on every replacement member. For a rollback across an incompatible contract, rebuild fresh directories from compatible archives. Launch these processes on their assigned machines, with their normal TLS, application wrapping keys, peer credentials and Wasm limits. The plan supplies bootstrap membership. The Raft listeners establish matching histories and quorums before the application HTTP listener and maintenance duties open. Read both sides of a known transfer, the partition owner and epoch, the ordinary idempotency receipt and a new confirmed write before enabling traffic. Reconcile already-delivered external effects against the external system before reconnecting workers. Synced replicas rebuild after the history change; discard old scoped retry identities and queue claims.</p>
+
+<p>Once all required groups have quorum, root records the opening decision in Raft. Each member waits for its local root to apply that decision and flushes deferred applies before recording its opened marker. An ordinary restart of an already opened directory checks that the root carries the decision for the same operation. It follows the current catalog, including groups removed since the restore. If <code>restore_activation</code> reports a lost root decision after partial disk recovery, reinstall that voter from the same sealed plan into a fresh directory, then let it catch up from the surviving members.</p>
 
 <h3 id="recovery-drill">Exercise the archive</h3>
 

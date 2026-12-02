@@ -1116,7 +1116,21 @@ impl Node {
             .map_err(NodeError::engine)?;
         match (stored, expected) {
             (None, None) => Ok(()),
-            (Some(found), Some(expected)) if found == expected.digest => Ok(()),
+            (Some(found), Some(expected)) if found == expected.digest => {
+                if expected.require_open
+                    && read
+                        .meta(TXN_DB, flower_engine::txn::RESTORE_OPEN)
+                        .map_err(NodeError::engine)?
+                        .as_deref()
+                        != Some(expected.digest.as_slice())
+                {
+                    return Err(NodeError::coded(
+                        "restore_activation",
+                        "opened member lacks its committed root activation; reinstall its sealed plan in a fresh directory",
+                    ));
+                }
+                Ok(())
+            }
             (None, Some(expected))
                 if !expected.installed
                     && StateMachine::replicated_databases_in(&read)

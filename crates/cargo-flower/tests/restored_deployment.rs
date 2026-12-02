@@ -358,6 +358,33 @@ async fn replacement_deployment_quorums_exclude_other_restores_then_serve_after_
     again.kill().await;
     two.kill().await;
     three.kill().await;
+    // A restore-opened sidecar can survive a partial volume rollback. A
+    // pristine image from exactly this plan still lacks the committed seal.
+    let rolled_back = tmp.path().join("member-1-partially-rolled-back");
+    deployment::install(&plan, &directory, 1, &rolled_back).unwrap();
+    fs::copy(
+        reinstalled.join("restore-opened-v1"),
+        rolled_back.join("restore-opened-v1"),
+    )
+    .unwrap();
+    let mut stale = start(0, &rolled_back);
+    for _ in 0..150 {
+        let log = fs::read_to_string(&stale.out).unwrap();
+        assert!(
+            !log.contains("listening http="),
+            "an opened sidecar authorized a pristine root without any surviving peer"
+        );
+        if let Some(status) = stale.child.try_wait().unwrap() {
+            assert!(!status.success());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        fs::read_to_string(&stale.err)
+            .unwrap()
+            .contains("restore_activation")
+    );
     let dirs = (1..=3)
         .map(|id| {
             if id == 2 {

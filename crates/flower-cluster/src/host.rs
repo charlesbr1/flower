@@ -535,6 +535,7 @@ impl Host {
                 .map(|plan| crate::group::ExpectedOrigin {
                     digest: group.restore_origin(plan.digest),
                     installed: plan.installed.contains(group),
+                    require_open: group.is_root() && !plan.founding,
                 }),
         )
         .await?

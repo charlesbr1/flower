@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -23,9 +23,11 @@ pub use finalize::finalize;
 pub use replay::ReplayScratch;
 
 const MARKER: &str = "restore-deployment-v1.json";
+const PREPARED: &str = "restore-prepared-v1";
 const READY: &str = "restore-installed-v1";
 const OPENED: &str = "restore-opened-v1";
 const GROUP_FILE: &str = "group.redb";
+const RAFT_FILE: &str = "raft.redb";
 
 /// The exact stable voting configuration of one group. Version one supports
 /// voter-only memberships and retains the logical member IDs of the catalog.
@@ -147,12 +149,48 @@ fn write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .map_err(io_error)
 }
 
+fn private_stage(dir: &Path) -> bool {
+    dir.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with('.') && name.ends_with(".flower-restore"))
+}
+
+/// Reuse an interrupted copy only if it still matches this verified replay.
+/// Independent redb reconstructions may use different physical page layouts;
+/// replacing such an image is safe while the directory remains closed.
+fn same_image(source: &Path, target: &Path) -> io::Result<bool> {
+    let target_meta = match fs::symlink_metadata(target) {
+        Ok(meta) if meta.is_file() => meta,
+        Ok(_) => return Err(io::Error::other("staged image is not a regular file")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let mut source = File::open(source)?;
+    let mut left = source.metadata()?.len();
+    if target_meta.len() != left {
+        return Ok(false);
+    }
+    let mut target = File::open(target)?;
+    let (mut original, mut staged) = ([0; 32 * 1024], [0; 32 * 1024]);
+    while left != 0 {
+        let n = left.min(original.len() as u64) as usize;
+        source.read_exact(&mut original[..n])?;
+        target.read_exact(&mut staged[..n])?;
+        if original[..n] != staged[..n] {
+            return Ok(false);
+        }
+        left -= n as u64;
+    }
+    Ok(true)
+}
+
 impl Installed {
     pub fn read(dir: &Path) -> Result<Option<Self>, String> {
         let bytes = match fs::read(dir.join(MARKER)) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 if dir.join(READY).try_exists().map_err(io_error)?
+                    || dir.join(PREPARED).try_exists().map_err(io_error)?
                     || dir.join(OPENED).try_exists().map_err(io_error)?
                 {
                     return Err("installed member has lost its restore marker".into());
@@ -173,10 +211,38 @@ impl Installed {
     /// A killed installer may have recorded its intent and copied only some
     /// images. Even an explicit attempt to serve that staging path stays closed.
     pub fn check_installed(&self, dir: &Path) -> Result<(), String> {
-        if fs::read_to_string(dir.join(READY)).map_err(io_error)? != self.replacement.operation {
+        if private_stage(dir)
+            || fs::read_to_string(dir.join(READY)).map_err(io_error)? != self.replacement.operation
+        {
             return Err("uninstalled or foreign restore".into());
         }
-        Ok(())
+        let virgin = !dir.join(RAFT_FILE).try_exists().map_err(io_error)? && !self.opened(dir)?;
+        for g in self
+            .replacement
+            .groups
+            .iter()
+            .filter(|g| g.group.is_root() || (virgin && g.voters.contains(&self.member)))
+        {
+            let group_dir = path_for(dir, &g.group);
+            if !fs::symlink_metadata(group_dir.join(GROUP_FILE))
+                .map_err(io_error)?
+                .is_file()
+            {
+                return Err(format!("installed {} image is not a regular file", g.group));
+            }
+            if !g.group.is_root()
+                && fs::read_to_string(group_dir.join(GROUP_ID_FILE)).map_err(io_error)?
+                    != format!("{} {:016x}\n", g.group.name, g.group.uid)
+            {
+                return Err(format!(
+                    "installed {} has an invalid group identity",
+                    g.group
+                ));
+            }
+        }
+        // An installer may have just renamed PREPARED to READY. Make that
+        // directory entry durable before this server can mutate its images.
+        sync_dir(dir)
     }
 
     pub fn check_listener(&self, id: u64, addr: SocketAddr) -> Result<(), String> {
@@ -408,6 +474,12 @@ impl Installed {
             }
         }
         Self::seed_snapshots(host).await?;
+        // A leader's commit reply may precede this follower's apply. Its
+        // durable sidecar can authorize a restart only once the same root
+        // decision has also reached this member's own redb.
+        let root = host.root();
+        root.read_barrier().await.map_err(|e| e.to_string())?;
+        root.flush_applies().await.map_err(|e| e.to_string())?;
         write_file(
             &host.dir().join("restore-opened.tmp"),
             self.replacement.operation.as_bytes(),
@@ -465,6 +537,9 @@ fn install_observing(
         .file_name()
         .and_then(|s| s.to_str())
         .ok_or("invalid destination directory")?;
+    if private_stage(dest) {
+        return Err("destination name is reserved for private restore staging".into());
+    }
     let stage = parent.join(format!(".{name}.flower-restore"));
     let lock = OpenOptions::new()
         .create(true)
@@ -474,21 +549,29 @@ fn install_observing(
         .map_err(io_error)?;
     lock.try_lock()
         .map_err(|e| format!("another install owns the destination: {e}"))?;
-    match fs::symlink_metadata(dest) {
+    let published = match fs::symlink_metadata(dest) {
         Ok(meta) if meta.is_dir() && Installed::read(dest)?.as_ref() == Some(&marker) => {
-            marker.check_installed(dest)?;
-            // A crash between publishing the directory and syncing its
-            // parent must not make a successful retry skip that sync.
-            return sync_dir(parent);
+            if dest.join(READY).try_exists().map_err(io_error)? {
+                marker.check_installed(dest)?;
+                return sync_dir(parent);
+            }
+            if fs::read_to_string(dest.join(PREPARED)).map_err(io_error)? != replacement.operation
+                || dest.join(OPENED).try_exists().map_err(io_error)?
+                || dest.join(RAFT_FILE).try_exists().map_err(io_error)?
+            {
+                return Err("destination lacks its publication intent".into());
+            }
+            true
         }
         Ok(_) => return Err("destination already exists and belongs to another operation".into()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
         Err(e) => return Err(io_error(e)),
-    }
-    if fs::symlink_metadata(&stage).is_ok_and(|m| !m.is_dir()) {
+    };
+    let building = if published { dest } else { &stage };
+    if fs::symlink_metadata(building).is_ok_and(|m| !m.is_dir()) {
         return Err("staging path is not a private restore directory".into());
     }
-    if !stage.exists() {
+    if !building.try_exists().map_err(io_error)? {
         let temp = tempfile::Builder::new()
             .prefix(".flower-install-")
             .tempdir_in(parent)
@@ -501,7 +584,7 @@ fn install_observing(
         publish_directory(temp.path(), &stage)?;
         sync_dir(parent)?;
     }
-    if Installed::read(&stage)?.as_ref() != Some(&marker) {
+    if Installed::read(building)?.as_ref() != Some(&marker) {
         return Err("staging directory belongs to another restore operation".into());
     }
     observed(InstallBoundary::Intent);
@@ -510,7 +593,7 @@ fn install_observing(
         .iter()
         .filter(|g| g.voters.contains(&member))
     {
-        let dir = path_for(&stage, &g.group);
+        let dir = path_for(building, &g.group);
         fs::create_dir_all(&dir).map_err(io_error)?;
         if !g.group.is_root() {
             write_file(
@@ -518,26 +601,41 @@ fn install_observing(
                 format!("{} {:016x}\n", g.group.name, g.group.uid).as_bytes(),
             )?;
         }
-        if !dir.join(GROUP_FILE).exists() {
-            let tmp = dir.join("group.redb.copying");
-            fs::copy(path_for(images, &g.group).join(GROUP_FILE), &tmp).map_err(io_error)?;
+        let source = path_for(images, &g.group).join(GROUP_FILE);
+        let target = dir.join(GROUP_FILE);
+        // The name is scoped to this locked installation. Reclaim a
+        // partial copy on retry instead of accumulating killed large copies.
+        let tmp = dir.join("group.redb.copying");
+        match fs::remove_file(&tmp) {
+            Ok(()) => (),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(io_error(e)),
+        }
+        if !same_image(&source, &target).map_err(io_error)? {
+            fs::copy(source, &tmp).map_err(io_error)?;
             File::open(&tmp)
                 .and_then(|f| f.sync_all())
                 .map_err(io_error)?;
-            fs::rename(tmp, dir.join(GROUP_FILE)).map_err(io_error)?;
+            fs::rename(tmp, target).map_err(io_error)?;
         }
         sync_dir(&dir)?;
         observed(InstallBoundary::Image);
     }
-    if stage.join(GROUPS_DIR).exists() {
-        sync_dir(&stage.join(GROUPS_DIR))?;
+    if building.join(GROUPS_DIR).exists() {
+        sync_dir(&building.join(GROUPS_DIR))?;
     }
-    write_file(&stage.join(READY), replacement.operation.as_bytes())?;
-    sync_dir(&stage)?;
-    observed(InstallBoundary::BeforePublish);
-    publish_directory(&stage, dest)?;
-    observed(InstallBoundary::Published);
-    sync_dir(parent)
+    if !published {
+        write_file(&stage.join(PREPARED), replacement.operation.as_bytes())?;
+        sync_dir(&stage)?;
+        observed(InstallBoundary::BeforePublish);
+        publish_directory(&stage, dest)?;
+        observed(InstallBoundary::Published);
+    }
+    // A server can observe READY only at the final path, after both the
+    // image tree and the no-replace directory rename are durable.
+    sync_dir(parent)?;
+    fs::rename(dest.join(PREPARED), dest.join(READY)).map_err(io_error)?;
+    sync_dir(dest)
 }
 
 #[cfg(test)]
@@ -627,7 +725,19 @@ mod tests {
             child.kill().unwrap();
             child.wait().unwrap();
             let dest = path.join("node");
+            let stage = path.join(".node.flower-restore");
+            if stage.is_dir() {
+                let staged = Installed::read(&stage).unwrap().unwrap();
+                assert!(
+                    staged.check_installed(&stage).is_err(),
+                    "a stage killed at {boundary:?} was marked available to serve before publication"
+                );
+            }
             assert_eq!(dest.is_dir(), boundary == InstallBoundary::Published);
+            if dest.is_dir() {
+                let published = Installed::read(&dest).unwrap().unwrap();
+                assert!(published.check_installed(&dest).is_err());
+            }
             install(&replacement(), &images, 2, &dest).unwrap();
             let marker = Installed::read(&dest).unwrap().unwrap();
             marker.check_installed(&dest).unwrap();
@@ -636,6 +746,40 @@ mod tests {
                 b"east-image"
             );
         }
+    }
+
+    #[test]
+    fn retries_do_not_publish_a_damaged_staging_image_or_confirm_a_missing_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let images = tmp.path().join("images");
+        fs::create_dir(&images).unwrap();
+        fs::write(images.join(GROUP_FILE), b"the verified root").unwrap();
+        let plan = replacement();
+        assert!(install(&plan, &images, 2, &data).is_err());
+        let stage = tmp.path().join(".data.flower-restore");
+        fs::write(stage.join(GROUP_FILE), b"the reverted root").unwrap();
+        fs::write(stage.join("group.redb.copying"), b"interrupted copy").unwrap();
+        fs::create_dir_all(images.join("groups/east")).unwrap();
+        fs::write(images.join("groups/east").join(GROUP_FILE), b"east").unwrap();
+        install(&plan, &images, 2, &data).unwrap();
+        assert_eq!(
+            fs::read(data.join(GROUP_FILE)).unwrap(),
+            b"the verified root"
+        );
+        assert!(!data.join("group.redb.copying").exists());
+        let east_file = data.join("groups/east").join(GROUP_FILE);
+        fs::remove_file(&east_file).unwrap();
+        assert!(
+            install(&plan, &images, 2, &data).is_err(),
+            "resume confirmed a missing planned voter image before founding"
+        );
+        fs::write(east_file, b"east").unwrap();
+        fs::remove_file(data.join(GROUP_FILE)).unwrap();
+        assert!(
+            install(&plan, &images, 2, &data).is_err(),
+            "resume confirmed a missing root"
+        );
     }
 
     #[test]

@@ -609,3 +609,73 @@ fn snapshot_serves_after_install() {
     assert_eq!(read_cell(&engine, "t2"), n(2.0));
     teardown(engine, other);
 }
+
+#[test]
+fn scoped_receipts_bind_subject_and_tenant_through_admission_and_apply() {
+    let (mut engine, path) = setup("scoped-owner");
+    let options = |subject: &str, tenant: &str, token: &str| {
+        let mut options = retry_options(&[17; 32], 11);
+        options.call.principal = Some(
+            flower_sdk::Principal::new(subject.into(), Some(tenant.into()), Some(s(token)))
+                .unwrap(),
+        );
+        options.call.credentials = Some(s(token));
+        options
+    };
+    let args = put_args("parcel", 1.0);
+    let alice = options("driver-a", "one", "first");
+    let karim = options("driver-b", "one", "other");
+    let prepare = |engine: &mut Engine, options: &MutationOptions| {
+        engine
+            .prepare_mutation(b"db", "app", "put", &args, options)
+            .unwrap()
+    };
+    // Two proposals can miss the same receipt before either has committed.
+    let first = unwrap_patch(prepare(&mut engine, &alice));
+    let competing = unwrap_patch(prepare(&mut engine, &karim));
+    let original = engine.apply_patch(&first.patch, 1).unwrap();
+    assert!(original.result.is_ok());
+    let refused = engine.apply_patch(&competing.patch, 2).unwrap();
+    assert_eq!(refused.result.unwrap_err().code, "identity_conflict");
+    assert!(!refused.duplicate);
+    assert_eq!(refused.revision, original.revision);
+    for other in [&karim, &options("driver-a", "two", "other-tenant")] {
+        assert!(
+            matches!(prepare(&mut engine, other), PrepareOutcome::Done(Err(f)) if f.code == "identity_conflict")
+        );
+    }
+    assert!(matches!(
+        prepare(&mut engine, &options("driver-a", "one", "renewed")),
+        PrepareOutcome::Replayed(Ok(_), Some(committed)) if committed.position == 1
+    ));
+    teardown(engine, path);
+}
+
+#[test]
+fn legacy_content_only_f1_receipts_require_business_proof() {
+    let (mut engine, path) = setup("legacy-scoped-owner");
+    let options = retry_options(&[18; 32], 12);
+    let args = put_args("parcel", 1.0);
+    let first = unwrap_patch(
+        engine
+            .prepare_mutation(b"db", "app", "put", &args, &options)
+            .unwrap(),
+    );
+    // Install the exact format previously persisted by older nodes, including
+    // a genuine committed location. That format contained no principal binding.
+    let mut patch = flower_engine::patch::decode_patch(&first.patch).unwrap();
+    let stored = &mut patch.receipts[0].1;
+    let mut receipt = flower_engine::retry::Receipt::decode(stored).unwrap();
+    receipt.fingerprint = options.retry.as_ref().unwrap().fingerprint;
+    *stored = receipt.encode().unwrap();
+    let original = engine
+        .apply_patch(&flower_engine::patch::encode_patch(&patch).unwrap(), 1)
+        .unwrap();
+    assert!(original.result.is_ok());
+    assert!(matches!(
+        engine.prepare_mutation(b"db", "app", "put", &args, &options).unwrap(),
+        PrepareOutcome::Done(Err(failure)) if failure.code == "outcome_unavailable"
+    ));
+    assert_eq!(applied(&engine, b"db"), 1);
+    teardown(engine, path);
+}

@@ -4759,13 +4759,39 @@ impl Engine {
             .map(|bytes| Receipt::decode(&bytes))
             .transpose()
             .map_err(Failure::from)?;
+        // A session's durable row already pins its authenticated owner. An f1
+        // has no session row, so bind the content digest to the same stable
+        // subject/tenant as an ordinary receipt. Apply compares this exact
+        // fingerprint too, including when two preparations missed the receipt.
+        let fingerprint = if crate::retention::session_of(&retry.identity.intent).is_some() {
+            retry.fingerprint
+        } else {
+            use sha2::{Digest, Sha256};
+            // Old f1 receipts kept only the content digest, even for an
+            // authenticated writer. There is no proof of who may read one.
+            if stored
+                .as_ref()
+                .is_some_and(|r| r.fingerprint == retry.fingerprint)
+            {
+                return Ok(AdmitOutcome::Done(Err(fail(
+                    "outcome_unavailable",
+                    "the stored receipt does not identify its original principal",
+                ))));
+            }
+            Sha256::new()
+                .chain_update(b"flower/f1/owner/v1\0")
+                .chain_update(owner)
+                .chain_update(retry.fingerprint)
+                .finalize()
+                .into()
+        };
         match admit(
             &history,
             floor,
             now,
             true,
             &retry.identity,
-            &retry.fingerprint,
+            &fingerprint,
             stored.as_ref(),
         ) {
             Admit::Replay(receipt) => {
@@ -4785,7 +4811,7 @@ impl Engine {
             }
             Admit::Execute => Ok(AdmitOutcome::Execute(ReceiptSpec {
                 identity: identity_bytes,
-                fingerprint: retry.fingerprint,
+                fingerprint,
                 floor,
                 expires_at: 0,
             })),

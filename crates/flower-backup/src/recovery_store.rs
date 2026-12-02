@@ -80,7 +80,31 @@ impl RecoveryStore {
 
     pub async fn read<T: DeserializeOwned>(&self, sequence: u64) -> Result<T, BackupError> {
         let path = self.prefix().join(format!("{sequence:020}"));
-        let obj = self.objects.get(&path).await.map_err(store_error)?;
+        self.read_at(&path, DOMAIN, sequence).await
+    }
+
+    pub async fn read_plan<T: DeserializeOwned>(&self, operation: &str) -> Result<T, BackupError> {
+        let path = self.plan_path(operation)?;
+        self.read_at(&path, path.as_ref(), 0).await
+    }
+
+    fn plan_path(&self, operation: &str) -> Result<Path, BackupError> {
+        if !opaque_id(operation) {
+            return Err(BackupError::Format("invalid restore operation".into()));
+        }
+        Ok(Path::from(format!(
+            "flower-recovery/v1/plan/{}/{operation}",
+            self.generation
+        )))
+    }
+
+    async fn read_at<T: DeserializeOwned>(
+        &self,
+        path: &Path,
+        domain: &str,
+        sequence: u64,
+    ) -> Result<T, BackupError> {
+        let obj = self.objects.get(path).await.map_err(store_error)?;
         if obj.meta.size > (MAX_RECORD + 65536) as u64 {
             return Err(BackupError::Format(format!("oversized record {sequence}")));
         }
@@ -88,7 +112,7 @@ impl RecoveryStore {
         let plain = self.key.open_sealed(&bytes).map_err(BackupError::Crypto)?;
         let env: Envelope<T> =
             serde_json::from_slice(&plain).map_err(|e| BackupError::Format(e.to_string()))?;
-        if env.domain != DOMAIN || env.generation != self.generation || env.sequence != sequence {
+        if env.domain != domain || env.generation != self.generation || env.sequence != sequence {
             return Err(BackupError::Format(format!("substituted record at {path}")));
         }
         Ok(env.record)
@@ -100,8 +124,33 @@ impl RecoveryStore {
         sequence: u64,
         record: &T,
     ) -> Result<bool, BackupError> {
+        let path = self.prefix().join(format!("{sequence:020}"));
+        self.create_at(&path, DOMAIN, sequence, record).await
+    }
+
+    pub async fn write_plan<T: Serialize>(
+        &self,
+        operation: &str,
+        plan: &T,
+    ) -> Result<(), BackupError> {
+        let path = self.plan_path(operation)?;
+        if !self.create_at(&path, path.as_ref(), 0, plan).await? {
+            return Err(BackupError::Refused(
+                "restore operation already exists".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn create_at<T: Serialize>(
+        &self,
+        path: &Path,
+        domain: &str,
+        sequence: u64,
+        record: &T,
+    ) -> Result<bool, BackupError> {
         let env = Envelope {
-            domain: DOMAIN.into(),
+            domain: domain.into(),
             generation: self.generation.clone(),
             sequence,
             record,
@@ -111,10 +160,9 @@ impl RecoveryStore {
             return Err(BackupError::Format("recovery record exceeds 16 MiB".into()));
         }
         let (_, sealed) = self.key.seal_current(&plain).map_err(BackupError::Crypto)?;
-        let path = self.prefix().join(format!("{sequence:020}"));
         match self
             .objects
-            .put_opts(&path, sealed.into(), PutMode::Create.into())
+            .put_opts(path, sealed.into(), PutMode::Create.into())
             .await
         {
             Ok(_) => Ok(true),

@@ -8,7 +8,7 @@ use super::*;
 const FANOUT: usize = 4;
 type Probes = BTreeMap<String, RecoveryProbe>;
 
-async fn probe(client: &FlowerClient, name: &str) -> Result<RecoveryProbe> {
+pub(super) async fn probe(client: &FlowerClient, name: &str) -> Result<RecoveryProbe> {
     let v = client
         .recovery_probe(name, &RequestOptions::default())
         .await
@@ -114,6 +114,81 @@ async fn range(
     Ok(segs)
 }
 
+/// A coordinator emits begin before requests, prepares precede a commit
+/// decision, the decision precedes finishes, and the final acknowledgement
+/// follows them. Retried proposals can overstate dependencies, which defers
+/// the cut safely. Membership, moves and collection require a physical cut
+/// whenever they cross the survey.
+#[derive(Default)]
+struct Messages {
+    transactions: BTreeMap<String, Vec<(String, u8, bool)>>,
+}
+impl Messages {
+    fn observe(&mut self, group: &str, write: &ClusterWrite, included: bool) -> Result<()> {
+        use flower_engine::txn::TxnCommand;
+        if let ClusterWrite::Batch { items, .. } = write {
+            for item in items {
+                let (id, rank) = match item {
+                    BatchItem::Txn {
+                        command: TxnCommand::Begin { record },
+                    } => (&record.id, 0),
+                    BatchItem::Txn {
+                        command: TxnCommand::Prepare { record },
+                    } => (&record.id, 1),
+                    BatchItem::Txn {
+                        command: TxnCommand::Decide { id, .. },
+                    } => (id, 2),
+                    BatchItem::Txn {
+                        command: TxnCommand::Finish { id, .. },
+                    } => (id, 3),
+                    BatchItem::Txn {
+                        command: TxnCommand::Finished { id, .. },
+                    } => (id, 4),
+                    BatchItem::Txn { .. }
+                    | BatchItem::Catalog { .. }
+                    | BatchItem::Placement { .. } => {
+                        return Err(format!(
+                            "{group}: waiting for a stable topology or control collection"
+                        ));
+                    }
+                    _ => continue,
+                };
+                let edges = self.transactions.entry(id.clone()).or_default();
+                if edges.iter().any(|(other, phase, inside)| {
+                    other != group
+                        && ((included && !inside && *phase < rank)
+                            || (!included && *inside && rank < *phase))
+                }) {
+                    return Err(format!(
+                        "{group}: overlapping transaction dependency; retry"
+                    ));
+                }
+                edges.push((group.into(), rank, included));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn needs_full_drill(write: &ClusterWrite) -> bool {
+    use flower_engine::txn::TxnCommand;
+    match write {
+        ClusterWrite::Patch { .. } | ClusterWrite::MultiPatch { .. } => false,
+        ClusterWrite::Batch { items, .. } => items.iter().any(|i| {
+            matches!(
+                i,
+                BatchItem::Catalog { .. }
+                    | BatchItem::Placement { .. }
+                    | BatchItem::Staging { .. }
+                    | BatchItem::Txn {
+                        command: TxnCommand::Collect { .. }
+                    }
+            )
+        }),
+        _ => true,
+    }
+}
+
 async fn collect(
     a: &Archive,
     online: &Online,
@@ -152,12 +227,20 @@ async fn collect(
         components.insert(
             name.clone(),
             Component {
+                floor: base.probe.index,
                 target: base.probe.clone(),
                 base,
                 segments: vec![],
             },
         );
     }
+    let common_anchor = point.is_none()
+        && previous.is_some_and(|p| {
+            p.groups.len() == groups.len()
+                && p.groups
+                    .iter()
+                    .all(|(g, c)| groups.get(g) == Some(&c.target.group))
+        });
     let start = now()?;
     let low = sweep(&client, &groups).await?;
     let low_done = now()?;
@@ -174,7 +257,11 @@ async fn collect(
         .keys()
         .filter(|g| low[*g].index != high[*g].index)
         .count();
+    let at_boundary = groups.keys().all(|g| low[g].index == mid[g].index)
+        || groups.keys().all(|g| mid[g].index == high[g].index);
     let mut witness = BTreeMap::new();
+    let mut messages = Messages::default();
+    let mut full_drill = !common_anchor;
     for (name, c) in &mut components {
         let (l, m, h) = (&low[name], &mid[name], &high[name]);
         follows(&c.target, l)?;
@@ -191,23 +278,32 @@ async fn collect(
             .chain(&tail)
             .cloned()
             .collect();
-        if moving > 1 && l.index < h.index {
-            let driver = a.driver(&m.group)?;
-            for s in &proof {
-                let seg = driver.read_recovery_segment(s).await.map_err(err)?;
-                if s.membership.iter().any(|&i| i > l.index)
-                    || seg
-                        .entries
-                        .iter()
-                        .any(|e| e.index > l.index && interacts(&e.write))
-                {
-                    return Err(format!(
-                        "{name}: inter-group transition during overlapping observations, retry"
-                    ));
+        let driver = a.driver(&m.group)?;
+        for seg in data.iter().chain(&tail) {
+            let decoded = driver
+                .read_recovery_segment(seg)
+                .await
+                .map_err(|e| format!("{name}: {e}"))?;
+            full_drill |= seg.membership.iter().any(|&i| i <= m.index);
+            if moving > 1 && !at_boundary && seg.membership.iter().any(|&i| i > l.index) {
+                return Err(format!(
+                    "{name}: membership changed during overlapping observations"
+                ));
+            }
+            for entry in decoded.entries {
+                let included = entry.index <= m.index;
+                full_drill |= included && needs_full_drill(&entry.write);
+                if moving > 1 && !at_boundary && entry.index > l.index {
+                    messages.observe(name, &entry.write, included)?;
                 }
             }
         }
         c.segments.extend(data);
+        c.floor = if common_anchor {
+            c.target.index
+        } else {
+            m.index
+        };
         c.target = m.clone();
         witness.insert(
             name.clone(),
@@ -229,6 +325,7 @@ async fn collect(
     let r = Record {
         version: 1,
         slot: previous.map_or(1, |r| r.slot + 1),
+        publication: new_id(),
         generation: a.generation.clone(),
         point,
         observed_from_ms: start,
@@ -238,11 +335,14 @@ async fn collect(
         groups: components,
         witness,
     };
-    // Exercise all cross-group finalization and encrypted replay before
-    // publishing a target as recoverable. Work uses private offline files.
-    let layout = select::validation_layout(&r)?;
-    let dir = tempfile::tempdir().map_err(err)?;
-    a.materialize(&r, &layout, dir.path()).await?;
+    // The base and runtime contracts have already passed a full drill.
+    // On the regular incremental path, every new byte and protocol edge
+    // above has authenticated; no old view needs downloading again.
+    if full_drill {
+        let layout = select::validation_layout(&r)?;
+        let dir = tempfile::tempdir().map_err(err)?;
+        a.materialize(&r, &layout, dir.path()).await?;
+    }
     Ok(r)
 }
 

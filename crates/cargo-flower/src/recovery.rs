@@ -1,7 +1,6 @@
 //! Operator commands for an independently sealed recovery stream.
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::Subcommand;
@@ -21,6 +20,7 @@ use super::{
 
 mod capture;
 mod select;
+mod transition;
 
 type Result<T> = std::result::Result<T, String>;
 fn err(e: impl std::fmt::Display) -> String {
@@ -93,10 +93,22 @@ enum Op {
         base_ms: u64,
     },
     List,
+    /// Inspect protocol events and Raft indices without dumping business payloads.
+    Timeline {
+        #[arg(long)]
+        token: String,
+        #[arg(long)]
+        group: String,
+    },
     /// Inspect archive coverage offline. Exit unsuccessfully on RPO breach.
     Status {
         #[arg(long)]
         max_age_ms: Option<u64>,
+        /// Also compare the archive with these live leaders.
+        #[arg(long)]
+        endpoint: Option<String>,
+        #[arg(long, env = "FLOWER_ADMIN_TOKEN")]
+        admin_token: Option<String>,
     },
     /// Seal a new independent restore operation for exact replacement peers.
     Plan {
@@ -127,6 +139,7 @@ enum Op {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Component {
     base: RecoveryBase,
+    floor: u64,
     segments: Vec<RecoverySegment>,
     target: RecoveryProbe,
 }
@@ -144,6 +157,7 @@ struct Witness {
 struct Record {
     version: u8,
     slot: u64,
+    publication: String,
     generation: String,
     point: Option<String>,
     observed_from_ms: u64,
@@ -156,7 +170,7 @@ struct Record {
 
 impl Record {
     fn token(&self) -> String {
-        format!("{}.{:020}", self.generation, self.slot)
+        format!("{}.{:020}.{}", self.generation, self.slot, self.publication)
     }
     fn positions(&self) -> BTreeMap<&str, u64> {
         self.groups
@@ -165,7 +179,18 @@ impl Record {
             .collect()
     }
     fn summary(&self) -> Value {
-        json!({"token":self.token(),"point":self.point,"positions":self.positions(),"observed_ms":[self.observed_from_ms,self.observed_to_ms],"stable_utc_ms": self.stable_utc})
+        let pin: BTreeMap<_, _> = self
+            .groups
+            .iter()
+            .filter(|_| self.point.is_some())
+            .map(|(name, c)| {
+                (
+                    name,
+                    json!({"wait_ns":c.base.pin_wait_ns,"hold_ns":c.base.pin_hold_ns}),
+                )
+            })
+            .collect();
+        json!({"pin":pin,"token":self.token(),"point":self.point,"positions":self.positions(),"observed_ms":[self.observed_from_ms,self.observed_to_ms],"stable_utc_ms": self.stable_utc})
     }
 }
 
@@ -173,7 +198,6 @@ struct Archive {
     location: BackupLocation,
     keystore: PathBuf,
     kek: [u8; 32],
-    key: BackupKey,
     store: RecoveryStore,
     generation: String,
     runtimes: RuntimeBuilder,
@@ -186,20 +210,12 @@ impl Archive {
                 .ok_or("missing archive location")?;
         let kek = read_kek(&args.store.kek_file)?;
         let key = BackupKey::open(&args.store.keystore, kek).map_err(err)?;
-        let objects: Arc<dyn object_store::ObjectStore> = match &location {
-            BackupLocation::Dir(dir) => Arc::new(
-                object_store::local::LocalFileSystem::new_with_prefix(dir)
-                    .map_err(err)?
-                    .with_fsync(true),
-            ),
-            BackupLocation::S3(_) => location.open(false)?,
-        };
-        let store = RecoveryStore::new(objects, key.clone(), &args.generation).map_err(err)?;
+        let objects = location.open_with_fsync(false, true)?;
+        let store = RecoveryStore::new(objects, key, &args.generation).map_err(err)?;
         Ok(Self {
             location,
             keystore: args.store.keystore.clone(),
             kek,
-            key,
             store,
             generation: args.generation.clone(),
             runtimes: restore_runtimes(&args.guest)?,
@@ -242,7 +258,8 @@ impl Archive {
         record: &Record,
         layout: &Replacement,
         scratch: &Path,
-    ) -> Result<()> {
+    ) -> Result<Value> {
+        let mut timings = BTreeMap::new();
         for c in record.groups.values() {
             let g = &c.target.group;
             let dir = if g.is_root() {
@@ -251,8 +268,9 @@ impl Archive {
                 scratch.join("groups").join(g.name.as_ref())
             };
             std::fs::create_dir_all(&dir).map_err(err)?;
-            self.driver(g)?
-                .restore_recovery_group(
+            let measured = self
+                .driver(g)?
+                .restore_recovery_group_profiled(
                     &dir.join("group.redb"),
                     &c.base,
                     &c.segments,
@@ -260,8 +278,11 @@ impl Archive {
                 )
                 .await
                 .map_err(|e| format!("{g}: {e}"))?;
+            timings.insert(g.name.to_string(), measured);
         }
-        deployment::finalize(layout, scratch)
+        let start = std::time::Instant::now();
+        deployment::finalize(layout, scratch)?;
+        Ok(json!({"groups":timings,"finalize_ns":start.elapsed().as_nanos() as u64}))
     }
 }
 
@@ -318,26 +339,28 @@ pub(super) async fn run(args: Args) -> Result<()> {
                 return Err("intervals must be positive".into());
             }
             loop {
-                let latest_base = a
-                    .records()
-                    .await?
-                    .into_iter()
-                    .rev()
-                    .find(|r| r.point.is_some());
-                let point = if latest_base
-                    .is_none_or(|r| now().unwrap_or(0).saturating_sub(r.observed_to_ms) >= base_ms)
-                {
-                    Some(new_id())
-                } else {
-                    None
-                };
-                match capture::publish(&a, &online, point).await {
+                let attempt = async {
+                    let latest_base = a
+                        .records()
+                        .await?
+                        .into_iter()
+                        .rev()
+                        .find(|r| r.point.is_some());
+                    let time = now()?;
+                    let point = latest_base
+                        .is_none_or(|r| time.saturating_sub(r.observed_to_ms) >= base_ms)
+                        .then(new_id);
+                    capture::publish(&a, &online, point).await
+                }
+                .await;
+                match attempt {
                     Ok(r) => print(r.summary())?,
                     Err(e) => eprintln!("coverage blocked: {e}"),
                 }
                 tokio::select! { _=tokio::signal::ctrl_c()=>return Ok(()), _=tokio::time::sleep(Duration::from_millis(interval_ms))=>{}}
             }
         }
+        Op::Timeline { token, group } => transition::timeline(&a, &token, &group).await,
         Op::List => print(json!(
             a.records()
                 .await?
@@ -345,7 +368,14 @@ pub(super) async fn run(args: Args) -> Result<()> {
                 .map(Record::summary)
                 .collect::<Vec<_>>()
         )),
-        Op::Status { max_age_ms } => select::status(&a, max_age_ms).await,
+        Op::Status {
+            max_age_ms,
+            endpoint,
+            admin_token,
+        } => {
+            let client = endpoint.map(|url| client(&url, admin_token)).transpose()?;
+            select::status(&a, max_age_ms, client.as_ref()).await
+        }
         Op::Plan { target, peers, out } => select::plan(&a, target, &peers, &out).await,
         Op::Verify { plan } => select::apply(&a, &plan, None).await,
         Op::Restore { plan, member, dir } => select::apply(&a, &plan, Some((member, &dir))).await,

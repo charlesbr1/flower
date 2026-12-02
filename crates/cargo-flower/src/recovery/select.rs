@@ -3,7 +3,7 @@ use flower_engine::catalog::PartitionStatus;
 use std::io::Write;
 
 #[derive(clap::Args, Debug, Serialize)]
-#[command(group(clap::ArgGroup::new("target").args(["point","token","latest","at_ms"]).required(true)))]
+#[command(group(clap::ArgGroup::new("target").args(["point","token","latest","at_ms","at_utc"]).required(true)))]
 pub(super) struct Target {
     #[arg(long)]
     point: Option<String>,
@@ -14,6 +14,9 @@ pub(super) struct Target {
     /// UTC Unix milliseconds. Ambiguous dates return candidate tokens.
     #[arg(long)]
     at_ms: Option<u64>,
+    /// Civil time in RFC 3339 with Z or an explicit offset; millisecond precision.
+    #[arg(long)]
+    at_utc: Option<String>,
     /// Exclude an identified entry and the rest of that group's suffix.
     #[arg(long, conflicts_with = "through")]
     before: Option<String>,
@@ -24,8 +27,8 @@ pub(super) struct Target {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(super) struct Slice {
-    group: String,
-    through: u64,
+    pub(super) group: String,
+    pub(super) through: u64,
 }
 
 fn select<'a>(records: &'a [Record], target: &Target) -> Result<&'a Record> {
@@ -45,7 +48,11 @@ fn select<'a>(records: &'a [Record], target: &Target) -> Result<&'a Record> {
             .find(|r| r.point.as_ref() == Some(point))
             .ok_or_else(|| format!("unknown point {point}"));
     }
-    let at = target.at_ms.ok_or("missing target")?;
+    let at = match (&target.at_utc, target.at_ms) {
+        (Some(t), None) => utc_ms(t)?,
+        (None, Some(v)) => v,
+        _ => return Err("select one date or token".into()),
+    };
     let mut exact = Vec::new();
     for r in records {
         if r.stable_utc.is_some_and(|(lo, hi)| lo <= at && at <= hi) {
@@ -166,10 +173,7 @@ async fn project(a: &Archive, r: &mut Record, s: &Slice) -> Result<()> {
         if decoded.entries.iter().any(|e| {
             e.index > s.through && e.index <= c.target.index && capture::interacts(&e.write)
         }) {
-            return Err(format!(
-                "{}: prefix would omit a distributed dependency; select a witnessed cut",
-                s.group
-            ));
+            return transition::cut(a, r, s).await;
         }
     }
     c.target.index = s.through;
@@ -190,10 +194,39 @@ async fn project(a: &Archive, r: &mut Record, s: &Slice) -> Result<()> {
     Ok(())
 }
 
-pub(super) async fn plan(a: &Archive, target: Target, peers: &Path, out: &Path) -> Result<()> {
-    let records = a.records().await?;
-    let r = select(&records, &target)?;
+pub(super) async fn plan(a: &Archive, mut target: Target, peers: &Path, out: &Path) -> Result<()> {
+    let mut records = Vec::new();
+    let mut gaps = Vec::new();
+    for slot in a.store.slots().await.map_err(err)? {
+        match a.record(slot).await {
+            Ok(r) => records.push(r),
+            Err(e) => gaps.push(format!("slot {slot}: {e}")),
+        }
+    }
     let requested = json!(&target);
+    if let Some((token, suffix)) = target.token.as_deref().and_then(|v| v.split_once('~')) {
+        if target.before.is_some() || target.through.is_some() {
+            return Err("duplicate prefix selector".into());
+        }
+        target.through = Some(suffix.into());
+        target.token = Some(token.into());
+    }
+    let r = if target.latest {
+        let mut found = None;
+        for r in records.iter().rev() {
+            match validate(a, r).await {
+                Ok(()) => {
+                    found = Some(r);
+                    break;
+                }
+                Err(e) => gaps.push(format!("{}: {e}", r.token())),
+            }
+        }
+        found.ok_or_else(|| format!("no recoverable target: {}", gaps.join(", ")))?
+    } else {
+        select(&records, &target).map_err(|e| format!("{e}; archive gaps {gaps:?}"))?
+    };
+    verify_witness(a, r).await?;
     let slice = target
         .before
         .as_ref()
@@ -233,10 +266,20 @@ pub(super) async fn plan(a: &Archive, target: Target, peers: &Path, out: &Path) 
     };
     // Verify every object and finalize in isolation before issuing the plan.
     let scratch = tempfile::tempdir().map_err(err)?;
-    a.materialize(&selected, &plan.replacement, scratch.path())
+    let timings = a
+        .materialize(&selected, &plan.replacement, scratch.path())
         .await?;
-    let payload = serde_json::to_vec(&plan).map_err(err)?;
-    let (_, bytes) = a.key.seal_current(&payload).map_err(err)?;
+    a.store
+        .write_plan(&plan.replacement.operation, &plan)
+        .await
+        .map_err(err)?;
+    let locator = Locator {
+        version: 1,
+        generation: a.generation.clone(),
+        operation: plan.replacement.operation.clone(),
+        digest: digest(&plan)?,
+    };
+    let bytes = serde_json::to_vec_pretty(&locator).map_err(err)?;
     let parent = out
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -250,7 +293,7 @@ pub(super) async fn plan(a: &Archive, target: Target, peers: &Path, out: &Path) 
         .and_then(|f| f.sync_all())
         .map_err(err)?;
     print(
-        json!({"requested":requested,"resolved":selected.summary(),"within_token":r.token(),"oldest":records[0].token(),"latest":records.last().unwrap().token(),"operation":plan.replacement.operation}),
+        json!({"requested":requested,"timings":timings,"resolved":resolved(&selected,plan.target.as_ref()),"gaps":gaps,"within_token":r.token(),"oldest":records[0].token(),"latest":records.last().unwrap().token(),"operation":plan.replacement.operation}),
     )
 }
 
@@ -258,11 +301,15 @@ pub(super) async fn apply(a: &Archive, path: &Path, dest: Option<(u64, &Path)>) 
     if std::fs::metadata(path).map_err(err)?.len() > 16 << 20 {
         return Err("oversized plan".into());
     }
-    let bytes = a
-        .key
-        .open_sealed(&std::fs::read(path).map_err(err)?)
-        .map_err(err)?;
-    let plan: Plan = serde_json::from_slice(&bytes).map_err(err)?;
+    let locator: Locator =
+        serde_json::from_slice(&std::fs::read(path).map_err(err)?).map_err(err)?;
+    if locator.version != 1 || locator.generation != a.generation {
+        return Err("foreign restore plan reference".into());
+    }
+    let plan: Plan = a.store.read_plan(&locator.operation).await.map_err(err)?;
+    if digest(&plan)? != locator.digest || plan.replacement.operation != locator.operation {
+        return Err("substituted restore plan".into());
+    }
     if plan.version != 1 || plan.generation != a.generation {
         return Err("foreign restore plan".into());
     }
@@ -270,21 +317,26 @@ pub(super) async fn apply(a: &Archive, path: &Path, dest: Option<(u64, &Path)>) 
     if plan.record_digest != digest(&r)? {
         return Err("global manifest changed since planning".into());
     }
+    verify_witness(a, &r).await?;
     if let Some(s) = &plan.target {
         project(a, &mut r, s).await?;
     }
     plan.replacement.validate()?;
     let scratch = tempfile::tempdir().map_err(err)?;
-    a.materialize(&r, &plan.replacement, scratch.path()).await?;
+    let timings = a.materialize(&r, &plan.replacement, scratch.path()).await?;
     if let Some((id, d)) = dest {
         deployment::install(&plan.replacement, scratch.path(), id, d)?;
     }
     print(
-        json!({"operation":plan.replacement.operation,"verified":true,"resolved":r.summary(),"member":dest.map(|(id,_)|id)}),
+        json!({"operation":plan.replacement.operation,"verified":true,"timings":timings,"resolved":resolved(&r,plan.target.as_ref()),"member":dest.map(|(id,_)|id)}),
     )
 }
 
-pub(super) async fn status(a: &Archive, max_age: Option<u64>) -> Result<()> {
+pub(super) async fn status(
+    a: &Archive,
+    max_age: Option<u64>,
+    client: Option<&FlowerClient>,
+) -> Result<()> {
     let mut admissible = Vec::new();
     let mut gaps = Vec::new();
     let mut last = None;
@@ -296,20 +348,7 @@ pub(super) async fn status(a: &Archive, max_age: Option<u64>) -> Result<()> {
         prior_slot = slot;
         let checked = async {
             let r = a.record(slot).await?;
-            for c in r.groups.values() {
-                let driver = a.driver(&c.target.group)?;
-                driver
-                    .verify_recovery_base(&c.base)
-                    .await
-                    .map_err(|e| format!("{}: {e}", c.target.group))?;
-                capture::chain(&c.target, c.base.probe.index, c.target.index, &c.segments)?;
-                for seg in &c.segments {
-                    driver
-                        .read_recovery_segment(seg)
-                        .await
-                        .map_err(|e| format!("{} {}: {e}", c.target.group, seg.object))?;
-                }
-            }
+            validate(a, &r).await?;
             Ok::<_, String>(r)
         }
         .await;
@@ -326,7 +365,28 @@ pub(super) async fn status(a: &Archive, max_age: Option<u64>) -> Result<()> {
         .map(|r| now().map(|n| n.saturating_sub(r.observed_from_ms)))
         .transpose()?;
     let missed = max_age.is_some_and(|limit| age.is_none_or(|v| v > limit));
-    let per_group=last.as_ref().map(|r|r.witness.iter().map(|(name,w)|(name,json!({"recoverable_index":r.groups[name].target.index,"last_observed":w.high,"observed_lag_entries":w.high-r.groups[name].target.index}))).collect::<BTreeMap<_,_>>());
+    let mut per_group = BTreeMap::new();
+    if let Some(r) = &last {
+        for (name, w) in &r.witness {
+            let p = &r.groups[name].target;
+            let mut row = json!({"recoverable_index":p.index,"last_observed":w.high,"observed_lag_entries":w.high-p.index});
+            if let Some(client) = client {
+                match capture::probe(client, name).await {
+                    Ok(live)
+                        if live.group == p.group
+                            && live.incarnation == p.incarnation
+                            && live.index >= p.index =>
+                    {
+                        row["live_index"] = json!(live.index);
+                        row["live_lag_entries"] = json!(live.index - p.index);
+                    }
+                    Ok(_) => row["blocked"] = json!("source history changed"),
+                    Err(e) => row["blocked"] = json!(e),
+                }
+            }
+            per_group.insert(name, row);
+        }
+    }
     print(
         json!({"latest":last.as_ref().map(Record::summary),"admissible":admissible,"gaps":gaps,"age_ms":age,"rpo_exceeded":missed,"groups":per_group}),
     )?;
@@ -334,4 +394,92 @@ pub(super) async fn status(a: &Archive, max_age: Option<u64>) -> Result<()> {
         return Err("recovery age exceeds the configured objective".into());
     }
     Ok(())
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Locator {
+    version: u8,
+    generation: String,
+    operation: String,
+    digest: String,
+}
+
+fn resolved(r: &Record, slice: Option<&Slice>) -> Value {
+    let mut v = r.summary();
+    if let Some(s) = slice {
+        v["token"] = json!(format!("{}~{}@{}", r.token(), s.group, s.through));
+        v["stable_utc_ms"] = Value::Null;
+        v["point"] = Value::Null;
+    }
+    v
+}
+
+async fn validate(a: &Archive, r: &Record) -> Result<()> {
+    verify_witness(a, r).await?;
+    let scratch = tempfile::tempdir().map_err(err)?;
+    a.materialize(r, &validation_layout(r)?, scratch.path())
+        .await
+        .map(|_| ())
+}
+
+async fn verify_witness(a: &Archive, r: &Record) -> Result<()> {
+    for (g, c) in &r.groups {
+        let w = r
+            .witness
+            .get(g)
+            .ok_or_else(|| format!("{g}: missing progress witness"))?;
+        if w.low > c.target.index || c.target.index > w.high {
+            return Err(format!("{g}: invalid witness bounds"));
+        }
+        let mut at = w.low;
+        let driver = a.driver(&c.target.group)?;
+        for seg in &w.proof {
+            if seg.first > at.saturating_add(1)
+                || seg.last <= at
+                || seg.group != c.target.group
+                || seg.incarnation != c.target.incarnation
+            {
+                return Err(format!("{g}: broken proof after {at}"));
+            }
+            driver
+                .read_recovery_segment(seg)
+                .await
+                .map_err(|e| format!("{g}: {}: {e}", seg.object))?;
+            at = seg.last;
+        }
+        if at != w.high {
+            return Err(format!(
+                "{g}: incomplete proof, ends at {at} instead of {}",
+                w.high
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn utc_ms(s: &str) -> Result<u64> {
+    let t = chrono::DateTime::parse_from_rfc3339(s)
+        .map_err(|_| "use an RFC 3339 timestamp with Z or an explicit UTC offset")?;
+    if t.timestamp_subsec_nanos() >= 1_000_000_000 || t.timestamp_subsec_nanos() % 1_000_000 != 0 {
+        return Err("unsupported leap second or sub-millisecond precision".into());
+    }
+    t.timestamp_millis()
+        .try_into()
+        .map_err(|_| "time precedes the Unix epoch".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn exact_civil_time() {
+        assert_eq!(
+            utc_ms("2026-10-25T02:30:00+02:00").unwrap() + 3_600_000,
+            utc_ms("2026-10-25T02:30:00+01:00").unwrap()
+        );
+        assert_eq!(utc_ms("1970-01-01T00:00:00.001Z").unwrap(), 1);
+        assert!(utc_ms("2026-10-25T02:30:00").is_err());
+        assert!(utc_ms("2026-10-25T02:30:00.000001Z").is_err());
+    }
 }

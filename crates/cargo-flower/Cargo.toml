@@ -13,6 +13,7 @@ name = "cargo-flower"
 path = "src/main.rs"
 
 [dependencies]
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 futures = "0.3"
 tempfile = "3"
 flower-server = { version = "0.0.20261105", path = "../flower-server" }

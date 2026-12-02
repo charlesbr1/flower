@@ -8,7 +8,7 @@ import shutil
 import tempfile
 
 from drill import Archive, rejected
-from exercise import Members
+from exercise import Members, until
 
 
 def exercise(server, guest, root):
@@ -68,13 +68,62 @@ def exercise(server, guest, root):
             "missing_publication": 2, "independent_points_available": [1, 3]}
 
 
+def mixed_rollout(server, legacy, guest, root):
+    root.mkdir()
+    source = Members(server, root / "source", 3)
+    archive = Archive(server, root, source.env)
+    shared = ["--backup-dir", archive.objects, "--keystore", archive.key, "--kek-file", archive.kek]
+    enabled = [*shared, "--multi-group-recovery"]
+    point = secrets.token_hex(16)
+    try:
+        # Keep a historical voter live on exactly the same peer channel and
+        # shared store as the new majority. No compatibility mock is involved.
+        source.binary, source.options = str(server), enabled
+        source.launch(0)
+        source.launch(1)
+        source.binary, source.options = str(legacy), shared
+        source.launch(2)
+        source.binary, source.options = str(server), enabled
+        for member in range(3):
+            until("mixed member ready", lambda: source.api("/health/ready", member=member))
+        source.create(0, guest)
+        if source.api("/v1/status")["leader"] == 3:
+            source.api("/v1/admin/leadership", {"to": 1})
+        until("updated leader", lambda: source.api("/v1/status")["leader"] in [1, 2])
+        source.api("/v1/admin/recovery/probe", {})
+        detail = rejected(archive.argv("create", "--endpoint", source.url(0), "--point", point),
+                          archive.env, "generation on mixed fleet")
+        assert "member 3" in detail and "--multi-group-recovery" in detail, detail
+        assert source.api("/v1/admin/backup", {}, member=2)["backup_id"]
+        put = source.mutate("bank0", "add", {"name": "balance", "by": 3}, "mixed-write", member=2)
+        assert put["value"] == 3
+        assert not list((archive.objects / "flower-recovery" / "v1" / "global").rglob("*"))
+        old = source.children[2]
+        old.kill()
+        old.wait()
+        source.launch(2)
+        until("upgraded voter ready", lambda: source.api("/health/ready", member=2))
+        ready = until("new point after rollout", lambda: archive.run(
+            "create", "--endpoint", source.url(0), "--point", point))
+    finally:
+        source.stop()
+    assert archive.run("status")["latest"]["token"] == ready["token"]
+    return {"old_voter": 3, "refused_generation": True, "legacy_backup": True,
+            "upgraded_generation": True}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--server", required=True, type=Path)
     parser.add_argument("--guest", required=True, type=Path)
+    parser.add_argument("--legacy-server", type=Path, help="also exercise a live mixed-version fleet")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="flower-coverage-") as tmp:
-        result = exercise(args.server.resolve(strict=True), args.guest.resolve(strict=True), Path(tmp))
+        server, guest = args.server.resolve(strict=True), args.guest.resolve(strict=True)
+        result = exercise(server, guest, Path(tmp))
+        if args.legacy_server:
+            result["mixed_rollout"] = mixed_rollout(server, args.legacy_server.resolve(strict=True),
+                                                   guest, Path(tmp) / "rollout")
     print(json.dumps(result))
 
 

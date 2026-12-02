@@ -20,7 +20,10 @@ for (const [label, driver] of [
   const token = randomUUID();
   // Only the mounted-deployment test needs the same accounts on both nodes.
   const endpoints = [process.env.FLOWER_ENDPOINT];
-  if (["mounts", "dispatcher", "actionAlice", "actionRenewed"].includes(label))
+  if (
+    process.env.FLOWER_SECONDARY_ENDPOINT &&
+    ["mounts", "dispatcher", "actionAlice", "actionRenewed"].includes(label)
+  )
     endpoints.push(process.env.FLOWER_SECONDARY_ENDPOINT);
   for (const endpoint of endpoints) {
     const response = await fetch(new URL("/v1/mutate", endpoint), {

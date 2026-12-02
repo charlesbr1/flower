@@ -5,6 +5,8 @@ import { hash, randomUUID } from "node:crypto";
 
 const tokens = {};
 for (const [label, driver] of [
+  ["actionAlice", "Alice"],
+  ["actionRenewed", "Alice"],
   ["alice", "Alice"],
   ["aliceRenewed", "Alice"],
   ["karim", "Karim"],
@@ -18,7 +20,10 @@ for (const [label, driver] of [
   const token = randomUUID();
   // Only the mounted-deployment test needs the same accounts on both nodes.
   const endpoints = [process.env.FLOWER_ENDPOINT];
-  if (label === "mounts" || label === "dispatcher")
+  if (
+    process.env.FLOWER_SECONDARY_ENDPOINT &&
+    ["mounts", "dispatcher", "actionAlice", "actionRenewed"].includes(label)
+  )
     endpoints.push(process.env.FLOWER_SECONDARY_ENDPOINT);
   for (const endpoint of endpoints) {
     const response = await fetch(new URL("/v1/mutate", endpoint), {

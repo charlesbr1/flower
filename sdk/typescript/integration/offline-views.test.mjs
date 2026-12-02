@@ -685,9 +685,20 @@ test(
     const proxy = await harness(t);
     const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN });
     t.after(() => browser.close());
-    for (const { queued = false, logout = false, readBlocked = false, restrictReader = false } of [
-      {},
-      { logout: true },
+    for (const {
+      delayed,
+      queued = false,
+      logout = false,
+      readBlocked = false,
+      restrictReader = false,
+    } of [
+      { queued: true, readBlocked: true, logout: true },
+      { delayed: "read" },
+      { delayed: "save" },
+      { delayed: "ifCurrent" },
+      { delayed: "current" },
+      { delayed: "read", logout: true },
+      { queued: true },
       { queued: true, logout: true },
       { queued: true, readBlocked: true },
       { restrictReader: true },
@@ -711,16 +722,34 @@ test(
         window.addEventListener("storage", (event) => event.stopImmediatePropagation(), true);
       });
       const pending = await reader.evaluate(
-        async ({ scope, queued, readBlocked, restrictReader }) => {
+        async ({ scope, queued, readBlocked, restrictReader, delayed }) => {
           const { createClient } = await import("/sdk/index.js");
           const headersErased = Promise.withResolvers();
           const checked = Promise.withResolvers();
           window.bodyChecked = checked.promise;
+          // Hold real cache work just before its transaction until the 403
+          // has invalidated its lease. It must not retire its own diagnostic.
+          const started = Promise.withResolvers();
+          const finished = Promise.withResolvers();
+          if (delayed) {
+            const { offlineStore } = await import("/sdk/offline-store.js");
+            const original = offlineStore[delayed].bind(offlineStore);
+            offlineStore[delayed] = async (...args) => {
+              started.resolve();
+              await headersErased.promise;
+              try {
+                return await original(...args);
+              } finally {
+                finished.resolve();
+              }
+            };
+          }
           // Wait until the public watch has erased the view or journaled the failure,
           // and until the later diagnostic has finished its shared-lock check.
           const request = navigator.locks.request.bind(navigator.locks);
           let bodySent = false;
           let failErase = false;
+          let erased = false;
           const transaction = IDBDatabase.prototype.transaction;
           IDBDatabase.prototype.transaction = function (stores, mode, options) {
             if (failErase && mode === "readwrite") {
@@ -736,21 +765,35 @@ test(
             request(name, options, async (...args) => {
               const value = await work(...args);
               if (name.startsWith("flower.offline-admission.v1:")) {
-                if (options.mode === "exclusive") headersErased.resolve();
-                else if (bodySent) checked.resolve();
+                if (options.mode === "exclusive") {
+                  erased = true;
+                  headersErased.resolve();
+                } else if (bodySent) checked.resolve();
               }
               return value;
             });
+          let needsSnapshot = delayed === "save" || delayed === "ifCurrent";
           const client = createClient({
             endpoint: location.origin,
             db: "sdk",
             module: "routes",
             async fetch() {
+              if (needsSnapshot) {
+                needsSnapshot = false;
+                return new Response('event: snapshot\ndata: {"revision":1,"value":[]}\n\n', {
+                  headers: { "content-type": "text/event-stream" },
+                });
+              }
+              if (delayed === "current")
+                window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+              if (delayed) await started.promise;
               failErase = queued;
+              let cancelled = false;
               return new Response(
                 new ReadableStream({
                   start(controller) {
                     window.releaseBody = () => {
+                      if (cancelled) return false;
                       bodySent = true;
                       controller.enqueue(
                         new TextEncoder().encode(
@@ -762,7 +805,11 @@ test(
                         ),
                       );
                       controller.close();
+                      return true;
                     };
+                  },
+                  cancel() {
+                    cancelled = true;
                   },
                 }),
                 { status: 403 },
@@ -770,24 +817,34 @@ test(
             },
           });
           window.diagnostics = [];
+          window.visibleAfterErase = [];
+          window.verificationFailed = false;
           window.sub = client.watchOffline(
             "my_route",
             {},
             {
               scope,
               version: "1",
-              onState() {},
-              onError(error) {
+              onState(state) {
+                if (erased && state.kind !== "empty") window.visibleAfterErase.push(state.kind);
+              },
+              onStorageError() {
+                if (bodySent) window.verificationFailed = true;
+              },
+              onError(error, reconnecting) {
+                // Closing the snapshot stream above initiates the refused reconnect.
+                if (reconnecting && error.kind === "transport") return;
                 window.diagnostics.push(error.message);
               },
             },
           );
           await headersErased.promise;
+          if (delayed) await finished.promise;
           return (
             !restrictReader && localStorage.getItem("flower.offline-pending-erasures.v1") !== null
           );
         },
-        { scope: alice, queued, readBlocked, restrictReader },
+        { scope: alice, queued, readBlocked, restrictReader, delayed },
       );
       assert.equal(pending, queued);
       if (logout)
@@ -797,11 +854,23 @@ test(
           await client.invalidateOfflineScope(scope);
         }, alice);
       const result = await reader.evaluate(async () => {
-        window.releaseBody();
-        await window.bodyChecked;
-        return { kind: window.sub.latest?.kind, errors: window.diagnostics };
+        const delivered = window.releaseBody();
+        if (delivered) await window.bodyChecked;
+        return {
+          delivered,
+          kind: window.sub.latest?.kind,
+          errors: window.diagnostics,
+          visibleAfterErase: window.visibleAfterErase,
+          verificationFailed: window.verificationFailed,
+        };
       });
-      assert.deepEqual(result, { kind: "empty", errors: logout ? [] : ["private parcel address"] });
+      // The SDK may already have cancelled the stream after logout. A live
+      // login must still consume the body and deliver its proven diagnostic.
+      if (!logout) assert.equal(result.delivered, true);
+      assert.equal(result.kind, "empty");
+      assert.deepEqual(result.visibleAfterErase, []);
+      if (readBlocked && result.delivered) assert.equal(result.verificationFailed, true);
+      assert.deepEqual(result.errors, logout || readBlocked ? [] : ["private parcel address"]);
       await context.close();
     }
   },

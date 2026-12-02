@@ -71,24 +71,47 @@ pub enum StagedOp {
 /// A staged index entry's identity: index ID, components, primary key.
 pub type IndexKey = (u32, Vec<Vec<u8>>, Vec<u8>);
 
-/// Previous overlay entries, in journal order, for a bounded SQL statement.
+/// Displaced values indexed by position among the statement's operations of
+/// one kind. A fresh key needs removal on rollback but no saved value.
+#[derive(Default)]
+struct Displaced<T> {
+    count: usize,
+    entries: Vec<(usize, T)>,
+}
+
+impl<T> Displaced<T> {
+    fn remember(&mut self, previous: Option<T>) {
+        if let Some(value) = previous {
+            self.entries.push((self.count, value));
+        }
+        self.count += 1;
+    }
+
+    fn restore(&mut self) -> Option<T> {
+        self.count -= 1;
+        self.entries
+            .pop_if(|(position, _)| *position == self.count)
+            .map(|(_, value)| value)
+    }
+}
+
 /// An initially empty map needs no undo buffer: truncating its tail just
 /// removes each affected key, even when the statement wrote one key twice.
 pub(crate) struct WriteUndo {
-    records: Option<Vec<Option<Option<Vec<u8>>>>>,
-    indexes: Option<Vec<Option<bool>>>,
+    records: Option<Displaced<Option<Vec<u8>>>>,
+    indexes: Option<Displaced<bool>>,
 }
 
 impl WriteUndo {
     pub(crate) fn record(&mut self, previous: Option<Option<Vec<u8>>>) {
-        if let Some(entries) = &mut self.records {
-            entries.push(previous);
+        if let Some(records) = &mut self.records {
+            records.remember(previous);
         }
     }
 
     pub(crate) fn index(&mut self, previous: Option<bool>) {
-        if let Some(entries) = &mut self.indexes {
-            entries.push(previous);
+        if let Some(indexes) = &mut self.indexes {
+            indexes.remember(previous);
         }
     }
 }
@@ -672,8 +695,8 @@ impl Staged {
 
     pub(crate) fn write_undo(&self) -> WriteUndo {
         WriteUndo {
-            records: (!self.records.is_empty()).then(Vec::new),
-            indexes: (!self.index.is_empty()).then(Vec::new),
+            records: (!self.records.is_empty()).then(Displaced::default),
+            indexes: (!self.index.is_empty()).then(Displaced::default),
         }
     }
 
@@ -687,11 +710,7 @@ impl Staged {
                     collection, key, ..
                 } => {
                     let slot = (collection, key);
-                    if let Some(previous) = undo
-                        .records
-                        .as_mut()
-                        .and_then(|entries| entries.pop().expect("SQL record undo"))
-                    {
+                    if let Some(previous) = undo.records.as_mut().and_then(Displaced::restore) {
                         self.records.insert(slot, previous);
                     } else {
                         self.records.remove(&slot);
@@ -704,11 +723,7 @@ impl Staged {
                     ..
                 } => {
                     let slot = (index, components, primary);
-                    if let Some(previous) = undo
-                        .indexes
-                        .as_mut()
-                        .and_then(|entries| entries.pop().expect("SQL index undo"))
-                    {
+                    if let Some(previous) = undo.indexes.as_mut().and_then(Displaced::restore) {
                         self.index.insert(slot, previous);
                     } else {
                         self.index.remove(&slot);
@@ -717,7 +732,11 @@ impl Staged {
             }
         }
         debug_assert!(
-            undo.records.is_none_or(|v| v.is_empty()) && undo.indexes.is_none_or(|v| v.is_empty())
+            undo.records
+                .is_none_or(|log| log.count == 0 && log.entries.is_empty())
+                && undo
+                    .indexes
+                    .is_none_or(|log| log.count == 0 && log.entries.is_empty())
         );
         self.truncate_metadata(point);
     }
@@ -1248,7 +1267,21 @@ mod tests {
         let original_len = session.staged.journal.len();
         session.push_savepoint();
         let mut undo = session.staged.write_undo();
-        for key in [1, 2, 1] {
+        // The first two keys are fresh in both nonempty maps. A successful
+        // statement ending here would not have allocated either undo buffer.
+        for key in [2, 3] {
+            undo.record(session.staged.replace_record(1, vec![key], None));
+            undo.index(
+                session
+                    .staged
+                    .replace_index(2, parts.clone(), vec![key], false),
+            );
+        }
+        assert_eq!(undo.records.as_ref().unwrap().entries.capacity(), 0);
+        assert_eq!(undo.indexes.as_ref().unwrap().entries.capacity(), 0);
+        // Interleave sparse positions, original tombstones and repeated keys.
+        // Leave a fresh operation at the end of one stream only.
+        for key in [1, 4, 2, 1, 5] {
             undo.record(session.staged.replace_record(1, vec![key], Some(vec![9])));
             undo.index(
                 session
@@ -1256,11 +1289,16 @@ mod tests {
                     .replace_index(2, parts.clone(), vec![key], true),
             );
         }
+        undo.record(session.staged.replace_record(1, vec![6], None));
+        assert_eq!(undo.records.as_ref().unwrap().entries.len(), 3);
+        assert_eq!(undo.indexes.as_ref().unwrap().entries.len(), 3);
         session.finish_write_statement(true, undo);
         assert_eq!(locations(&session.staged), before);
         assert_eq!(session.staged.journal.len(), original_len);
         assert_eq!(session.staged.staged_record(1, &[1]), Some(None));
-        assert_eq!(session.staged.staged_record(1, &[2]), None);
+        for key in 2..=6 {
+            assert_eq!(session.staged.staged_record(1, &[key]), None);
+        }
         assert_eq!(
             session.staged.staged_index_prefix(2, &parts),
             [(parts, vec![1], false)]

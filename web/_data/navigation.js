@@ -25,6 +25,7 @@ const NAV = [
   {
     section: "Guides",
     pages: [
+      ["guides/browser-client.html", "Personal views in the browser", "Use the TypeScript browser SDK to save a query, show its last confirmation offline and clear the account’s data on sign-out."],
       ["guides/rust-client.html", "Calling Flower from Rust", "flower-client: calls, typed calls, scoping, credentials, watches and transactions."],
       ["guides/sql.html", "Bounded SQL", "Named reads and foreign-key joins, indexed UPDATE and DELETE, scoped read endpoints and statement limits."],
       ["guides/errors-retries.html", "Errors and retries in clients", "What can fail, what is safe to retry, deadlines, cancellation and overload."],

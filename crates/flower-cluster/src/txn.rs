@@ -835,10 +835,13 @@ impl Host {
                     }
                     self.authorize_retry_steps(steps.iter().enumerate().skip(1), options, None)
                         .await?;
-                    let decided = crate::node::Decided::Replayed(local.result, local.committed);
-                    return coordinator
-                        .done_response(&steps[0].db, options, decided)
-                        .await;
+                    let (revision, position) = local.reply_coordinates();
+                    return crate::node::Node::outcome_response(
+                        local.result,
+                        revision,
+                        position,
+                        true,
+                    );
                 }
             }
             if let Some(record) = record {

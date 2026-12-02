@@ -123,6 +123,23 @@ fn io_error(e: io::Error) -> String {
     e.to_string()
 }
 
+/// Installing or serving a coordinated restore needs a durable directory
+/// flush and an atomic no-replace directory rename on the destination.
+pub fn check_install_support() -> Result<(), String> {
+    if cfg!(any(
+        target_vendor = "apple",
+        target_os = "linux",
+        target_os = "android"
+    )) {
+        Ok(())
+    } else {
+        Err(format!(
+            "coordinated member installation is unsupported on {}: it requires durable directory flushes and atomic no-replace directory rename",
+            std::env::consts::OS
+        ))
+    }
+}
+
 fn sync_dir(dir: &Path) -> Result<(), String> {
     // Unix directory entries have to reach stable storage separately from
     // their files. Reject platforms without a supported directory flush.
@@ -138,7 +155,7 @@ fn publish_directory(stage: &Path, dest: &Path) -> Result<(), String> {
     #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
     {
         let _ = (stage, dest);
-        Err("coordinated installation requires atomic no-replace directory rename and directory fsync on this platform".into())
+        check_install_support()
     }
 }
 
@@ -248,6 +265,7 @@ impl Installed {
     /// A killed installer may have recorded its intent and copied only some
     /// images. Even an explicit attempt to serve that staging path stays closed.
     pub fn check_installed(&self, dir: &Path) -> Result<(), String> {
+        check_install_support()?;
         if private_stage(dir)
             || fs::read_to_string(dir.join(READY)).map_err(io_error)? != self.replacement.operation
         {
@@ -592,6 +610,7 @@ fn install_observing(
     dest: &Path,
     mut observed: impl FnMut(InstallBoundary),
 ) -> Result<(), String> {
+    check_install_support()?;
     replacement.validate()?;
     if !replacement.peers.contains_key(&member) {
         return Err("member is absent from the restore plan".into());
@@ -713,7 +732,6 @@ fn install_observing(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use flower_engine::storage::GroupStore;
 
     fn replacement() -> Replacement {
         Replacement {
@@ -760,7 +778,7 @@ mod tests {
         .unwrap();
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
     #[test]
     fn killed_install_resumes_at_every_publication_boundary() {
         use std::process::{Command, Stdio};
@@ -820,6 +838,7 @@ mod tests {
         }
     }
 
+    #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
     #[test]
     fn retries_do_not_publish_a_damaged_staging_image_or_confirm_a_missing_root() {
         let tmp = tempfile::tempdir().unwrap();
@@ -854,7 +873,7 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
     #[test]
     fn resumed_install_never_writes_through_links_in_its_staging_tree() {
         use std::os::unix::fs::symlink;
@@ -890,8 +909,10 @@ mod tests {
         }
     }
 
+    #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
     #[test]
     fn install_resumes_only_its_own_staging_and_keeps_voter_subsets() {
+        use flower_engine::storage::GroupStore;
         let tmp = tempfile::tempdir().unwrap();
         let data = tmp.path().join("data");
         let images = tmp.path().join("images");

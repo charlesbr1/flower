@@ -38,8 +38,7 @@ getrandom = "0.2"
 rustc-demangle = "0.1"
 
 [dev-dependencies]
-# Native HTTP verification needs a short-lived localhost leaf in the TLS fault drill.
-rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+flower-client = { version = "0.0.20261105", path = "../flower-client", features = ["conformance"] }
 reqwest = { version = "0.13", default-features = false }
 # The server's own JWT verifier checks the bench's tokens.
 flower-crypto = { path = "../flower-crypto" }

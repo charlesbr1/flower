@@ -3137,6 +3137,16 @@ impl Node {
                 (revision, 0)
             }
         };
+        Self::outcome_response(done, revision, position, duplicate)
+    }
+
+    /// Render coordinates already established by a proposal or a durable read.
+    pub(crate) fn outcome_response(
+        done: Result<Value, Failure>,
+        revision: u64,
+        position: u64,
+        duplicate: bool,
+    ) -> Result<WriteResponse, NodeError> {
         let mut response = match done {
             Ok(value) => {
                 let bytes = render(&value).map_err(NodeError::engine)?;

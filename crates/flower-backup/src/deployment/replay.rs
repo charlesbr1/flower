@@ -1,6 +1,8 @@
 //! Private replay scratch for one member install. The journal and lock
 //! survive a killed installer. Retry reclaims only its own verified images.
-use super::{Replacement, io_error, publish_directory, sync_dir, write_file};
+use super::{
+    Replacement, check_install_support, io_error, publish_directory, sync_dir, write_file,
+};
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 
@@ -12,6 +14,7 @@ pub struct ReplayScratch {
 
 impl ReplayScratch {
     pub fn open(parent: &Path, plan: &Replacement, member: u64) -> Result<Self, String> {
+        check_install_support()?;
         plan.validate()?;
         if !plan.peers.contains_key(&member) {
             return Err("unknown replacement member".into());

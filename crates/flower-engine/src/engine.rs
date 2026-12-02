@@ -1406,6 +1406,24 @@ fn rederive(
     Standing::Stands(certificate)
 }
 
+/// A stored native transaction outcome, authorized on a committed read view.
+pub struct TransactionReceipt {
+    pub result: HostResult<Value>,
+    pub committed: Option<Committed>,
+    reply_revision: u64,
+}
+
+impl TransactionReceipt {
+    /// An older receipt has no log position. Report the database revision on
+    /// the same pinned view that supplied the authorized outcome in that case.
+    pub fn reply_coordinates(&self) -> (u64, u64) {
+        (
+            self.reply_revision,
+            self.committed.map_or(0, |c| c.position),
+        )
+    }
+}
+
 /// One pinned snapshot plus the catalog committed for it, for callers
 /// that decide access and evaluate against exactly the same state: a
 /// watch hub reauthorizes every subscriber and refreshes their shared
@@ -1485,7 +1503,7 @@ impl ReadView {
         first: &MultiStep,
         key: &[u8],
         call: &CallOptions,
-    ) -> HostResult<Option<LiveReceipt>> {
+    ) -> HostResult<Option<TransactionReceipt>> {
         let now = call.timestamp_ms.unwrap_or_else(now_ms);
         let Some(receipt) = Engine::durable_receipt(&self.read, &first.db, key, now)? else {
             return Ok(None);
@@ -1494,7 +1512,15 @@ impl ReadView {
         if receipt_owner(principal.principal())? != receipt.owner {
             return Err(foreign_receipt());
         }
-        Ok(Some(receipt))
+        let reply_revision = match receipt.committed {
+            Some(c) => c.revision,
+            None => self.revision(&first.db)?,
+        };
+        Ok(Some(TransactionReceipt {
+            result: receipt.result,
+            committed: receipt.committed,
+            reply_revision,
+        }))
     }
 
     /// [`ReadView::authorize`], also returning the certificate of what
@@ -4883,15 +4909,15 @@ impl Hit {
 }
 
 /// A live durable unscoped receipt.
-pub struct LiveReceipt {
+struct LiveReceipt {
     /// Who produced it.
     owner: [u8; HASH_LEN],
     /// Its recorded outcome.
-    pub result: HostResult<Value>,
+    result: HostResult<Value>,
     /// Its expiry, or zero for none.
     expires_at: u64,
     /// Where the outcome committed, when the receipt records it.
-    pub committed: Option<Committed>,
+    committed: Option<Committed>,
 }
 
 /// The memory dedup key for an idempotency key: scoped by database, so

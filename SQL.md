@@ -1,25 +1,140 @@
-# SQL: bounded, read-only queries over collections
+# Bounded SQL over Flower collections
 
-SDK convenience APIs accept any `FlowerType` parameter object, including `Value`.
-Both plan and endpoint handles offer `explain_typed`, returning `SqlExplain` with
-typed resource ceilings and the original response for extension fields.
-`SqlBudget::new` names ceilings independently of access policy; `scan` remains
-available. Parser diagnostics carry zero-based UTF-8 `start_byte` and exclusive
-`end_byte` offsets; an end-of-input error has an empty span. For parser errors in a named plan,
-deployment and offline `cargo flower sql-explain` report the plan name and byte range.
-Evaluator budget errors include the exhausted budget dimension in `details.budget`.
+Flower supports single-collection SELECT, named foreign-key INNER and LEFT JOINs,
+indexed UPDATE and indexed DELETE.
+Read plans and scoped endpoints use the invocation's pinned snapshot, staged
+writes, access policies and fuel. Write plans run inside a mutation of the
+module that declares them.
 
-Status: **single-collection reads and named foreign-key INNER and LEFT JOINs are implemented**. Named typed plans,
-request-time SQL through scoped SDK endpoints,
-deployment binding, bounded scans, primary-key lookups, complete index equality
-buckets, logical value ordering and `EXPLAIN` are implemented. Stored value-ordered
-indexes, aggregates, cursors and administrative ad hoc SQL remain future
-work, with their acceptance conditions below.
+Named plans declare a closed parameter object or use `()` for no parameters.
+A scoped endpoint also accepts a dynamic `Value` object at execution.
+Read plans and endpoints offer `explain_typed`, which returns the access path
+and resource ceilings in a `SqlExplain`, with the full response in `raw`.
+When a parser diagnostic identifies a location, it reports zero-based UTF-8
+byte offsets with an exclusive `end_byte`. An end-of-input span is empty.
+Statement-size and token-count errors have no span. Evaluator budget errors identify the
+exhausted dimension in `details.budget`.
 
-SQL is another way to write a Flower read. A plan uses the invocation's pinned
-snapshot and staged overlay, existing collection policies, dependency tracking
-and shared fuel. It cannot write, cross databases, confer definer authority or
-create an HTTP endpoint. An ordinary query chooses the public API and access.
+## Indexed writes inside a Rust mutation
+
+Register a separate typed plan and its wrapping mutation in the module's `App`.
+The [compiled tasks example](web/docs/examples/snippets/src/collections.rs)
+uses the existing `by_project` index to reassign or remove a project’s tasks.
+Both mutations maintain the `by_owner_due` index.
+
+```rust
+use flower_sdk::{FlowerType, MutationCtx, Result, SqlBudget, SqlWrite, mutation};
+
+#[derive(FlowerType)]
+pub struct Reassign { pub project: String, pub new_owner: String }
+
+pub static REASSIGN: SqlWrite<Reassign> = SqlWrite::new(
+    "tasks.reassign",
+    "UPDATE tasks SET owner = :new_owner WHERE project = :project",
+    SqlBudget::new(256, 1_048_576, 1_000_000), 128,
+);
+
+#[mutation(http)]
+pub fn reassign_tasks(ctx: &mut MutationCtx<'_, '_>, project: String, new_owner: String)
+    -> Result<u32>
+{
+    REASSIGN.run(ctx, &Reassign { project, new_owner })
+}
+```
+
+The removal uses the same index and its own target ceiling.
+
+```rust
+#[derive(FlowerType)]
+pub struct ProjectFilter { pub project: String }
+
+pub static REMOVE: SqlWrite<ProjectFilter> = SqlWrite::new(
+    "tasks.remove", "DELETE FROM tasks WHERE project = :project",
+    SqlBudget::new(256, 1_048_576, 1_000_000), 128,
+);
+
+#[mutation(http)]
+pub fn remove_tasks(ctx: &mut MutationCtx<'_, '_>, project: String) -> Result<u32> {
+    REMOVE.run(ctx, &ProjectFilter { project })
+}
+```
+
+The host binds a single local collection at deployment. WHERE must prove
+primary-key equality or equality on **every** component of a supported index.
+A numeric secondary-index component is eligible when its literal or the
+declared parameter type excludes zero. Flower stores signed zeros separately,
+and both can match SQL zero. Collection bounds alone cannot prove an exact match because redeployment
+can narrow a field's type while retaining rows written under the earlier schema.
+For primary keys, the default JSON decoder can read a stored fractional
+key as a nonzero integer. Numeric primary-key selectors (including numeric
+tuple components) therefore require another eligible equality. An equality
+to NULL still proves an empty selection. Decimal integer strings also lack
+an exact byte-equality proof.
+Each index name on the target collection must identify a single list of
+components. Additional predicates run on the policy-visible row, with the
+same NULL semantics as SELECT. A partial composite prefix alone, a collection scan, joins
+and subqueries fail deployment. SET accepts a list of distinct stored,
+top-level fields and a named parameter or literal per field. The primary key is
+immutable. Parameter types must fit the target schema, including nullability,
+bounds and structural constraints. The host compiles parameter patterns and,
+for UPDATE, the collection's key and value patterns at deployment. UPDATE
+checks the entire resulting row, including untouched fields and the stored
+key, against the active schema. An unchanged field can therefore cause a
+schema error after redeployment. DELETE can still remove that row under its
+ordinary admission rules. A plan admits up to 64 patterns of at most 4 KiB
+each with 1 MiB of compiled automata. Unsupported
+patterns fail deployment.
+
+`run` returns the number of distinct visible rows directly matched and admitted
+by the successful statement. An empty selection returns zero and an unchanged
+assignment counts once. Cascaded deletes, set-null updates, retention hooks
+and triggers do not add to the count. DELETE uses ordinary deletion and runs
+the collection’s retention hooks during settlement. Incoming references apply
+their declared restrict, cascade or set-null policy. SET NULL preserves the
+stored bytes of other fields, including indexed numeric fields. Composite
+field references use the exact stored tuple components. For key-prefix
+references under the legacy numeric decoder, several physical numbers can
+match the same parent. The reverse lookup seeks the byte prefix before the
+first numeric token and checks candidate keys with the outgoing reference
+rule. A leading numeric token can require inspecting the whole source key
+space. This lookup consumes invocation fuel. A deferred restrict failure
+rejects the mutation even if the statement has returned a count to Rust.
+The direct target ceiling counts the matched parents. When resolving a SQL
+deletion, probes of referencing children and the bytes retained for those
+probes use the remaining invocation fuel. Cascaded deletes carry this accounting
+through later settlement rounds. Watches observe the committed result. A keyed
+retry replays the original count.
+The host freezes targets in canonical key-byte order before staging the first
+change. Within each settlement round, triggers process changed rows in journal
+order, once per row and final image. A failed explicit settle rolls back its
+callback effects. Rolling back a nested call also restores the pending trigger
+and retention work for writes that preceded it. Selection sees earlier writes
+in the same mutation. A missing key or empty index bucket registers a read
+dependency for conflict detection.
+Each target goes through the operation’s ordinary admission and index
+maintenance. UPDATE checks field policies and validates the resulting row.
+Untargeted hidden fields retain their stored values.
+
+Candidates count physical committed and staged entries, including hidden rows
+and entries shadowed by the overlay. The fourth argument bounds distinct
+targets from 1 through the candidate ceiling, inclusive. Temporary key lists,
+input, updated rows and old/new secondary index entries consume the logical
+byte and work budgets. If escaped strings or formatted numbers make an
+UPDATE row larger on the wire than its reservation, the host charges the
+extra bytes as it encodes the row. Exceeding a statement ceiling returns
+`SQL_BUDGET`. A caught statement failure discards the whole batch and retains
+outside writes, dependencies and fuel charges.
+Fatal invocation errors abort the mutation. Settlement sees the entire batch.
+The preparation/replication path checks the final encoded transaction patch
+against the process limit (32 MiB by default), including downstream effects.
+Local direct execution does not encode a patch. Both paths enforce the SQL
+budgets and commit all staged effects atomically. Commit-time constraints can
+still reject the mutation after `run` succeeds.
+
+`SqlWrite::explain` is read-only. Write declarations live in the existing
+`sql` manifest array with `kind: "write"` and `targets`. The host accepts only
+a declared plan name, parameters and an explain flag on operation `0x57`.
+The read operations and request-time endpoints continue to accept only SELECT.
 
 ## Request-time SQL through a module query
 
@@ -262,7 +377,7 @@ LIMIT positive_integer_or_named_parameter
   `SELECT *` expands the collection's object fields, excluding the synthetic key.
   SQL reserves `_key`; a collection with a stored member of that name is refused.
 
-Unsupported syntax fails deployment. This includes qualified/cross-module
+Unsupported SELECT syntax fails deployment. This includes qualified/cross-module
 sources, arbitrary joins, functions, arithmetic, `IN`, `BETWEEN`, `LIKE`, `DISTINCT`,
 aggregates, grouping, subqueries, CTEs, unions, windows and additional statements.
 Parser ceilings are 16KiB, 2,048 tokens, 128 predicate nodes, nesting/path depth
@@ -287,6 +402,9 @@ after redaction, and sorting/limiting stays in logical value order.
    empty result. This coverage proof works for optional/nullable fields too:
    missing or null components cannot satisfy their required equality. A partial
    prefix is not sufficient, even if the trailing schema fields are required.
+   With the default JSON decoder, distinct stored primary keys can decode to
+   the same nonzero number. An indexed numeric primary-key read can then omit
+   a row a full scan would match. Write plans require the stricter proof above.
 3. Point lookups take priority. When several complete equality indexes qualify,
    the index name breaks ties deterministically, independently of catalog order.
    SQL considers indexes with at most 64 components. Otherwise it selects the
@@ -414,33 +532,42 @@ order.
   ceiling. The guest can catch `SQL_BUDGET` and use its remaining fuel. Actual
   exhaustion of the invocation's fuel still terminates the call.
 - Maximum declarations are 10,000 candidates, 64MiB and 10,000,000 work units.
-  `SQL_BUDGET` fails the statement without returning partial rows. Syntax/binding
-  failures use `SQL_INVALID`; parameter contract failures use `INVALID_ARGUMENT`.
+  `SQL_BUDGET` fails the statement without returning partial rows. Invalid
+  syntax or binding in a named plan rejects deployment with `invalid_manifest`.
+  At a request-time endpoint these failures use `SQL_INVALID`. Parameter
+  contract failures use `INVALID_ARGUMENT`.
 
 Full scans record a whole-collection dependency. Primary-key reads observe
 each physical key probed, including absence. Equality reads record each
 probed index bucket and record. Entering or leaving a bucket invalidates the result, as does a
 change to a non-indexed projected/predicate field. Other buckets do not invalidate
 it unless a policy lookup observes them. Dependencies are registered before reads,
-so cached budget failures repair when relevant data changes. A NULL required
-selector can produce an empty result without observing collection data. No path
+so cached budget failures repair when relevant data changes. A selector whose
+encoded key already exceeds the ceiling fails before any lookup and records no
+data dependency. A required selector with a NULL value can produce an empty
+result without observing collection data. No path
 narrows its dependency by output limit. Policy lookups retain their own
 dependencies. Reads see staged inserts, replacements, index-bucket moves and
 deletions at the same pinned snapshot as the rest of the invocation.
 
 Implementation locations: `flower-sdk/src/sql.rs` declares handles and manifests;
 `flower-sql` parses, binds, explains and evaluates; `flower-engine/src/host/sql.rs`
-executes reads; the engine manifest loader rebinds at deployment.
+executes reads and `host/sql/write.rs` stages writes. The engine manifest loader
+rebinds named plans at deployment.
 
 ## Compatibility and deployment
 
-Host operations 35/36, named plans, scoped SDK endpoints and decimal schemas
-were introduced in **state_machine 10**. Named INNER and LEFT JOINs use **state_machine 17**.
-Every cluster member validates and executes plans and must use the same
-state-machine version. The peer protocol is **raft_wire 7**, the stored
-value format is **4**, and the snapshot format is **1**. To upgrade across
-a storage-contract change, back up the database and restore it into a fresh
-directory as described in the [CLI guide](web/docs/reference/cli.html#serve).
+Read plans use host operation 35 and scoped endpoints use operation 36. Bounded
+writes use operation `0x57`. The standalone write contract is `0x5706` and
+the standalone JOIN contract is 17. The combined build requires state-machine
+contract `0x5713` and Raft wire version 7. Peers must agree on their contract. To upgrade a store
+with a different contract, back it up and restore into a fresh directory.
+
+The member and backup `value_format` identifies the JSON decoder that produced
+the numeric index keys. Format 4 uses the default decoder. Format 5 uses
+serde_json's `float_roundtrip` feature, which Cargo can enable through another
+dependency. Restore with a matching decoder, including for backups whose
+manifest predates the format marker. The snapshot layout is unchanged.
 
 ## Next increments and acceptance conditions
 

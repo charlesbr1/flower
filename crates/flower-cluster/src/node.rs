@@ -3091,7 +3091,7 @@ impl Node {
     /// its original is still committing, so this waits (bounded) for the
     /// committed receipt. Receipts written before they recorded either,
     /// and refusals, answer with the current revision and position 0.
-    async fn done_response(
+    pub(crate) async fn done_response(
         &self,
         db: &[u8],
         options: &MutationOptions,

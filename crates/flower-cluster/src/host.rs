@@ -194,6 +194,7 @@ pub struct Host {
     settings: HostSettings,
     groups: RwLock<BTreeMap<Arc<str>, Hosted>>,
     pub(crate) restored_receipts_until: Option<u64>,
+    pub(crate) check_native_transaction_receipts: bool,
     restore: Option<RestoredDeployment>,
     /// Restore bootstrap serves peers before permitting group duties.
     duties_enabled: std::sync::atomic::AtomicBool,
@@ -258,6 +259,7 @@ impl Host {
             settings,
             groups: RwLock::new(BTreeMap::new()),
             restored_receipts_until: None,
+            check_native_transaction_receipts: restore.is_some(),
             restore,
             duties_enabled: std::sync::atomic::AtomicBool::new(duties_enabled),
             changing: AsyncMutex::new(()),
@@ -274,6 +276,12 @@ impl Host {
         host.open_group(GroupId::root()).await?;
         host.refresh_catalog()?;
         Ok(host)
+    }
+
+    /// Preserve a colocated transaction's native receipt if later routing
+    /// spans groups. Replacement deployments also enable this at open.
+    pub fn enable_native_transaction_receipts(&mut self) {
+        self.check_native_transaction_receipts = true;
     }
 
     /// Enable the immutable index on an installed replacement generation.

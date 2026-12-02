@@ -380,7 +380,7 @@ pub(crate) async fn answer(
             let call = options.call_options()?;
             node.with_reader(move |reader| {
                 let view = reader.view().map_err(NodeError::failure)?;
-                view.authorize(&step.db, &step.module, &step.method, &step.args, &call)
+                view.authorize_transaction_step(&step, &call)
                     .map_err(NodeError::failure)?;
                 Ok(())
             })
@@ -594,7 +594,19 @@ impl Host {
                 "transaction key belongs to different databases",
             ));
         }
-        for (index, step) in steps.iter().enumerate() {
+        self.authorize_restored_steps(steps.iter().enumerate(), options)
+            .await?;
+        let mut response = answer_of(&record)?;
+        response.duplicate = true;
+        Ok(Some(response))
+    }
+
+    async fn authorize_restored_steps<'a>(
+        &self,
+        steps: impl Iterator<Item = (usize, &'a MultiStep)>,
+        options: &MutationOptions,
+    ) -> Result<(), NodeError> {
+        for (index, step) in steps {
             let db = String::from_utf8_lossy(&step.db);
             let owner = self
                 .route(&db)
@@ -620,9 +632,7 @@ impl Host {
                 return Err(NodeError::coded(&code, message));
             }
         }
-        let mut response = answer_of(&record)?;
-        response.duplicate = true;
-        Ok(Some(response))
+        Ok(())
     }
 
     /// Run a multi-database transaction from this host. Steps that all
@@ -673,14 +683,42 @@ impl Host {
             .idempotency_key
             .as_ref()
             .map(|key| flower_engine::hex::encode(key));
-        // A retry with the same key finds what the first attempt began,
-        // and answers its outcome: nothing runs again.
-        if let Some(caller_key) = &key
-            && let Some(record) = coordinator.coordinator_by_key(caller_key).await?
-        {
-            let mut response = self.finish_coordination(&coordinator_group, record).await?;
-            response.duplicate = true;
-            return Ok(response);
+        if let Some(caller_key) = &key {
+            // The coordinator lookup also establishes a linearizable read
+            // for the local receipt stored in the first business database.
+            let record = coordinator.coordinator_by_key(caller_key).await?;
+            if self.check_native_transaction_receipts
+                && let Some(raw_key) = &options.idempotency_key
+            {
+                // A formerly colocated transaction can now span groups. Its
+                // native receipt takes precedence over an unrelated 2PC record
+                // with identical caller bytes at the same Raft coordinator.
+                let first = steps[0].clone();
+                let raw_key = raw_key.clone();
+                let call = options.call.clone();
+                let local = coordinator
+                    .with_reader(move |reader| {
+                        reader
+                            .view()
+                            .map_err(NodeError::failure)?
+                            .transaction_receipt(&first, &raw_key, &call)
+                            .map_err(NodeError::failure)
+                    })
+                    .await?;
+                if let Some(local) = local {
+                    self.authorize_restored_steps(steps.iter().enumerate().skip(1), options)
+                        .await?;
+                    let decided = crate::node::Decided::Replayed(local.result, local.committed);
+                    return coordinator
+                        .done_response(&steps[0].db, options, decided)
+                        .await;
+                }
+            }
+            if let Some(record) = record {
+                let mut response = self.finish_coordination(&coordinator_group, record).await?;
+                response.duplicate = true;
+                return Ok(response);
+            }
         }
         let id = flower_engine::hex::encode(&rand::random::<[u8; 16]>());
         let record = CoordinatorRecord {

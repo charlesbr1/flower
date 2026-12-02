@@ -1466,6 +1466,37 @@ impl ReadView {
         )
     }
 
+    /// Reauthorize a submitted retry step on a snapshot that serves its
+    /// database. A stale router cannot authorize against a frozen old owner.
+    pub fn authorize_transaction_step(
+        &self,
+        step: &MultiStep,
+        call: &CallOptions,
+    ) -> HostResult<Authorized> {
+        serving(&self.read, &step.db)?;
+        self.authorize(&step.db, &step.module, &step.method, &step.args, call)
+    }
+
+    /// Reauthorize and read a durable caller receipt stored with the first
+    /// database of a transaction that used to fit in one group. An absent
+    /// receipt needs no authorization because it exposes no outcome.
+    pub fn transaction_receipt(
+        &self,
+        first: &MultiStep,
+        key: &[u8],
+        call: &CallOptions,
+    ) -> HostResult<Option<LiveReceipt>> {
+        let now = call.timestamp_ms.unwrap_or_else(now_ms);
+        let Some(receipt) = Engine::durable_receipt(&self.read, &first.db, key, now)? else {
+            return Ok(None);
+        };
+        let principal = self.authorize_transaction_step(first, call)?;
+        if receipt_owner(principal.principal())? != receipt.owner {
+            return Err(foreign_receipt());
+        }
+        Ok(Some(receipt))
+    }
+
     /// [`ReadView::authorize`], also returning the certificate of what
     /// the decision read (see [`crate::certificate`]): the module's
     /// authorization hook's reads, nothing for a module without one.
@@ -4852,15 +4883,15 @@ impl Hit {
 }
 
 /// A live durable unscoped receipt.
-struct LiveReceipt {
+pub struct LiveReceipt {
     /// Who produced it.
     owner: [u8; HASH_LEN],
     /// Its recorded outcome.
-    result: HostResult<Value>,
+    pub result: HostResult<Value>,
     /// Its expiry, or zero for none.
     expires_at: u64,
     /// Where the outcome committed, when the receipt records it.
-    committed: Option<Committed>,
+    pub committed: Option<Committed>,
 }
 
 /// The memory dedup key for an idempotency key: scoped by database, so

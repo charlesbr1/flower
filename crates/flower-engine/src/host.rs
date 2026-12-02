@@ -20,6 +20,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 mod sql;
+pub(crate) use sql::bounded_index_part;
 
 use flower_sdk::abi::{HostOp, encode_err, encode_ok, encode_recovered};
 use flower_sdk::error::codes;
@@ -194,6 +195,58 @@ impl From<Error> for OpError {
 }
 
 pub(crate) type OpResult<T> = Result<T, OpError>;
+
+pub(crate) fn can_contain_number(schema: flower_sdk::schema::Schema) -> bool {
+    use flower_sdk::schema::Schema;
+    match schema {
+        Schema::Number { .. } | Schema::Int { .. } | Schema::Json => true,
+        Schema::Array { element } | Schema::Nullable { inner: element } => {
+            can_contain_number(*element)
+        }
+        Schema::Object { fields } => fields.iter().any(|f| can_contain_number(f.schema)),
+        Schema::Tuple { elements } => elements.iter().copied().any(can_contain_number),
+        _ => false,
+    }
+}
+
+/// Some stored floats change by one ULP on each decode/re-encode cycle.
+/// Carry over untouched fields verbatim so assigning another column cannot
+/// change their values, indexes or policy visibility.
+pub(crate) fn patch_wire_fields<'a>(
+    stored: &[u8],
+    assignments: impl IntoIterator<Item = (&'a str, &'a Value)>,
+    write: &mut impl FnMut(&str) -> flower_sdk::Result<()>,
+) -> OpResult<()> {
+    use serde_json::value::RawValue;
+    enum Field<'a> {
+        Raw(&'a str),
+        Assigned(&'a Value),
+    }
+
+    let original: BTreeMap<String, &RawValue> = serde_json::from_slice(stored)
+        .map_err(|_| Error::corrupt("stored row is not a JSON object"))?;
+    let mut fields: BTreeMap<_, _> = original
+        .into_iter()
+        .map(|(name, field)| (name, Field::Raw(field.get())))
+        .collect();
+    for (name, value) in assignments {
+        fields.insert(name.to_owned(), Field::Assigned(value));
+    }
+    write("{")?;
+    for (i, (name, field)) in fields.into_iter().enumerate() {
+        if i != 0 {
+            write(",")?;
+        }
+        Value::String(name).write_canonical_json(write)?;
+        write(":")?;
+        match field {
+            Field::Raw(raw) => write(raw)?,
+            Field::Assigned(value) => value.write_canonical_json(write)?,
+        }
+    }
+    write("}")?;
+    Ok(())
+}
 
 /// Envelope payload: a plain value wraps in `ok`, a prebuilt envelope
 /// (savepoint calls) passes through.
@@ -2520,14 +2573,14 @@ pub(crate) fn index_components(
     json: &[u8],
     fields: &[String],
 ) -> Result<Option<Vec<Vec<u8>>>, Error> {
-    index_parts(&parse_value(json)?, fields, fields.len(), |_| Ok(()))
+    index_parts(&parse_value(json)?, fields, fields.len(), render)
 }
 
 pub(crate) fn index_parts<E: From<Error>>(
     value: &Value,
     fields: &[String],
     capacity: usize,
-    mut charge: impl FnMut(usize) -> Result<(), E>,
+    mut encode: impl FnMut(&Value) -> Result<Vec<u8>, E>,
 ) -> Result<Option<Vec<Vec<u8>>>, E> {
     let Value::Object(map) = value else {
         return Err(Error::corrupt("indexed row is not an object").into());
@@ -2536,11 +2589,7 @@ pub(crate) fn index_parts<E: From<Error>>(
     for field in fields {
         match map.get(field) {
             None | Some(Value::Null) => return Ok(None),
-            Some(value) => {
-                let part = render(value)?;
-                charge(part.len().saturating_add(4))?;
-                components.push(part);
-            }
+            Some(value) => components.push(encode(value)?),
         }
     }
     Ok(Some(components))

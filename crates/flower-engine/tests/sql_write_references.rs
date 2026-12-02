@@ -33,6 +33,44 @@ mod app {
         parent: Option<String>,
     }
 
+    #[derive(FlowerType)]
+    pub struct ScoredLink {
+        parent: Option<String>,
+        score: f64,
+    }
+    #[collection(name = "scored", key = String, value = ScoredLink,
+        index(name = "by_parent", fields(parent)),
+        index(name = "by_score", fields(score)),
+        reference(target = Parents, fields(parent), on_delete = set_null))]
+    pub struct ScoredLinks;
+
+    #[mutation]
+    pub fn scored_link(ctx: &mut MutationCtx<'_, '_>) -> Result<()> {
+        ScoredLinks::set(
+            ctx,
+            &"link".into(),
+            &ScoredLink {
+                parent: Some("c".into()),
+                score: -6.07390997770255e-56,
+            },
+        )
+    }
+
+    #[mutation]
+    pub fn delete_scored_parent(ctx: &mut MutationCtx<'_, '_>, sql: bool) -> Result<()> {
+        if sql {
+            DELETE.run(
+                ctx,
+                &Group {
+                    group: "outside".into(),
+                },
+            )?;
+        } else {
+            Parents::delete(ctx, &"c".into())?;
+        }
+        Ok(())
+    }
+
     #[collection(name = "parents", key = String, value = Parent, index(name = "by_group", fields(group)))]
     pub struct Parents;
     #[collection(name = "children", key = String, value = Child, index(name = "by_parent", fields(parent), types(String)),
@@ -233,6 +271,9 @@ mod app {
         &Parents,
         &Children,
         &Links,
+        &ScoredLinks,
+        &SCORED_LINK,
+        &DELETE_SCORED_PARENT,
         &Blockers,
         &Audit,
         &DELETE,
@@ -289,6 +330,52 @@ fn seeded() -> (tempfile::TempDir, Engine) {
         .invoke_mutation(b"db", "app", "seed", &obj(vec![]), &options)
         .unwrap();
     (dir, engine)
+}
+
+#[test]
+fn set_null_preserves_unrelated_stored_fields_and_their_index_keys() {
+    for sql in [true, false] {
+        let (_dir, mut engine) = seeded();
+        let opts = MutationOptions::default();
+        engine
+            .invoke_mutation(b"db", "app", "scored_link", &obj(vec![]), &opts)
+            .unwrap();
+        let inspect = |engine: &Engine| {
+            let read = engine.store().begin_read().unwrap();
+            let id = read
+                .intern_id(b"db", qualify_collection("app", "scored").as_bytes())
+                .unwrap()
+                .unwrap();
+            let idx = read
+                .intern_id(b"db", qualify_index("app", "scored", "by_score").as_bytes())
+                .unwrap()
+                .unwrap();
+            let row = read.get_record(b"db", id, br#""link""#).unwrap().unwrap();
+            let fields: std::collections::BTreeMap<String, &serde_json::value::RawValue> =
+                serde_json::from_slice(&row).unwrap();
+            let entries = read
+                .scan_index(b"db", idx, 1, &[], ScanRange::default())
+                .unwrap();
+            (
+                fields["parent"].get().to_owned(),
+                fields["score"].get().to_owned(),
+                entries,
+            )
+        };
+        let (parent, score, entries) = inspect(&engine);
+        assert_eq!(parent, r#""c""#);
+        assert_eq!(entries.len(), 1);
+        engine
+            .invoke_mutation(
+                b"db",
+                "app",
+                "delete_scored_parent",
+                &obj(vec![("sql", Value::Bool(sql))]),
+                &opts,
+            )
+            .unwrap();
+        assert_eq!(inspect(&engine), ("null".into(), score, entries));
+    }
 }
 
 #[test]

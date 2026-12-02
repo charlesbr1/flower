@@ -186,6 +186,11 @@ mod app {
         catch_group(ctx, guard, &REMOVE)
     }
 
+    #[mutation(timeout = "120ms")]
+    pub fn caught_index_budget(ctx: &mut MutationCtx<'_, '_>) -> Result<String> {
+        catch_group(ctx, "outer".into(), &REMOVE)
+    }
+
     fn catch_group(
         ctx: &mut MutationCtx<'_, '_>,
         guard: String,
@@ -244,6 +249,7 @@ mod app {
         &REMOVE_ONE,
         &REMOVE_SECRET,
         &CAUGHT_REMOVE,
+        &CAUGHT_INDEX_BUDGET,
     ]);
 }
 
@@ -643,6 +649,34 @@ fn caught_candidate_failures_still_exhaust_shared_fuel_and_abort_outer_writes() 
         .unwrap_err();
     assert_eq!(failure.code, "budget_exhausted");
     assert_eq!(f.read("marker", id("before")), Value::Null);
+}
+
+#[test]
+fn index_rendering_stops_at_the_statement_ceiling_before_exhausting_outer_fuel() {
+    let mut f = Fixture::new("index-render-ceiling");
+    let Value::Object(mut args) = task("a", "p", true, false) else {
+        unreachable!()
+    };
+    let Some(Value::Object(row)) = args.get_mut("task") else {
+        unreachable!()
+    };
+    // The escaped old by_secret component occupies 72,002 bytes. Reading the
+    // row and staging its deletion leave under 16 KiB of the 100,000 budget.
+    row.insert("secret".into(), Value::from("\0".repeat(12_000)));
+    f.mutate("admin", "put", Value::Object(args)).unwrap();
+    assert_eq!(
+        f.mutate(
+            "writer",
+            "caught_index_budget",
+            Value::Object(Default::default())
+        )
+        .unwrap(),
+        Value::from(flower_sql::SQL_BUDGET)
+    );
+    assert_eq!(f.field("a", "project"), Value::from("p"));
+    for key in ["before", "after"] {
+        assert_eq!(f.read("marker", id(key)), Value::from("outer"));
+    }
 }
 
 #[test]

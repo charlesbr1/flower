@@ -90,8 +90,8 @@ pub(super) fn stage_indexes(
         new.as_ref(),
         |row, fields| {
             work.charge(key.len().saturating_add(128))?;
-            crate::host::index_parts(row, fields, fields.len().min(8), |bytes| {
-                Ok(work.charge(bytes)?)
+            crate::host::index_parts(row, fields, fields.len().min(8), |value| {
+                crate::host::bounded_index_part(value, work.remaining(), |n| Ok(work.charge(n)?))
             })
         },
         |_| {},

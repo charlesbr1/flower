@@ -1530,10 +1530,13 @@ fn target_has(host: &Host, module: &str, target: &str, key: &[u8]) -> OpResult<b
 /// element — so the check is a handful of point reads, never a scan of
 /// the target collection.
 fn target_has_prefix(host: &Host, module: &str, target: &str, key: &[u8]) -> OpResult<bool> {
-    let row_key = parse_value(key)?;
-    match &row_key {
-        Value::Array(items) => any_array_prefix(items, |key| target_has(host, module, target, key)),
-        _ => target_has(host, module, target, &render(&row_key)?),
+    any_key_prefix(key, |candidate| target_has(host, module, target, candidate))
+}
+
+fn any_key_prefix(key: &[u8], mut exists: impl FnMut(&[u8]) -> OpResult<bool>) -> OpResult<bool> {
+    match parse_value(key)? {
+        Value::Array(items) => any_array_prefix(&items, exists),
+        scalar => exists(&render(&scalar)?),
     }
 }
 
@@ -1636,6 +1639,52 @@ fn match_prefix(candidate: &Value, key: &Value) -> bool {
     }
 }
 
+/// In the legacy decoder several physical numbers can satisfy the same
+/// outgoing prefix lookup. Only bytes before the first unquoted number
+/// are safe as a reverse seek prefix. Strings and field names stay exact.
+fn stable_numeric_prefix(key: &[u8]) -> Option<&[u8]> {
+    if matches!(key.first(), Some(b'"' | b't' | b'f' | b'n')) || crate::json::numbers_roundtrip() {
+        return None;
+    }
+    let mut quoted = false;
+    let mut bytes = key.iter().enumerate();
+    while let Some((i, byte)) = bytes.next() {
+        match byte {
+            b'"' => quoted = !quoted,
+            b'\\' if quoted => {
+                bytes.next();
+            }
+            b'-' | b'0'..=b'9' if !quoted => return Some(&key[..i]),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn legacy_prefix_references(
+    host: &Host,
+    work: &mut bounded_fk::Work,
+    source: u32,
+    deleted: &[u8],
+    prefix: &[u8],
+) -> OpResult<Vec<(u32, Vec<u8>)>> {
+    let mut live = bounded_fk::key_prefix(host, work, source, prefix, deleted)?;
+    // A non-array parent can also be the first element in a child's tuple.
+    // The empty seek prefix already includes both shapes.
+    if !prefix.is_empty() && !deleted.starts_with(b"[") {
+        let mut tuple = vec![b'['];
+        tuple.extend_from_slice(prefix);
+        live.extend(bounded_fk::key_prefix(host, work, source, &tuple, deleted)?);
+    }
+    let mut found = Vec::new();
+    for (key, present) in live {
+        if present && any_key_prefix(&key, |candidate| Ok(candidate == deleted))? {
+            found.push((source, key));
+        }
+    }
+    Ok(found)
+}
+
 /// Check one deleted row's incoming references: every referencing row
 /// restricts, cascades or nulls.
 fn check_incoming(
@@ -1657,7 +1706,16 @@ fn check_incoming(
                 continue;
             }
             let bounded = origins.contains(host, target_id, key)?;
-            let referencing = if bounded {
+            let legacy_prefix = match reference.place {
+                PlaceDescriptor::KeyPrefix => stable_numeric_prefix(key),
+                _ => None,
+            };
+            let referencing = if let Some(prefix) = legacy_prefix {
+                let source_id = host.collection_id(module, &source.name)?;
+                bounded_fk::metered(host, |host, work| {
+                    legacy_prefix_references(host, work, source_id, key, prefix)
+                })
+            } else if bounded {
                 bounded_fk::metered(host, |host, work| {
                     find_referencing(host, module, source, reference, &def.name, key, Some(work))
                 })
@@ -1847,20 +1905,21 @@ fn fk_prefix(key: &[u8], fields: usize) -> OpResult<Option<Vec<Vec<u8>>>> {
     if fields == 1 {
         return Ok(Some(vec![key.to_vec()]));
     }
-    let parsed = parse_value(key)?;
-    match parsed {
-        Value::Array(items) if items.len() == fields => {
-            let mut prefix = Vec::with_capacity(fields);
-            for item in &items {
-                prefix.push(
-                    render(item)
-                        .map_err(|_| Error::corrupt("foreign key component does not render"))?,
-                );
-            }
-            Ok(Some(prefix))
-        }
-        _ => Ok(None),
+    if !key.trim_ascii_start().starts_with(b"[") {
+        parse_value(key)?;
+        return Ok(None);
     }
+    // The outgoing check and the child's index already rendered the same
+    // parsed field values. Preserve those exact bytes when splitting the key:
+    // decoding a numeric component again can move it by one ULP.
+    let items: Vec<&serde_json::value::RawValue> = serde_json::from_slice(key)
+        .map_err(|_| Error::corrupt("stored foreign key tuple is not a JSON array"))?;
+    Ok((items.len() == fields).then(|| {
+        items
+            .into_iter()
+            .map(|item| item.get().as_bytes().to_vec())
+            .collect()
+    }))
 }
 
 /// Whether a candidate referencing row's discriminator selects the
@@ -1950,11 +2009,9 @@ fn set_null(
         Value::Object(map) => map,
         _ => return Err(Error::corrupt("referencing row is not an object").into()),
     };
-    for field in fields {
-        map.insert(field.clone(), Value::Null);
-    }
-    if let Some(discriminator) = reference.discriminator.as_ref() {
-        map.insert(discriminator.clone(), Value::Null);
+    let names = fields.iter().chain(&reference.discriminator);
+    for name in names.clone() {
+        map.insert(name.clone(), Value::Null);
     }
     let nulled = Value::Object(map);
     if let Err(error) = source.value_schema.parse(&nulled) {
@@ -1966,7 +2023,17 @@ fn set_null(
             ),
         )));
     }
-    let json = render(&nulled).map_err(|_| Error::corrupt("nulled row does not render"))?;
+    let json = if crate::host::can_contain_number(source.value_schema) {
+        let mut bytes = Vec::with_capacity(old.len());
+        let assignments = names.map(|name| (name.as_str(), &Value::Null));
+        crate::host::patch_wire_fields(&old, assignments, &mut |part| {
+            bytes.extend_from_slice(part.as_bytes());
+            Ok(())
+        })?;
+        bytes
+    } else {
+        render(&nulled).map_err(|_| Error::corrupt("nulled row does not render"))?
+    };
     if bounded {
         bounded_fk::stage_indexes(host, module, source, source_key, Some(&old), Some(&json))?;
     } else {

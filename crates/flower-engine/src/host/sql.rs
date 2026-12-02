@@ -46,6 +46,26 @@ fn encode_selector(value: &Value, limit: usize) -> OpResult<Vec<u8>> {
     Ok(out)
 }
 
+/// An index component has a four-byte length prefix. Stop formatting at the
+/// first excess byte, before allocating or debiting the rest of the component.
+pub(crate) fn bounded_index_part(
+    value: &Value,
+    remaining: usize,
+    charge: impl FnOnce(usize) -> OpResult<()>,
+) -> OpResult<Vec<u8>> {
+    let rendered = match remaining.checked_sub(4) {
+        Some(limit) => encode_selector(value, limit),
+        None => Err(scan_failure()),
+    };
+    let spent = match &rendered {
+        Ok(part) => 4 + part.len(),
+        Err(error) if error.failure.code == flower_sql::SQL_BUDGET => remaining.saturating_add(1),
+        Err(_) => return rendered,
+    };
+    charge(spent)?;
+    rendered
+}
+
 impl Host<'_> {
     pub(super) fn op_sql(&mut self, args: Value) -> OpResult<Value> {
         let args = expect_array(args, 3, "SQL takes [plan, params, explain]")?;

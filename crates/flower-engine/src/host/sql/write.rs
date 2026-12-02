@@ -187,8 +187,10 @@ impl Host<'_> {
                         |image, fields| {
                             // Even one secondary index can repeat a large component.
                             selector.charge_index_bytes(target.key.len().saturating_add(128))?;
-                            index_parts(image, fields, fields.len().min(8), |bytes| {
-                                Ok(selector.charge_index_bytes(bytes)?)
+                            index_parts(image, fields, fields.len().min(8), |value| {
+                                bounded_index_part(value, selector.remaining_staged_bytes(), |n| {
+                                    Ok(selector.charge_index_bytes(n)?)
+                                })
                             })
                         },
                         |old| undo.index(old),
@@ -234,18 +236,6 @@ fn assigned_value(mut previous: Value, assignments: &[(&str, &Value)]) -> OpResu
     Ok(previous)
 }
 
-fn can_contain_number(schema: Schema) -> bool {
-    match schema {
-        Schema::Number { .. } | Schema::Int { .. } | Schema::Json => true,
-        Schema::Array { element } | Schema::Nullable { inner: element } => {
-            can_contain_number(*element)
-        }
-        Schema::Object { fields } => fields.iter().any(|f| can_contain_number(f.schema)),
-        Schema::Tuple { elements } => elements.iter().copied().any(can_contain_number),
-        _ => false,
-    }
-}
-
 /// Render directly into the staging buffer. charge_update already reserved
 /// the logical image. Charge only the part that grows beyond it on the wire,
 /// before retaining each fragment (escaped strings and expanded floats).
@@ -268,7 +258,7 @@ fn encode_update(
         Ok(())
     };
     if let Some(stored) = original {
-        patch_wire_fields(stored, assignments, &mut write)?;
+        patch_wire_fields(stored, assignments.iter().copied(), &mut write)?;
     } else {
         next.write_canonical_json(&mut write).map_err(|failure| {
             if failure.code == flower_sql::SQL_BUDGET {
@@ -279,43 +269,4 @@ fn encode_update(
         })?;
     }
     Ok(out)
-}
-
-/// Some stored floats change by one ULP on each decode/re-encode cycle.
-/// Carry over untouched fields verbatim so assigning another column cannot
-/// change their values, indexes or policy visibility.
-fn patch_wire_fields(
-    stored: &[u8],
-    assignments: &[(&str, &Value)],
-    write: &mut impl FnMut(&str) -> flower_sdk::Result<()>,
-) -> OpResult<()> {
-    use serde_json::value::RawValue;
-    enum Field<'a> {
-        Raw(&'a str),
-        Assigned(&'a Value),
-    }
-
-    let original: BTreeMap<String, &RawValue> = serde_json::from_slice(stored)
-        .map_err(|_| Error::corrupt("bound UPDATE row is not a JSON object"))?;
-    let mut fields: BTreeMap<_, _> = original
-        .into_iter()
-        .map(|(name, field)| (name, Field::Raw(field.get())))
-        .collect();
-    for &(name, value) in assignments {
-        fields.insert(name.to_owned(), Field::Assigned(value));
-    }
-    write("{")?;
-    for (i, (name, field)) in fields.into_iter().enumerate() {
-        if i != 0 {
-            write(",")?;
-        }
-        Value::String(name).write_canonical_json(write)?;
-        write(":")?;
-        match field {
-            Field::Raw(raw) => write(raw)?,
-            Field::Assigned(value) => value.write_canonical_json(write)?,
-        }
-    }
-    write("}")?;
-    Ok(())
 }

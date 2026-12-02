@@ -95,7 +95,14 @@ by the successful statement. An empty selection returns zero and an unchanged
 assignment counts once. Cascaded deletes, set-null updates, retention hooks
 and triggers do not add to the count. DELETE uses ordinary deletion and runs
 the collection’s retention hooks during settlement. Incoming references apply
-their declared restrict, cascade or set-null policy. A deferred restrict failure
+their declared restrict, cascade or set-null policy. SET NULL preserves the
+stored bytes of other fields, including indexed numeric fields. Composite
+field references use the exact stored tuple components. For key-prefix
+references under the legacy numeric decoder, several physical numbers can
+match the same parent. The reverse lookup seeks the byte prefix before the
+first numeric token and checks candidate keys with the outgoing reference
+rule. A leading numeric token can require inspecting the whole source key
+space. This lookup consumes invocation fuel and aborts atomically on exhaustion. A deferred restrict failure
 rejects the mutation even if the statement already returned to its Rust caller.
 The direct target ceiling counts the matched parents. When resolving a SQL
 deletion, probes of referencing children and the bytes retained for those
@@ -450,9 +457,13 @@ were introduced in **state_machine 10**. Indexed UPDATE introduced contract
 **0x5701** and DELETE introduced **0x5702**. Contract **0x5703** revised
 exact-access proofs, work accounting and fatal mutation outcomes. Contract
 **0x5704** revised schema validation and rollback of trigger and retention
-effects. The current write contract is **0x5705** with **raft_wire 7**. It
+effects. Contract **0x5705**
 accounts for the encoded UPDATE row, checks historical selector types and
 revalidates references when a hook stages another change in a later round.
+The current contract is **0x5706** with **raft_wire 7**. It preserves numeric
+fields during SET NULL, matches numeric foreign keys in both directions,
+stops index encoding at the byte ceiling and compares nullable historical
+fields consistently regardless of operand order.
 The protocol keeps durable partition plans and transaction footprints
 with certified derived sources and precise receipt, timer and queue conflicts.
 Peer handshakes reject older members; deployments must not run in mixed

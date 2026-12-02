@@ -183,6 +183,66 @@ async fn restore_checks_the_sealed_value_format_and_preserves_unmarked_history()
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn distributed_bases_bind_the_index_value_format_and_accept_unmarked_history() {
+    use flower_cluster::group::GroupId;
+    use flower_crypto::hash::sha256;
+
+    let history = History::record(&[&[("a", "source")]]).await;
+    let store = Arc::new(InMemory::new());
+    let driver = history.driver(0, &store, &history.logs());
+    let mut base = driver
+        .capture_recovery_base(&GroupId::root())
+        .await
+        .unwrap();
+    let object = ObjPath::from(base.manifest.as_str());
+    let sealed = store.get(&object).await.unwrap().bytes().await.unwrap();
+    let key = BackupKey::open(&history.keystore(), kek()).unwrap();
+    let mut image: serde_json::Value =
+        serde_json::from_slice(&key.open_sealed(&sealed).unwrap()).unwrap();
+    let local = flower_cluster::compat::compatibility().value_format;
+    assert_eq!(image["views"]["value_format"], local);
+    let other = if local == 4 { 5 } else { 4 };
+    let path = history.target("distributed-value-format");
+    for marker in [Some(other), None] {
+        let views = image["views"].as_object_mut().unwrap();
+        if let Some(format) = marker {
+            views.insert("value_format".into(), format.into());
+        } else {
+            views.remove("value_format");
+        }
+        let bytes = serde_json::to_vec(&image).unwrap();
+        base.sha256 = sha256(&bytes);
+        let (_, sealed) = key.seal_current(&bytes).unwrap();
+        store.put(&object, sealed.into()).await.unwrap();
+
+        let verified = driver.verify_recovery_base(&base).await;
+        let restored = driver
+            .restore_recovery_group(&path, &base, &[], base.probe.index)
+            .await;
+        if marker.is_some() {
+            for error in [verified.unwrap_err(), restored.unwrap_err()] {
+                assert!(
+                    matches!(error, BackupError::Refused(message) if message.contains(&format!("value format {other}")))
+                );
+            }
+            assert!(!path.exists());
+        } else {
+            verified.unwrap();
+            restored.unwrap();
+            let recovered = GroupStore::open(&path).unwrap();
+            assert!(
+                recovered
+                    .begin_read()
+                    .unwrap()
+                    .meta_u64(b"db", meta::REVISION)
+                    .unwrap()
+                    > 0
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn rotation_reencrypt_retire() {
     let dir = tempfile::tempdir().unwrap();
     let engine = fixture(dir.path());

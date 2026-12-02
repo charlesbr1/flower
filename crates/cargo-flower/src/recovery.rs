@@ -19,6 +19,7 @@ use super::{
 };
 
 mod capture;
+mod receipt;
 mod select;
 mod transition;
 
@@ -183,6 +184,9 @@ struct Record {
     clock_error_ms: Option<u64>,
     groups: BTreeMap<String, Component>,
     witness: BTreeMap<String, Witness>,
+    /// Keyed first databases whose previous coordinator still retains a reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    displaced_receipts: Option<receipt::Displaced>,
     /// Store-version digest after authenticating the complete replay route.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     component_versions: Option<String>,

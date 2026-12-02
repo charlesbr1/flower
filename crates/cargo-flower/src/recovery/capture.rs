@@ -188,11 +188,21 @@ impl Messages {
     }
 }
 
-fn needs_full_drill(write: &ClusterWrite) -> bool {
+fn needs_full_drill(
+    write: &ClusterWrite,
+    catalog: &flower_engine::catalog::Catalog,
+    displaced: Option<&receipt::Displaced>,
+) -> bool {
     use flower_engine::txn::TxnCommand;
     match write {
         ClusterWrite::Patch { .. } | ClusterWrite::MultiPatch { .. } => false,
         ClusterWrite::Batch { items, .. } => items.iter().any(|i| {
+            if let BatchItem::Txn {
+                command: TxnCommand::Begin { record },
+            } = i
+            {
+                return receipt::requires_drill(record, catalog, displaced);
+            }
             matches!(
                 i,
                 BatchItem::Catalog { .. }
@@ -315,6 +325,8 @@ async fn collect(
     let mut witness = BTreeMap::new();
     let mut messages = Messages::default();
     let mut full_drill = !common_anchor;
+    let catalog = mid["root"].catalog.as_ref().ok_or("missing root catalog")?;
+    let displaced = previous.and_then(|r| r.displaced_receipts.as_ref());
     for (name, c) in &mut components {
         let (l, m, h) = (&low[name], &mid[name], &high[name]);
         follows(&c.target, l)?;
@@ -345,7 +357,7 @@ async fn collect(
             }
             for entry in decoded.entries {
                 let included = entry.index <= m.index;
-                full_drill |= included && needs_full_drill(&entry.write);
+                full_drill |= included && needs_full_drill(&entry.write, catalog, displaced);
                 if moving > 1 && !at_boundary && entry.index > l.index {
                     messages.observe(name, &entry.write, included)?;
                 }
@@ -446,6 +458,7 @@ async fn collect(
         groups: components,
         witness,
         bridge,
+        displaced_receipts: displaced.cloned(),
         component_versions: None,
         gaps_before,
     };
@@ -462,6 +475,7 @@ async fn collect(
         let layout = select::validation_layout(&r)?;
         let dir = a.scratch()?;
         a.materialize(&r, &layout, dir.path()).await?;
+        r.displaced_receipts = receipt::displaced(dir.path())?;
     } else if let Some(prev) = predecessor {
         // Authenticate the additions between the two store-version observations.
         for (name, c) in &r.groups {

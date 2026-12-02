@@ -7,7 +7,7 @@ Use the public HTTP aliases and wire types from your deployed Rust module in a b
 In a Flower checkout, run `npm ci && npm pack` in `sdk/typescript` to build the SDK archive. Install the Flower CLI with `cargo install --path crates/cargo-flower` from the repository root if needed. In your application, install the archive and generate the TypeScript contract from the manifest you deployed.
 
 ```sh
-npm install /path/to/flower-local-browser-0.4.0.tgz
+npm install /path/to/flower-local-browser-0.4.1.tgz
 cargo flower contract typescript --manifest goblin-pizza.manifest.json --out goblin-pizza.ts
 ```
 

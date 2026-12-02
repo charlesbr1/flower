@@ -204,10 +204,8 @@ impl Certificate {
             seen += 1;
             if seen > MAX_DEPENDENCIES {
                 certificate.broad = true;
-                // Breadth covers database commits, but the clock and the key
-                // catalog can move without one. Inspect the remaining queued
-                // edges as we discard them, without decoding more keys,
-                // retaining more records or expanding another derived value.
+                // Clock and key-catalog changes can wake a watch between commits.
+                // An unexpanded derived dependency may contain either kind.
                 for pending in std::iter::once(dep).chain(queue) {
                     if pending.first() == Some(&DEP_DERIVED) && !expanded.contains(&pending) {
                         polled = true;

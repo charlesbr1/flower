@@ -411,7 +411,7 @@ impl Plan {
         Ok(plan)
     }
 
-    /// The collection scanned by this plan.
+    /// The driving collection for this plan.
     pub fn collection(&self) -> &str {
         &self.ast.collection
     }
@@ -651,6 +651,7 @@ impl Plan {
         }
     }
 
+    // A null-typed operand supplies no comparison type for previously stored values.
     fn comparison_schema(&self, a: &Expr, b: &Expr) -> Result<Schema> {
         let schema = self.expr_schema(a)?.0;
         if inner(schema) == Schema::Null {
@@ -984,26 +985,16 @@ impl<S> Evaluator<'_, S> {
                         let cost = weight(a_value).saturating_add(weight(b_value));
                         self.spend(cost)?;
                         let schema = self.plan.comparison_schema(a, b)?;
-                        let order = compare(a_value, b_value, schema);
+                        let order = || compare(a_value, b_value, schema);
                         let yes = match op {
-                            parse::Compare::Eq => {
-                                if ordered(schema) {
-                                    order? == Ordering::Equal
-                                } else {
-                                    a_value == b_value
-                                }
-                            }
-                            parse::Compare::Ne => {
-                                if ordered(schema) {
-                                    order? != Ordering::Equal
-                                } else {
-                                    a_value != b_value
-                                }
-                            }
-                            parse::Compare::Lt => order? == Ordering::Less,
-                            parse::Compare::Le => order? != Ordering::Greater,
-                            parse::Compare::Gt => order? == Ordering::Greater,
-                            parse::Compare::Ge => order? != Ordering::Less,
+                            parse::Compare::Eq if !ordered(schema) => a_value == b_value,
+                            parse::Compare::Ne if !ordered(schema) => a_value != b_value,
+                            parse::Compare::Eq => order()? == Ordering::Equal,
+                            parse::Compare::Ne => order()? != Ordering::Equal,
+                            parse::Compare::Lt => order()? == Ordering::Less,
+                            parse::Compare::Le => order()? != Ordering::Greater,
+                            parse::Compare::Gt => order()? == Ordering::Greater,
+                            parse::Compare::Ge => order()? != Ordering::Less,
                         };
                         if yes { Truth::True } else { Truth::False }
                     }

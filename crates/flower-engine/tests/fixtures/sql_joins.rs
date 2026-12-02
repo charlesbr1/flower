@@ -1,4 +1,4 @@
-// Named joins exercised through the SDK, manifest, actual policies and storage.
+//! Named foreign-key JOINs over indexed collections with row and field policies.
 use super::{CallOptions, Fixture, NativeRuntime, Principal, Value, empty, ids};
 use flower_engine::json::parse_value;
 use flower_sdk::{
@@ -314,6 +314,12 @@ fn fixture(name: &str) -> Fixture {
     let manifest = NativeRuntime::new(&APP).manifest().unwrap();
     Fixture::with_app(name, manifest, &APP)
 }
+
+fn manifest_json() -> serde_json::Value {
+    let manifest = NativeRuntime::new(&APP).manifest().unwrap();
+    serde_json::from_str(&manifest.canonical_json().unwrap()).unwrap()
+}
+
 fn write_row(f: &mut Fixture, table: &str, id: &str, row: Option<Value>) {
     f.mutate(
         "write",
@@ -681,12 +687,7 @@ fn parent_and_policy_point_dependencies_reuse_and_repair_the_cached_answer() {
 
 #[test]
 fn rejected_join_work_leaves_the_callers_fuel_margin() {
-    let manifest = NativeRuntime::new(&APP)
-        .manifest()
-        .unwrap()
-        .canonical_json()
-        .unwrap();
-    let mut definition: serde_json::Value = serde_json::from_str(&manifest).unwrap();
+    let mut definition = manifest_json();
     for plan in definition["sql"].as_array_mut().unwrap() {
         if matches!(plan["name"].as_str(), Some("small" | "small_left")) {
             plan["work"] = 100_000.into();
@@ -712,7 +713,7 @@ fn rejected_join_work_leaves_the_callers_fuel_margin() {
             f.query(method, empty()).unwrap(),
             Value::from(flower_sql::SQL_BUDGET)
         );
-        // The same SQL work really does exhaust a 90,000-unit invocation.
+        // The same query exhausts the lower 90,000-unit invocation limit.
         assert_eq!(
             f.sql(method, params(100).encode().unwrap())
                 .unwrap_err()
@@ -804,12 +805,7 @@ fn oversized_join_policy_keys_stop_before_reading_or_certifying_the_target() {
         .to_value()
         .canonical_json()
         .unwrap();
-    let manifest = NativeRuntime::new(&APP)
-        .manifest()
-        .unwrap()
-        .canonical_json()
-        .unwrap();
-    let mut definition: serde_json::Value = serde_json::from_str(&manifest).unwrap();
+    let mut definition = manifest_json();
     let mut types = vec![serde_json::json!({"type":"string"}); 14];
     types.extend([
         serde_json::json!({"type":"number"}),
@@ -878,12 +874,7 @@ fn joins_charge_each_left_candidate_rejected_by_policy_or_inner_matching() {
         // entry. Both a hidden child and an unmatched child cost one visit.
         let input_work =
             key.canonical_json().unwrap().len() + child.canonical_json().unwrap().len() + 128;
-        let manifest = NativeRuntime::new(&APP)
-            .manifest()
-            .unwrap()
-            .canonical_json()
-            .unwrap();
-        let mut definition: serde_json::Value = serde_json::from_str(&manifest).unwrap();
+        let mut definition = manifest_json();
         for plan in definition["sql"].as_array_mut().unwrap() {
             let (statement, work) = match plan["name"].as_str() {
                 Some("small") => (STATEMENT, input_work),
@@ -921,12 +912,7 @@ fn joins_charge_each_left_candidate_rejected_by_policy_or_inner_matching() {
 
 #[test]
 fn a_row_only_policy_preserves_required_right_fields() {
-    let encoded = NativeRuntime::new(&APP)
-        .manifest()
-        .unwrap()
-        .canonical_json()
-        .unwrap();
-    let mut definition: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+    let mut definition = manifest_json();
     for plan in definition["sql"].as_array_mut().unwrap() {
         let field = plan["row"]["fields"]
             .as_array_mut()

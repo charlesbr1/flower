@@ -1,7 +1,7 @@
 //! Equality access paths whose coverage follows from required conjuncts.
 //! Legacy indexes omit missing/null fields, so every component must have an
-//! equality constraint. Decimal equality is logical rather than byte equality
-//! ("07" equals "7"); those fields and keys deliberately keep the scan path.
+//! equality constraint. Decimal equality can match several spellings ("07"
+//! and "7"), so it cannot prove an exact physical key or index lookup.
 
 use alloc::{string::String, vec::Vec};
 use flower_sdk::{Result, Value, schema::Schema};
@@ -28,7 +28,7 @@ pub enum Access<'a> {
     CollectionScan,
     /// A logical primary key. Numeric zero has two physical spellings, including inside tuples.
     PrimaryKey(&'a Value),
-    /// Complete equality buckets for the components. Each may contain arbitrarily many rows.
+    /// All physical buckets for one logical equality on every indexed field.
     IndexEquality {
         index: &'a str,
         components: Vec<&'a Value>,
@@ -99,8 +99,7 @@ fn indexed_equality(schema: Schema, tuple_key: bool) -> bool {
     }
 }
 
-// A selector may address both signed encodings of numeric zero. Tuple
-// components vary independently, including when a tuple contains another tuple.
+// Each numeric zero in a selector can independently take either sign in storage.
 fn schema_encodings(schema: Schema) -> u32 {
     match schema {
         Schema::Nullable { inner } => schema_encodings(*inner),

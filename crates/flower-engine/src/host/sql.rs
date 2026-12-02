@@ -1,5 +1,6 @@
 use super::*;
 use crate::access::{Folded, Rows};
+use crate::storage::SQL_ENTRY_OVERHEAD;
 
 struct SqlInput {
     rows: BTreeMap<Vec<u8>, Vec<u8>>,
@@ -38,8 +39,7 @@ fn scan_failure() -> OpError {
     .into()
 }
 
-// Logical numeric equality identifies the two physical JSON encodings of zero.
-// A tuple primary key or a compound index can contain several independent zeros.
+// SQL equality treats both signs of zero alike, including in stored JSON objects.
 fn zero_count(value: &Value) -> u32 {
     match value {
         Value::Number(n) if *n == 0.0 => 1,
@@ -50,8 +50,7 @@ fn zero_count(value: &Value) -> u32 {
 }
 
 fn variant_count(zeros: u32, limit: usize) -> OpResult<usize> {
-    // Every seek requires at least one byte and one unit of work. Refuse an
-    // impossible expansion before enumerating or allocating any addresses.
+    // Reject an over-budget expansion before building any physical addresses.
     1usize
         .checked_shl(zeros)
         .filter(|n| *n <= limit)
@@ -79,8 +78,7 @@ fn set_zero_signs(value: &mut Value, bits: &mut usize) {
 }
 
 fn render_selector(value: &Value, bits: Option<&mut usize>, bytes: usize) -> OpResult<Vec<u8>> {
-    // Check the original before copying a tuple. The final variant of an
-    // equality lookup has a minus sign at every zero and is at least as large.
+    // Validate the selector before cloning it. Recheck the variant after adding minus signs.
     if !crate::json::key_fits(value, bytes) {
         return Err(scan_failure());
     }
@@ -246,10 +244,8 @@ impl Host<'_> {
         let input = match input {
             Ok(input) => input,
             Err(error) => {
-                // A failed scan may already have decoded part of its input.
-                // Keep the historical charge for single-source plans. A JOIN
-                // reserves the bounded left input here; its expression work
-                // and parent probes have not started.
+                // A failed scan may have decoded part of its input. At this
+                // stage a JOIN has spent work only on its left source.
                 if error.failure.code == flower_sql::SQL_BUDGET {
                     let charge = if plan.join().is_some() {
                         (bytes as u64).min(self.session.fuel_left())
@@ -304,10 +300,8 @@ impl Host<'_> {
         let right_guard = self.guard(module, &join.collection);
         let left_guard = self.guard(module, plan.collection());
         let mut evaluator = plan.join_evaluator(params, input.bytes)?;
-        // This cache belongs to one evaluation under one principal. A miss or
-        // a denied parent occupies one entry too. At most one entry per left
-        // candidate can be retained; each probe charges its key, data and
-        // per-entry overhead to the same budget as the intermediate results.
+        // Cache visible parents and misses for this caller. Each distinct key
+        // costs one entry against the query's input budget.
         let mut parents = HashMap::new();
         let outcome = (|| {
             for (key, row) in input.rows {
@@ -351,8 +345,8 @@ impl Host<'_> {
             evaluator.limit_work(self.session.fuel_left());
             evaluator.finish().map_err(OpError::from)
         })();
-        // A refused expression can cost more than the remaining SQL budget.
-        // The statement may consume its ceiling, not the invocation's margin.
+        // A refused expression can exceed the remaining SQL work. Cap the
+        // charge so the caller can still handle the error with its remaining fuel.
         self.session
             .spend(evaluator.work().min(plan.budget().work).into())?;
         Ok(Value::Array(outcome?))
@@ -393,15 +387,12 @@ impl Host<'_> {
         evaluator: &mut flower_sql::JoinEvaluator<'_>,
         fits: impl FnOnce(usize) -> bool,
     ) -> OpResult<usize> {
-        // The point seek itself consumes one unit of invocation fuel. A
-        // bounded lookup that overflows reports no size; reserve its input
-        // allowance, not the unrelated ceiling for projection and sorting.
+        // Reserve one unit of invocation fuel for the point seek.
         evaluator.limit_work(self.session.fuel_left().saturating_sub(1));
         let available = evaluator.remaining_input_bytes();
-        if !available.checked_sub(128).is_some_and(fits) {
-            // The key itself cannot fit. No change to its target record can
-            // repair this failure. The rows from which it was obtained were
-            // already observed before reading their values or policy.
+        if !available.checked_sub(SQL_ENTRY_OVERHEAD).is_some_and(fits) {
+            // An oversized key fails before reading the target. Dependencies
+            // on its source rows already cover changes to the key.
             self.session.spend(1)?;
             evaluator.charge_input(available)?;
             return Err(scan_failure());
@@ -455,7 +446,7 @@ impl Host<'_> {
         bytes: usize,
     ) -> OpResult<(Option<Vec<u8>>, usize)> {
         let bytes = bytes.min(self.session.fuel_left().min(usize::MAX as u64) as usize);
-        let base = key.len().saturating_add(128);
+        let base = key.len().saturating_add(SQL_ENTRY_OVERHEAD);
         let available = bytes.checked_sub(base).ok_or_else(scan_failure)?;
         // A change to this record can repair a value-size failure only
         // when its address already fits. Observe absence and value together.
@@ -476,7 +467,10 @@ impl Host<'_> {
         if zeros == 0 {
             self.session.spend(1)?;
             let bytes = bytes.min(self.session.fuel_left().min(usize::MAX as u64) as usize);
-            let key = render_selector(key, None, bytes.checked_sub(128).ok_or_else(scan_failure)?)?;
+            let key_bytes = bytes
+                .checked_sub(SQL_ENTRY_OVERHEAD)
+                .ok_or_else(scan_failure)?;
+            let key = render_selector(key, None, key_bytes)?;
             let (value, size) = self.sql_point(collection, &key, bytes)?;
             let mut rows = BTreeMap::new();
             if let Some(value) = value {
@@ -484,9 +478,8 @@ impl Host<'_> {
             }
             return Ok(SqlInput { rows, bytes: size });
         }
-        // Even a missing record costs its key (at least one byte) and the
-        // 128-byte point-read allowance.
-        let variants = variant_count(zeros, bytes / 129)?;
+        // A missing record still costs its key (at least one byte) and one entry.
+        let variants = variant_count(zeros, bytes / (1 + SQL_ENTRY_OVERHEAD))?;
         // Each variant charges its own seek. Leave enough shared fuel for
         // all of those seeks as well as the cumulative input at evaluation.
         let bytes = bytes.min(self.session.fuel_left().saturating_sub(variants as u64) as usize);
@@ -497,15 +490,14 @@ impl Host<'_> {
         for mut bits in 0..variants {
             let remaining = bytes - input.bytes;
             self.session.spend(1)?;
-            let key = render_selector(
-                key,
-                Some(&mut bits),
-                remaining.checked_sub(128).ok_or_else(scan_failure)?,
-            )?;
+            let key_bytes = remaining
+                .checked_sub(SQL_ENTRY_OVERHEAD)
+                .ok_or_else(scan_failure)?;
+            let key = render_selector(key, Some(&mut bits), key_bytes)?;
             // After the final permitted row, check subsequent addresses for
             // existence without decompressing or copying another payload.
             let available = if input.rows.len() == candidates {
-                remaining.min(key.len() + 128)
+                remaining.min(key.len() + SQL_ENTRY_OVERHEAD)
             } else {
                 remaining
             };
@@ -536,7 +528,7 @@ impl Host<'_> {
             .ok_or_else(scan_failure)?;
         let staged_bytes = staged
             .iter()
-            .map(|(key, row)| key.len() + row.as_ref().map_or(0, Vec::len) + 128)
+            .map(|(key, row)| key.len() + row.as_ref().map_or(0, Vec::len) + SQL_ENTRY_OVERHEAD)
             .sum::<usize>();
         let committed = self
             .read
@@ -550,7 +542,7 @@ impl Host<'_> {
         let used = staged_bytes
             + committed
                 .iter()
-                .map(|(key, row)| key.len() + row.len() + 128)
+                .map(|(key, row)| key.len() + row.len() + SQL_ENTRY_OVERHEAD)
                 .sum::<usize>();
         let mut rows: BTreeMap<_, _> = committed.into_iter().collect();
         for (key, value) in staged {
@@ -606,7 +598,7 @@ impl Host<'_> {
             remaining_candidates -= self.sql_bucket(
                 collection,
                 index,
-                &components,
+                components,
                 remaining_candidates,
                 bytes,
                 &mut input,
@@ -619,25 +611,26 @@ impl Host<'_> {
         &mut self,
         collection: u32,
         index: u32,
-        components: &[Vec<u8>],
+        components: Vec<Vec<u8>>,
         candidates: usize,
         bytes: usize,
         input: &mut SqlInput,
     ) -> OpResult<usize> {
-        self.session.record_dep(encode_range_dep(
-            index,
-            &RangeDep {
-                prefix: components.to_vec(),
-                ..Default::default()
-            },
-        )?);
+        let range = RangeDep {
+            prefix: components,
+            ..Default::default()
+        };
+        self.session.record_dep(encode_range_dep(index, &range)?);
         let staged = self
             .session
             .staged
-            .bounded_index_keys(index, components, candidates, bytes - input.bytes)
+            .bounded_index_keys(index, &range.prefix, candidates, bytes - input.bytes)
             .ok_or_else(scan_failure)?;
-        input.bytes += staged.iter().map(|(key, _)| key.len() + 128).sum::<usize>();
-        let refs: Vec<_> = components.iter().map(Vec::as_slice).collect();
+        input.bytes += staged
+            .iter()
+            .map(|(key, _)| key.len() + SQL_ENTRY_OVERHEAD)
+            .sum::<usize>();
+        let refs: Vec<_> = range.prefix.iter().map(Vec::as_slice).collect();
         let committed = self
             .read
             .index_keys_bounded(
@@ -648,7 +641,10 @@ impl Host<'_> {
                 bytes - input.bytes,
             )?
             .ok_or_else(scan_failure)?;
-        input.bytes += committed.iter().map(|key| key.len() + 128).sum::<usize>();
+        input.bytes += committed
+            .iter()
+            .map(|key| key.len() + SQL_ENTRY_OVERHEAD)
+            .sum::<usize>();
         let physical_candidates = committed.len() + staged.len();
         let mut keys: BTreeMap<_, _> = committed.into_iter().map(|key| (key, true)).collect();
         keys.extend(staged);
@@ -660,10 +656,10 @@ impl Host<'_> {
             self.session
                 .record_dep(encode_record_dep(collection, &key)?);
             let available = bytes
-                .checked_sub(input.bytes.saturating_add(128))
+                .checked_sub(input.bytes.saturating_add(SQL_ENTRY_OVERHEAD))
                 .ok_or_else(scan_failure)?;
             if let Some(row) = self.sql_record(collection, &key, available)? {
-                input.bytes += row.len() + 128;
+                input.bytes += row.len() + SQL_ENTRY_OVERHEAD;
                 input.rows.insert(key, row);
             }
         }

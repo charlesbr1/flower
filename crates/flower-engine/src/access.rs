@@ -673,10 +673,7 @@ impl Term {
                     .collect();
                 Ok(Some(std::borrow::Cow::Owned(Value::Array(values))))
             }
-            _ => {
-                let resolved = self.resolve(at, timed);
-                Ok(if present(&resolved) { resolved } else { None })
-            }
+            _ => Ok(self.resolve(at, timed).filter(|v| !v.is_null())),
         }
     }
 }
@@ -957,8 +954,7 @@ impl Folded {
         Ok(true)
     }
 
-    /// Apply both read rules against the supplied snapshot and record any
-    /// clock dependency, including on an error path.
+    /// Apply row visibility and field masking, flagging clock reads for the caller.
     pub(crate) fn shown(
         &self,
         key: &Value,

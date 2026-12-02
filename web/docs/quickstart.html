@@ -8,6 +8,7 @@ cd flower-tasks-demo
 docker compose up</code></pre>
 <p>Open <code>http://127.0.0.1:8080</code> in two tabs. When both say <strong>Live</strong>, add a task in one tab and check it off in the other. Press Ctrl-C to stop. Tasks persist when you restart. Edit the page in <code>public/</code>; the bundle’s README explains how to rebuild <code>module/src/lib.rs</code>.</p>
 <p>To try offline delivery, follow <strong>Tournées et livraisons hors ligne</strong> and select Alice. Wait for her confirmed route and the offline-ready message. Set that tab offline in the browser developer tools, mark the parcel delivered and reload. The page shows the saved route and the pending action. Open <code>/dispatch.html</code> in a second, online window, assign the parcel to Karim, then reconnect Alice. Her screen shows Flower’s refusal. Select Karim to complete the delivery with the current assignment.</p>
+<p>In a source checkout that includes the joined-query and bounded-write examples, follow the <a href="guides/browser-client.html#sql-contracts">browser SQL exercise</a> to watch joined tasks and submit a bulk change. For operators, the <a href="guides/backups.html">backup and restore guide</a> covers recovery. If your checkout includes multi-group recovery, its exercise runs on a separate cluster.</p>
 
 <h2 id="build-it-yourself">Build it yourself in Rust</h2>
 

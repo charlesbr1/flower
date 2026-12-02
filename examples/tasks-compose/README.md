@@ -20,6 +20,8 @@ Alice and Karim are intentionally selectable identities for this loopback demo. 
 
 In the extracted archive, `reference/mark-delivered.ts` and `reference/routes.rs` are the source of the delivery screen and its Rust guest. `reference/browser-sdk.md` describes the SDK. In the source repository, these live under `sdk/typescript/src`, `sdk/typescript/integration/routes/src` and `sdk/typescript/README.md`.
 
+Flower source checkouts that include multi-group recovery provide an operator exercise in `crates/flower-bench/recovery/README.md`. The exercise starts a separate Raft cluster and restores it after simulated source loss.
+
 The demo requires Docker with Compose v2 or newer and a modern browser. The same archive runs on Linux containers on Intel/AMD x86-64 and ARM64, including Apple Silicon. Docker selects the native Flower and Caddy images automatically. Set `FLOWER_DEMO_PORT` to choose another local port. Only the web service is published on loopback. It forwards task calls and subscriptions to a private, single-node Flower server.
 
 Press Ctrl-C to stop and run `docker compose up` to resume. `docker compose down` removes the containers and keeps the tasks. Use `docker compose down -v` to erase this demo's data.

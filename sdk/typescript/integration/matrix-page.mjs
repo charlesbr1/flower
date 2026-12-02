@@ -39,21 +39,38 @@ async function main() {
   const queue = createActionQueue(options);
   queue.pause();
   const alias = "mark_delivered";
-  const { parcel, intent, id, scenario } = config;
+  const { parcel, id, scenario } = config;
   const get = () => queue.get(alias, id);
   if (phase === "record") {
+    const root = document.querySelector("main");
+    const screen = mountDeliveryScreen(root, options);
+    const item = () =>
+      [...root.querySelectorAll("ul:first-of-type > li")].find((li) =>
+        li.textContent.includes(parcel),
+      );
+    const button = () => item()?.querySelector("button:enabled");
+    await until(button, "delivery button on Alice's actual route");
+    await report("disconnect");
     const unreachable = await fetch("/a/v1/retry?db=sdk", { cache: "no-store" }).then(
       () => false,
       () => true,
     );
     if (!unreachable) throw new Error("Flower endpoint remained reachable");
-    const saved = await queue.enqueue(
-      alias,
-      { parcel, intent },
-      { intentId: intent, orderKey: parcel },
+    const target = await until(button, "offline delivery button");
+    target.scrollIntoView({ block: "center" });
+    const box = target.getBoundingClientRect();
+    const hit = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
+    if (!target.contains(hit)) throw new Error("Delivery button does not receive pointer input");
+    target.click();
+    await until(
+      () => item()?.textContent.includes("En attente de confirmation"),
+      "pending parcel after local commit",
     );
+    const [saved] = (await queue.page()).items;
+    screen.close();
     await report("done", {
       id: saved.id,
+      intent: saved.intentId,
       certainty: saved.certainty,
       ua: navigator.userAgent,
       viewport: window.innerWidth,
@@ -66,8 +83,15 @@ async function main() {
   if (phase === "send") {
     if (saved.certainty !== "never-sent") throw new Error("Action had already been claimed");
     await queue.resume();
+    const row = await until(async () => {
+      const current = await get();
+      return (
+        (scenario === "reassigned"
+          ? current.status === "rejected"
+          : current.certainty === "unknown" && current.status === "retry") && current
+      );
+    }, "Flower's first submission");
     queue.pause();
-    const row = await get();
     if (scenario === "reassigned") {
       const root = document.querySelector("main");
       const screen = mountDeliveryScreen(root, options);

@@ -25,7 +25,6 @@ function experiment(scenario) {
     run: randomUUID(),
     scenario,
     parcel: randomUUID(),
-    intent: randomUUID(),
     id: undefined,
     go: Promise.withResolvers(),
     report({ phase, slot, event: type, data }) {
@@ -61,6 +60,8 @@ for (const target of (process.env.FLOWER_MATRIX_TARGETS ?? "chrome,firefox")
     let state, driver;
     const proxy = await harness(t, undefined, async (req, res) => {
       const url = new URL(req.url, "http://loopback");
+      if (process.env.FLOWER_MATRIX_TRACE)
+        console.log(target, req.method, url.pathname, url.searchParams.get("phase") ?? "");
       if (url.pathname !== "/matrix" && !url.pathname.startsWith("/matrix/")) return false;
       res.setHeader("cache-control", "no-store");
       if (url.pathname === "/matrix/page.mjs") {
@@ -82,7 +83,6 @@ for (const target of (process.env.FLOWER_MATRIX_TARGETS ?? "chrome,firefox")
               scenario: current.scenario,
               id: current.id,
               parcel: current.parcel,
-              intent: current.intent,
               credential: current.id ? tokens.actionRenewed : tokens.actionAlice,
             }),
           );
@@ -97,7 +97,11 @@ for (const target of (process.env.FLOWER_MATRIX_TARGETS ?? "chrome,firefox")
             break;
           }
           try {
-            current.report(JSON.parse(await text(req)));
+            const message = JSON.parse(await text(req));
+            if (process.env.FLOWER_MATRIX_TRACE)
+              console.log(target, current.scenario, message.phase, message.slot, message.event);
+            if (message.phase === "record" && message.event === "disconnect") proxy.offline(true);
+            current.report(message);
             res.writeHead(204).end();
           } catch {
             res.writeHead(400).end();
@@ -117,7 +121,7 @@ for (const target of (process.env.FLOWER_MATRIX_TARGETS ?? "chrome,firefox")
         const assign = (driver) => call(dispatch, "mutate", "assign", { parcel, driver });
         const count = () => call(dispatch, "query", "delivery_count", { parcel, driver: "Alice" });
         await assign("Alice");
-        proxy.offline(true);
+        proxy.offline(false);
         const start = proxy.mutationCount,
           duplicates = proxy.duplicateCount;
         if (driver) await driver.reopen(url("record"));
@@ -127,6 +131,7 @@ for (const target of (process.env.FLOWER_MATRIX_TARGETS ?? "chrome,firefox")
             : launchPlaywright(target, url("record")));
         const record = await state.wait("record");
         state.id = record.id;
+        assert.ok(record.intent);
         assert.equal(record.certainty, "never-sent");
         if (scenario === "reassigned")
           t.diagnostic(
@@ -159,6 +164,7 @@ for (const target of (process.env.FLOWER_MATRIX_TARGETS ?? "chrome,firefox")
         assert.equal(original.matched, true);
         assert.equal(original.reply.ok, true);
         assert.equal(original.reply.duplicate, false);
+        assert.deepEqual(original.reply.value, { parcel, intent: record.intent, driver: "Alice" });
         assert.equal(sent.key, original.key);
         assert.equal(sent.certainty, "unknown");
         assert.equal(await count(), 1);

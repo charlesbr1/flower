@@ -294,10 +294,10 @@ impl Installed {
             .ok_or_else(|| format!("missing {} on its founder", layout.group))?;
         let peers = host.peers(&layout.group);
         let decide = async {
-            for id in layout.voters.iter().filter(|&&id| id != self.member) {
+            'check: for id in layout.voters.iter().filter(|&&id| id != self.member) {
                 loop {
                     if node.is_initialized().await.map_err(|e| e.to_string())? {
-                        return Ok(());
+                        break 'check;
                     }
                     match peers
                         .info(*id, &self.replacement.peers[id], Duration::from_secs(2))
@@ -309,16 +309,14 @@ impl Installed {
                     }
                 }
             }
-            if !node.is_initialized().await.map_err(|e| e.to_string())? {
-                let voters = layout
-                    .voters
-                    .iter()
-                    .map(|id| (*id, BasicNode::new(self.replacement.peers[id].clone())))
-                    .collect();
-                node.initialize_nodes(voters)
-                    .await
-                    .map_err(|e| e.to_string())?;
-            }
+            let voters = layout
+                .voters
+                .iter()
+                .map(|id| (*id, BasicNode::new(self.replacement.peers[id].clone())))
+                .collect();
+            node.found_restored_group(voters)
+                .await
+                .map_err(|e| e.to_string())?;
             Ok(())
         };
         tokio::time::timeout(Duration::from_secs(60), decide)

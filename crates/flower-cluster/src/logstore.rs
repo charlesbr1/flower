@@ -119,6 +119,7 @@ const CLEAN_KEY: &[u8] = b"clean_shutdown";
 /// [`LogStore::claim_contract`]).
 const CONTRACT_KEY: &[u8] = b"contract";
 const RESTORED_MEMBER_KEY: &[u8] = b"restored_member_v1";
+const RESTORE_FOUNDER_KEY: &[u8] = b"restore_founder_v1";
 
 /// OpenRaft's snapshot metadata for this cluster.
 pub type RaftSnapshotMeta = openraft::SnapshotMeta<NodeId, openraft::BasicNode>;
@@ -1326,6 +1327,16 @@ impl LogStore {
         Ok(meta.get(REJOINING_KEY).map_err(read_logs)?.is_some())
     }
 
+    pub(crate) fn restoring_founder(&self) -> Result<bool, StorageIOError<NodeId>> {
+        let read = self.inner.db.begin_read().map_err(read_logs)?;
+        let meta = read.open_table(META).map_err(read_logs)?;
+        Ok(meta.get(RESTORE_FOUNDER_KEY).map_err(read_logs)?.is_some())
+    }
+
+    pub(crate) fn arm_restore_founder(&self) -> Result<(), StorageIOError<NodeId>> {
+        self.set_mark(RESTORE_FOUNDER_KEY, true)
+    }
+
     /// Store the saved vote as uncommitted, keeping its term and leader.
     /// OpenRaft restores a member whose saved vote is its own committed
     /// one straight to leader; a rejoining member may have lost entries
@@ -1369,6 +1380,9 @@ impl LogStore {
                 meta.insert(key, b"1".as_slice()).map_err(write_logs)?;
             } else {
                 meta.remove(key).map_err(write_logs)?;
+                if key == REJOINING_KEY {
+                    meta.remove(RESTORE_FOUNDER_KEY).map_err(write_logs)?;
+                }
             }
         }
         self.commit_durable(write).map_err(write_logs)

@@ -1248,6 +1248,53 @@ impl Node {
         Ok(())
     }
 
+    /// Found a group after the restore controller verified every voter, or
+    /// finish an interrupted first election. Record the founding permission
+    /// before initializing so a second crash (even after appending the first
+    /// leader blank) cannot leave every voter barred from campaigning.
+    pub async fn found_restored_group(
+        &self,
+        members: BTreeMap<NodeId, BasicNode>,
+    ) -> Result<(), NodeError> {
+        let log_error = |e| NodeError::coded("raft_log", e);
+        if !self.is_initialized().await? {
+            self.logs.arm_restore_founder().map_err(log_error)?;
+            return self.initialize_nodes(members).await;
+        }
+        if !self.rejoining() {
+            return Ok(());
+        }
+        if !self.logs.restoring_founder().map_err(log_error)? {
+            // Recover an interrupted founder that predates the permission
+            // mark only when it retains the exact planned genesis entry.
+            if self.logs.last_log_index().map_err(log_error)? != Some(0) {
+                return Ok(());
+            }
+            let genesis = self.logs.read_entries(0, 1).map_err(log_error)?;
+            let expected =
+                openraft::Membership::new(vec![members.keys().copied().collect()], members);
+            if !matches!(genesis.as_slice(), [entry]
+                if entry.log_id == openraft::LogId::default()
+                    && matches!(&entry.payload, openraft::EntryPayload::Membership(m) if *m == expected))
+            {
+                return Ok(());
+            }
+            self.logs.arm_restore_founder().map_err(log_error)?;
+        }
+        // Keep withholding votes for non-bootstrap candidates and serving no
+        // local reads or sync until a quorum confirms the leader and this
+        // member has applied the fence. Settling clears both marks atomically.
+        self.raft.runtime_config().elect(true);
+        while self.rejoining() {
+            if self.read_barrier().await.is_ok() {
+                self.rejoin.settle(&self.raft, &self.logs).await;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        Ok(())
+    }
+
     /// Run engine work on this node's engine, off the async workers. A
     /// disk failure under the group file it reports becomes this
     /// member's storage failure.

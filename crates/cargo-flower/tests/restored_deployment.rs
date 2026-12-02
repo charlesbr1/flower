@@ -492,3 +492,125 @@ async fn replacement_deployment_quorums_exclude_other_restores_then_serve_after_
     fs::copy(dirs[1].join("raft.redb"), dirs[0].join("raft.redb")).unwrap();
     refuses_foreign_log(start(0, &dirs[0])).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restore_resumes_a_founder_that_persisted_only_genesis() {
+    use flower_cluster::host::{Host, HostSettings, RestoredDeployment, Transport};
+    use flower_cluster::network::Registry;
+    use flower_cluster::statemachine::RuntimeFactory;
+
+    struct NoModules;
+    impl RuntimeFactory for NoModules {
+        fn build(
+            &self,
+            _: &[u8],
+            _: &str,
+            _: &[u8],
+            _: &flower_sdk::Value,
+        ) -> Result<Box<dyn flower_engine::runtime::Runtime>, String> {
+            Err("this fixture has no modules".into())
+        }
+    }
+
+    const BOUNDARY: &str = "FLOWER_TEST_FOUNDER_GENESIS_DIR";
+    if let Some(dir) = std::env::var_os(BOUNDARY) {
+        let dir = PathBuf::from(dir);
+        let plan = deployment::Installed::read(&dir)
+            .unwrap()
+            .unwrap()
+            .replacement;
+        // Persist exactly the change made by Raft::initialize. The founder dies
+        // before Node can clear its initial durable rejoining mark; no other
+        // voter has received a log entry or notices an existing leader.
+        let first = Host::open_deployment(
+            1,
+            &dir,
+            Arc::new(NoModules),
+            Transport::InProcess(Registry::new()),
+            HostSettings::new(Arc::new(openraft::Config::default())),
+            Some(RestoredDeployment {
+                digest: plan.origin().unwrap(),
+                installed: [GroupId::root()].into(),
+                founding: true,
+            }),
+        )
+        .await
+        .unwrap();
+        let node = first.root();
+        node.raft()
+            .initialize(
+                plan.peers
+                    .iter()
+                    .map(|(id, addr)| (*id, openraft::BasicNode::new(addr.clone())))
+                    .collect::<BTreeMap<_, _>>(),
+            )
+            .await
+            .unwrap();
+        assert!(node.is_initialized().await.unwrap() && node.logs().rejoining().unwrap());
+        assert_eq!(node.logs().last_log_index().unwrap(), Some(0));
+        fs::write(dir.join("test-genesis"), b"durable").unwrap();
+        std::future::pending::<()>().await;
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let sockets = (0..6)
+        .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
+        .collect::<Vec<_>>();
+    let addrs = sockets
+        .iter()
+        .map(|s| s.local_addr().unwrap().to_string())
+        .collect::<Vec<_>>();
+    let mut plan = plan(&addrs[..3]);
+    plan.groups.truncate(1);
+    let source = tmp.path().join("groups");
+    images(&plan, &source);
+    deployment::finalize(&plan, &source).unwrap();
+    let dirs = (1..=3)
+        .map(|id| {
+            let path = tmp.path().join(format!("member-{id}"));
+            deployment::install(&plan, &source, id, &path).unwrap();
+            path
+        })
+        .collect::<Vec<_>>();
+    let mut founder = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "restore_resumes_a_founder_that_persisted_only_genesis",
+        ])
+        .env(BOUNDARY, &dirs[0])
+        .stdout(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !dirs[0].join("test-genesis").exists() {
+            assert!(
+                founder.try_wait().unwrap().is_none(),
+                "founder exited before durable genesis"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    founder.kill().await.unwrap();
+    founder.wait().await.unwrap();
+    drop(sockets);
+    let mut procs = dirs
+        .iter()
+        .enumerate()
+        .map(|(i, dir)| Process::start(dir, i as u64 + 1, &addrs[i], &addrs[i + 3]))
+        .collect::<Vec<_>>();
+    let ready = tokio::time::timeout(
+        Duration::from_secs(30),
+        futures::future::join_all(procs.iter_mut().map(Process::listening)),
+    )
+    .await;
+    assert!(
+        ready.is_ok(),
+        "an initialized founder remained amnesiac after its genesis entry was durable"
+    );
+    for process in &mut procs {
+        process.kill().await;
+    }
+}

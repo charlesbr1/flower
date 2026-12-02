@@ -57,7 +57,8 @@ impl TryFrom<Value> for SqlExplain {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SqlBudget {
     /// Maximum committed/staged rows (scan) or index entries (equality bucket),
-    /// including hidden rows. A point lookup observes at most one overlay row.
+    /// including hidden rows. Primary-key equality counts matching records
+    /// across all physical encodings of numeric zero.
     pub candidates: u32,
     /// Maximum input plus projected/sort bytes retained by the evaluator.
     pub bytes: u32,

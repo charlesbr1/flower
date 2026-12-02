@@ -1,5 +1,6 @@
-//! A deliberately small, read-only SQL dialect. Parsing and binding happen at
-//! deployment. Evaluation sees only policy-filtered rows supplied by the host.
+//! A bounded, read-only SQL dialect. Named plans, including foreign-key joins,
+//! bind at deployment. Scoped endpoints bind single-collection statements at
+//! request time. Evaluation sees only policy-filtered rows supplied by the host.
 //! All scans, expression work and retained bytes have explicit ceilings.
 
 #![no_std]

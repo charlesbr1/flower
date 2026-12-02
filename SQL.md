@@ -149,8 +149,9 @@ cargo flower sql-explain --manifest .flower/sql-queries.manifest.json --plan ord
 
 `EXPLAIN` version 2 reports the selected path, index name/equality fields,
 logical sort, dependency scope and probe ceilings without showing parameter or
-sort values. `input_bound_proven: true` and `candidate_bound: 1` describe a point
-lookup; index equality buckets and scans report no cardinality proof. Explaining
+sort values. Primary-key access reports `input_bound_proven: true` and a
+`candidate_bound` of one for a String key. A numeric or tuple key can have
+several physical encodings. Equality buckets and scans have no proven candidate bound. Explaining
 a plan does not read collection rows.
 
 ## Named foreign-key joins
@@ -210,7 +211,10 @@ Declare the statement as `SqlQuery<TaskFilter, ProjectTask>`, register it with
   Reaching a resource ceiling fails the entire evaluation.
 - The byte and work ceilings include parent data and probes, per-entry
   allowances, policy reads and intermediate results. They apply before output
-  truncation. Exhaustion fails the call. EXPLAIN keeps the left access and
+  truncation. A JOIN checks that a policy lookup key fits, including JSON
+  escaping and tuple framing, before retaining its address. If the key fits
+  but the stored row exceeds the budget, the certificate still observes the
+  row, so reducing its size can repair the result. EXPLAIN keeps the left access and
   adds `join` with the operator, collection, foreign key, primary-key access,
   dependency scope and maximum distinct keys and record probes. These are
   upper bounds calculated without reading the data. Record-probe counts describe
@@ -267,12 +271,12 @@ The planner extracts field/literal or field/parameter equality from required
 does not select an access path. Every candidate still passes the full predicate
 after redaction, and sorting/limiting stays in logical value order.
 
-1. A whole-key equality selects a point lookup when logical equality matches
-   canonical byte equality. Scalar strings/enums, booleans and numbers qualify,
+1. A whole-key equality selects primary-key access when the planner can
+   enumerate the stored encodings. Scalar strings/enums, booleans and numbers qualify,
    as do tuples of those types. Decimal keys, including decimal tuple elements,
    keep the scan path because distinct strings such as `"07"` and `"7"` compare
-   equal numerically. A staged replacement/deletion takes precedence over the
-   committed row, so a point read observes at most one candidate.
+   equal numerically. Each physical key yields at most one candidate. A staged
+   replacement or deletion takes precedence over its committed row.
 2. A legacy secondary index qualifies only when **every** component has a
    required equality, with string/enum, boolean or numeric logical types.
    Decimal and JSON components are excluded. NULL equality parameters yield an
@@ -284,11 +288,17 @@ after redaction, and sorting/limiting stays in logical value order.
    SQL considers indexes with at most 64 components. Otherwise it selects the
    explicit bounded scan, or rejects deployment for `require_index()`.
 
+Flower stores numeric `-0` and `0` with different bytes. SQL treats them as
+equal and probes both forms in primary keys and equality indexes. With two zero
+components it probes four combinations. The probes share the same budgets and
+record dependencies even for empty buckets or missing keys. String foreign
+keys still take one probe per distinct parent.
+
 Nonunique equality buckets can be arbitrarily large. Their physical committed
 and staged entries must fit the candidate cap before any row/predicate is
-filtered. A single index seek and at most one record probe per admitted candidate
-are sufficient; `EXPLAIN` reports both ceilings. Exhaustion fails rather than
-changing access paths at runtime. Newly deployed indexes are backfilled before
+filtered. `EXPLAIN` reports the maximum index seeks and record probes.
+Exhaustion fails the evaluation. The engine keeps the planned access path.
+Newly deployed indexes are backfilled before
 the new plan activates. Removing an index rebinds/revalidates plans and fails
 deployment if it would leave a required indexed plan without a safe path.
 
@@ -312,8 +322,9 @@ logical comparisons, including for `_key` and deterministic ties:
   sort values share that position. `_key ASC` breaks all remaining ties, including
   when an explicit sort uses descending order. Without `ORDER BY`, keys sort in
   logical ascending order, independent of storage scan order.
-  If distinct stored decimal keys have equal numeric values (e.g. legacy `"07"`
-  and `"7"`), their canonical JSON bytes break the remaining tie.
+  When distinct stored keys compare equal, their canonical JSON bytes break
+  the remaining tie. Examples include numeric `-0` and `0`, tuples containing
+  them, and legacy decimal strings `"07"` and `"7"`.
 - JSON objects and arrays permit equality where their contracts match, but have
   no SQL order. Ordered tuple keys must have ordered element types.
 
@@ -367,8 +378,9 @@ order.
   One additional non-decoding probe detects overflow. Ceilings are conservative:
   a staged replacement counts alongside its committed version. The host reserves
   the declared candidate count from shared fuel, including on failed scans.
-  Index buckets reserve twice that count plus one for their entry/record probes;
-  a point lookup reserves one and uses the overlay before the committed record.
+  An indexed equality reserves twice that count for entry/record probes, plus
+  one seek per physical bucket. Each primary-key probe costs one unit and
+  checks the overlay before the committed record.
 - **Bytes** bound decoded scan payloads and per-row framing allowances, plus
   parameter, projected-row, key and sort payloads. Stored expansion lengths are
   checked before decompression, and staged lengths before copying. This is a
@@ -380,16 +392,19 @@ order.
   projection input and fallible sorting. Work shares the invocation's remaining
   fuel, including failures. Input reads are restricted by remaining work/fuel
   before decompression. Sorting stops when its budget is exhausted. Host
-  policies retain their own existing fuel and dependency accounting.
-  An input-gathering budget failure conservatively charges the plan's full work
-  ceiling: a partially decoded scan cannot be retried for free by catching it.
+  policies also charge shared invocation fuel. A single-source input-gathering
+  failure charges the plan's full work ceiling. A JOIN that fails while
+  gathering its left input charges the bounded input allowance up to the
+  remaining fuel. A rejected JOIN expression charges at most the SQL work
+  ceiling. The guest can catch `SQL_BUDGET` and use its remaining fuel. Actual
+  exhaustion of the invocation's fuel still terminates the call.
 - Maximum declarations are 10,000 candidates, 64MiB and 10,000,000 work units.
   `SQL_BUDGET` fails the statement without returning partial rows. Syntax/binding
   failures use `SQL_INVALID`; parameter contract failures use `INVALID_ARGUMENT`.
 
-Full scans record a whole-collection dependency. Point lookups record the exact
-key, including absence. Equality reads record the whole index bucket plus every
-record probed: entering/leaving the bucket invalidates the result, and so does a
+Full scans record a whole-collection dependency. Primary-key reads observe
+each physical key probed, including absence. Equality reads record each
+probed index bucket and record. Entering or leaving a bucket invalidates the result, as does a
 change to a non-indexed projected/predicate field. Other buckets do not invalidate
 it unless a policy lookup observes them. Dependencies are registered before reads,
 so cached budget failures repair when relevant data changes. A NULL required
@@ -408,7 +423,10 @@ Host operations 35/36, named plans, scoped SDK endpoints and decimal schemas
 were introduced in **state_machine 10**. Named INNER JOINs require
 **state_machine 13**. LEFT JOINs and their nullable right side require
 **state_machine 14**. Nullable object source binding and accounting for every
-driving candidate require **state_machine 15**. Every member validates deployment entries and executes
+driving candidate require **state_machine 15**. Version **16** handles stored
+NULL values in indexed collections, bounds JOIN policy keys and fuel charges,
+and reads both stored encodings of numeric zero for SQL equality.
+Every member validates deployment entries and executes
 plans. The peer protocol remains **raft_wire 7**.
 Peer handshakes reject older members; deployments must not run in mixed
 groups. Storage-contract checks reject files claimed by earlier state machines.

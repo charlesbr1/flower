@@ -701,7 +701,8 @@ There is no public typed-context-to-raw-context escape method. `features::raw_se
 ## Queries, mutations and application registration
 
 Request-time read-only SQL uses a `SqlEndpoint` component with a nonempty local
-collection allowlist and fixed candidate/byte/work ceilings. An ordinary module
+collection allowlist and fixed candidate/byte/work ceilings. Each statement
+reads one allowed collection. Execution and EXPLAIN both reject joins. An ordinary module
 query exposes `endpoint.run(ctx, &statement, &params) -> Vec<Value>`; `run_as<R>`
 optionally decodes typed rows, and `explain` binds a request without reading rows.
 The endpoint grants no HTTP alias or authority by itself. The module's query
@@ -711,27 +712,46 @@ request-time SQL cannot supply replacement ceilings. Request-owned parameter
 metadata infers column contexts (including decimal strings), rejects missing or
 extra names and incompatible contexts, and never leaks static schemas per call.
 Binding work reduces the execution budget. Endpoint `require_index()` rejects
-requests without a proven indexed path. It uses host operation 36, within the
-same state machine contract 10 and stored value format 4.
+requests without a proven indexed path. Host operation 36 was introduced in
+state machine contract 10.
 
 Named read-only SQL plans use `SqlQuery<Params, Row>` components, called from
 ordinary query, mutation or derived callbacks with `run(ctx, &params)`. The host
 binds each manifest declaration against local collection schemas at deployment;
-the guest sends only the plan name and typed parameters. The initial dialect
+the guest sends only the plan name and typed parameters. The dialect
 supports projection, three-valued predicates, logical ordering and a mandatory
-total limit, with explicit candidate/byte/work ceilings. It selects exact
-primary-key reads or complete secondary-index equality buckets when their byte
-semantics preserve logical equality; otherwise it uses a bounded collection
-scan. `require_index()` rejects deployment when no such indexed path is proven.
-Dependencies cover the selected record/bucket and policy lookups; bucket reads
-also observe each candidate record for non-indexed field changes. Policy filtering
-and redaction precede SQL evaluation. It returns
-complete results at one pinned snapshot, including staged writes; it has no
-pagination or value-ordered index ranges. `explain(ctx)` and offline
-`cargo flower sql-explain --manifest FILE --plan NAME` expose the plan and its
-configured limits, distinguishing the proven one-row point bound from bounded
-nonunique equality buckets. Host operation 35 and
-decimal schemas require state machine contract 10; stored value format remains 4.
+total limit, with explicit candidate/byte/work ceilings. The driving collection
+uses primary-key reads, complete secondary-index equality buckets or a bounded
+scan. Numeric equality probes both physical encodings of zero, including zeros
+in tuple keys and compound index selectors. The probes share the statement's
+ceilings. `require_index()` requires a proven indexed path on the driving
+collection. Each execution returns its full, limited result at one snapshot.
+Pagination and value-ordered index ranges remain outside this dialect.
+
+A named plan can `INNER JOIN` or `LEFT JOIN` two distinct collections in the
+same module on a declared single-field String reference to the right primary
+key (`_key`). Each column is qualified by its source name or explicit alias.
+Both sources use the same pinned snapshot and staged writes. The host checks
+row and field policies before matching and reuses the lookup of a shared
+parent within that evaluation. INNER returns a match for each visible left
+row with a visible parent. LEFT preserves an unmatched left row and supplies
+NULL for its right columns, including the key. A masked field of a visible
+parent stays omitted. `WHERE`, ordering and the total limit apply to the
+resulting rows. The left primary key breaks ties.
+
+Dependencies cover the driving records or range, records read from an index
+bucket, right keys probed even when absent, and policy lookups. A watch can
+therefore refresh when only the parent or its visibility changes.
+`explain(ctx)` and offline `cargo flower sql-explain --manifest FILE --plan NAME`
+report the accesses and their ceilings. A String primary-key lookup has a
+one-row bound. Numeric keys can have several physical matches, and equality
+buckets have no proven cardinality.
+
+Host operation 35 and decimal schemas were introduced in state machine
+contract 10, named INNER JOIN in 13 and LEFT JOIN in 14. The current contract
+is 16 and the stored value format remains 4. Members must share the same
+compatibility contract. Upgrading across contracts requires restoring a backup
+into a fresh directory.
 See [SQL.md](SQL.md) for exact semantics, compatibility and deferred features.
 
 ### One declaration per operation

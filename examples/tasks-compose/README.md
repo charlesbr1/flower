@@ -9,6 +9,17 @@ docker compose up
 
 Open <http://127.0.0.1:8080> in two tabs. Wait for **Live** in both, add a task in the first, then check it off in the second. Both lists follow the module's `open_tasks` query over HTTP. The query returns up to 100 open tasks.
 
+## Confirm a delivery offline
+
+1. Follow **Tournées et livraisons hors ligne** and choose **Alice**. The first launch assigns **COLIS-001** to her. Wait for the confirmed route and the offline-ready message.
+2. Switch the browser tab offline in its Network developer tools. Select **Marquer livré**, then reload the same URL. The cached route and the action awaiting confirmation survive the reload.
+3. Use a second, online browser window to open **Affectations** at `/dispatch.html`. Assign the parcel to **Karim**. Reconnect Alice's tab. Flower rejects her pending delivery because it checks the current assignment.
+4. Choose **Karim** and mark the parcel delivered. Flower confirms it and removes the parcel from Karim's route. Use **Affectations** to reassign the parcel and repeat.
+
+Alice and Karim are intentionally selectable identities for this loopback demo. Changing profile erases the departing profile’s saved views and actions. Each person can use a separate browser profile to keep their history. The service worker caches the route page and SDK assets. Flower responses and operator credentials stay outside that cache. The operator credential stays inside the private Docker services.
+
+The browser uses the [TypeScript SDK delivery screen](https://github.com/charlesbr1/flower/blob/244d837/sdk/typescript/src/mark-delivered.ts) and its [Rust routes module](https://github.com/charlesbr1/flower/blob/244d837/sdk/typescript/integration/routes/src/lib.rs). The developer [multi-group recovery exercise](https://github.com/charlesbr1/flower/blob/90ac8b9/crates/flower-bench/recovery/README.md) runs separate Raft groups and restores them after simulated source loss.
+
 The demo requires Docker with Compose v2 or newer and a modern browser. The same archive runs on Linux containers on Intel/AMD x86-64 and ARM64, including Apple Silicon. Docker selects the native Flower and Caddy images automatically. Set `FLOWER_DEMO_PORT` to choose another local port. Only the web service is published on loopback. It forwards task calls and subscriptions to a private, single-node Flower server.
 
 Press Ctrl-C to stop and run `docker compose up` to resume. `docker compose down` removes the containers and keeps the tasks. Use `docker compose down -v` to erase this demo's data.
@@ -24,4 +35,4 @@ cp module/target/wasm32-unknown-unknown/release/tasks.wasm tasks.wasm
 docker compose run --rm deploy
 ```
 
-From a Flower source checkout, `bash scripts/package-tasks-demo.sh /tmp/flower-tasks-demo.tar.gz` builds the archive with the example workspace lockfile. To exercise a locally built server image, set `FLOWER_IMAGE` (e.g. `flower:ci`). To test a different architecture on a Docker engine with emulation, set `DOCKER_DEFAULT_PLATFORM` to `linux/amd64` or `linux/arm64`.
+From a combined Flower source checkout, run `npm ci --prefix sdk/typescript` with Node.js 24 and then `bash scripts/package-tasks-demo.sh /tmp/flower-tasks-demo.tar.gz`. The archive contains both compiled guests and the ESM files from the packaged SDK. To exercise a locally built server image, set `FLOWER_IMAGE` (e.g. `flower:ci`). To test a different architecture on a Docker engine with emulation, set `DOCKER_DEFAULT_PLATFORM` to `linux/amd64` or `linux/arm64`.

@@ -10,15 +10,43 @@ version=$(python3 -c 'import tomllib; print(tomllib.load(open("crates/cargo-flow
 target=${CARGO_TARGET_DIR:-"$root/web/docs/examples/target"}
 cargo build --locked --manifest-path web/docs/examples/Cargo.toml --package tasks \
   --lib --release --target wasm32-unknown-unknown --target-dir "$target"
+cargo build --locked --package sdk-test-routes --lib --release \
+  --target wasm32-unknown-unknown --target-dir "$target"
 
 stage=$(mktemp -d "$(dirname "$out")/.flower-tasks.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
 demo="$stage/flower-tasks-demo"
 mkdir -p "$demo/module/src"
 cp -R examples/tasks-compose/public "$demo/"
-cp examples/tasks-compose/{Caddyfile,README.md} LICENSE "$demo/"
+cp examples/tasks-compose/{Caddyfile,README.md,provision.sh} LICENSE "$demo/"
 sed "s/@VERSION@/$version/g" examples/tasks-compose/compose.yaml > "$demo/compose.yaml"
 cp "$target/wasm32-unknown-unknown/release/tasks.wasm" "$demo/"
+cp "$target/wasm32-unknown-unknown/release/sdk_test_routes.wasm" "$demo/routes.wasm"
+(
+  cd sdk/typescript
+  # prepack builds exactly the ESM files and exports the example uses.
+  npm pack --silent --pack-destination "$stage" >/dev/null
+)
+mkdir "$stage/sdk" "$demo/public/sdk"
+tar -xzf "$stage"/flower-local-browser-*.tgz -C "$stage/sdk"
+cp "$stage"/sdk/package/dist/*.js "$demo/public/sdk/"
+cp "$stage/sdk/package/LICENSE" "$demo/public/sdk/"
+python3 - "$demo/public" examples/tasks-compose/sw.template.js <<'PY'
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+assets = sorted(["/routes.html", "/routes.js", "/style.css"] +
+                ["/sdk/" + file.name for file in (root / "sdk").glob("*.js")])
+digest = hashlib.sha256()
+for path in assets:
+    digest.update(path.encode() + b"\0" + hashlib.sha256((root / path[1:]).read_bytes()).digest())
+template = Path(sys.argv[2]).read_text()
+(root / "sw.js").write_text(template.replace("__DIGEST__", json.dumps(digest.hexdigest()))
+                            .replace("__ASSETS__", json.dumps(assets)))
+PY
 cp web/docs/examples/quickstart/src/lib.rs "$demo/module/src/"
 cat > "$demo/module/Cargo.toml" <<EOF
 [package]

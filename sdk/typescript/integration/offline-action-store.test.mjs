@@ -366,8 +366,8 @@ test("record and page reads remain bounded as the journal grows", async (t) => {
     }
   });
   assert.equal(counts.unbounded, 0);
-  assert.deepEqual(counts.limits, [2, 8, 8]);
-  assert.ok(counts.reads.records <= 17 && counts.reads.bindings <= 5);
+  assert.deepEqual(counts.limits, [2, 8, 8, 8, 8]);
+  assert.ok(counts.reads.records <= 5 && counts.reads.bindings <= 5);
   assert.deepEqual(counts.ids, ["0", "7"]);
   assert.equal(counts.next, 14);
 });
@@ -1018,6 +1018,44 @@ test("losing an intent, lane or page index cannot create another command or rele
     damaged: ["uncertain", "unreadable-envelope"],
     next: 1,
   });
+});
+
+test("page cursors keep an uncertain action visible after either copy of its page address is lost", async (t) => {
+  const [page] = await pages(t, 1);
+  const results = await page.evaluate(async () => {
+    await store.enqueue(makeInput("first"));
+    const saved = await store.enqueue(makeInput("uncertain"));
+    const sent = await claim(saved, Date.now() + 8000);
+    await store.enqueue(makeInput("damaged"));
+    await store.enqueue(makeInput("last"));
+    await journal((bindings) => {
+      bindings.delete(["alice", "page", saved.sequence, saved.id]);
+    }, "bindings");
+    await journal((records) => {
+      const req = records.get(["alice", "damaged"]);
+      req.onsuccess = () => {
+        const e = req.result;
+        delete e.sequence;
+        records.put(e);
+      };
+    });
+    const pages = [];
+    let after;
+    do {
+      const result = await store.page("alice", { limit: 1, after });
+      pages.push(
+        result.items.map((row) => [row.id, row.sequence, row.certainty, row.key === sent.key]),
+      );
+      after = result.next;
+    } while (after !== undefined);
+    return pages;
+  });
+  assert.deepEqual(results, [
+    [["first", 1, "never-sent", false]],
+    [["uncertain", 2, "unknown", true]],
+    [["damaged", 3, "unknown", false]],
+    [["last", 4, "never-sent", false]],
+  ]);
 });
 
 test("a full page of inconsistent heads cannot starve independent due work", async (t) => {

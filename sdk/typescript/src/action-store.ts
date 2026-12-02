@@ -793,26 +793,43 @@ export const actionStore = {
     if (!uint(after)) throw new RangeError("Invalid action page cursor");
     return transaction("readonly", async (tx) => {
       const records = tx.objectStore(RECORDS);
-      // A damaged record index must not hide an uncertain action from its owner.
-      // Skip every id at the previous sequence using the array upper sentinel.
-      const keys = (await read(
-        tx
-          .objectStore(BINDINGS)
-          .getAllKeys(
-            IDBKeyRange.bound([scope, "page", after, []], [scope, "page", []], true, true),
-            size(limit) + 1,
-          ),
-      )) as [string, string, number, string][];
-      const more = keys.length > limit;
-      if (more) keys.pop();
+      // Either copy of the page address can survive a storage fault. Read the
+      // same bounded window from both and resolve it in this single snapshot.
+      const count = size(limit) + 1;
+      const [bindings, indexed] = await Promise.all([
+        read(
+          tx
+            .objectStore(BINDINGS)
+            .getAllKeys(
+              IDBKeyRange.bound([scope, "page", after, []], [scope, "page", []], true, true),
+              count,
+            ),
+        ) as Promise<[string, string, number, string][]>,
+        read(
+          records
+            .index("page")
+            .getAll(IDBKeyRange.bound([scope, after], [scope, []], true, true), count),
+        ) as Promise<Envelope[]>,
+      ]);
+      const addresses = new Map(bindings.map(([, , seq, id]) => [seq, id]));
+      const envelopes = new Map<string, Envelope>();
+      for (const e of indexed) {
+        envelopes.set(e.id, e);
+        // A broken envelope cannot give its command a second page position.
+        if (addresses.get(e.sequence) !== e.id && unpack(e).version)
+          addresses.set(e.sequence, e.id);
+      }
+      const ordered = [...addresses].sort(([a], [b]) => a - b);
+      const selected = ordered.slice(0, limit);
       const items = await Promise.all(
-        keys.map(async ([, , sequence, id]) => {
-          const e: Envelope | undefined = await read(records.get([scope, id]));
+        selected.map(async ([sequence, id]) => {
+          const e: Envelope | undefined =
+            envelopes.get(id) ?? (await read(records.get([scope, id])));
           return e && e.sequence === sequence ? unpack(e) : unreadable(scope, id, sequence);
         }),
       );
-      const last = keys.at(-1);
-      return more && last ? { items, next: last[2] } : { items };
+      const last = selected.at(-1);
+      return ordered.length > limit && last ? { items, next: last[0] } : { items };
     });
   },
 

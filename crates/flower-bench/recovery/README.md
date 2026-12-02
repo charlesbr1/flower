@@ -186,3 +186,11 @@ The [measured release report](results/report.md) includes the host, revisions,
 faults, archive lag, first successful transaction and per-stage tables.
 [Individual observations](results/observations.jsonl) include rejected quiet
 reruns and their host samples.
+
+## Source-loss validation
+
+The production revision `348cc242bc710e19e677590ba3d0b05e37e13f44` was restored into three fresh member processes after deleting the source directories. The two-base exercise reads both account balances separately through the public API. The lost-reply retry returns the original receipt and leaves both balances at 83 and 17. A new transfer changes them to 81 and 19. The audit entry is present on both sides of the deletion. The document query returns its original contents before the deletion and null once the deletion is included.
+
+The [acceptance results](results/acceptance.json) include the observed positions, public responses, replicated decision and partition cutover, storage interruption, key rotation, interrupted replacement, and the forward compatibility check for an older sealed plan. They also include the same two-base drill over a signed local S3 service, with a periodic receipt collection following the deletion. The combined SQL exercise checks the same retry guarantee across set writes on two groups and reconnects two LEFT JOIN watches.
+
+The last performance comparison used `e70f046796badfc498dcca7f7ec4f1f138c167cc`. The later release runs exercise correctness under collection, clock skew and interrupted activation. The [release measurement tables](results/report.md) identify the exact binary for each performance result.

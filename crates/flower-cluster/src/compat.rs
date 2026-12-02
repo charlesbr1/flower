@@ -209,8 +209,8 @@ pub fn compatibility() -> &'static Compatibility {
         // 12: participant footprints certify cached derived sources;
         // receipt and snapshot-backed queue/timer conflicts are precise.
         // Replicas must agree on indexed write selection, execution limits,
-        // statement rollback and commit-time foreign-key actions.
-        state_machine: 0x5706,
+        // statement rollback, foreign-key actions and INNER/LEFT JOIN semantics.
+        state_machine: 0x5712,
         snapshot_format: SYNC_SNAPSHOT_VERSION,
         // 2: `$queue` rows split into ready (scope, priority, turn,
         // due), waiting, claimed, dead and completed classes under a
@@ -248,7 +248,7 @@ mod tests {
     #[test]
     fn members_must_support_every_write_plan_the_group_can_deploy() {
         let current = compatibility();
-        for previous in [12, 0x5701, 0x5702, 0x5703, 0x5704, 0x5705] {
+        for previous in (1..=15).chain(0x5701..=0x5711) {
             let other = Compatibility {
                 state_machine: previous,
                 ..current.clone()
@@ -290,6 +290,22 @@ mod tests {
         ] {
             assert!(!current.compatible_with(&changed), "{changed:?}");
         }
+    }
+
+    #[test]
+    fn join_manifests_require_homogeneous_members_and_a_fresh_store() {
+        let current = compatibility();
+        assert_eq!(current.state_machine, 0x5712);
+        for older in [12, 13, 14, 15, 0x5706, 0x5711] {
+            let previous = Compatibility {
+                state_machine: older,
+                ..current.clone()
+            };
+            assert!(!current.compatible_with(&previous));
+            assert_ne!(current.stored(), previous.stored());
+        }
+        assert_eq!(current.raft_wire, 7);
+        assert!(matches!(current.value_format, 4 | 5));
     }
 
     #[test]

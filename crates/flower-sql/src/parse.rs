@@ -1,4 +1,4 @@
-use super::invalid;
+use super::{JoinKind, JoinSource, invalid};
 use alloc::{boxed::Box, collections::BTreeSet, string::String, vec, vec::Vec};
 use flower_sdk::{Result, Value};
 
@@ -9,13 +9,15 @@ pub(crate) enum Part {
 }
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Expr {
+    /// Single source, or the resolved left source of a named join.
     Path(Vec<Part>),
+    RightPath(Vec<Part>),
     Param(String),
     Literal(Value),
 }
 impl Expr {
     pub fn reads_value(&self) -> bool {
-        matches!(self, Self::Path(p) if p.first() != Some(&Part::Field("_key".into())))
+        matches!(self, Self::Path(p) | Self::RightPath(p) if !matches!(p.first(), Some(Part::Field(name)) if name == "_key"))
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -38,6 +40,7 @@ pub(crate) enum Predicate {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Ast {
     pub collection: String,
+    pub join: Option<Box<JoinSource>>,
     pub projection: Vec<(String, Expr)>,
     pub star: bool,
     pub predicate: Option<Predicate>,
@@ -190,6 +193,74 @@ impl Parser {
             _ => Err(invalid("expected an identifier")),
         }
     }
+    fn alias(&mut self) -> Result<Option<String>> {
+        if self.word("AS") {
+            Ok(Some(self.ident()?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn join(
+        &mut self,
+        left_name: &str,
+        left_alias: Option<&str>,
+    ) -> Result<Option<(JoinSource, String)>> {
+        let kind = if self.word("INNER") {
+            JoinKind::Inner
+        } else if self.word("LEFT") {
+            JoinKind::Left
+        } else {
+            if matches!(self.tokens.get(self.at), Some(Token::Word(kind)) if
+                ["JOIN", "RIGHT", "FULL", "CROSS", "NATURAL"].iter().any(|k| kind.eq_ignore_ascii_case(k)))
+            {
+                return Err(invalid(
+                    "expected explicit INNER JOIN or LEFT JOIN between two local collections",
+                ));
+            }
+            if left_alias.is_some() {
+                return Err(invalid("source AS aliases require a named JOIN"));
+            }
+            return Ok(None);
+        };
+        self.need("JOIN")?;
+        let collection = self.ident()?;
+        if left_name == collection {
+            return Err(invalid("JOIN requires two distinct local collections"));
+        }
+        let left = left_alias.unwrap_or(left_name);
+        let right = self.alias()?.unwrap_or_else(|| collection.clone());
+        if left == right {
+            return Err(invalid("JOIN source names or aliases must be distinct"));
+        }
+        self.need("ON")?;
+        let a = self.expr()?;
+        if self.tokens.get(self.at) != Some(&Token::Op(Compare::Eq)) {
+            return Err(invalid("JOIN ON requires equality"));
+        }
+        self.at += 1;
+        let b = self.expr()?;
+        let (a_source, a_field) = join_field(&a)?;
+        let (b_source, b_field) = join_field(&b)?;
+        let foreign_key = if a_source == left && b_source == right && b_field == "_key" {
+            a_field
+        } else if b_source == left && a_source == right && a_field == "_key" {
+            b_field
+        } else {
+            return Err(invalid(
+                "JOIN ON must equate a left reference field with the right _key",
+            ));
+        };
+        Ok(Some((
+            JoinSource {
+                kind,
+                collection,
+                foreign_key: foreign_key.into(),
+            },
+            right,
+        )))
+    }
+
     fn expr(&mut self) -> Result<Expr> {
         if self.symbol(':') {
             return Ok(Expr::Param(self.ident()?));
@@ -287,6 +358,54 @@ impl Parser {
     }
 }
 
+fn join_field(expr: &Expr) -> Result<(&str, &str)> {
+    if let Expr::Path(path) = expr
+        && let [Part::Field(source), Part::Field(field)] = path.as_slice()
+    {
+        return Ok((source, field));
+    }
+    Err(invalid(
+        "JOIN ON requires two source-qualified, top-level fields",
+    ))
+}
+
+fn resolve(expr: &mut Expr, left: &str, right: &str) -> Result<()> {
+    let Expr::Path(path) = expr else {
+        return Ok(());
+    };
+    let [Part::Field(source), Part::Field(_), ..] = path.as_slice() else {
+        return Err(invalid(
+            "JOIN fields must be qualified by a source name or alias",
+        ));
+    };
+    let on_right = source == right;
+    if !on_right && source != left {
+        return Err(invalid(alloc::format!(
+            "unknown JOIN source qualifier `{source}`"
+        )));
+    }
+    path.remove(0);
+    if on_right {
+        *expr = Expr::RightPath(core::mem::take(path));
+    }
+    Ok(())
+}
+
+fn resolve_predicate(pred: &mut Predicate, left: &str, right: &str) -> Result<()> {
+    match pred {
+        Predicate::And(a, b) | Predicate::Or(a, b) => {
+            resolve_predicate(a, left, right)?;
+            resolve_predicate(b, left, right)
+        }
+        Predicate::Not(p) => resolve_predicate(p, left, right),
+        Predicate::IsNull(expr, _) => resolve(expr, left, right),
+        Predicate::Compare(a, _, b) => {
+            resolve(a, left, right)?;
+            resolve(b, left, right)
+        }
+    }
+}
+
 fn statement<T>(sql: &str, body: impl FnOnce(&mut Parser) -> Result<T>) -> Result<T> {
     let (tokens, spans) = lex(sql)?;
     let mut p = Parser {
@@ -341,7 +460,9 @@ pub(crate) fn parse(sql: &str) -> Result<Ast> {
         }
         p.need("FROM")?;
         let collection = p.ident()?;
-        let predicate = if p.word("WHERE") {
+        let left_alias = p.alias()?;
+        let join = p.join(&collection, left_alias.as_deref())?;
+        let mut predicate = if p.word("WHERE") {
             Some(p.predicate(0, 0)?)
         } else {
             None
@@ -366,8 +487,27 @@ pub(crate) fn parse(sql: &str) -> Result<Ast> {
         }
         p.need("LIMIT")?;
         let limit = p.expr()?;
+        let join = if let Some((join, right)) = join {
+            if star {
+                return Err(invalid("JOIN requires an explicit projection"));
+            }
+            let left = left_alias.as_deref().unwrap_or(&collection);
+            for (_, expr) in &mut projection {
+                resolve(expr, left, &right)?;
+            }
+            if let Some(pred) = &mut predicate {
+                resolve_predicate(pred, left, &right)?;
+            }
+            for (expr, _) in &mut order {
+                resolve(expr, left, &right)?;
+            }
+            Some(Box::new(join))
+        } else {
+            None
+        };
         Ok(Ast {
             collection,
+            join,
             projection,
             star,
             predicate,

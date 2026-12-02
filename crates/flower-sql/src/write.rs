@@ -46,7 +46,7 @@ impl Plan {
                 crate::inner(parameter) == Schema::Null
                     || (canonical && exact_parameter(parameter, primary))
             }),
-            Expr::Path(_) => false,
+            Expr::Path(_) | Expr::RightPath(_) => false,
         }
     }
 }
@@ -117,6 +117,7 @@ impl WritePlan {
         let filter = Plan {
             ast: Ast {
                 collection: write.collection,
+                join: None,
                 predicate: Some(write.predicate),
                 // Writes consume the predicate evaluator directly. They never
                 // sort, project or truncate results to a SQL LIMIT.
@@ -127,6 +128,7 @@ impl WritePlan {
             },
             key,
             value,
+            right: None,
             params: Parameters::Declared(params),
             row: Schema::Object { fields: &[] },
             budget,
@@ -151,7 +153,7 @@ impl WritePlan {
             let fits = match rhs {
                 Expr::Literal(v) => field.schema.is(v) && patterns.matches(field.schema, v),
                 Expr::Param(_) => field.schema.accepts(&filter.expr_schema(rhs)?.0),
-                Expr::Path(_) => false,
+                Expr::Path(_) | Expr::RightPath(_) => false,
             };
             if !fits {
                 return Err(invalid(alloc::format!(
@@ -293,7 +295,14 @@ impl WriteSelector<'_> {
             .predicate
             .as_ref()
             .expect("writes require WHERE");
-        Ok(self.filter.predicate(predicate, key, shown)? == Truth::True)
+        Ok(self.filter.predicate(
+            predicate,
+            crate::Records {
+                key,
+                left: shown,
+                right: None,
+            },
+        )? == Truth::True)
     }
 
     /// Charge logical bytes for frozen targets, staged records and index entries.

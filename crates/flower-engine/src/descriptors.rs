@@ -675,12 +675,12 @@ pub fn load_module(manifest: &Value) -> Result<ModuleDef> {
             };
             // The shared SQL declaration list lets older loaders reject
             // unsupported writes at deployment.
-            let collection = if writing {
-                flower_sql::write_collection(statement)
+            let (collection, join) = if writing {
+                flower_sql::write_collection(statement).map(|name| (name, None))
             } else {
-                flower_sql::collection(statement)
+                flower_sql::named_sources(statement)
             }
-            .map_err(|e| manifest_error(&e.message))?;
+            .map_err(|e| manifest_error(&format!("SQL `{name}`: {}", e.message)))?;
             let source = module
                 .collection(&collection)
                 .ok_or_else(|| manifest_error("SQL source must be a declared local collection"))?;
@@ -721,22 +721,57 @@ pub fn load_module(manifest: &Value) -> Result<ModuleDef> {
                 .map_err(bind_error)?;
                 module.sql_writes.insert(name, Arc::new(plan));
             } else {
+                let row = load_schema(get(def, "row")?)?;
+                let plan = if let Some(join) = join {
+                    let target = module.collection(&join.collection).ok_or_else(|| {
+                        manifest_error(&format!(
+                            "SQL `{name}`: JOIN target must be a declared local collection"
+                        ))
+                    })?;
+                    let declared = source.references.iter().any(|reference| {
+                        reference.discriminator.is_none()
+                            && matches!(reference.targets.as_slice(), [t] if t == &target.name)
+                            && matches!(&reference.place, PlaceDescriptor::Fields(fields)
+                            if matches!(fields.as_slice(), [f] if f == &join.foreign_key))
+                    });
+                    if !declared {
+                        return Err(manifest_error(&format!(
+                            "SQL `{name}`: JOIN requires a declared single-field reference from `{}.{}` to `{}._key`",
+                            source.name, join.foreign_key, target.name
+                        )));
+                    }
+                    let schema = |c: &CollectionDef| flower_sql::SourceSchema {
+                        key: c.key_schema,
+                        value: c.value_schema,
+                        redactable: c.access.as_deref().is_some_and(CollectionPolicy::redacts),
+                    };
+                    flower_sql::Plan::bind_join(
+                        statement,
+                        schema(source),
+                        schema(target),
+                        params,
+                        row,
+                        budget,
+                    )
+                } else {
+                    flower_sql::Plan::bind(
+                        statement,
+                        source.key_schema,
+                        source.value_schema,
+                        params,
+                        row,
+                        budget,
+                        source.access.is_some(),
+                    )
+                };
                 let allow_scan = match def.get("allow_scan") {
                     None | Some(Value::Bool(true)) => true,
                     Some(Value::Bool(false)) => false,
                     _ => return Err(manifest_error("SQL allow_scan must be boolean")),
                 };
-                let plan = flower_sql::Plan::bind(
-                    statement,
-                    source.key_schema,
-                    source.value_schema,
-                    params,
-                    load_schema(get(def, "row")?)?,
-                    budget,
-                    source.access.is_some(),
-                )
-                .and_then(|plan| plan.with_indexes(&indexes, allow_scan))
-                .map_err(bind_error)?;
+                let plan = plan
+                    .and_then(|plan| plan.with_indexes(&indexes, allow_scan))
+                    .map_err(bind_error)?;
                 module.sql.insert(name, plan);
             }
         }

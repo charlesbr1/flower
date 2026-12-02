@@ -105,7 +105,9 @@ pub struct SqlDef {
 /// Rust types; no macro relies on discovering declarations in another module.
 /// Use `Omittable<T>` for projected fields a policy can redact when returning
 /// rows from a typed callback; `typed::Field<T>` deliberately rejects encoding
-/// a redacted value.
+/// a redacted value. On the right of a LEFT JOIN, use `Option<T>` for an
+/// always-present field or key, and `Omittable<Option<T>>` for a field that
+/// a matched parent can omit. An unmatched row yields an explicit null.
 pub struct SqlQuery<P, R> {
     definition: SqlDef,
     marker: PhantomData<fn(P) -> R>,
@@ -115,7 +117,7 @@ impl<P: FlowerType, R: FlowerType> SqlQuery<P, R> {
     pub fn explain_typed(&self, ctx: &mut impl ReadCtx) -> Result<SqlExplain> {
         self.explain(ctx)?.try_into()
     }
-    /// Declare a plan. Its collection must be local to this application.
+    /// Declare a plan. Every source must be local to this application.
     pub const fn new(name: &'static str, statement: &'static str, budget: SqlBudget) -> Self {
         Self {
             definition: SqlDef {
@@ -131,7 +133,8 @@ impl<P: FlowerType, R: FlowerType> SqlQuery<P, R> {
     }
 
     /// Reject deployment unless a primary-key lookup or a complete index
-    /// equality bucket can be proven. Candidate/byte/work ceilings still apply.
+    /// equality bucket can be proven for the driving collection. A joined
+    /// parent lookup does not satisfy this requirement. All budgets still apply.
     pub const fn require_index(mut self) -> Self {
         self.definition.allow_scan = false;
         self
@@ -251,7 +254,7 @@ impl<P: FlowerType> Component for SqlWrite<P> {
 
 /// A request-time SQL capability, declared once in App. A module query chooses
 /// who may call it; the host fixes its source collections and resource ceilings.
-/// Statements use the same read-only dialect as named plans.
+/// Statements read one collection. Foreign-key joins require a named plan.
 #[derive(Clone, Copy, Debug)]
 pub struct SqlEndpoint {
     /// Module-local capability name, not an HTTP alias.

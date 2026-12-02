@@ -1,6 +1,7 @@
 # Bounded SQL over Flower collections
 
-Flower supports single-collection SELECT, indexed UPDATE and indexed DELETE.
+Flower supports single-collection SELECT, named foreign-key INNER and LEFT JOINs,
+indexed UPDATE and indexed DELETE.
 Read plans and scoped endpoints use the invocation's pinned snapshot, staged
 writes, access policies and fuel. Write plans run inside a mutation of the
 module that declares them.
@@ -268,13 +269,84 @@ sort values. `input_bound_proven: true` and `candidate_bound: 1` describe a poin
 lookup; index equality buckets and scans report no cardinality proof. Explaining
 a plan does not read collection rows.
 
+## Named foreign-key joins
+
+The `sql-queries` guest exposes two watchable Rust queries, `project_tasks` (INNER)
+and `all_project_tasks` (LEFT).
+Tasks are publicly readable in this example. The caller can create or update
+only its own tasks and projects, and an update preserves the owner.
+Each task has a nullable String reference to `projects`. The catalog declares
+`reference(target = Projects, fields(project), on_delete = cascade)` and the
+covering `by_project` index. A separate `by_owner` equality index drives this plan.
+
+```sql
+SELECT t.title AS task_title, p.name AS project_name
+FROM tasks AS t INNER JOIN projects AS p ON t.project = p._key
+WHERE t.owner = :owner ORDER BY t._key ASC LIMIT :limit
+```
+
+Declare the statement as `SqlQuery<TaskFilter, ProjectTask>`, register it with
+`#[component]`, and call `run(ctx, &TaskFilter { owner, limit })` from a
+`#[query(http)]`. The complete definitions and mutations are in the
+[buildable guest](examples/sql-queries/src/lib.rs). Subscribe through
+`POST /v1/watch` using the same arguments as for `POST /v1/query`.
+
+- Name two distinct local collections. An explicit `AS` replaces a source's
+  name in expressions. Qualify every column, including `_key`, with its visible
+  source name. Select individual columns with unique output names. Either operand
+  order in `ON` is accepted. A declared single-field String reference to the
+  right String primary key is required. Deployment checks the current schema,
+  reference and indexes again on redeployment.
+- The left point, equality-bucket or bounded scan supplies the candidates.
+  `require_index()` applies to that access. The engine reads each distinct
+  visible non-null foreign key by primary key at the same snapshot, including
+  staged writes. The per-evaluation cache also remembers misses and denied
+  parents. Its entry count is bounded by the left candidate ceiling.
+- With INNER each visible task with a visible parent yields one candidate for
+  `WHERE`, even when multiple tasks share the parent. A null, missing or hidden
+  reference, or a missing or hidden parent, yields no match. A readable parent
+  with a masked name **does** match. The name is omitted in JSON. Declare that
+  result field as `Omittable<String>` so a Rust query can return it. Ties in
+  logical ordering break on the left primary key.
+- Replace `INNER JOIN` with `LEFT JOIN` to keep a visible task whose reference
+  is null, absent or masked, or whose parent is absent or unreadable. The
+  extended right side yields explicit SQL NULL for every right expression,
+  including `p._key` and nested field paths. A visible parent still matches
+  when a requested field is absent or masked. For the name in this example,
+  `Omittable<Option<String>>` decodes a visible name as `Present(Some(name))`,
+  the name of an unmatched project as `Present(None)`, and a masked name
+  on a matched project as `Missing`. A projected right String key takes
+  `Option<String>`.
+- LEFT applies `WHERE` after the match or null extension. For example,
+  `WHERE t.owner = :owner AND p.name = :name` excludes unmatched tasks.
+  `WHERE t.owner = :owner AND p.name IS NULL` includes unmatched tasks; an
+  absent or masked name on a visible parent gives UNKNOWN and is filtered out. Ordering, the left-key
+  tie-breaker and LIMIT then apply to the surviving rows. A parent hidden
+  from the caller exposes neither its key nor a different diagnostic.
+  Reaching a resource ceiling fails the entire evaluation.
+- The byte and work ceilings include parent data and probes, per-entry
+  allowances, policy reads and intermediate results. They apply before output
+  truncation. Exhaustion fails the call. EXPLAIN keeps the left access and
+  adds `join` with the operator, collection, foreign key, primary-key access,
+  dependency scope and maximum distinct keys and record probes. These are
+  upper bounds calculated without reading the data. Record-probe counts describe
+  the two source access paths. Additional policy lookups such as `stored` or
+  `readable` consume the shared byte, work and invocation fuel budgets.
+- The certificate records the driving access, the right keys it probes and
+  policy reads. Renaming a parent therefore refreshes the watch even without a
+  write to a task. An unrelated project leaves a precise certificate valid.
+  Certificate overflow uses Flower's existing broad invalidation.
+- Request-time endpoints accept single-collection statements only, including
+  EXPLAIN. Chained joins, secondary-key targets and cross-module joins are
+  outside this dialect.
+
 ## Implemented dialect
 
 One statement has this shape:
 
 ```sql
 SELECT expression [AS column], ... | *
-FROM local_collection
+FROM local_collection [AS left_alias] [{INNER | LEFT} JOIN right_collection [AS right_alias] ON foreign_key = right_key]
 [WHERE predicate]
 [ORDER BY expression [ASC | DESC], ...]
 LIMIT positive_integer_or_named_parameter
@@ -299,7 +371,7 @@ LIMIT positive_integer_or_named_parameter
   SQL reserves `_key`; a collection with a stored member of that name is refused.
 
 Unsupported SELECT syntax fails deployment. This includes qualified/cross-module
-sources, joins, functions, arithmetic, `IN`, `BETWEEN`, `LIKE`, `DISTINCT`,
+sources, arbitrary joins, functions, arithmetic, `IN`, `BETWEEN`, `LIKE`, `DISTINCT`,
 aggregates, grouping, subqueries, CTEs, unions, windows and additional statements.
 Parser ceilings are 16KiB, 2,048 tokens, 128 predicate nodes, nesting/path depth
 32, 64 projected columns and eight sort expressions.
@@ -381,8 +453,10 @@ collection scan, **before** SQL predicates, projection and ordering. SQL runs wi
 the authority of the containing invocation. Derived invocations keep Flower's
 existing definer semantics; an invoker query does not acquire them by using SQL.
 
-For a collection with an access policy, value projections must be optional in
-the result contract, conservatively including fields the current rule allows.
+For a single-collection plan with an access policy, value projections must be
+optional in the result contract. In a join this check applies independently
+to each source with a field read policy that may redact a value. A row-only
+policy can hide the entire match while keeping visible rows’ required fields.
 Use `Omittable<T>` (or `Omittable<Option<T>>`) when returning those rows from a
 typed query: it re-encodes absence correctly. `Field<T>` can decode a redacted
 read internally, but its existing checked encoding rejects redacted values.
@@ -457,8 +531,9 @@ rebinds named plans at deployment.
 ## Compatibility and deployment
 
 Read plans use host operation 35 and scoped endpoints use operation 36. Bounded
-writes use operation `0x57` and require state-machine contract `0x5706` with
-Raft wire version 7. Peers must agree on their contract. To upgrade a store
+writes use operation `0x57`. The standalone write contract is `0x5706` and
+the standalone JOIN contract is 15. The combined build requires state-machine
+contract `0x5712` and Raft wire version 7. Peers must agree on their contract. To upgrade a store
 with a different contract, back it up and restore into a fresh directory.
 
 The member and backup `value_format` identifies the JSON decoder that produced
@@ -482,7 +557,7 @@ manifest predates the format marker. The snapshot layout is unchanged.
    Bind continuation to plan/version, parameters, authority, schema/index
    generation, database identity and history. Carry no readable secret sort
    values; choose authenticated opaque or server-held state with explicit expiry.
-3. **Indexed joins.** Prove the inner access path and cap candidates, distinct
+3. **Joins beyond a declared reference to a primary key.** Prove the inner access path and cap candidates, distinct
    lookups, probes, bytes and intermediates. Nonunique equality buckets are not
    bounded. Coalesce dependencies conservatively or fall back to a broader
    dependency before reaching the certificate limit; one range per lookup alone

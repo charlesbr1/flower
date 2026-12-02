@@ -50,7 +50,8 @@ impl Host<'_> {
         }
         let collection = self.collection_id(&module, name)?;
         let bytes = plan.input_bytes_limit(params)?.min(budget.work as usize);
-        let input = self.sql_input(&module, name, collection, access, budget, bytes)?;
+        let input = self.sql_input(&module, name, collection, access, budget, bytes);
+        let input = self.charge_failed_sql_input(input, budget.work.into())?;
         let mut selector = match plan.selector(params, input.bytes) {
             Ok(selector) => selector,
             Err(error) => {

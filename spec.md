@@ -730,7 +730,8 @@ and redaction precede SQL evaluation. Results reflect one pinned snapshot and th
 read dialect supports neither pagination nor value-ordered index ranges. `explain(ctx)` and offline
 `cargo flower sql-explain --manifest FILE --plan NAME` expose the plan and its
 configured limits, distinguishing the proven one-row point bound from bounded
-nonunique equality buckets. Named reads use host operation 35. The member and
+nonunique equality buckets. Named reads can also use foreign-key INNER and LEFT JOINs.
+Named reads use host operation 35. The member and
 backup value format identifies the JSON number decoder used for stored indexes
 (4 for default, 5 for float_roundtrip).
 
@@ -738,7 +739,8 @@ Named `SqlWrite<Params>` plans use host operation `0x57`. A mutation can
 UPDATE or DELETE rows selected by exact primary-key or complete index equality.
 The host freezes visible targets before staging changes. A successful statement
 returns the number of direct targets, and a recoverable failure rolls back the
-statement's writes. Bounded writes require state-machine contract `0x5706`.
+statement's writes. The standalone write contract is `0x5706`, and the
+standalone JOIN contract is 15. The combined build requires `0x5712`.
 
 See [SQL.md](SQL.md) for exact semantics, compatibility and deferred features.
 

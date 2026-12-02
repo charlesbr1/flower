@@ -24,10 +24,90 @@ use crate::writer::Prepared;
 pub const NOT_ROOT: &str = "not_root";
 
 impl Node {
+    /// Serialize v2 attestation and proposal against adding a voter or learner.
+    pub(crate) async fn apply_retirement(
+        &self,
+        request: crate::txn::Retirement,
+    ) -> Result<Result<Value, Failure>, NodeError> {
+        use crate::txn::RetirementPhase;
+        self.forward_unless_leading()?;
+        let _membership = self.membership_ops.lock().await;
+        self.attest_recovery_v2(false).await?;
+        let stored = self
+            .reader
+            .store()
+            .begin_read()
+            .map_err(NodeError::engine)?
+            .meta(
+                flower_engine::txn::TXN_DB,
+                flower_engine::txn::RESTORE_ORIGIN,
+            )
+            .map_err(NodeError::engine)?;
+        if stored.as_deref() != request.origin.as_ref().map(|digest| digest.as_slice()) {
+            return Err(NodeError::coded(
+                "receipt_drain",
+                "group retirement belongs to another history",
+            ));
+        }
+        match request.phase {
+            RetirementPhase::Reserve { group, op } => {
+                self.propose_catalog(CatalogChange::ReserveReceiptDrain { group, op })
+                    .await
+            }
+            RetirementPhase::Seal { uid, revision } => {
+                if self.group.is_root() || self.group.uid != uid || revision == 0 {
+                    return Err(NodeError::coded(
+                        "receipt_drain",
+                        "wrong group incarnation or reservation",
+                    ));
+                }
+                self.propose_txn(
+                    flower_engine::txn::TxnCommand::DrainReceipts { uid, revision },
+                    None,
+                )
+                .await
+            }
+            RetirementPhase::Finish {
+                group,
+                op,
+                uid,
+                revision,
+                terminal,
+            } => {
+                self.propose_catalog(CatalogChange::FinishReceiptDrain {
+                    group,
+                    op,
+                    uid,
+                    revision,
+                    terminal,
+                })
+                .await
+            }
+        }
+    }
+
     /// Apply a catalog change through this root group's writer: its
     /// answer, or its deterministic refusal as the inner `Err`. Forwards
     /// from a follower; refused on any group but the root.
     pub async fn change_catalog(
+        &self,
+        change: CatalogChange,
+    ) -> Result<Result<Value, Failure>, NodeError> {
+        if matches!(
+            change,
+            CatalogChange::ReserveReceiptDrain { .. } | CatalogChange::FinishReceiptDrain { .. }
+        ) || matches!(change, CatalogChange::RemoveGroup { .. })
+            && self.member_desk().requires_recovery_v2()
+        {
+            return Err(NodeError::coded(
+                "receipt_drain",
+                "use a v2 host to coordinate group removal",
+            ));
+        }
+        self.propose_catalog(change).await
+    }
+
+    async fn propose_catalog(
         &self,
         change: CatalogChange,
     ) -> Result<Result<Value, Failure>, NodeError> {

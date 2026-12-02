@@ -58,28 +58,38 @@ impl RecoveryStore {
         Path::from(format!("{DOMAIN}/{}", self.generation))
     }
 
+    fn slot_path(&self, sequence: u64) -> Result<Path, BackupError> {
+        if sequence == 0 {
+            return Err(BackupError::Format("recovery slots start at one".into()));
+        }
+        Ok(self.prefix().join(format!("{sequence:020}")))
+    }
+
     pub async fn slots(&self) -> Result<Vec<u64>, BackupError> {
-        let mut objects = self.objects.list(Some(&self.prefix()));
+        let prefix = self.prefix();
+        let direct = format!("{prefix}/");
+        let mut objects = self.objects.list(Some(&prefix));
         let mut slots = Vec::new();
         while let Some(meta) = objects.try_next().await.map_err(store_error)? {
             let name = meta.location.filename().unwrap_or_default();
-            if name.len() != 20 || !name.bytes().all(|b| b.is_ascii_digit()) {
-                return Err(BackupError::Format(format!(
-                    "unexpected object {}",
-                    meta.location
-                )));
+            let invalid =
+                || BackupError::Format(format!("unexpected recovery slot {}", meta.location));
+            let number = name.parse::<u64>().map_err(|_| invalid())?;
+            if number == 0
+                || name.len() != 20
+                || !name.bytes().all(|b| b.is_ascii_digit())
+                || meta.location.as_ref().strip_prefix(&direct) != Some(name)
+            {
+                return Err(invalid());
             }
-            slots.push(
-                name.parse()
-                    .map_err(|_| BackupError::Format("invalid slot".into()))?,
-            );
+            slots.push(number);
         }
         slots.sort_unstable();
         Ok(slots)
     }
 
     pub async fn read<T: DeserializeOwned>(&self, sequence: u64) -> Result<T, BackupError> {
-        let path = self.prefix().join(format!("{sequence:020}"));
+        let path = self.slot_path(sequence)?;
         self.read_at(&path, DOMAIN, sequence).await
     }
 
@@ -137,7 +147,7 @@ impl RecoveryStore {
         sequence: u64,
         record: &T,
     ) -> Result<bool, BackupError> {
-        let path = self.prefix().join(format!("{sequence:020}"));
+        let path = self.slot_path(sequence)?;
         self.create_at(&path, DOMAIN, sequence, record).await
     }
 
@@ -193,6 +203,28 @@ impl RecoveryStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn slots_require_a_positive_number_at_the_generation_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let objects = crate::Driver::memory_store();
+        let key = BackupKey::open(&dir.path().join("k"), [3; 32]).unwrap();
+        let store = RecoveryStore::new(objects.clone(), key, &"a".repeat(32)).unwrap();
+        assert!(store.append(0, &1u64).await.is_err());
+        assert!(store.read::<u64>(0).await.is_err());
+        store.append(1, &1u64).await.unwrap();
+        store.append(3, &3u64).await.unwrap();
+        for path in [
+            store.prefix().join("nested").join(format!("{:020}", 1)),
+            store.prefix().join("0".repeat(20)),
+            store.prefix().join("9".repeat(20)),
+        ] {
+            objects.put(&path, Vec::new().into()).await.unwrap();
+            assert!(store.slots().await.is_err());
+            objects.delete(&path).await.unwrap();
+        }
+        assert_eq!(store.slots().await.unwrap(), [1, 3]);
+    }
+
     #[tokio::test]
     async fn concurrent_publication_and_substitution() {
         let dir = tempfile::tempdir().unwrap();

@@ -2493,3 +2493,139 @@ async fn a_stalled_store_never_holds_a_stopping_leader_past_its_bound() {
     assert!(read_position(&store.inner, &keystore, incarnation).await >= c);
     node.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn distributed_capture_preserves_control_and_replays_bound_archive_after_purge() {
+    use flower_backup::driver::capture::RecoveryRange;
+    use flower_cluster::group::GroupId;
+    use flower_cluster::statemachine::CLUSTER_DB;
+    use openraft::storage::RaftLogStorage;
+    let history = History::record(&[&[("a", "source")], &[("b", "second"), ("c", "third")]]).await;
+    let mut logs = history.logs();
+    let store = Arc::new(InMemory::new());
+    let root = GroupId::root();
+    {
+        let captured = GroupStore::open(&history.phases[0].0).unwrap();
+        let write = captured.begin_write().unwrap();
+        write
+            .set_meta(CLUSTER_DB, b"txn_key\0ordinary", b"keyed-transfer")
+            .unwrap();
+        write
+            .set_meta(CLUSTER_DB, b"transient", b"discard-on-restore")
+            .unwrap();
+        write.commit().unwrap();
+    }
+    let base = history
+        .driver(0, &store, &logs)
+        .capture_recovery_base(&root)
+        .await
+        .unwrap();
+    let last = history
+        .driver(1, &store, &logs)
+        .with_recovery_group(root.clone());
+    let range = RecoveryRange {
+        group: root.clone(),
+        incarnation: history.incarnation,
+        after: base.probe.index,
+        through: history.applied(1),
+    };
+    assert_eq!(base.probe.voters, vec![1]);
+    assert!(base.probe.learners.is_empty());
+    assert_eq!(base.probe.catalog, Some(Default::default()));
+    assert_eq!(
+        last.recovery_probe(&root).await.unwrap().index,
+        range.through
+    );
+    last.archive_now().await.unwrap();
+
+    // The distributed archive collector missed the live window; the normal
+    // archiver saved the evidence and released the log.
+    logs.purge(log_id_at(&logs, range.through)).await.unwrap();
+    assert!(
+        logs.read_retained(range.after + 1, range.through + 1)
+            .unwrap()
+            .is_empty()
+    );
+    let refs = last.capture_recovery_range(&root, &range).await.unwrap();
+    assert_eq!(
+        refs,
+        last.capture_recovery_range(&root, &range).await.unwrap()
+    );
+    let mut foreign = range.clone();
+    foreign.incarnation = history.incarnation ^ 1;
+    assert!(last.capture_recovery_range(&root, &foreign).await.is_err());
+
+    // Reseal under a different frame length: encoded size may change,
+    // yet plans and content digests still refer to the same plaintext.
+    BackupKey::open(&history.keystore(), kek())
+        .unwrap()
+        .rotate()
+        .unwrap();
+    let offline = Driver::offline(store.clone(), &history.keystore(), kek(), builder())
+        .unwrap()
+        .with_part_bytes(64);
+    assert!(offline.retire_versions().await.unwrap().is_empty());
+    offline.reencrypt(1000).await.unwrap();
+    assert_eq!(offline.retire_versions().await.unwrap(), vec![1]);
+    offline
+        .enforce_retention(Duration::ZERO, Duration::ZERO)
+        .await
+        .unwrap();
+    offline.gc_orphans_older_than(Duration::ZERO).await.unwrap();
+    offline.verify_recovery_base(&base).await.unwrap();
+
+    let segment = offline.read_recovery_segment(&refs[0]).await.unwrap();
+    let puts: Vec<_> = segment
+        .entries
+        .iter()
+        .filter(|e| {
+            matches!(
+                e.write,
+                flower_cluster::types::ClusterWrite::Patch { .. }
+                    | flower_cluster::types::ClusterWrite::Batch { .. }
+            )
+        })
+        .map(|e| e.index)
+        .collect();
+    assert_eq!(puts.len(), 2);
+    let path = history.target("pitr");
+    offline
+        .restore_recovery_group(&path, &base, &refs, puts[0])
+        .await
+        .unwrap();
+    let out = GroupStore::open(&path).unwrap();
+    let read = out.begin_read().unwrap();
+    assert_eq!(read.meta_u64(b"db", meta::REVISION).unwrap(), 2);
+    assert_eq!(
+        read.meta(CLUSTER_DB, b"txn_key\0ordinary")
+            .unwrap()
+            .as_deref(),
+        Some(b"keyed-transfer".as_slice())
+    );
+    assert_eq!(read.meta(CLUSTER_DB, b"transient").unwrap(), None);
+    assert!(StateMachine::group_applied_in(&read).unwrap().is_none());
+    assert_eq!(
+        StateMachine::incarnation_in(&read).unwrap(),
+        history.incarnation
+    );
+    assert!(
+        offline
+            .restore_recovery_group(&path, &base, &refs, puts[1])
+            .await
+            .is_err()
+    );
+
+    // A clipped, unverifiable component cannot create a staging result.
+    store
+        .put(&ObjPath::from(refs[0].object.as_str()), vec![0; 7].into())
+        .await
+        .unwrap();
+    let path = history.target("damaged");
+    assert!(
+        offline
+            .restore_recovery_group(&path, &base, &refs, puts[1])
+            .await
+            .is_err()
+    );
+    assert!(!path.exists());
+}

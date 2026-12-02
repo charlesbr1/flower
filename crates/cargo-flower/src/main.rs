@@ -1606,6 +1606,10 @@ struct ServeArgs {
     /// Time in-flight HTTP requests get to finish on shutdown, in ms.
     #[arg(long, env = "FLOWER_SHUTDOWN_TIMEOUT_MS", default_value_t = 30_000)]
     shutdown_timeout_ms: u64,
+    /// Enable authenticated group capture for coordinated recovery. Set this
+    /// on every source member together with its backup store and group keys.
+    #[arg(long, env = "FLOWER_MULTI_GROUP_RECOVERY", default_value_t = false)]
+    multi_group_recovery: bool,
     /// Backup object directory (needs keystore and KEK too); turns on
     /// continuous backup. Give every member the same one: the leader
     /// takes bases and archives the log, and every member keeps purged
@@ -3848,6 +3852,10 @@ async fn serve_node(mut args: ServeArgs) -> Result<(), String> {
             );
         }
     };
+    let multi_group_recovery = args.multi_group_recovery;
+    if multi_group_recovery && backups.is_none() {
+        return Err("--multi-group-recovery needs a backup store, keystore and KEK".into());
+    }
     let backup_duty: DutyStarter = {
         let (drivers, runtimes_for) = (drivers.clone(), runtimes_for.clone());
         Arc::new(move |node: Arc<Node>, stopped| {
@@ -3879,7 +3887,13 @@ async fn serve_node(mut args: ServeArgs) -> Result<(), String> {
                 }
             };
             let driver = match group_backup_driver(
-                &location, &keystore, *kek, part_bytes, &node, runtimes,
+                &location,
+                &keystore,
+                *kek,
+                part_bytes,
+                &node,
+                runtimes,
+                multi_group_recovery,
             ) {
                 Ok(driver) => driver,
                 Err(error) => {
@@ -3977,6 +3991,7 @@ async fn serve_node(mut args: ServeArgs) -> Result<(), String> {
             let mut state = AppState::new(node)
                 .with_deploy_limit(deploy_limit)
                 .with_snapshot_policy(snapshot_policy)
+                .with_recovery_capture(multi_group_recovery)
                 .with_admin_ui(admin_ui)
                 .with_host(host.clone());
             if let Some(token) = &admin_token {
@@ -4100,11 +4115,12 @@ fn group_backup_driver(
     part_bytes: usize,
     node: &Node,
     runtimes: Arc<dyn RuntimeFactory>,
+    multi_group_recovery: bool,
 ) -> Result<Arc<Driver>, String> {
     let raft = node.raft().clone();
     let id = node.status().id;
     let driver = Driver::new(
-        location.open(true)?,
+        location.open_with_fsync(true, multi_group_recovery)?,
         keystore,
         kek,
         node.engine().clone(),
@@ -4116,7 +4132,11 @@ fn group_backup_driver(
         raft.metrics().borrow().current_leader == Some(id)
     }))
     .with_part_bytes(part_bytes);
-    Ok(Arc::new(driver))
+    Ok(Arc::new(if multi_group_recovery {
+        driver.with_recovery_group(node.group().clone())
+    } else {
+        driver
+    }))
 }
 
 /// Where backup objects live: a directory, or an S3 bucket and prefix.
@@ -4172,13 +4192,23 @@ impl BackupLocation {
     /// The object store here, a directory created when `create` asks.
     /// S3 reads its settings from the environment.
     fn open(&self, create: bool) -> Result<Arc<dyn object_store::ObjectStore>, String> {
+        self.open_with_fsync(create, false)
+    }
+
+    fn open_with_fsync(
+        &self,
+        create: bool,
+        fsync: bool,
+    ) -> Result<Arc<dyn object_store::ObjectStore>, String> {
         match self {
             BackupLocation::Dir(dir) => {
                 if create {
                     std::fs::create_dir_all(dir)
                         .map_err(|error| format!("{}: {error}", dir.display()))?;
                 }
-                Driver::local_store(dir).map_err(|error| error.to_string())
+                let store = object_store::local::LocalFileSystem::new_with_prefix(dir)
+                    .map_err(|error| error.to_string())?;
+                Ok(Arc::new(store.with_fsync(fsync)))
             }
             BackupLocation::S3(url) => Driver::s3_from_url(url, |name| std::env::var(name).ok())
                 .map_err(|error| error.to_string()),

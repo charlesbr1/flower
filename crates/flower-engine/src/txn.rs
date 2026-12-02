@@ -59,6 +59,15 @@ const KEY_PREFIX: &[u8] = b"txn_key\x00";
 const PREP_PREFIX: &[u8] = b"txn_prep\x00";
 const DONE_PREFIX: &[u8] = b"txn_done\x00";
 
+/// Whether a metadata row belongs to the v1 distributed-recovery transaction
+/// image. The name spans coordinator receipts, their ordinary key index,
+/// participant preparations and already applied decisions.
+pub fn is_recovery_row(name: &[u8]) -> bool {
+    [COORD_PREFIX, KEY_PREFIX, PREP_PREFIX, DONE_PREFIX]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+}
+
 /// One database a participant group holds for a transaction.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct PlacedDb {

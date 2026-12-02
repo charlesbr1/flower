@@ -47,6 +47,8 @@
 //! install when a member still runs, which is the fencing. A new
 //! cluster restores one group file and bootstraps around it.
 
+pub mod capture;
+
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::io::{BufWriter, Read, Seek, Write};
@@ -65,7 +67,7 @@ use flower_engine::json::parse_value;
 use flower_engine::runtime::Runtime;
 use flower_engine::snapshot::{SnapshotMeta, apply_snapshot, encode_snapshot_in};
 use flower_engine::staging::{CODE_IDENTITY_PREFIX, code_identity_key};
-use flower_engine::storage::GroupStore;
+use flower_engine::storage::{GroupStore, ReadTxn};
 use flower_sdk::Value;
 use futures::TryStreamExt;
 use object_store::path::Path as ObjPath;
@@ -113,6 +115,7 @@ pub struct Driver {
     build_runtime: RuntimeBuilder,
     /// Whether this member leads; always, unless told otherwise.
     leads: Leadership,
+    recovery_group: Option<flower_cluster::group::GroupId>,
     /// What continuous backup last did here.
     status: std::sync::Mutex<ContinuousStatus>,
     /// Bytes per uploaded part: a larger object goes up in parts.
@@ -388,6 +391,7 @@ impl Driver {
             logs: Some(logs),
             build_runtime,
             leads: Arc::new(|| true),
+            recovery_group: None,
             status: std::sync::Mutex::default(),
             part_bytes: DEFAULT_PART_BYTES,
         })
@@ -425,6 +429,7 @@ impl Driver {
             logs: None,
             build_runtime,
             leads: Arc::new(|| true),
+            recovery_group: None,
             status: std::sync::Mutex::default(),
             part_bytes: DEFAULT_PART_BYTES,
         })
@@ -653,7 +658,7 @@ impl Driver {
             .engine
             .as_ref()
             .ok_or_else(|| BackupError::Refused("offline driver cannot back up".to_string()))?;
-        let mut read = {
+        let read = {
             let engine = engine.lock().await;
             engine.store().begin_read().map_err(BackupError::engine)?
         };
@@ -665,35 +670,9 @@ impl Driver {
         let incarnation = StateMachine::incarnation_in(&read).map_err(BackupError::engine)?;
         let head = StateMachine::head_in(&read).map_err(BackupError::engine)?;
         let backup_id = new_id();
-        let mut objects = Vec::with_capacity(dbs.len());
-        let mut plaintext_bytes = 0u64;
-        let mut ciphertext_bytes = 0u64;
-        for db in dbs {
-            let (pinned, encoded) = tokio::task::spawn_blocking(move || {
-                let encoded = encode_snapshot_in(&read, &db);
-                (read, encoded)
-            })
-            .await
-            .map_err(|error| BackupError::Engine(error.to_string()))?;
-            read = pinned;
-            let (meta, payload) = encoded.map_err(BackupError::engine)?;
-            plaintext_bytes += payload.len() as u64;
-            let name = object_name("obj");
-            let uploaded = self.put_object(&name, true, &payload).await?;
-            ciphertext_bytes += uploaded.stored;
-            objects.push(ManifestObject {
-                name,
-                db: meta.db,
-                revision: meta.revision,
-                applied_log: meta.applied_log,
-                incarnation: meta.incarnation,
-                key_version: uploaded.version,
-                plaintext_sha256: sha256(&payload).to_vec(),
-                compressed_len: uploaded.sealed_input,
-                ciphertext_len: uploaded.stored,
-            });
-        }
-        drop(read);
+        let (objects, plaintext_bytes, ciphertext_bytes) = self
+            .upload_views(read, dbs, &format!("{PREFIX}/obj"))
+            .await?;
         let views = objects.len();
         let manifest = BackupManifest {
             version: MANIFEST_VERSION,
@@ -717,6 +696,46 @@ impl Driver {
             plaintext_bytes,
             ciphertext_bytes,
         })
+    }
+
+    /// Encode registered databases from one pinned group read. The caller
+    /// chooses the collection so distributed and historical retention are
+    /// independent even when both use the same group keystore.
+    async fn upload_views(
+        &self,
+        mut read: ReadTxn,
+        dbs: Vec<Vec<u8>>,
+        object_prefix: &str,
+    ) -> Result<(Vec<ManifestObject>, u64, u64), BackupError> {
+        let mut objects = Vec::with_capacity(dbs.len());
+        let mut plaintext_bytes = 0u64;
+        let mut ciphertext_bytes = 0u64;
+        for db in dbs {
+            let (pinned, encoded) = tokio::task::spawn_blocking(move || {
+                let encoded = encode_snapshot_in(&read, &db);
+                (read, encoded)
+            })
+            .await
+            .map_err(|error| BackupError::Engine(error.to_string()))?;
+            read = pinned;
+            let (meta, payload) = encoded.map_err(BackupError::engine)?;
+            plaintext_bytes += payload.len() as u64;
+            let name = format!("{}/{}", object_prefix, new_id());
+            let uploaded = self.put_object(&name, true, &payload).await?;
+            ciphertext_bytes += uploaded.stored;
+            objects.push(ManifestObject {
+                name,
+                db: meta.db,
+                revision: meta.revision,
+                applied_log: meta.applied_log,
+                incarnation: meta.incarnation,
+                key_version: uploaded.version,
+                plaintext_sha256: sha256(&payload).to_vec(),
+                compressed_len: uploaded.sealed_input,
+                ciphertext_len: uploaded.stored,
+            });
+        }
+        Ok((objects, plaintext_bytes, ciphertext_bytes))
     }
 
     /// Archive newly committed entries of the group's current history
@@ -843,11 +862,24 @@ impl Driver {
         let mut archived = 0usize;
         let mut bytes = 0u64;
         for segment in &segments {
+            let encoded = match &self.recovery_group {
+                Some(group) => {
+                    let start = (segment.first_index - since - 1) as usize;
+                    let end = (segment.last_index - since) as usize;
+                    let membership = entries[start..end]
+                        .iter()
+                        .filter(|entry| matches!(entry.payload, EntryPayload::Membership(_)))
+                        .map(|entry| entry.log_id.index)
+                        .collect();
+                    capture::encode_bound_segment(segment, group, incarnation, membership)?
+                }
+                None => encode_json(segment)?,
+            };
             let uploaded = self
                 .put_object(
                     &segment_name(incarnation, segment.first_index, segment.last_index),
                     true,
-                    &encode_json(segment)?,
+                    &encoded,
                 )
                 .await?;
             archived += segment.entries.len();
@@ -1521,6 +1553,12 @@ impl Driver {
         for name in self.list(ARCHIVE_POS_DIR).await? {
             referenced.insert(self.peek_object_version(&name).await?);
         }
+        // A distributed plan pins its components' plaintext identities across
+        // key rotation. Positions, group captures and global commits all use
+        // sealed streams under this group's key in a separate namespace.
+        for name in self.list(capture::RECOVERY_PREFIX).await? {
+            referenced.insert(self.peek_object_version(&name).await?);
+        }
         let current = self.key.current().map_err(BackupError::Crypto)?;
         let mut retired = Vec::new();
         for version in self.key.versions().map_err(BackupError::Crypto)? {
@@ -1597,6 +1635,17 @@ impl Driver {
                 self.reseal(&seg_name, &seg_name).await?;
                 moved += 1;
                 segments_done += 1;
+            }
+        }
+        if moved < budget {
+            for name in self.list(capture::RECOVERY_PREFIX).await? {
+                if moved >= budget {
+                    break;
+                }
+                if self.peek_object_version(&name).await? != current {
+                    self.reseal(&name, &name).await?;
+                    moved += 1;
+                }
             }
         }
         // Archive positions are tiny and outside the budget.

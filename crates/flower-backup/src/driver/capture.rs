@@ -1,0 +1,678 @@
+//! Group components of a distributed cut. Every immutable reference binds
+//! the plaintext digest. Resealing can change the ciphertext and its length.
+//! The caller certifies a vector of group positions before publication.
+
+use std::borrow::Cow;
+use std::path::Path;
+use std::sync::Arc;
+
+use flower_cluster::group::GroupId;
+use flower_cluster::statemachine::{CLUSTER_DB, StateMachine};
+use flower_engine::catalog::Catalog;
+use flower_engine::engine::Engine;
+use flower_engine::storage::keys::{decode_record_suffix, encode_db};
+use flower_engine::storage::{ReadTxn, SnapshotTable};
+use flower_engine::txn::is_recovery_row;
+use object_store::{ObjectStoreExt, path::Path as ObjPath};
+use openraft::EntryPayload;
+use serde::{Deserialize, Serialize};
+
+use super::{Driver, encode_json, now_ms};
+use crate::error::BackupError;
+use crate::manifest::{
+    BackupManifest, LogSegment, MANIFEST_VERSION, SEGMENT_VERSION, SegmentEntry,
+};
+use crate::object::new_id;
+use flower_crypto::hash::sha256;
+
+/// Every object in this namespace is a sealed stream. Historical retention
+/// and orphan collection have independent namespaces.
+pub const RECOVERY_PREFIX: &str = "flower-recovery/v1";
+/// Temporary staging metadata used by the intergroup finalizer to check a
+/// participant receipt against its actual selected prefix. Removed before
+/// the replacement group begins its new history.
+pub const RESTORE_THROUGH: &[u8] = b"restore_through_v1";
+const VERSION: u32 = 1;
+const CONTROL_PAGE_ROWS: usize = 32;
+const SEGMENT_INDEXES: u64 = 32;
+
+/// One linearizable observation, including the actual applied membership.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryProbe {
+    /// Logical group identity, including its creation UID.
+    pub group: GroupId,
+    /// Source Raft history.
+    pub incarnation: u64,
+    /// Last applied log index, including blank and membership entries.
+    pub index: u64,
+    /// Voters in the single stable membership.
+    pub voters: Vec<u64>,
+    /// Non-voting replicas at this position.
+    pub learners: Vec<u64>,
+    /// Root topology from this same pinned read.
+    pub catalog: Option<Catalog>,
+}
+
+/// Sealed distributed base.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryBase {
+    /// Exact position and identity of the pinned view.
+    pub probe: RecoveryProbe,
+    /// Name of the immutable sealed manifest.
+    pub manifest: String,
+    /// SHA-256 of the plaintext manifest.
+    pub sha256: [u8; 32],
+}
+
+/// An inclusive slice of one group's archive after a previous observation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecoveryRange {
+    /// Expected group, checked against the member receiving the request.
+    pub group: GroupId,
+    /// Expected source history.
+    pub incarnation: u64,
+    /// Exclusive lower bound.
+    pub after: u64,
+    /// Inclusive upper bound.
+    pub through: u64,
+}
+
+/// Immutable reference to committed data and the covered blank positions.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoverySegment {
+    /// Source group.
+    pub group: GroupId,
+    /// Source history.
+    pub incarnation: u64,
+    /// Inclusive first index.
+    pub first: u64,
+    /// Inclusive last index.
+    pub last: u64,
+    /// Log positions of membership changes in this same span.
+    pub membership: Vec<u64>,
+    /// Sealed object name.
+    pub object: String,
+    /// SHA-256 of the plaintext envelope, including its group and history.
+    pub sha256: [u8; 32],
+}
+
+#[derive(Serialize, Deserialize)]
+struct ControlPage {
+    compressed_len: u64,
+    object: String,
+    sha256: [u8; 32],
+}
+
+#[derive(Serialize, Deserialize)]
+struct GroupManifest {
+    version: u32,
+    probe: RecoveryProbe,
+    views: BackupManifest,
+    controls: Vec<ControlPage>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Segment {
+    version: u32,
+    group: GroupId,
+    incarnation: u64,
+    membership: Vec<u64>,
+    segment: LogSegment,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SourceHistory {
+    version: u32,
+    group: GroupId,
+    incarnation: u64,
+    membership: Vec<u64>,
+}
+
+/// A v2 archive remains readable by historical PITR. A source opting in
+/// also signs the identity that originally occurred only in its object path.
+#[derive(Serialize, Deserialize)]
+struct BoundSegment<'a> {
+    #[serde(flatten)]
+    segment: Cow<'a, LogSegment>,
+    recovery: Option<SourceHistory>,
+}
+
+pub(super) fn encode_bound_segment(
+    segment: &LogSegment,
+    group: &GroupId,
+    incarnation: u64,
+    membership: Vec<u64>,
+) -> Result<Vec<u8>, BackupError> {
+    encode_json(&BoundSegment {
+        segment: Cow::Borrowed(segment),
+        recovery: Some(SourceHistory {
+            version: VERSION,
+            group: group.clone(),
+            incarnation,
+            membership,
+        }),
+    })
+}
+
+fn format(error: impl ToString) -> BackupError {
+    BackupError::Format(error.to_string())
+}
+
+fn refused(reason: impl Into<String>) -> BackupError {
+    BackupError::Refused(reason.into())
+}
+
+fn probe(group: &GroupId, read: &ReadTxn) -> Result<RecoveryProbe, BackupError> {
+    let membership = StateMachine::membership_in(read).map_err(BackupError::engine)?;
+    let config = membership.membership();
+    if config.get_joint_config().len() != 1 {
+        return Err(refused(format!(
+            "{group}: waiting for a stable, founded membership"
+        )));
+    }
+    let incarnation = StateMachine::incarnation_in(read).map_err(BackupError::engine)?;
+    let applied = StateMachine::group_applied_in(read).map_err(BackupError::engine)?;
+    let applied = applied.ok_or_else(|| refused(format!("{group}: no applied log")))?;
+    if incarnation == 0 {
+        return Err(refused(format!("{group}: history not established")));
+    }
+    Ok(RecoveryProbe {
+        group: group.clone(),
+        incarnation,
+        index: applied.index,
+        voters: config.voter_ids().collect(),
+        learners: config.learner_ids().collect(),
+        catalog: group
+            .is_root()
+            .then(|| Catalog::read(read))
+            .transpose()
+            .map_err(BackupError::engine)?,
+    })
+}
+
+impl Driver {
+    /// Bind segments the continuous archive produces to the source group.
+    /// A collector catching up after log compaction can authenticate them.
+    pub fn with_recovery_group(mut self, group: GroupId) -> Self {
+        self.recovery_group = Some(group);
+        self
+    }
+
+    /// Check that the selected driver still belongs to this open replica.
+    /// A group name may have been retired and reused.
+    pub fn captures_engine(&self, engine: &Arc<tokio::sync::Mutex<Engine>>) -> bool {
+        self.engine
+            .as_ref()
+            .is_some_and(|own| Arc::ptr_eq(own, engine))
+    }
+
+    async fn pin_recovery_read(&self) -> Result<ReadTxn, BackupError> {
+        let engine = self
+            .engine
+            .as_ref()
+            .ok_or_else(|| refused("offline driver cannot capture"))?;
+        let engine = engine.lock().await;
+        engine.store().begin_read().map_err(BackupError::engine)
+    }
+
+    /// Probe after the caller fences this group's leader. This also proves
+    /// progress for groups with no new proposals.
+    pub async fn recovery_probe(&self, group: &GroupId) -> Result<RecoveryProbe, BackupError> {
+        probe(group, &self.pin_recovery_read().await?)
+    }
+
+    /// Capture the Raft prefix and membership, database snapshots, and
+    /// durable 2PC records from one read. Applying continues during transfer.
+    pub async fn capture_recovery_base(
+        &self,
+        group: &GroupId,
+    ) -> Result<RecoveryBase, BackupError> {
+        let read = self.pin_recovery_read().await?;
+        let probe = probe(group, &read)?;
+        let dbs = StateMachine::replicated_databases_in(&read).map_err(BackupError::engine)?;
+        let expiry_clock = StateMachine::expiry_clock_in(&read).map_err(BackupError::engine)?;
+        let head = StateMachine::head_in(&read).map_err(BackupError::engine)?;
+        let controls = self.upload_controls(&read).await?;
+        let (objects, _, _) = self
+            .upload_views(read, dbs, &format!("{RECOVERY_PREFIX}/view"))
+            .await?;
+        let views = BackupManifest {
+            version: MANIFEST_VERSION,
+            backup_id: new_id(),
+            created_ms: now_ms(),
+            covered_index: probe.index,
+            expiry_clock,
+            incarnation: probe.incarnation,
+            head: Some(head),
+            supersedes: None,
+            objects,
+        };
+        let bytes = encode_json(&GroupManifest {
+            version: VERSION,
+            probe: probe.clone(),
+            views,
+            controls,
+        })?;
+        let manifest = format!("{RECOVERY_PREFIX}/base/{}", new_id());
+        self.put_sealed(&manifest, &bytes).await?;
+        Ok(RecoveryBase {
+            probe,
+            manifest,
+            sha256: sha256(&bytes),
+        })
+    }
+
+    async fn upload_controls(&self, read: &ReadTxn) -> Result<Vec<ControlPage>, BackupError> {
+        let scope = encode_db(CLUSTER_DB).map_err(BackupError::engine)?;
+        let mut after = None;
+        let mut pages = Vec::new();
+        loop {
+            let rows = read
+                .scan_db_raw_page(
+                    SnapshotTable::Meta,
+                    CLUSTER_DB,
+                    after.as_deref(),
+                    CONTROL_PAGE_ROWS,
+                )
+                .map_err(BackupError::engine)?;
+            let Some((last, _)) = rows.last() else { break };
+            after = Some(last.clone());
+            let mut selected = Vec::new();
+            for (key, value) in rows {
+                let name = decode_record_suffix(&key, scope.len()).map_err(BackupError::engine)?;
+                if is_recovery_row(&name) {
+                    selected.push((name, value));
+                }
+            }
+            if !selected.is_empty() {
+                let bytes = encode_json(&selected)?;
+                let object = format!("{RECOVERY_PREFIX}/control/{}", new_id());
+                let stored = self.put_object(&object, true, &bytes).await?;
+                pages.push(ControlPage {
+                    compressed_len: stored.sealed_input,
+                    object,
+                    sha256: sha256(&bytes),
+                });
+            }
+        }
+        Ok(pages)
+    }
+
+    /// Seal a dense interval read from the member's retained applied log.
+    /// Membership and blanks occupy positions even without data writes. A
+    /// hole never silently advances the upper bound. An already sealed span
+    /// can be reused after its source index has been purged.
+    pub async fn capture_recovery_range(
+        &self,
+        group: &GroupId,
+        range: &RecoveryRange,
+    ) -> Result<Vec<RecoverySegment>, BackupError> {
+        let observed = self.recovery_probe(group).await?;
+        if group != &range.group
+            || observed.incarnation != range.incarnation
+            || range.after > range.through
+            || range.through > observed.index
+        {
+            return Err(refused(format!(
+                "{group}: range outside the applied history"
+            )));
+        }
+        let logs = self
+            .logs
+            .as_ref()
+            .ok_or_else(|| refused("missing source log"))?;
+        let mut after = range.after;
+        let mut refs = Vec::new();
+        while after < range.through {
+            let first = after + 1;
+            let last = after.saturating_add(SEGMENT_INDEXES).min(range.through);
+            let end = last
+                .checked_add(1)
+                .ok_or_else(|| refused("log position overflow"))?;
+            let object = format!(
+                "{RECOVERY_PREFIX}/segment/{:016x}/{first:020}-{last:020}",
+                range.incarnation
+            );
+            let entries = logs
+                .read_retained(first, end)
+                .map_err(|e| BackupError::Store(e.to_string()))?;
+            let dense = entries.len() as u64 == last - first + 1
+                && entries
+                    .iter()
+                    .zip(first..=last)
+                    .all(|(entry, index)| entry.log_id.index == index);
+            let bytes = if dense {
+                let membership: Vec<_> = entries
+                    .iter()
+                    .filter(|e| matches!(e.payload, EntryPayload::Membership(_)))
+                    .map(|e| e.log_id.index)
+                    .collect();
+                let entries = entries
+                    .into_iter()
+                    .filter_map(|entry| match entry.payload {
+                        EntryPayload::Normal(write) => Some(SegmentEntry {
+                            index: entry.log_id.index,
+                            proposed_ms: write.proposed_ms(),
+                            write,
+                        }),
+                        EntryPayload::Blank | EntryPayload::Membership(_) => None,
+                    })
+                    .collect();
+                let segment = LogSegment {
+                    version: SEGMENT_VERSION,
+                    first_index: first,
+                    last_index: last,
+                    entries,
+                };
+                let bytes = encode_json(&Segment {
+                    version: VERSION,
+                    group: group.clone(),
+                    incarnation: range.incarnation,
+                    membership,
+                    segment,
+                })?;
+                self.put_object(&object, true, &bytes).await?;
+                bytes
+            } else {
+                match self.get_object(&object, true).await {
+                    Err(BackupError::NotFound(_)) => {
+                        let rebuilt = self
+                            .recovery_slice_from_archive(group, range.incarnation, first, last)
+                            .await?;
+                        let bytes = encode_json(&rebuilt)?;
+                        self.put_object(&object, true, &bytes).await?;
+                        bytes
+                    }
+                    result => result?,
+                }
+            };
+            let envelope: Segment = serde_json::from_slice(&bytes).map_err(format)?;
+            let membership = envelope.membership;
+            let reference = RecoverySegment {
+                group: group.clone(),
+                incarnation: range.incarnation,
+                first,
+                last,
+                membership,
+                object,
+                sha256: sha256(&bytes),
+            };
+            Self::decode_recovery_segment(&reference, &bytes)?;
+            refs.push(reference);
+            after = last;
+        }
+        Ok(refs)
+    }
+
+    async fn recovery_slice_from_archive(
+        &self,
+        group: &GroupId,
+        incarnation: u64,
+        first: u64,
+        last: u64,
+    ) -> Result<Segment, BackupError> {
+        let spans = self.segment_spans(incarnation).await?;
+        let chain = super::plan_chain(&spans, first - 1);
+        if chain.next <= last {
+            return Err(refused(format!(
+                "{group}: no source log or archive for {}..={last}",
+                chain.next
+            )));
+        }
+        let mut segment = LogSegment {
+            version: SEGMENT_VERSION,
+            first_index: first,
+            last_index: last,
+            entries: vec![],
+        };
+        let mut membership = vec![];
+        let mut next = first;
+        for span in chain
+            .spans
+            .into_iter()
+            .take_while(|span| span.first <= last)
+        {
+            let bytes = self.get_object(&span.name, true).await?;
+            let archived: BoundSegment = serde_json::from_slice(&bytes).map_err(format)?;
+            let source = archived.recovery.ok_or_else(|| {
+                refused(format!(
+                    "{group}: archive {} predates authenticated recovery history",
+                    span.name
+                ))
+            })?;
+            if source.version != VERSION
+                || source.group != *group
+                || source.incarnation != incarnation
+                || archived.segment.version != SEGMENT_VERSION
+                || archived.segment.first_index != span.first
+                || archived.segment.last_index != span.last
+            {
+                return Err(format(format!(
+                    "{group}: substituted archive {}",
+                    span.name
+                )));
+            }
+            let end = last.min(span.last);
+            let take = |index: u64| (next..=end).contains(&index);
+            membership.extend(source.membership.into_iter().filter(|index| take(*index)));
+            segment.entries.extend(
+                archived
+                    .segment
+                    .into_owned()
+                    .entries
+                    .into_iter()
+                    .filter(|e| take(e.index)),
+            );
+            if end == last {
+                break;
+            }
+            next = end + 1;
+        }
+        Ok(Segment {
+            version: VERSION,
+            group: group.clone(),
+            incarnation,
+            membership,
+            segment,
+        })
+    }
+
+    fn decode_recovery_segment(
+        reference: &RecoverySegment,
+        bytes: &[u8],
+    ) -> Result<LogSegment, BackupError> {
+        let envelope: Segment = serde_json::from_slice(bytes).map_err(format)?;
+        let segment = envelope.segment;
+        if sha256(bytes) != reference.sha256
+            || envelope.version != VERSION
+            || envelope.group != reference.group
+            || envelope.incarnation != reference.incarnation
+            || envelope.membership != reference.membership
+            || segment.version != SEGMENT_VERSION
+            || segment.first_index != reference.first
+            || segment.last_index != reference.last
+            || reference.first > reference.last
+            || segment.entries.iter().any(|e| {
+                e.index < reference.first
+                    || e.index > reference.last
+                    || e.proposed_ms != e.write.proposed_ms()
+            })
+            || segment.entries.windows(2).any(|w| w[0].index >= w[1].index)
+        {
+            return Err(format(format!(
+                "invalid recovery segment {}",
+                reference.object
+            )));
+        }
+        Ok(segment)
+    }
+
+    /// Read and authenticate one exact segment from storage.
+    pub async fn read_recovery_segment(
+        &self,
+        reference: &RecoverySegment,
+    ) -> Result<LogSegment, BackupError> {
+        let bytes = self.get_object(&reference.object, true).await?;
+        Self::decode_recovery_segment(reference, &bytes)
+    }
+
+    async fn open_recovery_base(&self, base: &RecoveryBase) -> Result<GroupManifest, BackupError> {
+        let bytes = self.get_sealed(&base.manifest).await?;
+        let image: GroupManifest = serde_json::from_slice(&bytes).map_err(format)?;
+        if sha256(&bytes) != base.sha256
+            || image.version != VERSION
+            || image.probe != base.probe
+            || image.views.version != MANIFEST_VERSION
+            || image.views.covered_index != base.probe.index
+            || image.views.incarnation != base.probe.incarnation
+            || image.views.head.is_none()
+            || image.views.objects.iter().any(|o| o.db == CLUSTER_DB)
+        {
+            return Err(format(format!("invalid recovery base {}", base.manifest)));
+        }
+        Ok(image)
+    }
+
+    /// Check the sealed manifest, the key headers, and exact stored sizes of
+    /// every required view and control page. Full restore additionally opens
+    /// all frames, hashes the uncompressed payloads and executes the replay.
+    pub async fn verify_recovery_base(&self, base: &RecoveryBase) -> Result<(), BackupError> {
+        let image = self.open_recovery_base(base).await?;
+        let components = image
+            .views
+            .objects
+            .iter()
+            .map(|view| (&view.name, view.compressed_len))
+            .chain(
+                image
+                    .controls
+                    .iter()
+                    .map(|page| (&page.object, page.compressed_len)),
+            );
+        for (name, compressed) in components {
+            let path = ObjPath::from(name.as_str());
+            let meta = self.store.head(&path).await.map_err(super::store_error)?;
+            let header = self
+                .store
+                .get_range(&path, 0..flower_crypto::aead::STREAM_HEADER_LEN as u64)
+                .await
+                .map_err(super::store_error)?;
+            let opener = self.key.opener(&header).map_err(BackupError::Crypto)?;
+            if opener.sealed_len(compressed) != Some(meta.size) {
+                return Err(format(format!("truncated or substituted component {name}")));
+            }
+        }
+        Ok(())
+    }
+
+    /// Install a verified base and its exact prefix in an isolated empty
+    /// staging directory. The caller finalizes 2PC across *all* groups, then
+    /// resets the source history and positions before bootstrap. A caller
+    /// retrying an interrupted install starts with a fresh staging directory.
+    pub async fn restore_recovery_group(
+        &self,
+        path: &Path,
+        base: &RecoveryBase,
+        segments: &[RecoverySegment],
+        through: u64,
+    ) -> Result<(), BackupError> {
+        if path.try_exists().map_err(super::io_error)?
+            || path
+                .parent()
+                .unwrap_or(Path::new("."))
+                .join("raft.redb")
+                .try_exists()
+                .map_err(super::io_error)?
+        {
+            return Err(refused(
+                "distributed restore requires a fresh staging directory",
+            ));
+        }
+        let image = self.open_recovery_base(base).await?;
+        let mut covered = base.probe.index;
+        if through < covered {
+            return Err(refused("target precedes the base"));
+        }
+        for r in segments {
+            if covered >= through
+                || r.group != base.probe.group
+                || r.incarnation != base.probe.incarnation
+                || covered.checked_add(1) != Some(r.first)
+                || r.first > r.last
+            {
+                return Err(refused(format!("unexpected segment after index {covered}")));
+            }
+            covered = r.last;
+        }
+        if covered < through {
+            return Err(refused(format!(
+                "archive ends at {covered}, target {through}"
+            )));
+        }
+        let dir = path
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let staging = tempfile::tempdir_in(dir).map_err(super::io_error)?;
+        let staged = staging.path().join("group.redb");
+        let views = self.download_views(&image.views, &staged).await?;
+        let mut engine = self.install_views(
+            &staged,
+            views,
+            image.views.expiry_clock,
+            image.views.head,
+            Some(base.probe.incarnation),
+        )?;
+        for page in image.controls {
+            let bytes = self.get_object(&page.object, true).await?;
+            if sha256(&bytes) != page.sha256 {
+                return Err(format(format!("invalid control page {}", page.object)));
+            }
+            let rows: Vec<(Vec<u8>, Vec<u8>)> = serde_json::from_slice(&bytes).map_err(format)?;
+            let write = engine.store().begin_write().map_err(BackupError::engine)?;
+            for (name, value) in rows {
+                if !is_recovery_row(&name)
+                    || write
+                        .meta(CLUSTER_DB, &name)
+                        .map_err(BackupError::engine)?
+                        .is_some()
+                {
+                    return Err(format("unexpected or repeated recovery control row"));
+                }
+                write
+                    .set_meta(CLUSTER_DB, &name, &value)
+                    .map_err(BackupError::engine)?;
+            }
+            write.commit().map_err(BackupError::engine)?;
+        }
+        for r in segments {
+            for entry in self
+                .read_recovery_segment(r)
+                .await?
+                .entries
+                .into_iter()
+                .take_while(|e| e.index <= through)
+            {
+                Self::replay_entry(
+                    &self.build_runtime,
+                    &mut engine,
+                    &entry.write,
+                    entry.index,
+                    entry.index,
+                )?;
+            }
+        }
+        let marker = engine.store().begin_write().map_err(BackupError::engine)?;
+        marker
+            .set_meta_u64(CLUSTER_DB, RESTORE_THROUGH, through)
+            .map_err(BackupError::engine)?;
+        marker.commit().map_err(BackupError::engine)?;
+        drop(engine);
+        std::fs::hard_link(&staged, path).map_err(super::io_error)?;
+        #[cfg(unix)]
+        std::fs::File::open(dir)
+            .and_then(|file| file.sync_all())
+            .map_err(super::io_error)?;
+        Ok(())
+    }
+}

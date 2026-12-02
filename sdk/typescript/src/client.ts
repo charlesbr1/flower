@@ -1,5 +1,11 @@
 import { normalizeEndpoint } from "./endpoint.js";
-import { type Json, parseSortedJson } from "./json.js";
+import {
+  freezeArgs,
+  frozenMutationBody,
+  type Json,
+  serialize,
+  snapshotCredentials,
+} from "./json.js";
 import { type OfflineScope, scopeKey, viewKey } from "./offline-key.js";
 import {
   invalidateOfflineScope,
@@ -11,7 +17,6 @@ import {
   type CallError,
   type CallResult,
   decodeCall,
-  hasUnpairedSurrogate,
   invalidResponse,
   transportError,
   type WriteResult,
@@ -54,8 +59,8 @@ interface Method {
   result: unknown;
   errors: unknown;
 }
-type Contract<C> = { [K in keyof C]: Method };
-type Alias<C> = Extract<keyof C, string>;
+export type Contract<C> = { [K in keyof C]: Method };
+export type Alias<C> = Extract<keyof C, string>;
 // A generated Json type includes an open string-keyed object. Leave it intact,
 // including its recursive arrays and objects.
 type OpenObject<T> = T extends object ? (string extends keyof T ? true : never) : never;
@@ -87,7 +92,7 @@ type WireArgs<T, Candidates> =
               [P in Exclude<ClosedKeys<Candidates>, keyof T>]?: never;
             }
         : T;
-type Args<C extends Contract<C>, K extends Alias<C>> = {
+export type Args<C extends Contract<C>, K extends Alias<C>> = {
   [P in K]: (args: WireArgs<C[P]["args"], C[K]["args"]>) => void;
 }[K] extends (args: infer A) => void
   ? A
@@ -122,48 +127,6 @@ export interface FlowerClient<Q extends Contract<Q>, M extends Contract<M>> {
     args: NoInfer<Args<M, K>>,
     options?: Pick<MutationOptions, "idempotencyKey">,
   ): PreparedMutation<M[K]["result"], M[K]["errors"]>;
-}
-
-// Plain records can come from another window or customize Symbol.toStringTag.
-// Ordinary data classes and explicit toJSON methods can also supply wire values.
-function isJsonRecord(value: object): boolean {
-  // JSON.stringify inserts a raw scalar without visiting its decoded value.
-  const isRaw = (JSON as JSON & { isRawJSON?: (v: unknown) => v is { rawJSON: string } }).isRawJSON;
-  if (isRaw?.(value)) {
-    const scalar: unknown = JSON.parse(value.rawJSON);
-    return (
-      !(typeof scalar === "string" && hasUnpairedSurrogate(scalar)) &&
-      !(typeof scalar === "number" && !Number.isFinite(scalar))
-    );
-  }
-  const prototype = Object.getPrototypeOf(value);
-  return (
-    prototype === null ||
-    Object.getPrototypeOf(prototype) === null ||
-    Object.prototype.toString.call(value) === "[object Object]"
-  );
-}
-
-// Reject inputs that JSON.stringify would silently replace or drop.
-// Optional members can be omitted. An explicit JSON null travels unchanged.
-function serialize(value: unknown): string {
-  return JSON.stringify(value, (key, member: unknown) => {
-    if (
-      hasUnpairedSurrogate(key) ||
-      (typeof member === "string" && hasUnpairedSurrogate(member)) ||
-      member === undefined ||
-      typeof member === "function" ||
-      typeof member === "symbol" ||
-      (typeof member === "number" && !Number.isFinite(member)) ||
-      (member !== null &&
-        typeof member === "object" &&
-        !Array.isArray(member) &&
-        !isJsonRecord(member))
-    ) {
-      throw new TypeError(`Expected a JSON value at ${key || "the root"}`);
-    }
-    return member;
-  });
 }
 
 function newKey(): string {
@@ -206,8 +169,7 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
       const provided = credentials?.();
       // Compare and send the same JSON snapshot. Object key order has no
       // meaning to Flower, and getters/toJSON must only run once per read.
-      const snapshot: Json | undefined =
-        provided === undefined ? undefined : parseSortedJson(serialize(provided));
+      const snapshot = snapshotCredentials(provided);
       // A provider or toJSON hook can sign out while producing its snapshot.
       if (before.aborted) return { credential: snapshot, owner: before };
       const encoded = JSON.stringify(snapshot);
@@ -449,8 +411,17 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
         },
       };
       if (!owner.aborted) {
-        const intent = body(name, args, { idempotency_key: idempotencyKey });
-        if (!intent.owner.aborted) preparedBodies.set(handle, intent);
+        const { credential, owner: current } = currentCredentials();
+        const payload = frozenMutationBody(
+          db,
+          module,
+          name,
+          freezeArgs(args),
+          idempotencyKey,
+          null,
+          credential,
+        );
+        if (!current.aborted) preparedBodies.set(handle, { payload, owner: current });
       }
       return Object.freeze(handle);
     },

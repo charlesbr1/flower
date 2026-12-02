@@ -318,3 +318,172 @@ fn signed_zero_key_ties_have_a_total_order_for_scalars_and_tuples() {
         }
     }
 }
+
+#[test]
+fn generic_selectors_cover_legacy_rows_and_their_signed_zero_probes() {
+    use flower_sdk::schema::{Schema, v};
+
+    #[derive(FlowerType)]
+    struct Current {
+        formerly_numeric: (),
+    }
+    #[derive(FlowerType)]
+    struct Output {
+        present: bool,
+    }
+    #[derive(FlowerType)]
+    struct Pair {
+        a: f64,
+        b: f64,
+    }
+    const JSON: Schema = v::object(&[v::field("arg", Value::SCHEMA)]);
+    const NUMBERS: Schema = v::object(&[v::field("arg", Vec::<f64>::SCHEMA)]);
+    const PAIR: Schema = v::object(&[v::field("arg", Pair::SCHEMA)]);
+    const TEXT: Schema = v::object(&[v::field("arg", Vec::<String>::SCHEMA)]);
+    let budget = SqlBudget::new(8, 20_000, 40_000);
+    let cap = f64::from(budget.bytes.min(budget.work));
+    let array = |n| Value::Array(vec![Value::Number(n); 2]);
+    let pair = |n| Pair { a: n, b: n }.encode().unwrap();
+    let text = Value::Array(vec![Value::from("old")]);
+    let catalog = [index("by_old", &["formerly_numeric"])];
+    for (schema, selector, stored, bound) in [
+        (JSON, array(0.0), array(-0.0), cap),
+        (NUMBERS, array(0.0), array(-0.0), cap),
+        (PAIR, pair(0.0), pair(-0.0), 4.0),
+        (TEXT, text.clone(), text, 1.0),
+    ] {
+        let args = Value::Object([("arg".into(), selector.clone())].into());
+        for (field, key_schema, key) in [
+            ("formerly_numeric", String::SCHEMA, Value::from("id")),
+            ("_key", <()>::SCHEMA, stored.clone()),
+        ] {
+            let plan = Plan::bind(
+                &format!("SELECT TRUE AS present FROM items WHERE {field} = :arg LIMIT 1"),
+                key_schema,
+                Current::SCHEMA,
+                schema,
+                Output::SCHEMA,
+                budget,
+                false,
+            )
+            .unwrap()
+            .with_indexes(&catalog, false)
+            .unwrap();
+            let explain = plan.explain();
+            let info = explain.as_object().unwrap();
+            match plan.access(&args).unwrap() {
+                Access::PrimaryKey(value) => {
+                    assert_eq!(field, "_key");
+                    assert_eq!(value, &selector);
+                    assert_eq!(info["max_record_probes"], Value::Number(bound));
+                    assert_eq!(info["candidate_bound"], Value::Number(bound));
+                }
+                Access::IndexEquality { index, components } => {
+                    assert_eq!(field, "formerly_numeric");
+                    assert_eq!(index, "by_old");
+                    assert_eq!(components, [&selector]);
+                    assert_eq!(info["max_index_seeks"], Value::Number(bound));
+                }
+                other => panic!("expected a storage lookup for legacy rows, got {other:?}"),
+            }
+            // Redeployment leaves the stored value intact, even though the
+            // current schema declares the source field (or key) to be NULL.
+            let row = Value::Object([("formerly_numeric".into(), stored.clone())].into());
+            let mut evaluator = plan.evaluator(&args, 0).unwrap();
+            evaluator.push(key, row).unwrap();
+            assert_eq!(evaluator.finish().unwrap().len(), 1);
+        }
+    }
+}
+
+#[test]
+fn legacy_decimal_comparisons_choose_only_complete_access_paths() {
+    use flower_sdk::schema::{Schema, v};
+    use flower_sdk::typed::DecimalU64;
+
+    #[derive(FlowerType)]
+    struct Current {
+        old: (),
+        wrapped: Option<()>,
+        owner: String,
+    }
+    const OUTPUT: Schema = v::object(&[v::field("present", Schema::Boolean)]);
+    const SIGNED: Schema = v::object(&[v::field("arg", DecimalI64::SCHEMA)]);
+    const UNSIGNED: Schema = v::object(&[v::field("arg", DecimalU64::SCHEMA)]);
+    const PAIR: Schema = v::object(&[v::field("arg", <(String, Option<DecimalI64>)>::SCHEMA)]);
+    let pair = |n: &str| Value::Array(vec![Value::from("a"), Value::from(n)]);
+    let value = |n: &str| Value::from(n);
+    for (schema, stored, selector) in [
+        (SIGNED, value("07"), value("7")),
+        (UNSIGNED, value("07"), value("7")),
+        (PAIR, pair("07"), pair("7")),
+    ] {
+        let args = Value::Object([("arg".into(), selector)].into());
+        for (field, key_schema, key) in [
+            ("old", String::SCHEMA, value("id")),
+            ("wrapped", String::SCHEMA, value("id")),
+            ("_key", <()>::SCHEMA, stored.clone()),
+            ("_key", Option::<()>::SCHEMA, stored.clone()),
+        ] {
+            let catalog = [index("a_old", &[field]), index("by_owner", &["owner"])];
+            let bind = |condition: &str| {
+                Plan::bind(
+                    &format!("SELECT TRUE AS present FROM items WHERE {condition} LIMIT 1"),
+                    key_schema,
+                    Current::SCHEMA,
+                    schema,
+                    OUTPUT,
+                    SqlBudget::new(8, 10_000, 20_000),
+                    false,
+                )
+                .unwrap()
+            };
+            for condition in [format!("{field} = :arg"), format!(":arg = {field}")] {
+                assert!(bind(&condition).with_indexes(&catalog, false).is_err());
+                let plan = bind(&condition).with_indexes(&catalog, true).unwrap();
+                assert_eq!(plan.access(&args).unwrap(), Access::CollectionScan);
+                let mut eval = plan.evaluator(&args, 0).unwrap();
+                let row = Value::Object(
+                    [
+                        ("old".into(), stored.clone()),
+                        ("wrapped".into(), stored.clone()),
+                        ("owner".into(), value("ada")),
+                    ]
+                    .into(),
+                );
+                eval.push(key.clone(), row).unwrap();
+                assert_eq!(eval.finish().unwrap().len(), 1);
+                let plan = bind(&format!("{condition} AND owner = 'ada'"))
+                    .with_indexes(&catalog, false)
+                    .unwrap();
+                assert!(matches!(
+                    plan.access(&args).unwrap(),
+                    Access::IndexEquality {
+                        index: "by_owner",
+                        ..
+                    }
+                ));
+            }
+        }
+        let condition = "old = :arg AND old = '07'";
+        let plan = Plan::bind(
+            &format!("SELECT TRUE AS present FROM items WHERE {condition} LIMIT 1"),
+            String::SCHEMA,
+            Current::SCHEMA,
+            schema,
+            OUTPUT,
+            SqlBudget::new(8, 10_000, 20_000),
+            false,
+        )
+        .unwrap()
+        .with_indexes(&[index("by_old", &["old"])], false)
+        .unwrap();
+        assert_eq!(
+            plan.access(&args).unwrap(),
+            Access::IndexEquality {
+                index: "by_old",
+                components: vec![&value("07")],
+            }
+        );
+    }
+}

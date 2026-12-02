@@ -723,6 +723,48 @@ fn rejected_join_work_leaves_the_callers_fuel_margin() {
 }
 
 #[test]
+fn oversized_driving_selectors_fail_without_retaining_their_addresses() {
+    let mut manifest = NativeRuntime::new(&APP).manifest().unwrap();
+    let Value::Object(root) = &mut manifest else {
+        unreachable!()
+    };
+    let Some(Value::Array(plans)) = root.get_mut("sql") else {
+        unreachable!()
+    };
+    // Both selectors fit as SQL literals. Their canonical JSON keys exceed
+    // the 4 KiB input budget once the control characters are escaped.
+    let escaped = "\u{1}".repeat(1024);
+    for plan in plans {
+        let Value::Object(decl) = plan else {
+            unreachable!()
+        };
+        let field = match decl["name"].as_str() {
+            Some("small") => "t._key",
+            Some("small_left") => "t.owner",
+            _ => continue,
+        };
+        let statement = decl["statement"]
+            .as_str()
+            .unwrap()
+            .replace("t.owner = :owner", &format!("{field} = '{escaped}'"));
+        decl.insert("statement".into(), Value::from(statement));
+    }
+    let f = Fixture::with_app("oversized-driving-keys", manifest, &APP);
+    for method in ["small", "small_left"] {
+        let args = empty();
+        let options = Fixture::who();
+        let view = f.engine.reader().view().unwrap();
+        let auth = view
+            .authorize(b"db", "sql", method, &args, &options)
+            .unwrap();
+        let (answer, cert) = view.query_certified(b"db", &auth, &args, &options).unwrap();
+        assert_eq!(answer, Value::from(flower_sql::SQL_BUDGET));
+        assert_eq!(cert.dependencies(), 0, "{method}");
+        assert!(!cert.is_broad());
+    }
+}
+
+#[test]
 fn oversized_join_policy_keys_stop_before_reading_or_certifying_the_target() {
     let certified = |f: &Fixture, method: &str, subject: String, claims: Option<Value>| {
         let options = CallOptions {
@@ -983,6 +1025,36 @@ fn nullable_task_schema_deploys_and_runs_both_indexed_joins() {
 }
 
 #[test]
+fn manifest_diagnostic_names_the_join_plan_and_qualifier_utf8_range() {
+    let mut manifest = NativeRuntime::new(&APP).manifest().unwrap();
+    let Value::Object(root) = &mut manifest else {
+        panic!()
+    };
+    let Some(Value::Array(plans)) = root.get_mut("sql") else {
+        panic!()
+    };
+    let Value::Object(plan) = &mut plans[0] else {
+        panic!()
+    };
+    let name = plan["name"].as_str().unwrap().to_owned();
+    let sql = "SELECT 'é' AS title, wrong.name FROM tasks AS t LEFT JOIN projects AS p ON t.project = p._key LIMIT 1";
+    plan.insert("statement".into(), Value::from(sql));
+    let failure: flower_sdk::Failure = flower_engine::descriptors::load_module(&manifest)
+        .unwrap_err()
+        .into();
+    let start = sql.find("wrong").unwrap();
+    assert_eq!(failure.code, "invalid_manifest");
+    assert!(
+        failure.message.contains(&format!(
+            "SQL `{name}`: unknown JOIN source qualifier `wrong` (UTF-8 bytes {start}..{})",
+            start + "wrong".len()
+        )),
+        "{}",
+        failure.message
+    );
+}
+
+#[test]
 fn deployment_rechecks_reference_and_required_left_index() {
     for field in ["references", "indexes"] {
         let mut f = fixture(&format!("join-redeploy-{field}"));
@@ -1021,7 +1093,32 @@ fn deployment_rechecks_reference_and_required_left_index() {
 
 #[test]
 fn excess_join_dependencies_use_the_existing_broad_certificate() {
-    let mut f = fixture("join-broad");
+    let mut manifest = NativeRuntime::new(&APP).manifest().unwrap();
+    let Value::Object(root) = &mut manifest else {
+        unreachable!()
+    };
+    let Some(Value::Array(collections)) = root.get_mut("collections") else {
+        unreachable!()
+    };
+    let projects = collections
+        .iter_mut()
+        .find(|c| c.as_object().unwrap()["name"] == Value::from("projects"))
+        .unwrap();
+    let Value::Object(projects) = projects else {
+        unreachable!()
+    };
+    let Some(Value::Object(policy)) = projects.get_mut("access") else {
+        unreachable!()
+    };
+    let read = policy.remove("read").unwrap();
+    let before_expiry = Operand::now()
+        .lt(Operand::literal(Value::Number(200.0)))
+        .to_value();
+    policy.insert(
+        "read".into(),
+        Value::Object([("all".into(), Value::Array(vec![read, before_expiry]))].into()),
+    );
+    let mut f = Fixture::with_app("join-broad", manifest, &APP);
     permit(&mut f, "ada");
     // 2,048 left records plus 2,048 right records, the equality bucket and
     // the permit record exceed the 4,096-dependency certificate limit.
@@ -1033,12 +1130,23 @@ fn excess_join_dependencies_use_the_existing_broad_certificate() {
         .unwrap();
     }
     let args = params(1).encode().unwrap();
-    let options = Fixture::who();
     let view = f.engine.reader().view().unwrap();
-    let auth = view
-        .authorize(b"db", "sql", "joined", &args, &options)
-        .unwrap();
-    let (answer, certificate) = view.query_certified(b"db", &auth, &args, &options).unwrap();
-    assert_eq!(ids(&answer), ["pair-00000"]);
-    assert!(certificate.is_broad());
+    // At the same database revision, the access rule alone expires.
+    for (timestamp, expected) in [(199, vec!["pair-00000"]), (200, vec![])] {
+        let options = CallOptions {
+            timestamp_ms: Some(timestamp),
+            ..Fixture::who()
+        };
+        let auth = view
+            .authorize(b"db", "sql", "joined", &args, &options)
+            .unwrap();
+        let (answer, certificate) = view.query_certified(b"db", &auth, &args, &options).unwrap();
+        assert_eq!(ids(&answer), expected);
+        assert!(certificate.is_broad());
+        assert_eq!(
+            certificate.validity(),
+            flower_engine::certificate::Validity::Polled
+        );
+        assert!(!certificate.reads_keys());
+    }
 }

@@ -651,6 +651,15 @@ impl Plan {
         }
     }
 
+    fn comparison_schema(&self, a: &Expr, b: &Expr) -> Result<Schema> {
+        let schema = self.expr_schema(a)?.0;
+        if inner(schema) == Schema::Null {
+            Ok(self.expr_schema(b)?.0)
+        } else {
+            Ok(schema)
+        }
+    }
+
     fn bind_predicate(&self, pred: &Predicate) -> Result<()> {
         match pred {
             Predicate::And(a, b) | Predicate::Or(a, b) => {
@@ -974,12 +983,7 @@ impl<S> Evaluator<'_, S> {
                     {
                         let cost = weight(a_value).saturating_add(weight(b_value));
                         self.spend(cost)?;
-                        let schema = self.plan.expr_schema(a)?.0;
-                        let schema = if schema == Schema::Null {
-                            self.plan.expr_schema(b)?.0
-                        } else {
-                            schema
-                        };
+                        let schema = self.plan.comparison_schema(a, b)?;
                         let order = compare(a_value, b_value, schema);
                         let yes = match op {
                             parse::Compare::Eq => {

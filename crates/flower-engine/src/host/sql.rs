@@ -44,6 +44,7 @@ fn zero_count(value: &Value) -> u32 {
     match value {
         Value::Number(n) if *n == 0.0 => 1,
         Value::Array(items) => items.iter().map(zero_count).fold(0, u32::saturating_add),
+        Value::Object(fields) => fields.values().map(zero_count).fold(0, u32::saturating_add),
         _ => 0,
     }
 }
@@ -68,24 +69,32 @@ fn set_zero_signs(value: &mut Value, bits: &mut usize) {
                 set_zero_signs(item, bits);
             }
         }
+        Value::Object(fields) => {
+            for value in fields.values_mut() {
+                set_zero_signs(value, bits);
+            }
+        }
         _ => {}
     }
 }
 
-fn render_variant(value: &Value, bits: &mut usize, bytes: usize) -> OpResult<Vec<u8>> {
-    // The final variant has a minus sign at every zero, so a successful
-    // query must be able to render the original selector within this budget.
+fn render_selector(value: &Value, bits: Option<&mut usize>, bytes: usize) -> OpResult<Vec<u8>> {
+    // Check the original before copying a tuple. The final variant of an
+    // equality lookup has a minus sign at every zero and is at least as large.
     if !crate::json::key_fits(value, bytes) {
         return Err(scan_failure());
     }
-    match value {
-        Value::Number(_) | Value::Array(_) => {
-            let mut variant = value.clone();
-            set_zero_signs(&mut variant, bits);
-            Ok(render(&variant)?)
+    if let Some(bits) = bits
+        && matches!(value, Value::Number(_) | Value::Array(_) | Value::Object(_))
+    {
+        let mut variant = value.clone();
+        set_zero_signs(&mut variant, bits);
+        if !crate::json::key_fits(&variant, bytes) {
+            return Err(scan_failure());
         }
-        _ => Ok(render(value)?),
+        return Ok(render(&variant)?);
     }
+    Ok(render(value)?)
 }
 
 impl Host<'_> {
@@ -412,6 +421,7 @@ impl Host<'_> {
         let Ok(key) = render(key) else {
             return Ok(None);
         };
+        self.session.spend(1)?;
         let (row, size) = match self.sql_point(collection, &key, available) {
             Err(error) if error.failure.code == flower_sql::SQL_BUDGET => {
                 evaluator.charge_input(available)?;
@@ -444,11 +454,12 @@ impl Host<'_> {
         key: &[u8],
         bytes: usize,
     ) -> OpResult<(Option<Vec<u8>>, usize)> {
-        self.session.spend(1)?;
         let bytes = bytes.min(self.session.fuel_left().min(usize::MAX as u64) as usize);
-        self.session.record_dep(encode_record_dep(collection, key)?);
         let base = key.len().saturating_add(128);
         let available = bytes.checked_sub(base).ok_or_else(scan_failure)?;
+        // A change to this record can repair a value-size failure only
+        // when its address already fits. Observe absence and value together.
+        self.session.record_dep(encode_record_dep(collection, key)?);
         let value = self.sql_record(collection, key, available)?;
         let size = base + value.as_ref().map_or(0, Vec::len);
         Ok((value, size))
@@ -463,7 +474,9 @@ impl Host<'_> {
     ) -> OpResult<SqlInput> {
         let zeros = zero_count(key);
         if zeros == 0 {
-            let key = render(key)?;
+            self.session.spend(1)?;
+            let bytes = bytes.min(self.session.fuel_left().min(usize::MAX as u64) as usize);
+            let key = render_selector(key, None, bytes.checked_sub(128).ok_or_else(scan_failure)?)?;
             let (value, size) = self.sql_point(collection, &key, bytes)?;
             let mut rows = BTreeMap::new();
             if let Some(value) = value {
@@ -474,7 +487,7 @@ impl Host<'_> {
         // Even a missing record costs its key (at least one byte) and the
         // 128-byte point-read allowance.
         let variants = variant_count(zeros, bytes / 129)?;
-        // Each sql_point charges its own seek. Leave enough shared fuel for
+        // Each variant charges its own seek. Leave enough shared fuel for
         // all of those seeks as well as the cumulative input at evaluation.
         let bytes = bytes.min(self.session.fuel_left().saturating_sub(variants as u64) as usize);
         let mut input = SqlInput {
@@ -483,7 +496,12 @@ impl Host<'_> {
         };
         for mut bits in 0..variants {
             let remaining = bytes - input.bytes;
-            let key = render_variant(key, &mut bits, remaining)?;
+            self.session.spend(1)?;
+            let key = render_selector(
+                key,
+                Some(&mut bits),
+                remaining.checked_sub(128).ok_or_else(scan_failure)?,
+            )?;
             // After the final permitted row, check subsequent addresses for
             // existence without decompressing or copying another payload.
             let available = if input.rows.len() == candidates {
@@ -578,15 +596,11 @@ impl Host<'_> {
         for mut bits in 0..variants {
             let mut components = Vec::with_capacity(values.len());
             for value in values {
-                let part = if zeros == 0 {
-                    render(value)?
-                } else {
-                    render_variant(value, &mut bits, bytes - input.bytes)?
-                };
-                input.bytes = input.bytes.saturating_add(part.len()).saturating_add(4);
-                if input.bytes > bytes {
-                    return Err(scan_failure());
-                }
+                let available = (bytes - input.bytes)
+                    .checked_sub(4)
+                    .ok_or_else(scan_failure)?;
+                let part = render_selector(value, (zeros != 0).then_some(&mut bits), available)?;
+                input.bytes += part.len() + 4;
                 components.push(part);
             }
             remaining_candidates -= self.sql_bucket(

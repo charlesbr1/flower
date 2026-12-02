@@ -48,7 +48,12 @@ pub(crate) enum Path {
     },
 }
 
-fn equality<'a>(predicate: &'a Predicate, field: &str) -> Option<&'a Expr> {
+fn equality<'a>(
+    plan: &Plan,
+    predicate: &'a Predicate,
+    field: &str,
+    schema: Schema,
+) -> Option<&'a Expr> {
     fn side<'a>(left: &Expr, right: &'a Expr, field: &str) -> Option<&'a Expr> {
         if matches!(left, Expr::Path(parts) if matches!(parts.as_slice(), [Part::Field(name)] if name == field))
             && matches!(right, Expr::Param(_) | Expr::Literal(_))
@@ -59,8 +64,21 @@ fn equality<'a>(predicate: &'a Predicate, field: &str) -> Option<&'a Expr> {
         }
     }
     match predicate {
-        Predicate::And(a, b) => equality(a, field).or_else(|| equality(b, field)),
-        Predicate::Compare(a, Compare::Eq, b) => side(a, b, field).or_else(|| side(b, a, field)),
+        Predicate::And(a, b) => {
+            equality(plan, a, field, schema).or_else(|| equality(plan, b, field, schema))
+        }
+        Predicate::Compare(a, Compare::Eq, b) => {
+            let selector = side(a, b, field).or_else(|| side(b, a, field))?;
+            if crate::inner(schema) == Schema::Null {
+                // Older rows can contain non-NULL values after redeployment.
+                // A decimal comparator can match several physical spellings.
+                let comparison = plan.comparison_schema(a, b).ok()?;
+                if crate::ordered(comparison) && !indexed_equality(comparison, true) {
+                    return None;
+                }
+            }
+            Some(selector)
+        }
         _ => None, // Equalities inside OR/NOT are not required conjuncts.
     }
 }
@@ -91,6 +109,14 @@ fn schema_encodings(schema: Schema) -> u32 {
         {
             2
         }
+        // A JSON selector can carry any number of nested zeros. An array
+        // has no length bound, but needs only one encoding if none of its
+        // elements can contain a signed zero.
+        Schema::Json => u32::MAX,
+        Schema::Array { element } if schema_encodings(*element) > 1 => u32::MAX,
+        Schema::Object { fields } => fields.iter().fold(1_u32, |n, field| {
+            n.saturating_mul(schema_encodings(field.schema))
+        }),
         Schema::Tuple { elements } => elements.iter().fold(1_u32, |n, &element| {
             n.saturating_mul(schema_encodings(element))
         }),
@@ -131,7 +157,7 @@ impl Plan {
         self.access = Path::Scan;
         if let Some(predicate) = &self.ast.predicate {
             if indexed_equality(self.key, true)
-                && let Some(expr) = equality(predicate, "_key")
+                && let Some(expr) = equality(&self, predicate, "_key", self.key)
             {
                 self.access = Path::Key(expr.clone());
             } else if let Some(fields) = crate::source_fields(self.value, self.join().is_some()) {
@@ -148,7 +174,7 @@ impl Plan {
                         if !indexed_equality(field.schema, false) {
                             break;
                         }
-                        let Some(expr) = equality(predicate, name) else {
+                        let Some(expr) = equality(&self, predicate, name, field.schema) else {
                             break;
                         };
                         values.push(expr.clone());

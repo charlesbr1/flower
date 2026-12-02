@@ -121,3 +121,100 @@ fn tuple_zero_aliases_are_complete_and_exponential_expansion_is_bounded() {
         flower_sql::SQL_BUDGET
     );
 }
+
+mod redeployment {
+    use super::*;
+    use crate::app::{EXPLAIN_PLAN, ExplainPlanArgs, RAW};
+    use flower_sdk::SqlQuery;
+
+    #[derive(FlowerType)]
+    pub struct Legacy {
+        col: Value,
+    }
+    #[derive(FlowerType)]
+    pub struct Narrowed {
+        col: (),
+    }
+    #[collection(name = "documents", key = String, value = Legacy, index(name = "by_col", fields(col)))]
+    pub struct LegacyDocuments;
+    #[collection(name = "documents", key = String, value = Narrowed, index(name = "by_col", fields(col)))]
+    pub struct NarrowedDocuments;
+
+    #[mutation]
+    pub fn store_legacy(ctx: &mut MutationCtx<'_, '_>, id: String, col: Value) -> Result<()> {
+        LegacyDocuments::set(ctx, &id, &Legacy { col })
+    }
+
+    #[derive(FlowerType)]
+    struct Selector {
+        needle: Value,
+    }
+    #[derive(FlowerType)]
+    struct Row {
+        id: String,
+    }
+
+    const STATEMENT: &str = "SELECT _key AS id FROM documents WHERE col = :needle LIMIT 4";
+    const BUDGET: SqlBudget = SqlBudget::new(4, 20_000, 40_000);
+    static SCAN: SqlQuery<Selector, Row> = SqlQuery::new("lookup", STATEMENT, BUDGET);
+    static INDEXED: SqlQuery<Selector, Row> =
+        SqlQuery::new("lookup", STATEMENT, BUDGET).require_index();
+    static OLD: App = App::new(&[&LegacyDocuments, &STORE_LEGACY, &SCAN, &RAW]);
+    static NEW: App = App::new(&[&NarrowedDocuments, &INDEXED, &RAW, &EXPLAIN_PLAN]);
+
+    #[test]
+    fn redeployed_null_column_index_matches_signed_zeros_inside_legacy_json_objects() {
+        let manifest = NativeRuntime::new(&OLD).manifest().unwrap();
+        let mut f = Fixture::with_app("legacy-json-zero", manifest, &OLD);
+        let object = |n| Value::Object([("n".into(), Value::Number(n))].into());
+        let values = |n| {
+            [
+                ("object", object(n)),
+                ("array", Value::Array(vec![object(n)])),
+            ]
+        };
+        for (id, col) in values(-0.) {
+            f.mutate(
+                "store_legacy",
+                StoreLegacyArgs { id: id.into(), col }.encode().unwrap(),
+            )
+            .unwrap();
+        }
+
+        let lookup = |f: &Fixture| {
+            for (id, needle) in values(0.) {
+                assert_eq!(
+                    ids(&f
+                        .sql("lookup", Selector { needle }.encode().unwrap())
+                        .unwrap()),
+                    [id]
+                );
+            }
+        };
+        lookup(&f);
+        f.engine
+            .deploy(
+                b"db",
+                "sql",
+                [92; 32],
+                b"",
+                &NativeRuntime::new(&NEW).manifest().unwrap(),
+                Box::new(NativeRuntime::new(&NEW)),
+            )
+            .unwrap();
+        let explain = f
+            .query(
+                "explain_plan",
+                ExplainPlanArgs {
+                    plan: "lookup".into(),
+                }
+                .encode()
+                .unwrap(),
+            )
+            .unwrap();
+        let info = explain.as_object().unwrap();
+        assert_eq!(info["access"], Value::from("index_equality"));
+        assert_eq!(info["index"], Value::from("by_col"));
+        lookup(&f);
+    }
+}

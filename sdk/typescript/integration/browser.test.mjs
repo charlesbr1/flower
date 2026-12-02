@@ -10,7 +10,13 @@ for (const target of (process.env.FLOWER_MATRIX_TARGETS ?? "chrome")
     `live, recovered, cancelled and forbidden watches on ${target}`,
     { timeout: 60_000 },
     async (t) => {
-      const proxy = await harness(t, { "/flower": process.env.FLOWER_ENDPOINT });
+      let stripBound = false;
+      const proxy = await harness(t, { "/flower": process.env.FLOWER_ENDPOINT }, (req) => {
+        if (stripBound && req.url === "/flower/v1/query") {
+          assert.ok(req.headers["x-flower-at-least"]);
+          delete req.headers["x-flower-at-least"];
+        }
+      });
       const driver = await launchPlaywright(target, proxy.url);
       t.after(() => driver.close());
       const a = driver.page;
@@ -76,29 +82,35 @@ for (const target of (process.env.FLOWER_MATRIX_TARGETS ?? "chrome")
       assert.equal(initial, before);
       assert.equal(await a.evaluate(() => window.snapshots[0].reset), true);
       assert.equal(await tip(), initial + 1);
-      if (proxy.lastMutationReadToken) {
-        assert.deepEqual(
-          await b.evaluate(() => window.committedToken),
-          proxy.lastMutationReadToken,
-        );
-        const causal = await b.evaluate(async () => {
-          const read = (atLeast) => window.client.query("pizza.shop", window.shop, { atLeast });
-          const current = await read(window.committedToken);
-          if (!current.ok) throw new Error(current.error.message);
-          const future = await read({ ...window.committedToken, revision: "18446744073709551615" });
-          return {
-            tips: current.value.tips,
-            token: current.readToken,
-            refusal: future.error?.status,
-          };
-        });
-        assert.equal(causal.tips, initial + 1);
-        assert.equal(causal.token.database, "sdk");
-        assert.equal(causal.refusal, 503);
-        t.diagnostic(
-          "Flower accepted its committed read token and refused a future revision (503)",
-        );
-      }
+      assert.ok(proxy.lastMutationReadToken);
+      assert.deepEqual(await b.evaluate(() => window.committedToken), proxy.lastMutationReadToken);
+      const causal = await b.evaluate(async () => {
+        const read = (atLeast) => window.client.query("pizza.shop", window.shop, { atLeast });
+        const current = await read(window.committedToken);
+        if (!current.ok) throw new Error(current.error.message);
+        const future = await read({ ...window.committedToken, revision: "18446744073709551615" });
+        return {
+          tips: current.value.tips,
+          token: current.readToken,
+          refusal: future.error?.status,
+        };
+      });
+      assert.equal(causal.tips, initial + 1);
+      assert.equal(causal.token.database, "sdk");
+      assert.equal(causal.refusal, 503);
+      t.diagnostic("Flower accepted its committed read token and refused a future revision (503)");
+      stripBound = true;
+      const dropped = await b.evaluate(async () => {
+        // With a zero position the plain query token meets both numeric bounds.
+        const atLeast = { ...window.committedToken, position: "0" };
+        const reply = await window.client.query("pizza.shop", window.shop, { atLeast });
+        return {
+          kind: reply.error?.kind,
+          ordinaryToken: reply.error?.headers?.has("x-flower-read-token"),
+        };
+      });
+      stripBound = false;
+      assert.deepEqual(dropped, { kind: "invalid-response", ordinaryToken: true });
       await wait((wanted) => window.snapshots.at(-1)?.tips === wanted, initial + 1);
       assert.equal(await a.evaluate(() => window.snapshots.at(-1).reset), false);
       assert.equal(proxy.attempts, 1);

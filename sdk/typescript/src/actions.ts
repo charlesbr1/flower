@@ -857,7 +857,7 @@ export function createActionQueue<M extends Contract<M>>(
         if (page.next === undefined || !renewed()) break;
         after = page.next;
       }
-      if (renewed()) await resume();
+      if (renewed()) await pump(true);
     } catch (error) {
       // A newer pause or renewal can fence an IndexedDB write already in progress.
       if (renewed()) throw error;

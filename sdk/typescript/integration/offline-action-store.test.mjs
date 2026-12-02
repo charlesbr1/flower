@@ -496,3 +496,70 @@ test("unavailable opening and aborted schema initialization both permit later re
   });
   assert.deepEqual(x, { openFailed: true, upgradeFailed: true, sequence: 1, rows: ["restored"] });
 });
+
+test("a full per-scope allocation leaves room to cancel or claim its existing intents", async (t) => {
+  const [page] = await pages(t, 1);
+  const x = await page.evaluate(async () => {
+    const { actionLimits } = await import("/sdk/action-store.js");
+    await store.remember("alice", source);
+    const a = await store.enqueue(makeInput("one"));
+    const b = await store.enqueue(makeInput("two"));
+    const allocated = await new Promise((resolve) => {
+      const req = indexedDB.open("flower.offline-actions");
+      req.onsuccess = () => {
+        const db = req.result;
+        const m = db.transaction("scopes").objectStore("scopes").get("alice");
+        m.onsuccess = () => {
+          db.close();
+          resolve(m.result.bytes);
+        };
+      };
+    });
+    actionLimits.bytes = allocated;
+    let full = false,
+      oversized = false;
+    try {
+      await store.enqueue(makeInput("three"));
+    } catch (e) {
+      full = e.message === "Action journal limit reached";
+    }
+    const sent = await claim(a, 5000);
+    try {
+      await store.update(sent, (r) => ({
+        ...r,
+        status: "confirmed",
+        certainty: "decided",
+        receipt: {
+          state: "confirmed",
+          uncertain: false,
+          reason: "server_receipt",
+          metadata: { revision: 1n, position: 1n },
+          value: "x".repeat(8192),
+        },
+      }));
+    } catch (e) {
+      oversized = e.message === "Action journal limit reached";
+    }
+    const stillSent = await store.get("alice", "one");
+    const cancelled = await store.update(b, (r) => ({
+      ...r,
+      status: "cancelled",
+      reason: "cancelled_locally",
+    }));
+    const freed = await store.forget("alice", "two");
+    return {
+      full,
+      oversized,
+      sent: sent.key === stillSent.key && stillSent.generation === sent.generation,
+      cancelled: cancelled.status,
+      freed,
+    };
+  });
+  assert.deepEqual(x, {
+    full: true,
+    oversized: true,
+    sent: true,
+    cancelled: "cancelled",
+    freed: true,
+  });
+});

@@ -97,6 +97,8 @@ interface Envelope {
   data: StoredAction;
   checksum: number;
   bytes: number;
+  /** Capacity for binding a key, claiming, blocking and retiring this particular row. */
+  reserved?: number;
 }
 
 export interface ActionGate {
@@ -375,6 +377,10 @@ function unpack(e: Envelope): StoredAction {
   };
 }
 
+function charge(e: Envelope) {
+  return Math.max(e.bytes, e.reserved ?? 0);
+}
+
 function checkLimit(m: Scope) {
   if (m.count > actionLimits.entries || m.bytes > actionLimits.bytes)
     throw new Error("Action journal limit reached");
@@ -442,8 +448,11 @@ export const actionStore = {
       const head =
         !r.orderKey || !(await read(records.index("lane").getKey(range([r.scope, r.orderKey]))));
       const e = pack(r, head);
+      // Another row's large receipt cannot consume the space needed for this
+      // gesture's ordinary lifecycle (in particular, cancellation at the cap).
+      e.reserved = e.bytes + 1024;
       m.count++;
-      m.bytes += e.bytes;
+      m.bytes += charge(e);
       m.last = r.sequence;
       checkLimit(m);
       guard(current);
@@ -562,8 +571,9 @@ export const actionStore = {
       const head = !lane || first?.id === r.id;
       if (next.status === "sending" && !head) return undefined;
       const replacement = pack(next, head);
+      if (e.reserved !== undefined) replacement.reserved = e.reserved;
       const m = await meta(tx, r.scope);
-      m.bytes += replacement.bytes - e.bytes;
+      m.bytes += charge(replacement) - charge(e);
       checkLimit(m);
       guard(current);
       records.put(replacement);
@@ -639,7 +649,7 @@ export const actionStore = {
       const m = await meta(tx, scope);
       guard(current);
       records.delete([scope, id]);
-      tx.objectStore(META).put({ ...m, count: m.count - 1, bytes: m.bytes - e.bytes }, scope);
+      tx.objectStore(META).put({ ...m, count: m.count - 1, bytes: m.bytes - charge(e) }, scope);
       return true;
     });
   },

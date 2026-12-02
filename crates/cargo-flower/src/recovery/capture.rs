@@ -180,9 +180,29 @@ impl<'a> Phases<'a> {
 #[derive(Default)]
 struct Messages<'a> {
     transactions: BTreeMap<String, Phases<'a>>,
+    retained_bytes: usize,
 }
 
+const MAX_SURVEY_TXN_BYTES: usize = 16 << 20;
+
 impl<'a> Messages<'a> {
+    fn phases(&mut self, id: &str) -> Result<&mut Phases<'a>> {
+        use std::collections::btree_map::Entry;
+        match self.transactions.entry(id.to_owned()) {
+            Entry::Occupied(entry) => Ok(entry.into_mut()),
+            Entry::Vacant(entry) => {
+                let bytes = size_of::<(String, Phases<'a>)>() + id.len();
+                if bytes > MAX_SURVEY_TXN_BYTES - self.retained_bytes {
+                    return Err(
+                        "overlapping transaction survey exceeds 16 MiB; retry capture".into(),
+                    );
+                }
+                self.retained_bytes += bytes;
+                Ok(entry.insert(Phases::default()))
+            }
+        }
+    }
+
     fn observe(&mut self, group: &'a str, write: &ClusterWrite, included: bool) -> Result<()> {
         use flower_engine::txn::TxnCommand;
         if let ClusterWrite::Batch { items, .. } = write {
@@ -212,12 +232,7 @@ impl<'a> Messages<'a> {
                     }
                     _ => continue,
                 };
-                if !self
-                    .transactions
-                    .entry(id.clone())
-                    .or_default()
-                    .record(group, rank, included)
-                {
+                if !self.phases(id)?.record(group, rank, included) {
                     return Err(format!(
                         "{group}: overlapping transaction dependency; retry"
                     ));
@@ -673,7 +688,17 @@ pub(super) async fn watch(
 
 #[cfg(test)]
 mod tests {
-    use super::Phases;
+    use super::{MAX_SURVEY_TXN_BYTES, Messages, Phases};
+
+    #[test]
+    fn a_full_survey_can_finish_tracking_an_existing_transaction() {
+        let mut messages = Messages::default();
+        messages.phases("wire").unwrap();
+        messages.retained_bytes = MAX_SURVEY_TXN_BYTES;
+        assert!(messages.phases("wire").is_ok());
+        assert!(messages.phases("next").is_err());
+        assert_eq!(messages.transactions.len(), 1);
+    }
 
     #[test]
     fn bounded_phase_tracking_matches_pairwise_dependencies() {

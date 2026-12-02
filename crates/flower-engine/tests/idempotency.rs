@@ -600,6 +600,54 @@ fn routed_transaction_receipt_checks_owner_expiry_and_placement() {
             .transaction_receipt(&step, b"retry", call)
     };
     assert_eq!(get(&options.call).unwrap().unwrap().result.unwrap(), value);
+    let identity = [UNSCOPED_PREFIX, b"retry"].concat();
+    let bytes = engine
+        .store()
+        .begin_read()
+        .unwrap()
+        .get_receipt(&step.db, &identity)
+        .unwrap()
+        .unwrap();
+    let mut stored = Receipt::decode(&bytes).unwrap();
+    let put = |receipt: &Receipt| {
+        let write = engine.store().begin_write().unwrap();
+        write
+            .put_receipt(&step.db, &identity, &receipt.encode().unwrap())
+            .unwrap();
+        write.commit().unwrap();
+    };
+    stored.committed = Some(Committed {
+        revision: 17,
+        position: 42,
+    });
+    put(&stored);
+    assert_eq!(
+        get(&options.call).unwrap().unwrap().reply_coordinates(),
+        (17, 42)
+    );
+    stored.committed = None;
+    put(&stored);
+    let pinned = reader.view().unwrap();
+    let before = pinned.revision(&step.db).unwrap();
+    engine
+        .invoke_mutation(
+            &step.db,
+            "app",
+            "put",
+            &put_args("next", s("next")),
+            &MutationOptions::default(),
+        )
+        .unwrap();
+    let legacy = pinned
+        .transaction_receipt(&step, b"retry", &options.call)
+        .unwrap()
+        .unwrap();
+    assert!(legacy.committed.is_none());
+    assert_eq!(legacy.reply_coordinates(), (before, 0));
+    assert_eq!(
+        get(&options.call).unwrap().unwrap().reply_coordinates(),
+        (before + 1, 0)
+    );
     let mut foreign = options.call.clone();
     foreign.principal = Some(flower_sdk::Principal::new("other".into(), None, None).unwrap());
     assert_eq!(get(&foreign).err().unwrap().code, "identity_conflict");

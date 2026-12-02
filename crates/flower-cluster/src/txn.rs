@@ -772,23 +772,14 @@ impl Host {
                 let call = options.call.clone();
                 let local = coordinator
                     .with_reader(move |reader| {
-                        let view = reader.view().map_err(NodeError::failure)?;
-                        let Some(receipt) = view
-                            .transaction_receipt(&first, &raw_key, &call)
+                        reader
+                            .view()
                             .map_err(NodeError::failure)?
-                        else {
-                            return Ok(None);
-                        };
-                        // This row and authorization come from the same committed
-                        // read. Historical rows without coordinates use position zero.
-                        let (revision, position) = match receipt.committed {
-                            Some(c) => (c.revision, c.position),
-                            None => (view.revision(&first.db).map_err(NodeError::failure)?, 0),
-                        };
-                        Ok(Some((receipt.result, revision, position)))
+                            .transaction_receipt(&first, &raw_key, &call)
+                            .map_err(NodeError::failure)
                     })
                     .await?;
-                if let Some((result, revision, position)) = local {
+                if let Some(local) = local {
                     if record
                         .as_ref()
                         .and_then(|r| r.participants.first())
@@ -805,7 +796,13 @@ impl Host {
                     }
                     self.authorize_retry_steps(steps.iter().enumerate().skip(1), options, None)
                         .await?;
-                    return crate::node::Node::outcome_response(result, revision, position, true);
+                    let (revision, position) = local.reply_coordinates();
+                    return crate::node::Node::outcome_response(
+                        local.result,
+                        revision,
+                        position,
+                        true,
+                    );
                 }
             }
             if let Some(record) = record {

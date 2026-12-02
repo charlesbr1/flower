@@ -61,21 +61,47 @@ def exercise(server, guest, root):
     peers.write_text(json.dumps(source.peers()))
     receipt = root / "restore.json"
     plan = lambda *selection: archive.argv("plan", *selection, "--peers", peers, "--out", receipt)
+    current_plan = root / "current.plan"
+    fallback_plan = root / "fallback.plan"
+    archive.run("plan", "--token", last, "--peers", peers, "--out", current_plan)
     intact = views[2].read_bytes()
+    views[2].write_bytes(intact[:-1])
+    status = archive.run("status")
+    assert status["admissible"] == [first, middle, last], status
+    assert status["latest"]["token"] == last
+    assert any(g["slot"] == 3 and views[2].name in g["reason"]
+               for g in status["degraded_routes"]), status
+    repeated = archive.run("create", "--endpoint", source.url(0), "--point", sealed[-1]["point"])
+    assert repeated["token"] == last
+    rejected(archive.argv("verify", "--plan", current_plan), archive.env, "missing sealed primary")
+    fallback = archive.run("plan", "--latest", "--peers", peers, "--out", fallback_plan)
+    assert fallback["resolved"]["token"] == last and fallback["route"] == "previous_base", fallback
+    archive.run("verify", "--plan", fallback_plan)
+
+    # Reversing which base is readable must never switch a previously issued plan.
+    previous = views[1].read_bytes()
+    views[2].write_bytes(intact)
+    views[1].unlink()
+    archive.run("verify", "--plan", current_plan)
+    timeline = archive.run("timeline", "--token", last, "--group", "root")
+    assert timeline["route"] == "current_base" and views[1].name in timeline["previous_route_error"]
+    assert timeline["from"] == sealed[-1]["base_indices"]["root"]
+    rejected(archive.argv("verify", "--plan", fallback_plan), archive.env, "missing sealed predecessor")
+    # Break both routes to the last token. The middle token still has its own predecessor.
     views[2].write_bytes(intact[:-1])
     status = archive.run("status")
     assert status["admissible"] == [first, middle], status
     assert status["latest"]["token"] == middle
     assert any(g.get("slot") == 3 and views[2].name in g["reason"] for g in status["gaps"])
-    detail = rejected(plan("--token", last), archive.env, "corrupt latest target")
-    assert views[2].name in detail and not receipt.exists()
+    detail = rejected(plan("--token", last), archive.env, "both latest routes corrupt")
+    assert views[2].name in detail and views[1].name in detail and not receipt.exists(), detail
     selected = archive.run("plan", "--latest", "--peers", peers, "--out", receipt)
     assert selected["resolved"]["token"] == middle
     assert selected["oldest"] == first and selected["latest"] == middle, selected
     archive.run("verify", "--plan", receipt)
 
-    # Restore the view and remove the middle publication itself. The first
-    # and last have independently recoverable coordinated bases.
+    # Restore the views and remove the middle publication itself.
+    views[1].write_bytes(previous)
     views[2].write_bytes(intact)
     directory = archive.objects / "flower-recovery" / "v1" / "global" / archive.generation
     second = directory / f"{2:020}"
@@ -88,7 +114,9 @@ def exercise(server, guest, root):
     rejected(plan("--token", middle), archive.env, "missing publication")
     assert not receipt.exists()
     return {"changed_old_view_blocks_tick": True, "missing_old_view_blocks_tick": True,
-            "truncated_view": "detected", "latest_fallback": 2,
+            "latest_via_previous_base": 3, "sealed_routes_did_not_switch": True,
+            "named_retry_survived_primary_loss": True, "timeline_reported_shorter_route": True,
+            "both_routes_damaged_fallback": 2,
             "missing_publication": 2, "independent_points_available": [1, 3]}
 
 

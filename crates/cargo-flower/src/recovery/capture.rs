@@ -493,8 +493,7 @@ pub(super) async fn publish(a: &Archive, online: &Online, point: Option<String>)
             for &slot in slots.iter().rev() {
                 let r = a.record(slot).await?;
                 if r.point == point {
-                    select::verify_components(a, &r.groups).await?;
-                    select::verify_witness(a, &r).await?;
+                    select::verify_publication(a, &r).await?;
                     return Ok(r);
                 }
             }

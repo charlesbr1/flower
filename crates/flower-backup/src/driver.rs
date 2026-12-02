@@ -1239,7 +1239,7 @@ impl Driver {
         write: &ClusterWrite,
         position: u64,
         index: u64,
-    ) -> Result<(), BackupError> {
+    ) -> Result<Option<Vec<flower_engine::batch::Applied>>, BackupError> {
         match write {
             ClusterWrite::Patch {
                 patch, proposed_ms, ..
@@ -1307,7 +1307,7 @@ impl Driver {
                 drop(read);
                 if refused {
                     advance_clock(engine, *proposed_ms, index)?;
-                    return Ok(());
+                    return Ok(None);
                 }
                 if !matches!(active, Some(bytes) if bytes.as_slice() == identity.as_slice()) {
                     let runtime =
@@ -1385,6 +1385,7 @@ impl Driver {
                         reload_modules(build_runtime, engine, &db)?;
                     }
                 }
+                return Ok(applied);
             }
             // As live apply does: the catalog row changes, or a
             // rejected change records nothing; either way the entry is
@@ -1411,7 +1412,7 @@ impl Driver {
                 txn.commit().map_err(BackupError::engine)?;
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Enforce retention by time: keep every point of the last `window`

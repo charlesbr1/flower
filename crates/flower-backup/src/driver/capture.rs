@@ -41,6 +41,17 @@ const SEGMENT_INDEXES: u64 = 32;
 /// Catch up across larger gaps by requesting successive bounded ranges.
 pub const MAX_RANGE_INDEXES: u64 = 8192;
 
+/// Observe an accepted applying batch during offline replay. The read transaction
+/// is pinned immediately before this Raft entry; each item has its native verdict.
+pub type RecoveryBatchObserver<'a> = dyn FnMut(
+        u64,
+        &ReadTxn,
+        &[flower_engine::batch::BatchItem],
+        &[flower_engine::batch::Applied],
+    ) -> Result<(), BackupError>
+    + Send
+    + 'a;
+
 /// One linearizable observation, including the actual applied membership.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecoveryProbe {
@@ -862,6 +873,20 @@ impl Driver {
         segments: &[RecoverySegment],
         through: u64,
     ) -> Result<RecoveryTimings, BackupError> {
+        self.replay_recovery_group(path, base, segments, through, None)
+            .await
+    }
+
+    /// Replay the same history as restore; optionally inspect applied batch
+    /// outcomes in order. Stale batches produce no observer notification.
+    pub async fn replay_recovery_group(
+        &self,
+        path: &Path,
+        base: &RecoveryBase,
+        segments: &[RecoverySegment],
+        through: u64,
+        mut observe: Option<&mut RecoveryBatchObserver<'_>>,
+    ) -> Result<RecoveryTimings, BackupError> {
         let mut times = RecoveryTimings::default();
         let mut boundary = std::time::Instant::now();
         let mut lap = || {
@@ -975,13 +1000,23 @@ impl Driver {
                 .into_iter()
                 .take_while(|e| e.index <= through)
             {
-                Self::replay_entry(
+                let batch = match (&mut observe, &entry.write) {
+                    (Some(observer), flower_cluster::types::ClusterWrite::Batch { items, .. }) => {
+                        let before = engine.store().begin_read().map_err(BackupError::engine)?;
+                        Some((observer, before, items))
+                    }
+                    _ => None,
+                };
+                let applied = Self::replay_entry(
                     &self.build_runtime,
                     &mut engine,
                     &entry.write,
                     entry.index,
                     entry.index,
                 )?;
+                if let (Some((observer, before, items)), Some(applied)) = (batch, applied) {
+                    observer(entry.index, &before, items, &applied)?;
+                }
             }
             times.replay_ns += lap();
         }

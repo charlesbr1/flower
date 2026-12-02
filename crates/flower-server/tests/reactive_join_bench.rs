@@ -392,10 +392,17 @@ fn historical() {
                 },
             );
             let after = reader.query_cache_stats();
+            let hits = after.hits - stats.hits;
+            let misses = after.misses - stats.misses;
+            let calls = (samples.len() + 8) as u64;
+            assert_eq!(
+                (hits, misses),
+                if cache == 0 { (0, calls) } else { (calls, 0) }
+            );
             raw(
                 name,
                 &samples,
-                json!({"cache":cache, "rows":cardinality, "hits":after.hits-stats.hits, "misses":after.misses-stats.misses}),
+                json!({"cache":cache, "rows":cardinality, "hits":hits, "misses":misses}),
             );
         }
     }
@@ -538,6 +545,10 @@ async fn hidden_refresh(hub: &Hub, views: &mut [mpsc::Receiver<HubMessage>], tar
     })
     .await
     .unwrap();
+    // The counter advances before publication. Taking the entry lock after
+    // the last evaluation makes every delivery in its batch observable here.
+    assert_eq!(hub.keys().await, views.len() + 1);
+    assert_eq!(hub.evaluations(), target);
     for rx in views {
         assert!(matches!(
             rx.try_recv(),
@@ -673,10 +684,12 @@ async fn subscriptions() {
             }
             isolated.push(nanos(at));
         }
+        let evaluations = hub.evaluations() - before;
+        assert_eq!(evaluations, (n * width) as u64);
         raw(
             "rename_watch",
             &isolated,
-            json!({"width":width,"matches":matches,"parents":parents,"method":method,"evaluations":hub.evaluations(),"ticks":n}),
+            json!({"width":width,"matches":matches,"parents":parents,"method":method,"evaluations":evaluations,"ticks":n}),
         );
     }
     let initial_evaluations = hub.evaluations();
@@ -687,6 +700,7 @@ async fn subscriptions() {
     let mut historical_watch = Vec::new();
     let mut total = Vec::new();
     let mut missed = 0;
+    let mut previous_title: Option<String> = None;
     let start = tokio::time::Instant::now();
     for tick in 0..n {
         let arrival = start + period * tick as u32;
@@ -707,7 +721,7 @@ async fn subscriptions() {
             .query(b"db", "app", "point", &point, &options)
             .await
             .unwrap();
-        std::hint::black_box(current);
+        let current = std::hint::black_box(current);
         reads.push(nanos(at));
         let at = Instant::now();
         write(
@@ -738,6 +752,15 @@ async fn subscriptions() {
         if tokio::time::Instant::now() > arrival + period {
             missed += 1;
         }
+        if let Some(previous) = &previous_title {
+            assert_eq!(
+                current.as_object().unwrap()["name"].as_str(),
+                Some(previous.as_str())
+            );
+        } else {
+            assert_eq!(current, Value::Null);
+        }
+        previous_title = Some(title);
     }
     let expected = n + n.div_ceil(2) * width;
     assert_eq!(hub.evaluations() - initial_evaluations, expected as u64);

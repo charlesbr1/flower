@@ -73,6 +73,8 @@ def run(output, case, width, pair, arm, binary, method, config):
     if not measurements:
         raise ValueError(f"{case} produced no timings")
     for record in measurements:
+        if not record["ns"]:
+            raise ValueError(f"{binary} {record['case']} produced an empty sample")
         output.write(json.dumps({**record, **info}, separators=(",", ":")) + "\n")
     output.flush()
 
@@ -95,6 +97,13 @@ def main():
     parser.add_argument("--cases", nargs="+", choices=["historical", "indexed_parents", "subscriptions"],
                         default=["historical", "indexed_parents", "subscriptions"])
     config = parser.parse_args()
+    if config.pairs < 1 or config.n < 1:
+        parser.error("--pairs and --n must be positive")
+    if "subscriptions" in config.cases:
+        if config.ticks < 2:
+            parser.error("--ticks must include at least one shared and one unrelated rename")
+        if config.period_us < 1 or any(width < 0 for width in config.widths):
+            parser.error("--period-us must be positive and --widths must be nonnegative")
     binaries = {"A": (config.a.resolve(), config.method_a), "B": (config.b.resolve(), config.method_b)}
     print(json.dumps({"platform": platform.platform(), "python": sys.version, "args": vars(config),
                       "binaries_sha256": {arm: digest(binary) for arm, (binary, _) in binaries.items()}},

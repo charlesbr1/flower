@@ -117,6 +117,19 @@ fn sync_dir(dir: &Path) -> Result<(), String> {
     File::open(dir).and_then(|f| f.sync_all()).map_err(io_error)
 }
 
+fn publish_directory(stage: &Path, dest: &Path) -> Result<(), String> {
+    #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+    {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        renameat_with(CWD, stage, CWD, dest, RenameFlags::NOREPLACE).map_err(|e| e.to_string())
+    }
+    #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
+    {
+        let _ = (stage, dest);
+        Err("coordinated installation requires atomic no-replace directory rename and directory fsync on this platform".into())
+    }
+}
+
 fn write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let mut f = File::create(path).map_err(io_error)?;
     f.write_all(bytes)
@@ -253,6 +266,24 @@ pub fn install(
     member: u64,
     dest: &Path,
 ) -> Result<(), String> {
+    install_observing(replacement, images, member, dest, |_| {})
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum InstallBoundary {
+    Intent,
+    Image,
+    BeforePublish,
+    Published,
+}
+
+fn install_observing(
+    replacement: &Replacement,
+    images: &Path,
+    member: u64,
+    dest: &Path,
+    mut observed: impl FnMut(InstallBoundary),
+) -> Result<(), String> {
     replacement.validate()?;
     if !replacement.peers.contains_key(&member) {
         return Err("member is absent from the restore plan".into());
@@ -278,12 +309,19 @@ pub fn install(
         .map_err(io_error)?;
     lock.try_lock()
         .map_err(|e| format!("another install owns the destination: {e}"))?;
-    if fs::symlink_metadata(dest).is_ok() {
-        return if Installed::read(dest)?.as_ref() == Some(&marker) {
-            marker.check_installed(dest)
-        } else {
-            Err("destination already exists and belongs to another operation".into())
-        };
+    match fs::symlink_metadata(dest) {
+        Ok(meta) if meta.is_dir() && Installed::read(dest)?.as_ref() == Some(&marker) => {
+            marker.check_installed(dest)?;
+            // A crash between publishing the directory and syncing its
+            // parent must not make a successful retry skip that sync.
+            return sync_dir(parent);
+        }
+        Ok(_) => return Err("destination already exists and belongs to another operation".into()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+        Err(e) => return Err(io_error(e)),
+    }
+    if fs::symlink_metadata(&stage).is_ok_and(|m| !m.is_dir()) {
+        return Err("staging path is not a private restore directory".into());
     }
     if !stage.exists() {
         let temp = tempfile::Builder::new()
@@ -295,12 +333,13 @@ pub fn install(
             &serde_json::to_vec(&marker).map_err(|e| e.to_string())?,
         )?;
         sync_dir(temp.path())?;
-        fs::rename(temp.path(), &stage).map_err(io_error)?;
+        publish_directory(temp.path(), &stage)?;
         sync_dir(parent)?;
     }
     if Installed::read(&stage)?.as_ref() != Some(&marker) {
         return Err("staging directory belongs to another restore operation".into());
     }
+    observed(InstallBoundary::Intent);
     for g in replacement
         .groups
         .iter()
@@ -323,13 +362,16 @@ pub fn install(
             fs::rename(tmp, dir.join(GROUP_FILE)).map_err(io_error)?;
         }
         sync_dir(&dir)?;
+        observed(InstallBoundary::Image);
     }
     if stage.join(GROUPS_DIR).exists() {
         sync_dir(&stage.join(GROUPS_DIR))?;
     }
     write_file(&stage.join(READY), replacement.operation.as_bytes())?;
     sync_dir(&stage)?;
-    fs::rename(&stage, dest).map_err(io_error)?;
+    observed(InstallBoundary::BeforePublish);
+    publish_directory(&stage, dest)?;
+    observed(InstallBoundary::Published);
     sync_dir(parent)
 }
 
@@ -353,6 +395,81 @@ mod tests {
                     voters: [2].into(),
                 },
             ],
+        }
+    }
+
+    // Spawned by killed_install_resumes_at_every_publication_boundary. The
+    // hook exists only in this test invocation; production uses an empty
+    // closure and performs no polling or fault injection.
+    #[test]
+    fn install_child() {
+        let Some(path) = std::env::var_os("FLOWER_TEST_INSTALL_CHILD") else {
+            return;
+        };
+        let path = Path::new(&path);
+        let boundary = std::env::var("FLOWER_TEST_INSTALL_BOUNDARY").unwrap();
+        install_observing(
+            &replacement(),
+            &path.join("images"),
+            2,
+            &path.join("node"),
+            |b| {
+                if format!("{b:?}") == boundary {
+                    fs::write(path.join("arrived"), b"1").unwrap();
+                    loop {
+                        std::thread::park();
+                    }
+                }
+            },
+        )
+        .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn killed_install_resumes_at_every_publication_boundary() {
+        use std::process::{Command, Stdio};
+        use std::time::Instant;
+        for boundary in [
+            InstallBoundary::Intent,
+            InstallBoundary::Image,
+            InstallBoundary::BeforePublish,
+            InstallBoundary::Published,
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path();
+            let images = path.join("images");
+            fs::create_dir_all(images.join("groups/east")).unwrap();
+            fs::write(images.join(GROUP_FILE), b"root-image").unwrap();
+            fs::write(images.join("groups/east").join(GROUP_FILE), b"east-image").unwrap();
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "deployment::tests::install_child"])
+                .env("FLOWER_TEST_INSTALL_CHILD", path)
+                .env("FLOWER_TEST_INSTALL_BOUNDARY", format!("{boundary:?}"))
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap();
+            let began = Instant::now();
+            while !path.join("arrived").is_file() {
+                if began.elapsed() > Duration::from_secs(30) || child.try_wait().unwrap().is_some()
+                {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("installer stopped before {boundary:?}");
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            child.kill().unwrap();
+            child.wait().unwrap();
+            let dest = path.join("node");
+            assert_eq!(dest.is_dir(), boundary == InstallBoundary::Published);
+            install(&replacement(), &images, 2, &dest).unwrap();
+            let marker = Installed::read(&dest).unwrap().unwrap();
+            marker.check_installed(&dest).unwrap();
+            assert_eq!(
+                fs::read(dest.join("groups/east").join(GROUP_FILE)).unwrap(),
+                b"east-image"
+            );
         }
     }
 

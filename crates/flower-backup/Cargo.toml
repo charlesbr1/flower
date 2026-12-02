@@ -29,6 +29,11 @@ zstd = "0.13"
 tracing = "0.1"
 tempfile = "3"
 
+# Atomic directory publication that cannot replace even an empty foreign
+# directory created concurrently with restore.
+[target.'cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
 [dev-dependencies]
 s3s = "0.17"
 s3s-fs = "0.17"

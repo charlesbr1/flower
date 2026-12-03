@@ -618,6 +618,24 @@ impl Entry {
         }
     }
 
+    /// End only streams captured before this round's barrier or reader failed.
+    /// Later registrations already succeeded on their own views.
+    fn fail_round(
+        &mut self,
+        next_subscriber: u64,
+        message: &HubMessage,
+        mut ended: impl FnMut(u64),
+    ) -> bool {
+        let captured = self
+            .subscribers
+            .partition_point(|subscriber| subscriber.id < next_subscriber);
+        for subscriber in self.subscribers.drain(..captured) {
+            let _ = subscriber.tx.try_send(message.clone());
+            ended(subscriber.id);
+        }
+        !self.subscribers.is_empty()
+    }
+
     /// The earliest wall-clock instant the clock may change the
     /// entry's result or one of its subscribers' access decisions.
     fn due_ms(&self, poll: Duration) -> Option<u64> {
@@ -1782,13 +1800,18 @@ impl Hub {
                     }
                 }
                 Err(error) => {
-                    if let Some(entry) = entries.remove(&key) {
-                        if let Some(deliveries) = deliveries.as_mut() {
-                            for subscriber in &entry.subscribers {
-                                deliveries.report(subscriber.id, Delivery::Ended, 0, 0);
-                            }
-                        }
-                        entry.fail(&HubMessage::from_error(&error));
+                    if let Some(entry) = entries.get_mut(&key)
+                        && entry.fail_round(
+                            next_subscriber,
+                            &HubMessage::from_error(&error),
+                            |id| {
+                                if let Some(deliveries) = deliveries.as_mut() {
+                                    deliveries.report(id, Delivery::Ended, 0, 0);
+                                }
+                            },
+                        )
+                    {
+                        behind.insert(key.clone());
                     }
                 }
             }
@@ -2163,6 +2186,38 @@ mod tests {
             panic!("expected full reset snapshot")
         };
         assert_eq!((frame.revision, frame.incarnation), (2, 9));
+    }
+
+    #[test]
+    fn a_failed_refresh_barrier_cannot_end_a_later_successful_registration() {
+        let (captured, mut captured_rx) = subscriber(0, 3);
+        let (mut joined, mut late_rx) = subscriber(1, 3);
+        joined.last = event_with(3, "new registration", 10);
+        let shared = captured.last.clone();
+        let mut entry = entry(vec![captured, joined]);
+        entry.last = Some(shared);
+        entry.observed = Some(observed());
+        let error = HubMessage::from_error(&NodeError::Forward { leader: None });
+        let mut ended = Vec::new();
+        assert!(entry.fail_round(1, &error, |id| ended.push(id)));
+        assert_eq!(ended, [0]);
+        assert_eq!(captured_rx.try_recv().unwrap(), error);
+        assert!(matches!(
+            late_rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        let poll = Duration::from_secs(1);
+        assert_eq!(
+            entry.catch_up_mode(0, poll, |_| false),
+            Some(Mode::Evaluate)
+        );
+        let next = event_with(3, "after recovery", 11);
+        assert!(!entry.publish(next.clone(), None, Some(observed())));
+        assert_eq!(
+            late_rx.try_recv().unwrap(),
+            HubMessage::Snapshot((*next).clone())
+        );
+        assert_eq!(entry.catch_up_mode(0, poll, |_| false), None);
     }
 
     #[test]

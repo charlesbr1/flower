@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use flower_cluster::admission::AdmissionConfig;
 use flower_cluster::network::{InProcessFactory, Registry};
 use flower_cluster::node::Node;
 use flower_cluster::statemachine::RuntimeFactory;
@@ -214,6 +215,11 @@ async fn serve_bundle(
     )
     .await
     .unwrap();
+    // A held first read and an independent refresh must both make progress
+    // even on a single-core test runner.
+    let mut admission = AdmissionConfig::default();
+    admission.query_workers = admission.query_workers.max(2);
+    let node = node.with_admission(admission);
     registry.register(1, node.raft().clone());
     node.initialize(BTreeSet::from([1])).await.unwrap();
     for _ in 0..500 {
@@ -263,6 +269,7 @@ impl Served {
             .unwrap();
         assert_eq!(deployed.status(), 200);
     }
+
     async fn put(&self, key: &str, title: &str) {
         self.put_in("db", key, title).await;
     }

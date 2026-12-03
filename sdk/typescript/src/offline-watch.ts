@@ -119,6 +119,7 @@ export function startOfflineWatch<T, E>(
   let missingPeerBaseline = false;
   let pending: StoredView<T> | undefined;
   let latest: OfflineView<T> | undefined;
+  let confirmation: StoredView<T> | undefined;
   let watch: WatchSubscription<T> | undefined;
   let lease: ViewLease | undefined;
   let starting: Promise<void> | undefined;
@@ -134,6 +135,7 @@ export function startOfflineWatch<T, E>(
     pendingError = undefined;
     if (!lease) pending = undefined;
     latest = undefined;
+    confirmation = undefined;
     handle.finish();
     watch?.cancel();
     unlisten?.();
@@ -175,6 +177,10 @@ export function startOfflineWatch<T, E>(
   }
 
   function publish(state: OfflineView<T>) {
+    // Disconnect can downgrade this exact receipt even when its IndexedDB put
+    // failed. Give the app its own snapshot and retain the authorized source.
+    confirmation = state.kind === "confirmed" ? state : undefined;
+    if (state.kind === "confirmed") state = { ...state, snapshot: structuredClone(state.snapshot) };
     latest = state;
     if (!active) handle.finish(state);
     notify(() => options.onState, state);
@@ -467,13 +473,12 @@ export function startOfflineWatch<T, E>(
       while (active && !refused && pendingError) {
         const event = pendingError;
         pendingError = undefined;
-        if (!("onError" in options) && (connected || latest?.kind !== "confirmed")) continue;
+        if (!("onError" in options) && (connected || !confirmation)) continue;
         // A server error can carry personal fields too. Check the same lease
         // before passing it on, even if a cross-tab notice has been delayed.
         await deliver("stream", () => {
           if (baseline !== event.baseline) return;
-          const state = latest;
-          if (!connected && state?.kind === "confirmed") publish({ ...state, kind: "cached" });
+          if (!connected && confirmation) publish({ ...confirmation, kind: "cached" });
           if (active && !refused) notify(() => options.onError, event.error, event.reconnecting);
         });
       }

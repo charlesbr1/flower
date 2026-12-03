@@ -474,6 +474,26 @@ test("a reconnect reset never reconfirms an in-flight value from the lost connec
   assert.deepEqual(store.entry.snapshot.value, []);
 });
 
+test("disconnect republishes the authorized view even after application edits and a failed put", async (t) => {
+  const store = memoryStore();
+  store.save = async () => {
+    throw new Error("quota exhausted");
+  };
+  const { events, states, subscription } = await observe(t, store);
+  events.onSnapshot(snapshot({ stops: ["authorized"] }, 9n));
+  await settled();
+  const expected = structuredClone(subscription.latest);
+  const edited = subscription.latest;
+  edited.snapshot.value.stops[0] = "application edit";
+  edited.snapshot.history.group = "application group";
+  edited.snapshot.revision = 100n;
+  edited.confirmedAt = 0;
+  events.onError({ kind: "transport", retryable: true }, true);
+  await settled();
+  assert.deepEqual(states.at(-1), { ...expected, kind: "cached" });
+  assert.deepEqual(edited.snapshot.value.stops, ["application edit"]);
+});
+
 test("consuming the caller's abort event cannot leave an offline watch receiving frames", async (t) => {
   const stop = new AbortController();
   stop.signal.addEventListener("abort", (event) => event.stopImmediatePropagation());

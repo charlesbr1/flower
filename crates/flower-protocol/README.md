@@ -104,9 +104,10 @@ The hub checks authority about once a second while page streams are open.
 A terminal refusal takes precedence over frames still queued in the process,
 including a pending initial or clamped snapshot. At transport handoff, a queued
 page whose access validity elapsed before renewal yields `page_resync`. A
-clock-polled grant uses the server's reauthorization interval as its renewal
-period. A change of database history
-also retires that queue and requires a fresh snapshot. A live page whose
+clock-polled grant renews at the earliest of its next reauthorization check,
+the expiry returned by its authenticator and the next change declared by its
+access policy. A change of database history also retires that queue and
+requires a fresh snapshot. A live page whose
 decision or query read a managed key needs a settled key catalog spanning its
 read. A concurrent key publication that invalidates this proof yields
 `page_resync` before the host releases rows or guest error details. Bytes

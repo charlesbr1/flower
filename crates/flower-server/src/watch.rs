@@ -400,6 +400,8 @@ struct Spec {
 /// What an evaluation or an access decision observed, and where.
 #[derive(Clone, Debug)]
 struct Observed {
+    /// An explicit grant deadline can coexist with a clock-polled certificate.
+    grant_until_ms: Option<u64>,
     certificate: Arc<Certificate>,
     /// Its place in the engine's change journal; `None` when the
     /// journal could not follow it, which wakes it on every commit.
@@ -419,8 +421,10 @@ impl Observed {
         db: &[u8],
         certificate: Arc<Certificate>,
         timestamp_ms: u64,
+        grant_until_ms: Option<u64>,
     ) -> Result<Self, NodeError> {
         Ok(Observed {
+            grant_until_ms,
             certificate,
             anchor: view.anchor(db).map_err(failed)?,
             code: view.code_version(db),
@@ -462,13 +466,14 @@ impl Observed {
     /// without commits: a declared instant, or the next poll when
     /// `poll` is given and it polled.
     fn due_ms(&self, poll: Option<Duration>) -> Option<u64> {
-        match self.certificate.validity() {
+        let due = match self.certificate.validity() {
             Validity::Stable => None,
             Validity::Until(at) => Some(at),
             Validity::Polled => {
                 poll.map(|poll| self.evaluated_ms.saturating_add(poll.as_millis() as u64))
             }
-        }
+        };
+        due.into_iter().chain(self.grant_until_ms).min()
     }
 }
 
@@ -1081,12 +1086,14 @@ impl Round {
                             Verdict::End(HubMessage::scope_changed())
                         }
                         Ok((decision, certificate)) => {
+                            let until = self.key.window.and(decision.grant_until_ms());
                             authorized.get_or_insert(decision);
                             Verdict::Keep(Observed::on(
                                 &view,
                                 db,
                                 Arc::new(certificate),
                                 timestamp,
+                                until,
                             )?)
                         }
                     };
@@ -1124,7 +1131,7 @@ impl Round {
                         .and_then(|previous| delta(previous, &value)),
                     value,
                     evaluated_ms: timestamp,
-                    observed: Observed::on(&view, db, certificate, timestamp)?,
+                    observed: Observed::on(&view, db, certificate, timestamp, None)?,
                 })
             })
             .transpose();
@@ -1601,8 +1608,14 @@ impl Hub {
                     clamped,
                     args: Arc::new(args),
                     incarnation: view.incarnation(&db).map_err(failed)?,
-                    access: Observed::on(&view, &db, Arc::new(access), timestamp)?,
-                    observed: Observed::on(&view, &db, certificate, timestamp)?,
+                    access: Observed::on(
+                        &view,
+                        &db,
+                        Arc::new(access),
+                        timestamp,
+                        window.and(authorized.grant_until_ms()),
+                    )?,
+                    observed: Observed::on(&view, &db, certificate, timestamp, None)?,
                     authorized,
                     revision: view.revision(&db).map_err(failed)?,
                     value,
@@ -2429,6 +2442,7 @@ mod tests {
 
     fn observed() -> Observed {
         Observed {
+            grant_until_ms: None,
             certificate: Arc::new(Certificate::default()),
             anchor: None,
             code: CodeVersion::default(),

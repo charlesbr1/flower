@@ -441,11 +441,14 @@ export async function exportPages<T, E>(
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100)
     throw new RangeError("Invalid export attempt limit");
   const begin = options.begin;
-  function verify() {
+  function verifyIdentity() {
     if (!verifyOwner()) {
       const error = identityChanged("unknown");
       throw new Error(error.message, { cause: error });
     }
+  }
+  function verify() {
+    verifyIdentity();
     signal.throwIfAborted();
   }
   const pause = (ms: number) => delay(ms, signal).finally(verify);
@@ -515,9 +518,10 @@ export async function exportPages<T, E>(
         try {
           await sink?.discard();
         } finally {
-          // A destination can retire its account while opening, writing or discarding.
-          verify();
+          // A new account must not receive the previous owner's cleanup diagnostics.
+          verifyIdentity();
         }
+        signal.throwIfAborted();
       }
     }
     await pause(Math.min(2_000, 100 * 2 ** (attempt - 1)));

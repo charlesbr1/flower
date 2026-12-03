@@ -714,6 +714,34 @@ test("a failed sink factory retires the private attempt before returning its err
   assert.equal(released, true);
 });
 
+test("the owner sees a staging cleanup failure even after cancelling an export", async () => {
+  const api = client(async () => ok(fixture.after_move));
+  const cancel = new AbortController();
+  const failure = new Error("Cannot remove the provisional destination");
+  let published = false;
+  await assert.rejects(
+    api.exportSql("route", args, {
+      pageSize: 2,
+      signal: cancel.signal,
+      async begin() {
+        return {
+          async append() {
+            cancel.abort();
+          },
+          async publish() {
+            published = true;
+          },
+          async discard() {
+            throw failure;
+          },
+        };
+      },
+    }),
+    (error) => error === failure,
+  );
+  assert.equal(published, false);
+});
+
 test("ending an export from sink code retires its rows and reports the owning scope", async () => {
   for (const where of ["begin", "append", "discard"]) {
     const api = client(async () =>

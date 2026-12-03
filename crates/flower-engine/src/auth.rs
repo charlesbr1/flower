@@ -56,6 +56,7 @@ pub struct Authorized {
     module: String,
     definition: String,
     principal: Option<Principal>,
+    grant_until_ms: Option<u64>,
 }
 
 impl Authorized {
@@ -65,7 +66,14 @@ impl Authorized {
             module: module.to_string(),
             definition: definition.to_string(),
             principal: None,
+            grant_until_ms: None,
         }
+    }
+
+    /// Earliest explicit expiry of this grant, in Unix milliseconds. A page
+    /// keeps this deadline even when its hook must also be polled.
+    pub fn grant_until_ms(&self) -> Option<u64> {
+        self.grant_until_ms
     }
 
     /// The called module.
@@ -260,18 +268,20 @@ fn decide(
         // Unknown modules fail later, as unknown definitions do.
         _ => None,
     };
-    let (principal, reads_args, certificate) = match decided {
+    let (principal, reads_args, grant_until_ms, certificate) = match decided {
         Some((decided, certificate)) => (
             decided.principal,
             decided.reads_args,
+            decided.until.map(|until| until.ceil() as u64),
             certificate.map(Arc::new),
         ),
-        None => (presented.principal.cloned(), true, None),
+        None => (presented.principal.cloned(), true, None, None),
     };
     let authorized = Authorized {
         module: module.to_string(),
         definition,
         principal,
+        grant_until_ms,
     };
     check_precision(&authorized)?;
     if let Some((recall, revision, call)) = memo
@@ -354,7 +364,7 @@ fn run_hook(
         Err(error) => Err(error.failure),
     };
     let decision = decision.map_err(deny)?;
-    let decided = decode_decision(decision).map_err(|failure| {
+    let mut decided = decode_decision(decision).map_err(|failure| {
         fail(
             UNAUTHORIZED,
             format!(
@@ -377,6 +387,18 @@ fn run_hook(
         // The decision's own expiry bounds it like a declared instant.
         if let Some(until) = decided.until {
             session.declare_change(until)?;
+        }
+        if proof == PageProof::Live {
+            // Clock polling and an explicit authentication or policy expiry
+            // are independent constraints on delivery.
+            let next_change = session
+                .changes_at()
+                .filter(|at| *at > presented.timestamp_ms as f64);
+            decided.until = decided
+                .until
+                .into_iter()
+                .chain(next_change)
+                .reduce(f64::min);
         }
         let mut host = Host::new(read, &mut session, env);
         Some(crate::lane::observed(&mut host).map_err(Failure::from)?)

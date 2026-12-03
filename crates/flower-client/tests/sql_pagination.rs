@@ -888,3 +888,61 @@ async fn navigation_retires_pending_headers_and_repeated_gaps_keep_the_fallback(
     watch.cancel();
     assert!(!stream.open());
 }
+
+#[tokio::test(start_paused = true)]
+async fn empty_refusal_chunks_preserve_http_denial_and_allow_timeout_or_cancellation() {
+    use flower_client::CancellationToken;
+    use std::time::Duration;
+
+    const DIAGNOSTIC: &str = r#"{"ok":false,"code":"custom_denial","message":"scope denied"}"#;
+    for (count, cancel, expiry, expected) in [
+        (2, false, false, Some("custom_denial")),
+        (1024, false, false, Some("status 403")),
+        (8, false, true, Some("status 403")),
+        (8, true, false, None),
+    ] {
+        let (mut reply, body) = MockReply::event_stream("");
+        reply.status = 403;
+        for _ in 0..count {
+            body.push("");
+        }
+        body.push(DIAGNOSTIC);
+        drop(body);
+        let mock = MockTransport::scripted([reply]);
+        let pages = mock
+            .client()
+            .sql_pages::<Value>("d", "m", "f", &())
+            .unwrap();
+        let token = CancellationToken::new();
+        let mut view = pages
+            .watch(
+                2,
+                1,
+                WatchOptions {
+                    timeout: Some(Duration::from_secs(1)),
+                    cancel: Some(token.clone()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(matches!(view.next().await, PageState::Synchronizing));
+        // Poll the response first: the ready stream must yield for the competing action.
+        let interrupt = async {
+            if cancel {
+                token.cancel();
+            }
+            if expiry {
+                tokio::time::advance(Duration::from_secs(2)).await;
+            }
+        };
+        let (state, ()) = tokio::join!(biased; view.next(), interrupt);
+        match (state, expected) {
+            (PageState::Denied(err), Some(code)) => {
+                assert_eq!(err.code(), Some(code));
+                assert!(err.is_auth());
+            }
+            (PageState::Closed, None) => {}
+            (other, _) => panic!("unexpected refusal after {count} empty reads: {other:?}"),
+        }
+    }
+}

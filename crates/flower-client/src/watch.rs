@@ -34,6 +34,9 @@ use crate::transport::{ByteStream, Credentials};
 /// Bound on one buffered SSE event (field lines plus data) in bytes.
 /// Larger events are discarded and surface as one decode error.
 const MAX_EVENT_BYTES: usize = 16 * 1024 * 1024;
+// A refused request already has a usable status. Give up collecting optional
+// details if a custom transport repeatedly returns empty buffers without progress.
+const MAX_EMPTY_REFUSAL_READS: usize = 64;
 /// Consecutive gaps after which a stream stops asking for deltas.
 pub const MAX_GAPS: u32 = 3;
 
@@ -1294,8 +1297,18 @@ impl FlowerClient {
             let mut stream = response.body;
             let read = async {
                 let mut body = Vec::new();
+                let mut empty_reads = 0;
                 while let Some(chunk) = stream.next().await {
                     let chunk = chunk.ok()?;
+                    if chunk.is_empty() {
+                        empty_reads += 1;
+                        if empty_reads >= MAX_EMPTY_REFUSAL_READS {
+                            return None;
+                        }
+                        tokio::task::yield_now().await;
+                        continue;
+                    }
+                    empty_reads = 0;
                     if chunk.len() > MAX_EVENT_BYTES - body.len() {
                         return None;
                     }

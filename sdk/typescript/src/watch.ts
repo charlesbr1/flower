@@ -43,8 +43,8 @@ export function isWatchScopeChanged<E>(error: CallError<E>): boolean {
   return error.origin === "host" && error.status === 503 && error.code === "watch_scope_changed";
 }
 
-function snapshot<T>(text: string, reset: boolean): WatchSnapshot<T> {
-  const body = parseWireObject(text);
+function snapshot<T>(text: string, reset: boolean, onDeepValue?: () => void): WatchSnapshot<T> {
+  const body = parseWireObject(text, false, onDeepValue);
   if (!Object.hasOwn(body, "value")) throw new TypeError("Watch snapshot has no value");
   const history = watchHistory(body.history);
   return {
@@ -122,6 +122,12 @@ async function consume<T, E>(
     let baseline: WatchSnapshot<T> | undefined;
     let byteBound = 0;
     let history: WatchSnapshot<T>["history"];
+    let withinDepth = true;
+    const onDeepValue = deltas
+      ? () => {
+          withinDepth = false;
+        }
+      : undefined;
     for await (const frame of readEvents(response.body, signal)) {
       let update: WatchSnapshot<T>;
       try {
@@ -141,7 +147,8 @@ async function consume<T, E>(
             break;
           case "snapshot":
           case "reset":
-            update = snapshot<T>(frame.data, first || frame.type === "reset");
+            withinDepth = true;
+            update = snapshot<T>(frame.data, first || frame.type === "reset", onDeepValue);
             if (deltas) byteBound = Math.min(MAX_EVENT_BYTES, patchSizeBound(frame.data));
             break;
           default:
@@ -155,7 +162,7 @@ async function consume<T, E>(
         first = false;
         // The app may mutate every field of its callback argument. Keep exactly
         // one private tree on an identified delta stream and copy once at delivery.
-        baseline = deltas && update.id !== undefined ? update : undefined;
+        baseline = deltas && withinDepth && update.id !== undefined ? update : undefined;
         if (baseline) update = structuredClone(update);
       } catch (cause) {
         const error = invalidResponse(
@@ -242,17 +249,24 @@ export function unavailableCredentialsError(): CallError<never> {
   };
 }
 
+// A native dependent signal follows an abort even when a listener consumes
+// the source event. Request provides the same dependency on older Fetch hosts.
+export function dependentSignal(source: AbortSignal): AbortSignal {
+  return AbortSignal.any?.([source]) ?? new Request("data:,", { signal: source }).signal;
+}
+
 export function startWatch<T, E>(
   open: (signal: AbortSignal, deltas: boolean) => Promise<Response>,
   identity: AbortSignal,
   options: WatchOptions<T, E>,
   onAccessRefused?: () => void,
+  source: AbortSignal | null = options.signal ?? null,
 ): WatchSubscription<T> {
   let deltas = options.deltas === true;
   let latest: WatchSnapshot<T> | undefined;
   let observer: WatchOptions<T, E> | undefined = options;
   let connect: typeof open | undefined = open;
-  const external = options.signal;
+  const external = source && dependentSignal(source);
   const controller = new AbortController();
   const { signal } = controller;
 
@@ -267,10 +281,16 @@ export function startWatch<T, E>(
   }
 
   // Surface observer exceptions to the application, outside transport retry.
-  function notify(callback: (listener: WatchOptions<T, E>) => void) {
-    if (!observer) return;
+  function notify<Args extends unknown[]>(
+    select: (listener: WatchOptions<T, E>) => ((...args: Args) => void) | undefined,
+    ...args: Args
+  ) {
+    const listener = observer;
+    if (!listener) return;
     try {
-      callback(observer);
+      const callback = select(listener);
+      // Selecting a callback may itself cancel the watch or retire its owner.
+      if (observer === listener && callback != null) Reflect.apply(callback, listener, args);
     } catch (cause) {
       cancel();
       queueMicrotask(() => {
@@ -296,7 +316,7 @@ export function startWatch<T, E>(
             execution: "not_started",
             retryable: false,
           };
-      notify((listener) => listener.onError?.(error, false));
+      notify((listener) => listener.onError, error, false);
     }
     cancel();
   }
@@ -312,7 +332,12 @@ export function startWatch<T, E>(
       const abort = () => request.abort(signal.reason);
       signal.addEventListener("abort", abort, { once: true });
       try {
-        const response = await waitForHeaders(connect(request.signal, deltas), request);
+        // The fetcher receives a dependent signal. Its event handlers cannot
+        // intercept cancellation of the header wait or the SDK's body reader.
+        const response = await waitForHeaders(
+          connect(dependentSignal(request.signal), deltas),
+          request,
+        );
         if (request.signal.aborted) {
           void response?.body?.cancel().catch(() => {});
           throw request.signal.reason;
@@ -326,11 +351,11 @@ export function startWatch<T, E>(
           if (patched) gaps = 0;
           latest = update;
           delay = INITIAL_DELAY;
-          notify((listener) => listener.onSnapshot(update));
+          notify((listener) => listener.onSnapshot, update);
         });
         if ("gap" in result) {
           if (++gaps >= MAX_GAPS) deltas = false;
-          notify((listener) => listener.onError?.(result.gap, true));
+          notify((listener) => listener.onError, result.gap, true);
           continue; // Reopen immediately with fresh authorization and no private baseline.
         }
         error = result;
@@ -354,7 +379,7 @@ export function startWatch<T, E>(
       const retry = !revoked && (error.retryable || gatewayFailure);
       const hint = error.retryAfterMs ?? 0n;
       if (revoked) latest = undefined;
-      notify((listener) => listener.onError?.(error, retry));
+      notify((listener) => listener.onError, error, retry);
       if (!retry || signal.aborted) return;
       let remaining = hint > BigInt(delay) ? hint : BigInt(delay);
       // setTimeout accepts at most a signed 32-bit delay. Keep a longer server

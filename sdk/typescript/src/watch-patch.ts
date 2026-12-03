@@ -1,9 +1,8 @@
 import type { Json } from "./json.js";
-import { counter, parseWireObject, watchHistory } from "./protocol.js";
+import { counter, MAX_WATCH_VALUE_DEPTH, parseWireObject, watchHistory } from "./protocol.js";
 import type { WatchSnapshot } from "./watch.js";
 
 const MAX_OPERATIONS = 256;
-const MAX_VALUE_DEPTH = 128; // flower_sdk::value::MAX_VALUE_DEPTH.
 const MAX_PATH_BYTES = 16 * 1024;
 const MAX_TOTAL_PATH_BYTES = 64 * 1024;
 const utf8 = new TextEncoder();
@@ -30,7 +29,8 @@ function quotedBytes(text: string): number {
 // Recount only when accumulated wire charges reach the limit. Use bounded
 // string chunks and the existing tree instead of rendering another full view.
 export function materializedBytes(value: Json, depth = 0): number {
-  if (depth > MAX_VALUE_DEPTH) throw new TypeError("Watch result exceeds Flower's value depth");
+  if (depth > MAX_WATCH_VALUE_DEPTH)
+    throw new TypeError("Watch result exceeds Flower's value depth");
   if (typeof value === "string") return quotedBytes(value);
   if (value === null || typeof value !== "object") {
     return Object.is(value, -0) ? 2 : String(value).length;
@@ -55,7 +55,8 @@ export function materializedBytes(value: Json, depth = 0): number {
 // A replacement can join a valid path and a valid subtree at excessive depth.
 // Inspect only the inserted JSON. Existing branches keep their depth.
 function validateDepth(value: Json, depth: number) {
-  if (depth > MAX_VALUE_DEPTH) throw new TypeError("Watch result exceeds Flower's value depth");
+  if (depth > MAX_WATCH_VALUE_DEPTH)
+    throw new TypeError("Watch result exceeds Flower's value depth");
   if (value !== null && typeof value === "object") {
     for (const key in value) {
       if (Object.hasOwn(value, key))
@@ -153,7 +154,7 @@ export function applyWatchPatch<T>(
     }
 
     const segments = path.slice(1).split("/");
-    if (segments.length > MAX_VALUE_DEPTH)
+    if (segments.length > MAX_WATCH_VALUE_DEPTH)
       throw new TypeError("Watch path exceeds Flower's value depth");
     if (op !== "remove") validateDepth(operation.value, segments.length);
     let parent = value;

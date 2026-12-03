@@ -63,6 +63,8 @@ export type WriteResult<T, E> = CallResult<T, E> &
 
 type WireObject = Record<string, unknown>;
 
+export const MAX_WATCH_VALUE_DEPTH = 128; // flower_sdk::value::MAX_VALUE_DEPTH.
+
 // Retain the original token only for decoded metadata that needs it.
 const numberSources = new WeakMap<object, Map<string, string>>();
 
@@ -94,6 +96,7 @@ function captureFields(
   start: number,
   root = true,
   patch = false,
+  onDeepValue?: () => void,
 ): number {
   const boundary = /["[\]{},]/g;
   const nested = /["[\]{}]/g;
@@ -119,6 +122,17 @@ function captureFields(
         while (text.charCodeAt(valueStart) <= 32) valueStart++;
       }
     } else if (mark === "{" || mark === "[") {
+      // A container at the maximum value depth may be empty; its children
+      // would be too deep. Reuse this scan so an opted-in snapshot needs no
+      // additional traversal to decide whether it can seed a later patch.
+      if (onDeepValue && key === "value" && depth === MAX_WATCH_VALUE_DEPTH) {
+        let next = cursor;
+        while (text.charCodeAt(next) <= 32) next++;
+        if (text[next] !== (mark === "[" ? "]" : "}")) {
+          onDeepValue();
+          onDeepValue = undefined;
+        }
+      }
       // Each operation must have unambiguous fields (RFC 6902, Appendix A.13).
       if (patch && key === "patch" && depth === 1 && mark === "{") {
         cursor = captureFields(text, undefined, token.index, false);
@@ -160,7 +174,7 @@ export function hasUnpairedSurrogate(text: string): boolean {
   return /[\uD800-\uDFFF]/u.test(text);
 }
 
-export function parseWireObject(text: string, patch = false): WireObject {
+export function parseWireObject(text: string, patch = false, onDeepValue?: () => void): WireObject {
   const body = object(
     JSON.parse(text, (key, value: unknown) => {
       if (hasUnpairedSurrogate(key) || (typeof value === "string" && hasUnpairedSurrogate(value))) {
@@ -172,7 +186,7 @@ export function parseWireObject(text: string, patch = false): WireObject {
       return value;
     }),
   );
-  captureFields(text, body, text.indexOf("{"), true, patch);
+  captureFields(text, body, text.indexOf("{"), true, patch, onDeepValue);
   return body;
 }
 

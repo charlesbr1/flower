@@ -375,6 +375,7 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
     request: ReturnType<typeof body>,
     options: WatchOptions<T, E>,
     onAccessRefused?: () => void,
+    source: AbortSignal | null = options.signal ?? null,
   ) {
     // An offline watch can spend time opening local storage before dispatch.
     // Revalidate its captured credentials on that first request as well.
@@ -392,6 +393,7 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
       request.owner,
       options,
       onAccessRefused,
+      source,
     );
   }
 
@@ -406,12 +408,12 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
       const signal = options.signal;
       if (signal?.aborted || owner.aborted) return { latest: undefined, cancel() {} };
       const request = body(name, args);
-      return watchPayload<Q[K]["result"], Q[K]["errors"]>(request, {
-        deltas: options.deltas === true,
-        ...(signal && { signal }),
-        onSnapshot: (snapshot) => options.onSnapshot(snapshot),
-        onError: (error, reconnecting) => options.onError?.(error, reconnecting),
-      });
+      return watchPayload<Q[K]["result"], Q[K]["errors"]>(
+        request,
+        options,
+        undefined,
+        signal ?? null,
+      );
     },
     watchOffline<K extends Alias<Q>>(
       name: K,

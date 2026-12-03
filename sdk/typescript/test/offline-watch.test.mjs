@@ -474,6 +474,109 @@ test("a reconnect reset never reconfirms an in-flight value from the lost connec
   assert.deepEqual(store.entry.snapshot.value, []);
 });
 
+test("consuming the caller's abort event cannot leave an offline watch receiving frames", async (t) => {
+  const stop = new AbortController();
+  stop.signal.addEventListener("abort", (event) => event.stopImmediatePropagation());
+  const store = memoryStore();
+  const { states, events, subscription } = await observe(t, store, stop.signal);
+  stop.abort();
+  events.onSnapshot(snapshot("after cancellation"));
+  await settled();
+  assert.deepEqual(states, [{ kind: "empty" }]);
+  assert.equal(store.entry, undefined);
+  assert.equal(subscription.latest, undefined);
+});
+
+test("an offline observer getter that switches accounts cannot receive the earlier result or error", async (t) => {
+  for (const kind of ["onState", "onError", "denial", "onStorageError"]) {
+    const identity = new AbortController();
+    const store = memoryStore();
+    let stream;
+    let armed = false;
+    const seen = [];
+    const options = Object.defineProperty({ onState() {} }, kind === "denial" ? "onError" : kind, {
+      get() {
+        if (armed) {
+          armed = false;
+          identity.abort();
+        }
+        return (event) => seen.push(event);
+      },
+    });
+    const sub = startOfflineWatch(
+      "test",
+      "route",
+      identity.signal,
+      (observer) => {
+        stream = observer;
+        return { cancel() {}, latest: undefined };
+      },
+      options,
+      undefined,
+      store,
+    );
+    t.after(() => sub.cancel());
+    await settled();
+    armed = true;
+    if (kind === "denial") stream.onError({ kind: "authorization", status: 403 }, false);
+    else if (kind === "onError") stream.onError({ kind: "transport", retryable: true }, true);
+    else {
+      if (kind === "onStorageError")
+        store.save = async () => {
+          throw new Error("storage");
+        };
+      stream.onSnapshot(snapshot("before account switch"));
+    }
+    await settled();
+    assert.deepEqual(
+      seen.filter((event) => event.kind !== "empty"),
+      [],
+      kind,
+    );
+    assert.deepEqual(sub.latest, { kind: "empty" });
+  }
+});
+
+test("recovery on a lagging member cannot reconfirm a queued value from the lost connection", async (t) => {
+  const store = memoryStore();
+  const first = Promise.withResolvers();
+  const second = Promise.withResolvers();
+  const errorCheck = Promise.withResolvers();
+  const write = store.save.bind(store);
+  const check = store.ifCurrent.bind(store);
+  let checks = 0;
+  store.ifCurrent = async (...args) => {
+    if (++checks === 1) await errorCheck.promise;
+    return check(...args);
+  };
+  let calls = 0;
+  store.save = async (lease, entry) => {
+    calls++;
+    if (calls === 1) await first.promise;
+    if (calls === 2) await second.promise;
+    return write(lease, entry);
+  };
+  const { states, events, errors } = await observe(t, store);
+  events.onSnapshot({ ...snapshot("first connection", 8n), id: 1n });
+  events.onSnapshot({ ...snapshot("queued before gap", 9n), id: 2n, reset: false });
+  events.onError({ kind: "invalid-response", retryable: true }, true);
+  events.onSnapshot({ ...snapshot("fresh connection behind the local view", 7n), id: 1n });
+  first.resolve();
+  await settled();
+  assert.equal(calls, 2);
+  events.onSnapshot({ ...snapshot("caught up on fresh connection", 9n), id: 2n, reset: false });
+  second.resolve();
+  await settled();
+  errorCheck.resolve();
+  await settled();
+  assert.deepEqual(errors, []);
+  assert.deepEqual(
+    states.filter((state) => state.kind === "confirmed").map((state) => state.snapshot.value),
+    ["caught up on fresh connection"],
+  );
+  assert.equal(store.entry.snapshot.value, "caught up on fresh connection");
+});
+
 test("a fenced subscription drops server diagnostics even before its invalidation notice arrives", async (t) => {
   for (const error of [
     { kind: "business", status: 422, details: { stop: "private address" } },

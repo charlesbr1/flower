@@ -18,6 +18,7 @@ import {
 import type { CallError } from "./protocol.js";
 import {
   credentialsUnavailable,
+  dependentSignal,
   isWatchScopeChanged,
   unavailableCredentialsError,
   type WatchOptions,
@@ -99,9 +100,10 @@ export function startOfflineWatch<T, E>(
   identity: AbortSignal,
   subscribe: (options: WatchOptions<T, E>, onAccessRefused: () => void) => WatchSubscription<T>,
   options: Pick<OfflineWatchOptions<T, E>, "onState" | "onError" | "onStorageError">,
-  external?: AbortSignal,
+  callerSignal?: AbortSignal,
   store = offlineStore,
 ): OfflineSubscription<T> {
+  const external = callerSignal && dependentSignal(callerSignal);
   let active = true;
   let refused = false;
   let erasing: Promise<ErasureReceipt | undefined> | undefined;
@@ -139,9 +141,26 @@ export function startOfflineWatch<T, E>(
     external?.removeEventListener("abort", cancel);
   }
 
-  function notify(callback: () => void) {
+  function notify<Args extends unknown[]>(
+    select: () => ((...args: Args) => void) | undefined,
+    ...args: Args
+  ) {
     try {
-      callback();
+      // Selecting a callback can itself sign out or cancel a terminal handle.
+      // Use the exposed state as well because a refusal clears before reporting.
+      const state = handle.subscription.latest;
+      const wasActive = active;
+      const retired = identity.aborted;
+      const callback = select();
+      if (
+        callback &&
+        !external?.aborted &&
+        active === wasActive &&
+        identity.aborted === retired &&
+        handle.subscription.latest === state
+      ) {
+        Reflect.apply(callback, options, args);
+      }
     } catch (error) {
       cancel();
       queueMicrotask(() => {
@@ -158,7 +177,7 @@ export function startOfflineWatch<T, E>(
   function publish(state: OfflineView<T>) {
     latest = state;
     if (!active) handle.finish(state);
-    notify(() => options.onState(state));
+    notify(() => options.onState, state);
   }
 
   function clear() {
@@ -184,12 +203,12 @@ export function startOfflineWatch<T, E>(
       identity.reason === credentialsUnavailable &&
       handle.subscription.latest?.kind === "empty"
     ) {
-      notify(() => options.onError?.(unavailableCredentialsError(), false));
+      notify(() => options.onError, unavailableCredentialsError(), false);
     }
   }
 
   function storageError(error: unknown) {
-    if (active) notify(() => options.onStorageError?.(error));
+    if (active) notify(() => options.onStorageError, error);
   }
 
   function sameLiveSession() {
@@ -421,9 +440,9 @@ export function startOfflineWatch<T, E>(
         cancel();
         latest = { kind: "empty" };
         handle.finish(latest);
-        if (report) notify(() => options.onError?.(error, false));
+        if (report) notify(() => options.onError, error, false);
       }
-      if (active && allowed && receipt && options.onError) {
+      if (active && allowed && receipt && "onError" in options) {
         // Another tab can commit a logout without publishing a Web Storage
         // stamp. Check its durable fence while delivering the private body.
         try {
@@ -448,14 +467,14 @@ export function startOfflineWatch<T, E>(
       while (active && !refused && pendingError) {
         const event = pendingError;
         pendingError = undefined;
-        if (!options.onError && (connected || latest?.kind !== "confirmed")) continue;
+        if (!("onError" in options) && (connected || latest?.kind !== "confirmed")) continue;
         // A server error can carry personal fields too. Check the same lease
         // before passing it on, even if a cross-tab notice has been delayed.
         await deliver("stream", () => {
           if (baseline !== event.baseline) return;
           const state = latest;
           if (!connected && state?.kind === "confirmed") publish({ ...state, kind: "cached" });
-          if (active && !refused) notify(() => options.onError?.(event.error, event.reconnecting));
+          if (active && !refused) notify(() => options.onError, event.error, event.reconnecting);
         });
       }
     } finally {
@@ -468,12 +487,15 @@ export function startOfflineWatch<T, E>(
       if (!active || refused || streamEnded) return;
       // Preserve the last accepted ordering even if the next put fails or
       // IndexedDB is disabled. A reset may still switch to another history.
+      if (snapshot.reset) connected = false;
       if (superseded(snapshot, order)) return;
       rememberOrder(snapshot);
       received = true;
+      // A lagging member's reset can be superseded. Its first accepted update
+      // still fences writes and diagnostics queued by the previous connection.
+      if (!connected) baseline++;
       connected = true;
       // A coalesced reset still authorizes a history change for the next full value.
-      if (snapshot.reset) baseline++;
       resetBaseline ||= snapshot.reset;
       pending = { snapshot, confirmedAt: Date.now() };
       if (!writing) void flush();
@@ -505,18 +527,16 @@ export function startOfflineWatch<T, E>(
     // An empty first visit normally keeps streaming. Tell the application
     // when it must instead reopen explicitly under the current identity.
     if (!identity.aborted && !external?.aborted && handle.subscription.latest?.kind === "empty") {
-      notify(() =>
-        options.onError?.(
-          {
-            kind: "authorization",
-            code: "client_offline_view_changed",
-            message:
-              "The offline view changed while opening. Reopen it under the current identity.",
-            execution: "not_started",
-            retryable: false,
-          },
-          false,
-        ),
+      notify(
+        () => options.onError,
+        {
+          kind: "authorization",
+          code: "client_offline_view_changed",
+          message: "The offline view changed while opening. Reopen it under the current identity.",
+          execution: "not_started",
+          retryable: false,
+        },
+        false,
       );
     }
   }

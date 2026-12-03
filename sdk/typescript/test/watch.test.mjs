@@ -1173,3 +1173,130 @@ test("a patch cannot join a valid pointer and a valid subtree beyond Flower's ma
   assert.deepEqual(values, [1n, 2n, 4n]);
   assert.deepEqual(errors, [["Watch result exceeds Flower's value depth", true]]);
 });
+
+test("retiring the subscription while selecting a callback prevents its delivery", async (t) => {
+  for (const event of ["snapshot", "error"]) {
+    const source = stream();
+    const controller = new AbortController();
+    const called = [];
+    const watch = startWatch(async () => source.response, controller.signal, {
+      deltas: true,
+      get onSnapshot() {
+        if (event === "snapshot") controller.abort();
+        return (snapshot) => called.push(snapshot.value);
+      },
+      get onError() {
+        if (event === "error") controller.abort();
+        return (error) => called.push(error.code);
+      },
+    });
+    t.after(() => watch.cancel());
+    source.send(
+      event === "snapshot"
+        ? identified(1, '"retired"')
+        : 'event: error\ndata: {"code":"unauthorized","message":"retired"}\n\n',
+    );
+    await settled();
+    assert.deepEqual(called, [], event);
+    assert.equal(watch.latest, undefined);
+  }
+});
+
+test("aborting a shared application signal closes the watch even when another listener consumes the event", async (t) => {
+  const source = stream();
+  const controller = new AbortController();
+  controller.signal.addEventListener("abort", (event) => event.stopImmediatePropagation());
+  const seen = [];
+  let request;
+  const watch = startWatch(
+    async (signal) => {
+      request = signal;
+      return source.response;
+    },
+    new AbortController().signal,
+    {
+      signal: controller.signal,
+      deltas: true,
+      onSnapshot: (snapshot) => seen.push(snapshot.value),
+    },
+  );
+  t.after(() => watch.cancel());
+  source.send(identified(1, '"before"'));
+  await settled();
+  controller.abort();
+  assert.equal(request.aborted, true);
+  assert.equal(watch.latest, undefined);
+  await settled();
+  assert.equal(source.canceled, true);
+  assert.deepEqual(seen, ["before"]);
+});
+
+test("the client cancels its response reader independently of the fetcher's signal listeners", async (t) => {
+  const source = stream();
+  const values = [];
+  const watch = startWatch(
+    async (signal) => {
+      signal.addEventListener("abort", (event) => event.stopImmediatePropagation());
+      return source.response;
+    },
+    new AbortController().signal,
+    {
+      onSnapshot: (snapshot) => values.push(snapshot.value),
+    },
+  );
+  t.after(() => watch.cancel());
+  source.send(identified(9, '"visible"'));
+  await settled();
+  watch.cancel();
+  await settled();
+  assert.equal(source.canceled, true);
+  assert.deepEqual(values, ["visible"]);
+});
+
+test("the public watch keeps the callback receiver and suppresses a patch when its getter signs out", async (t) => {
+  const source = stream();
+  const app = createClient({
+    endpoint: "https://flower.test",
+    db: "db",
+    module: "test",
+    fetch: async () => source.response,
+  });
+  const values = [];
+  let retire = false;
+  const options = {
+    deltas: true,
+    get onSnapshot() {
+      if (retire) app.invalidateIdentity();
+      return function (snapshot) {
+        assert.equal(this, options);
+        values.push(snapshot.value);
+      };
+    },
+  };
+  const sub = app.watch("view", {}, options);
+  t.after(() => sub.cancel());
+  source.send(identified(1, '"initial"'));
+  await settled();
+  retire = true;
+  source.send(patch(2, 1, '[{"op":"replace","path":"","value":"retired"}]'));
+  await settled();
+  assert.deepEqual(values, ["initial"]);
+  assert.equal(sub.latest, undefined);
+});
+
+test("an overdeep full value cannot seed an otherwise shallow patch", async (t) => {
+  const sources = [stream(), stream()];
+  const { values, errors } = collectDeltaFrames(t, sources, ({ id }) => id);
+  const deep = `${"[".repeat(129)}0${"]".repeat(129)}`;
+  const atLimit = `${"[".repeat(128)}{   }${"]".repeat(128)}`;
+  sources[0].send(identified(1, deep));
+  sources[0].send(identified(2, atLimit));
+  sources[0].send(patch(3, 2, '[{"op":"replace","path":"","value":0}]'));
+  sources[0].send(identified(4, `{"other":0,"nested":${deep}}`));
+  sources[0].send(patch(5, 4, '[{"op":"replace","path":"/other","value":1}]'));
+  sources[1].send(identified(6, "null"));
+  await settled();
+  assert.deepEqual(values, [1n, 2n, 3n, 4n, 6n]);
+  assert.equal(errors.length, 1);
+  assert.equal(errors[0][1], true);
+});

@@ -1,15 +1,16 @@
 """Private PostgreSQL and Flower processes for the integration rehearsal."""
 
-from contextlib import contextmanager
 import json
 import os
-from pathlib import Path
 import secrets
 import shutil
 import socket
 import subprocess
 import tempfile
 import time
+from contextlib import contextmanager
+from pathlib import Path
+from unittest.mock import patch
 from urllib.request import urlopen
 
 
@@ -49,53 +50,64 @@ def postgres(logs):
             subprocess.run(ctl + ["-m", "fast", "stop"], check=True, stdout=subprocess.DEVNULL)
 
 
-def unused_port():
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
+class PrivateNode:
+    def __init__(self, binary, data, listener, log):
+        self.binary = binary
+        self.data = data
+        self.listener = listener
+        self.log = log
+        self.process = None
 
+    def start(self):
+        address = f"127.0.0.1:{self.listener.getsockname()[1]}"
+        fd = self.listener.fileno()
+        self.process = subprocess.Popen(
+            [self.binary, "serve", "--dir", self.data, "--bootstrap", "1", "--id", "1",
+             "--http", address, "--listen-fd", str(fd), "--raft", "127.0.0.1:0"],
+            pass_fds=(fd,), stdout=self.log, stderr=self.log)
+        deadline = time.monotonic() + 40
+        while time.monotonic() < deadline and self.process.poll() is None:
+            try:
+                with urlopen(f"http://{address}/health/ready", timeout=1) as response:
+                    if json.load(response)["ok"]:
+                        return
+            except OSError:
+                pass
+            time.sleep(.05)
+        raise RuntimeError(f"Flower failed to become ready; see {self.log.name}")
 
-def stop(process):
-    if process.poll() is None:
-        process.terminate()
-        try:
-            process.wait(15)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait()
+    def crash_and_restart(self):
+        self.process.kill()
+        self.process.wait(15)
+        self.start()
+
+    def stop(self):
+        self.listener.close()
+        if self.process is not None and self.process.poll() is None:
+            self.process.terminate()
+            try:
+                self.process.wait(15)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait()
 
 
 @contextmanager
 def flower_node(binary, wasm, logs):
-    with tempfile.TemporaryDirectory(prefix="flower-node-") as data:
-        port = unused_port()
-        raft = unused_port()
-        while raft == port:
-            raft = unused_port()
-        endpoint = f"http://127.0.0.1:{port}"
-        os.environ.update(FLOWER_URL=endpoint, FLOWER_TOKEN=secrets.token_urlsafe(),
-                          FLOWER_DB="deliveries", FLOWER_MODULE="delivery",
-                          FLOWER_WORKER_TOKEN=secrets.token_urlsafe())
-        env = dict(os.environ, FLOWER_ADMIN_TOKEN=os.environ["FLOWER_TOKEN"],
-                   FLOWER_ENDPOINT=endpoint)
-        with (logs / "flower.log").open("wb") as log:
-            node = subprocess.Popen([binary, "serve", "--dir", data, "--bootstrap", "1",
-                                     "--id", "1", "--http", f"127.0.0.1:{port}",
-                                     "--raft", f"127.0.0.1:{raft}"], env=env, stdout=log, stderr=log)
+    with tempfile.TemporaryDirectory(prefix="flower-node-") as data, socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        endpoint = f"http://127.0.0.1:{listener.getsockname()[1]}"
+        token = secrets.token_urlsafe()
+        with patch.dict(os.environ, FLOWER_URL=endpoint, FLOWER_ENDPOINT=endpoint,
+                        FLOWER_TOKEN=token, FLOWER_ADMIN_TOKEN=token, FLOWER_DB="deliveries",
+                        FLOWER_MODULE="delivery", FLOWER_WORKER_TOKEN=secrets.token_urlsafe()), \
+                (logs / "flower.log").open("wb") as log:
+            node = PrivateNode(binary, data, listener, log)
             try:
-                deadline = time.monotonic() + 40
-                while time.monotonic() < deadline and node.poll() is None:
-                    try:
-                        with urlopen(endpoint + "/health/ready", timeout=1) as response:
-                            if json.load(response)["ok"]:
-                                break
-                    except OSError:
-                        pass
-                    time.sleep(.05)
-                else:
-                    raise RuntimeError(f"Flower failed to become ready; see {logs}/flower.log")
+                node.start()
                 subprocess.run([binary, "deploy", "--db", "deliveries", "--module", "delivery",
-                                "--wasm", wasm], env=env, check=True, stdout=log, stderr=log)
+                                "--wasm", wasm], check=True, stdout=log, stderr=log)
                 yield node
             finally:
-                stop(node)
+                node.stop()

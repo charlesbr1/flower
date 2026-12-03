@@ -39,6 +39,12 @@ pub(super) fn mark(
         ));
     }
     state.phase(&["current"])?;
+    if state.adoption.is_empty() {
+        return Err(fail(
+            "UNBOUND_ADOPTION",
+            "New decisions require a bound PostgreSQL recipient",
+        ));
+    }
     if Plans::get(ctx, &id)?.is_none() {
         return Err(fail(
             "UNKNOWN_DELIVERY",
@@ -53,16 +59,25 @@ pub(super) fn mark(
     };
     state.next_decision()?;
     store_receipt(ctx, &receipt)?;
-    EVENTS.enqueue(ctx, &receipt, &EnqueueOptions::default())?;
     state.save(ctx)?;
-    Ok(receipt)
+    let event = DeliveryEvent {
+        adoption: state.adoption,
+        receipt,
+    };
+    EVENTS.enqueue(ctx, &event, &EnqueueOptions::default())?;
+    Ok(event.receipt)
 }
 
 /// Copy the previous writer's ledger after its PG write path has fenced.
 /// Replaying a verified prefix is harmless. Within a delivery the operator
 /// sends versions in order; one immutable command maps to exactly one result.
 #[mutation(name = "import_receipts", http)]
-pub(super) fn import_receipts(ctx: &mut MutationCtx<'_, '_>, receipts: Vec<Receipt>) -> Result<()> {
+pub(super) fn import_receipts(
+    ctx: &mut MutationCtx<'_, '_>,
+    generation: String,
+    adoption: String,
+    receipts: Vec<Receipt>,
+) -> Result<()> {
     let mut state = State::load(ctx)?;
     if state.authority != "postgres" {
         return Err(fail(
@@ -70,6 +85,16 @@ pub(super) fn import_receipts(ctx: &mut MutationCtx<'_, '_>, receipts: Vec<Recei
             "Prior-owner receipts may be loaded only before adoption",
         ));
     }
+    state.check(&generation)?;
+    // A previous operator can have fenced PostgreSQL just before a source
+    // outage invalidated this generation. Bind its original identity before
+    // rebuild replaces the generation. Only a complete plan accepts receipts.
+    if receipts.is_empty() {
+        state.phase(&["pruning", "copy", "catchup", "current", "invalid"])?;
+    } else {
+        state.phase(&["current"])?;
+    }
+    state.bind_adoption(adoption)?;
     if receipts.len() > BATCH as usize {
         return Err(fail("LIMIT", "Receipt batch exceeds 64 rows"));
     }
@@ -97,23 +122,16 @@ pub(super) fn import_receipts(ctx: &mut MutationCtx<'_, '_>, receipts: Vec<Recei
     state.save(ctx)
 }
 
-fn transition(
+fn next_authority(
     ctx: &mut MutationCtx<'_, '_>,
     generation: String,
     epoch: u32,
-    position: Option<String>,
     from: &str,
     to: &str,
-) -> Result<()> {
+) -> Result<State> {
     let mut state = State::load(ctx)?;
     state.check(&generation)?;
     state.phase(&["current"])?;
-    if position.is_some_and(|p| p != state.position) {
-        return Err(fail(
-            "STALE_CHECKPOINT",
-            "Planning advanced beyond the requested fence",
-        ));
-    }
     if state.authority != from || state.epoch != epoch {
         return Err(fail(
             "STALE_AUTHORITY",
@@ -122,12 +140,19 @@ fn transition(
     }
     state.authority = to.into();
     state.epoch += 1;
-    state.save(ctx)
+    Ok(state)
 }
 
 #[mutation(name = "enable", http)]
-pub(super) fn enable(ctx: &mut MutationCtx<'_, '_>, generation: String, epoch: u32) -> Result<()> {
-    transition(ctx, generation, epoch, None, "postgres", "flower")
+pub(super) fn enable(
+    ctx: &mut MutationCtx<'_, '_>,
+    generation: String,
+    epoch: u32,
+    adoption: String,
+) -> Result<()> {
+    let mut state = next_authority(ctx, generation, epoch, "postgres", "flower")?;
+    state.bind_adoption(adoption)?;
+    state.save(ctx)
 }
 
 #[mutation(name = "fence", http)]
@@ -137,12 +162,19 @@ pub(super) fn fence(
     epoch: u32,
     position: String,
 ) -> Result<()> {
-    transition(ctx, generation, epoch, Some(position), "flower", "fenced")
+    let state = next_authority(ctx, generation, epoch, "flower", "fenced")?;
+    if state.position != position {
+        return Err(fail(
+            "STALE_CHECKPOINT",
+            "Planning advanced beyond the requested fence",
+        ));
+    }
+    state.save(ctx)
 }
 
 #[mutation(name = "retire", http)]
 pub(super) fn retire(ctx: &mut MutationCtx<'_, '_>, generation: String, epoch: u32) -> Result<()> {
-    transition(ctx, generation, epoch, None, "fenced", "retired")
+    next_authority(ctx, generation, epoch, "fenced", "retired")?.save(ctx)
 }
 
 #[derive(Clone, FlowerType)]

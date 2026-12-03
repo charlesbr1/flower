@@ -28,7 +28,7 @@ pub(super) fn begin(
     state.check_source_open()?;
     state.check(&previous)?;
     check_id(&generation, 256)?;
-    if generation == previous || source.is_empty() || source.len() > 4096 {
+    if generation == previous || source.is_empty() || source.len() > 4096 || source.contains('\0') {
         return Err(fail(
             "INVALID_GENERATION",
             "Use a fresh generation and a stable source identity",
@@ -125,7 +125,17 @@ pub(super) fn copy(
         return Err(fail("LIMIT", "Copy batch exceeds 64 rows"));
     }
     for row in rows {
-        row.store(ctx)?;
+        row.validate()?;
+        match Plans::get(ctx, &row.id)? {
+            Some(prior) if prior != row => {
+                return Err(fail(
+                    "SNAPSHOT_CONFLICT",
+                    "Conflicting values for one key in the same snapshot; rebuild the generation",
+                ));
+            }
+            Some(_) => (),
+            None => Plans::set(ctx, &row.id, &row)?,
+        }
     }
     Ok(())
 }
@@ -136,15 +146,6 @@ pub(super) fn copied(ctx: &mut MutationCtx<'_, '_>, generation: String) -> Resul
     state.check(&generation)?;
     state.phase(&["copy", "catchup"])?;
     state.phase = "catchup".into();
-    state.save(ctx)
-}
-
-#[mutation(name = "publish", http)]
-pub(super) fn publish(ctx: &mut MutationCtx<'_, '_>, generation: String) -> Result<()> {
-    let mut state = State::load(ctx)?;
-    state.check(&generation)?;
-    state.phase(&["catchup", "current"])?;
-    state.phase = "current".into();
     state.save(ctx)
 }
 
@@ -238,43 +239,105 @@ impl Change {
     }
 }
 
-#[mutation(name = "apply", http)]
-pub(super) fn apply(
-    ctx: &mut MutationCtx<'_, '_>,
+/// A source transaction, including an explicit predecessor. The bootstrap
+/// marker is an ordinary committed transaction on this same stream.
+#[derive(Clone, FlowerType)]
+pub(super) struct Transaction {
     generation: String,
     previous: String,
     position: String,
     changes: Vec<Change>,
-) -> Result<()> {
-    let mut state = State::load(ctx)?;
-    state.check(&generation)?;
-    state.check_source_open()?;
-    state.phase(&["catchup", "current"])?;
-    if changes.len() > BATCH as usize || lsn(&previous)? >= lsn(&position)? {
-        return Err(fail(
-            "INVALID_TRANSACTION",
-            "Expected at most 64 changes and an advancing commit position",
-        ));
+}
+
+impl Transaction {
+    fn check(&self, state: &State, publish: bool) -> Result<()> {
+        state.check(&self.generation)?;
+        state.check_source_open()?;
+        if publish {
+            state.phase(&["catchup"])?;
+        } else {
+            state.phase(&["catchup", "current"])?;
+        }
+        if self.changes.len() > BATCH as usize || lsn(&self.previous)? >= lsn(&self.position)? {
+            return Err(fail(
+                "INVALID_TRANSACTION",
+                "Expected at most 64 changes and an advancing commit position",
+            ));
+        }
+        // A matching end alone cannot authenticate a different payload. On
+        // a lost reply the connector reads the committed position before
+        // decoding again; a stale request never acknowledges an unseen effect.
+        if self.previous != state.position {
+            return Err(fail(
+                "STALE_CHECKPOINT",
+                "Read the target checkpoint before replaying this transaction",
+            ));
+        }
+        Ok(())
     }
-    if state.position == position {
-        return Ok(());
+
+    fn commit(self, ctx: &mut MutationCtx<'_, '_>, publish: bool) -> Result<()> {
+        let mut state = State::load(ctx)?;
+        self.check(&state, publish)?;
+        for change in self.changes {
+            change.execute(ctx)?;
+        }
+        state.position = self.position;
+        if publish {
+            state.phase = "current".into();
+        }
+        state.save(ctx)
     }
-    if state.position != previous {
-        return Err(fail(
-            "STALE_CHECKPOINT",
-            "Read the target checkpoint before replaying this transaction",
-        ));
-    }
-    for change in changes {
-        change.execute(ctx)?;
-    }
-    state.position = position;
-    state.save(ctx)
+}
+
+#[mutation(name = "apply", http, bare_arg)]
+pub(super) fn apply(ctx: &mut MutationCtx<'_, '_>, transaction: Transaction) -> Result<()> {
+    transaction.commit(ctx, false)
+}
+
+#[mutation(name = "publish", http, bare_arg)]
+pub(super) fn publish(ctx: &mut MutationCtx<'_, '_>, transaction: Transaction) -> Result<()> {
+    transaction.commit(ctx, true)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_a_new_commit_at_the_matching_boundary_can_publish() {
+        let mut state = State {
+            generation: "A".into(),
+            position: "0/2".into(),
+            phase: "catchup".into(),
+            ..State::default()
+        };
+        let mut marker = Transaction {
+            generation: "A".into(),
+            previous: "0/2".into(),
+            position: "0/3".into(),
+            changes: vec![],
+        };
+        assert!(marker.check(&state, true).is_ok());
+        state.phase = "copy".into();
+        assert_eq!(marker.check(&state, true).unwrap_err().code, "WRONG_PHASE");
+        state.phase = "catchup".into();
+        marker.generation = "abandoned".into();
+        assert_eq!(
+            marker.check(&state, true).unwrap_err().code,
+            "STALE_GENERATION"
+        );
+        marker.generation = "A".into();
+        state.position = "0/3".into();
+        for publish in [true, false] {
+            assert_eq!(
+                marker.check(&state, publish).unwrap_err().code,
+                "STALE_CHECKPOINT"
+            );
+        }
+        state.authority = "fenced".into();
+        assert_eq!(marker.check(&state, true).unwrap_err().code, "FENCED");
+    }
+
     #[test]
     fn exact_postgres_values() {
         assert_eq!(lsn("FFFFFFFF/FFFFFFFF").unwrap(), u64::MAX);

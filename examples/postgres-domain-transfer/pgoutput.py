@@ -108,6 +108,11 @@ class Transactions:
                 raise SchemaMismatch("invalid pgoutput commit position")
             changes, self.changes = self.changes, None
             return end, changes, self.at_marker, self.bytes
+        elif tag == b"O":
+            # pgoutput can forward an update originally applied by a PG
+            # subscriber. The local commit LSN still orders and identifies it.
+            r.take(8)
+            r.string()
         elif tag == b"R":
             oid, schema, table = r.number("I"), r.string(), r.string()
             identity = r.one()
@@ -137,6 +142,10 @@ class Transactions:
                 values = tuple_data(r)
                 if not values.get("id"):
                     raise SchemaMismatch("new primary key is missing")
+                # pgoutput v1 supplies every non-TOASTed new column even for
+                # updates. An omitted or NULL bigint is never an unchanged value.
+                if values.get("stops") is None:
+                    raise SchemaMismatch("new tuple is missing its non-null bigint")
                 if tag == b"I" and len(values) != len(COLUMNS):
                     raise SchemaMismatch("missing value in inserted row")
                 if old_id is not None and old_id != values["id"]:

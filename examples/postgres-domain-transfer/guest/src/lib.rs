@@ -25,6 +25,9 @@ struct State {
     phase: String,
     reason: String,
     authority: String,
+    /// Immutable recipient binding, including across planning rebuilds.
+    #[flower(default)]
+    adoption: String,
     epoch: u32,
     serial: u32,
 }
@@ -39,6 +42,7 @@ impl Default for State {
             phase: "empty".into(),
             reason: String::new(),
             authority: "postgres".into(),
+            adoption: String::new(),
             epoch: 0,
             serial: 0,
         }
@@ -68,7 +72,7 @@ impl State {
         if self.authority == "fenced" || self.authority == "retired" {
             return Err(fail(
                 "FENCED",
-                "Planning reads are frozen at the handback boundary",
+                "Planning writes are fenced at the handback boundary",
             ));
         }
         Ok(())
@@ -84,6 +88,23 @@ impl State {
         Ok(())
     }
 
+    fn bind_adoption(&mut self, adoption: String) -> Result<()> {
+        check_id(&adoption, 256)?;
+        let expected = if self.adoption.is_empty() {
+            &self.generation
+        } else {
+            &self.adoption
+        };
+        if expected != &adoption {
+            return Err(fail(
+                "WRONG_ADOPTION",
+                "The first adoption must match this generation; later calls must match its original binding",
+            ));
+        }
+        self.adoption = adoption;
+        Ok(())
+    }
+
     fn next_decision(&mut self) -> Result<()> {
         self.serial = self
             .serial
@@ -93,7 +114,7 @@ impl State {
     }
 }
 
-#[derive(Clone, Debug, FlowerType)]
+#[derive(Clone, Debug, PartialEq, FlowerType)]
 struct Plan {
     id: String,
     route: Option<String>,
@@ -116,7 +137,13 @@ struct Decisions;
 #[collection(name = "commands", key = String, value = Receipt)]
 struct Commands;
 
-static EVENTS: TypedQueue<Receipt> = TypedQueue::new("delivery_events");
+#[derive(Clone, FlowerType)]
+struct DeliveryEvent {
+    adoption: String,
+    receipt: Receipt,
+}
+
+static EVENTS: TypedQueue<DeliveryEvent> = TypedQueue::new("delivery_events");
 
 fn check_id(id: &str, max_bytes: usize) -> Result<()> {
     if id.is_empty() || id.len() > max_bytes || id.contains('\0') {
@@ -181,3 +208,90 @@ static PARTS: &[&dyn Component] = &[
 
 static APP: App = App::new(PARTS);
 flower_sdk::export!(APP);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flower_sdk::abi::{InvocationKind, invoke_native};
+    use flower_sdk::auth::AUTHORIZE;
+
+    fn authorized(method: &str, subject: Option<&str>) -> bool {
+        let principal = subject
+            .map(|subject| {
+                Principal::new(subject.to_string(), None, None)
+                    .unwrap()
+                    .encode()
+                    .unwrap()
+            })
+            .unwrap_or(Value::Null);
+        let request = Value::Object(
+            [
+                ("method".into(), Value::from(method)),
+                ("args".into(), Value::Null),
+                ("credentials".into(), Value::Null),
+                ("principal".into(), principal),
+            ]
+            .into(),
+        );
+        let input = Value::Array(vec![Value::from(AUTHORIZE), request])
+            .encode_binary()
+            .unwrap();
+        let reply = invoke_native(&APP, InvocationKind::Query as u32, &input);
+        let Value::Array(envelope) = Value::decode_binary(&reply).unwrap() else {
+            panic!("Expected an authorization response envelope")
+        };
+        match &envelope[0] {
+            Value::String(tag) if tag == "ok" => true,
+            Value::String(tag) if tag == "error" => false,
+            invalid => panic!("Unexpected authorization status: {invalid:?}"),
+        }
+    }
+
+    #[test]
+    fn administrative_methods_and_delivery_have_separate_roles() {
+        for method in [
+            "begin",
+            "copy",
+            "copied",
+            "publish",
+            "apply",
+            "invalidate",
+            "prune",
+            "import_receipts",
+            "enable",
+            "fence",
+            "retire",
+            "status",
+            "rows",
+            "receipts",
+        ] {
+            assert!(authorized(method, Some("operator")), "{method}");
+            assert!(!authorized(method, Some("delivery")), "{method}");
+            assert!(!authorized(method, None), "{method}");
+        }
+        assert!(authorized("mark", Some("delivery")));
+        assert!(!authorized("mark", Some("operator")));
+        assert!(!authorized("mark", None));
+    }
+
+    #[test]
+    fn adoption_is_immutable_across_seeding_and_activation() {
+        let mut state = State {
+            generation: "original".into(),
+            ..State::default()
+        };
+        assert_eq!(
+            state.bind_adoption("unrelated".into()).unwrap_err().code,
+            "WRONG_ADOPTION"
+        );
+        assert!(state.adoption.is_empty());
+        state.bind_adoption("original".into()).unwrap();
+        state.generation = "rebuilt".into();
+        state.bind_adoption("original".into()).unwrap();
+        assert_eq!(
+            state.bind_adoption("rebuilt".into()).unwrap_err().code,
+            "WRONG_ADOPTION"
+        );
+        assert_eq!(state.adoption, "original");
+    }
+}

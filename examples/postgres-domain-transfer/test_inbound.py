@@ -1,0 +1,198 @@
+"""Private PostgreSQL/Flower regression for source history and snapshot acquisition."""
+
+import os
+import tempfile
+import time
+import unittest
+from contextlib import closing
+from pathlib import Path
+from unittest.mock import patch
+
+import inbound
+import outbound
+import psycopg2
+from flower import Flower
+from processes import flower_node, postgres
+from rehearsal import provision
+
+
+class SourceBoundaryTest(unittest.TestCase):
+    def test_rejects_non_durable_primary(self):
+        for setting in ("fsync", "full_page_writes"):
+            with self.subTest(setting=setting), tempfile.TemporaryDirectory() as name, \
+                    postgres(Path(name)) as dsn, closing(inbound._session(dsn)) as conn, conn.cursor() as cur:
+                cur.execute(f"ALTER SYSTEM SET {setting} TO off")
+                cur.execute("SELECT pg_reload_conf()")
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    cur.execute("SELECT current_setting(%s)", (setting,))
+                    if cur.fetchone()[0] == "off":
+                        break
+                    time.sleep(.01)
+                else:
+                    self.fail(f"postmaster did not reload {setting}")
+                with self.assertRaisesRegex(inbound.UnsafeSource, setting):
+                    inbound._source(cur)
+
+    def test_marker_overrides_only_asynchronous_commit(self):
+        with tempfile.TemporaryDirectory() as name, postgres(Path(name)) as dsn, \
+                closing(inbound._session(dsn)) as conn, conn.cursor() as cur:
+            cur.execute("SET synchronous_commit=off")
+            inbound.emit_marker(cur)
+            marker_lsn, override = cur.fetchone()
+            self.assertEqual(override, "on")
+            cur.execute("SELECT pg_current_wal_flush_lsn() >= %s::pg_lsn, current_setting('synchronous_commit')",
+                        (marker_lsn,))
+            self.assertEqual(cur.fetchone(), (True, "off"))
+            conn.autocommit = False
+            for mode in ("off", "remote_apply"):
+                with conn:
+                    cur.execute("SELECT set_config('synchronous_commit',%s,true)", (mode,))
+                    inbound.emit_marker(cur)
+                    cur.execute("SHOW synchronous_commit")
+                    self.assertEqual(cur.fetchone()[0], "on" if mode == "off" else mode)
+
+    def test_copy_catchup_and_history_boundaries(self):
+        target = Path(os.environ.get("CARGO_TARGET_DIR", Path(__file__).resolve().parents[2] / "target"))
+        node = target / "release/cargo-flower"
+        wasm = target / "wasm32-unknown-unknown/release/delivery_transfer.wasm"
+        with tempfile.TemporaryDirectory() as name:
+            logs = Path(name)
+            with postgres(logs) as dsn, flower_node(node, wasm, logs):
+                db = provision(dsn)
+                # The profile must still deliver UTF-8 bytes to pgoutput if the
+                # operator's environment normally requests a different encoding.
+                reader = psycopg2.extensions.make_dsn(db.operator, client_encoding="LATIN1")
+                flower = Flower()
+                self.addCleanup(flower.close)
+                with closing(inbound._session(dsn)) as conn, conn.cursor() as cur:
+                    cur.execute("INSERT INTO public.route_plan VALUES ('before',NULL,0)")
+                    self.check_orphan(reader, flower)
+                    self.check_truncate(reader, flower, cur)
+                    self.check_origin(reader, flower, cur)
+                    self.check_wrong_endpoint(dsn, reader, flower, logs)
+                    self.check_replica_ddl(dsn, reader, flower, cur)
+                    self.check_slot_acquisition(reader, flower, cur)
+                    self.check_legacy_adoption_rebuild(reader, flower, cur)
+
+    def check_orphan(self, reader, flower):
+        def stop(event, info):
+            if event == "snapshot_exported":
+                raise ConnectionError("snapshot owner disconnected before target begin")
+        with self.assertRaises(ConnectionError):
+            inbound.bootstrap(reader, flower, hook=stop)
+        self.assertEqual(flower.query("status")["phase"], "empty")
+        state = inbound.status(reader, flower)
+        self.assertEqual(state["transfer_state"], "orphan_slot")
+        with self.assertRaisesRegex(inbound.HistoryLost, "already exists"):
+            inbound.bootstrap(reader, flower)
+
+    def check_truncate(self, reader, flower, cur):
+        def truncate(event, info):
+            if event == "snapshot_exported":
+                cur.execute("SET lock_timeout='2s'")
+                cur.execute("TRUNCATE public.route_plan")
+                cur.execute("INSERT INTO public.route_plan VALUES ('after','café',1)")
+        # No first session may pin the relation while snapshot creation or a
+        # second session waits. The old snapshot cannot be published, even if
+        # the truncated table already appears empty to the copy transaction.
+        with self.assertRaisesRegex(inbound.RebuildRequired, "TRUNCATE"):
+            inbound.rebuild(reader, flower, hook=truncate)
+        self.assertEqual(flower.query("status")["phase"], "invalid")
+        result = inbound.rebuild(reader, flower)
+        self.assertEqual(result["copy_rows"], 1)
+        cur.execute("COMMENT ON COLUMN public.route_plan.route IS 'Route assigned by the planner'")
+        self.assertTrue(inbound.status(reader, flower)["current"])
+
+    def check_origin(self, reader, flower, cur):
+        conn = cur.connection
+        cur.execute("SELECT pg_replication_origin_create('route_feed')")
+        cur.execute("SELECT pg_replication_origin_session_setup('route_feed')")
+        conn.autocommit = False
+        with conn:
+            cur.execute("SELECT pg_replication_origin_xact_setup('0/1234',now())")
+            cur.execute("INSERT INTO public.route_plan VALUES ('star★','Tokyo 🚉',9223372036854775807)")
+        conn.autocommit = True
+        cur.execute("SELECT pg_replication_origin_session_reset()")
+        applied = inbound.resume(reader, flower)
+        self.assertEqual(applied["changes"], 1)
+        state = flower.query("status")
+        bound = {key: state[key] for key in ("generation", "position", "serial")}
+        page = flower.query("rows", dict(bound, after=None, limit=32))
+        self.assertEqual({(r["id"], r["route"], r["stops"]) for r in page["items"]},
+                         {("after", "café", "1"), ("star★", "Tokyo 🚉", "9223372036854775807")})
+
+    def check_wrong_endpoint(self, dsn, reader, flower, logs):
+        before = flower.query("status")
+        # A second cluster with the same database name has a different system
+        # identifier. Even absence of the profile on it must leave the original
+        # generation usable and its replication slot intact.
+        alternate_logs = logs / "other"
+        alternate_logs.mkdir()
+        with postgres(alternate_logs) as other:
+            with self.assertRaises(inbound.DifferentSource):
+                inbound.resume(other, flower)
+            with (closing(inbound._session(dsn)) as conn, conn.cursor() as cur,
+                  closing(inbound._replication(other)) as repl, repl.cursor() as sender,
+                  self.assertRaises(inbound.DifferentSource)):
+                inbound._check_sender(sender, inbound._schema(cur))
+        self.assertEqual(flower.query("status"), before)
+        self.assertTrue(inbound.status(reader, flower)["current"])
+
+    def check_replica_ddl(self, dsn, reader, flower, cur):
+        cur.execute("SET session_replication_role=replica")
+        try:
+            cur.execute("ALTER TABLE public.route_plan ALTER COLUMN stops TYPE bigint USING (-stops)")
+        finally:
+            cur.execute("RESET session_replication_role")
+        with self.assertRaisesRegex(inbound.SchemaMismatch, "schema or publication changed"):
+            inbound.resume(reader, flower)
+        self.assertEqual(flower.query("status")["phase"], "invalid")
+        inbound.rebuild(reader, flower)
+        self.assertEqual(self.flower_stops(flower), "-1")
+
+        # Upgrading origin-only hooks must invalidate unverifiable history. A
+        # second setup with intact hooks must preserve the recovered generation.
+        cur.execute("ALTER EVENT TRIGGER flower_plan_ddl ENABLE")
+        self.assertEqual(inbound.status(reader, flower)["transfer_state"], "SchemaMismatch")
+        outbound.setup(dsn)
+        with self.assertRaisesRegex(inbound.SchemaMismatch, "schema or publication changed"):
+            inbound.resume(reader, flower)
+        inbound.rebuild(reader, flower)
+        outbound.setup(dsn)
+        self.assertTrue(inbound.status(reader, flower)["current"])
+
+    def check_slot_acquisition(self, reader, flower, cur):
+        cur.execute("UPDATE public.route_plan SET stops=22 WHERE id='after'")
+        original = inbound._check_sender
+
+        def advance_slot(rep, catalog):
+            original(rep, catalog)
+            cur.execute("SELECT * FROM pg_replication_slot_advance(%s,pg_current_wal_flush_lsn())",
+                        (inbound._slot(catalog.database_oid),))
+
+        with (patch.object(inbound, "_check_sender", advance_slot),
+              self.assertRaisesRegex(inbound.HistoryLost, "ahead of durable target")):
+            inbound.resume(reader, flower)
+        self.assertEqual(flower.query("status")["phase"], "invalid")
+        inbound.rebuild(reader, flower)
+        self.assertEqual(self.flower_stops(flower), "22")
+
+    def check_legacy_adoption_rebuild(self, reader, flower, cur):
+        state = flower.query("status")
+        self.assertEqual(state["adoption"], "")
+        cur.execute("UPDATE delivery_bridge.control SET phase='adopting',adoption=%s", (state["generation"],))
+        cur.execute("TRUNCATE public.route_plan")
+        with self.assertRaisesRegex(inbound.RebuildRequired, "TRUNCATE"):
+            inbound.resume(reader, flower)
+        inbound.rebuild(reader, flower)
+        after = flower.query("status")
+        self.assertNotEqual(after["generation"], state["generation"])
+        self.assertEqual(after["adoption"], state["generation"])
+        self.assertTrue(inbound.status(reader, flower)["current"])
+
+    def flower_stops(self, flower):
+        state = flower.query("status")
+        bound = {key: state[key] for key in ("generation", "position", "serial")}
+        rows = flower.query("rows", dict(bound, after=None, limit=32))["items"]
+        return next(r["stops"] for r in rows if r["id"] == "after")

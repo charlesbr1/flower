@@ -50,13 +50,16 @@ uv venv --python 3.13 /tmp/flower-transfer-venv
 uv pip install -r requirements.txt
 ```
 
-Use a UTF-8 PostgreSQL 17 database with `wal_level=logical`, an available replication slot and WAL sender, and a finite `max_slot_wal_keep_size` (64 MB in the rehearsal). Configure `PG_DSN` with a libpq connection string. Use TLS and the appropriate certificate configuration for remote connections. Run `setup` once as a PostgreSQL superuser to install the publication, group roles and two DDL event triggers. The inbound guide details the publication, source history, schema change guard and replication privileges.
+Use a UTF-8 PostgreSQL 17 database with `wal_level=logical`, an available replication slot and WAL sender, and a finite `max_slot_wal_keep_size` (64 MB in the rehearsal). Set libpq connection strings for the installer, transfer operator, planner, delivery client and recipient. Use TLS and the appropriate certificate configuration for remote connections. The installer needs superuser privileges for the DDL event triggers.
 
 ```sh
-python outbound.py setup
-psql "$PG_DSN" -v ON_ERROR_STOP=1 -c \
+PG_DSN="$INSTALLER_DSN" python outbound.py setup
+psql "$INSTALLER_DSN" -X -v ON_ERROR_STOP=1 --single-transaction -f operator.sql
+export PG_DSN="$OPERATOR_DSN"
+
+psql "$PLANNER_DSN" -v ON_ERROR_STOP=1 -c \
   "INSERT INTO public.route_plan(id,route,stops) VALUES ('parcel-7','west',9007199254740993)"
-python outbound.py pg-deliver first-arrival parcel-7
+PG_DSN="$CLIENT_DSN" python outbound.py pg-deliver first-arrival parcel-7
 python inbound.py bootstrap
 python inbound.py status
 python outbound.py adopt
@@ -66,20 +69,27 @@ python flower.py inspection-confirmation parcel-7
 
 The two submissions of `first-arrival` return the same version. The second distinct command advances that delivery's version. The application never hands the Flower admin credential to end users. The trusted gateway supplies subject `delivery` for `mark`; the operator uses subject `operator` for transfer controls and exports. The server verifies the gateway bearer token before accepting an asserted principal.
 
-Give separate database logins membership in the installed NOLOGIN roles. `delivery_planner` can write the published plan. `delivery_client` can execute `delivery_bridge.mark` and read the exit projection. `delivery_worker` can execute `delivery_bridge.apply_event`. Leave direct DML on the receipt, effect, staging and authority tables to the operator. Provision a separate Flower worker token via `FLOWER_WORKER_TOKEN` on the server. The worker process can use it in `FLOWER_TOKEN` instead of the gateway credential.
+Use separate database logins with membership in the installed NOLOGIN roles for `PLANNER_DSN`, `CLIENT_DSN` and `WORKER_DSN`. `delivery_planner` can write the published plan. `delivery_client` can execute `delivery_bridge.mark` and read the exit projection. `delivery_worker` can execute `delivery_bridge.apply_event`. Reserve the control, receipt, effect and exit tables for the installed SQL and transfer operator. Keep their column types, bytewise identity keys and unique constraints, with WAL logging enabled. Keep application triggers, rewrite rules and row-level security policies off these private tables. Provision a separate Flower worker token via `FLOWER_WORKER_TOKEN` on the server. The worker process can use it in `FLOWER_TOKEN` instead of the gateway credential.
 
 ```sh
 # Operator process. Each resume consumes through its own ordered marker.
 while python inbound.py resume; do sleep 1; done
 
 # Separate recipient process, with worker-only credentials.
-python outbound.py worker
+PG_DSN="$WORKER_DSN" python outbound.py worker
 ```
 
-An empty poll sleeps. A recipient batch commits effects and receipts before settling claims. A worker that loses the response can restart. Inspect pressure with `python inbound.py status` (source confirmation, target checkpoint, lag, retained WAL), `python outbound.py status` (authority and frozen proof), and the queue counts below. The CLI reads `FLOWER_WORKER_TOKEN` from the worker environment.
+An empty poll sleeps. A recipient batch commits effects and receipts before settling claims. The continuous worker reconnects after a transient failure. When a claim may already have committed, it waits at least its lease duration before polling again. After five consecutive reconnect attempts it exits with the error. Restore connectivity and restart the same worker command. Inspect pressure with `python inbound.py status` (source confirmation, target checkpoint, lag, retained WAL), `python outbound.py status` (authority and frozen proof), and the queue counts below. The CLI reads `FLOWER_WORKER_TOKEN` from the worker environment.
 
 ```sh
 ../../target/release/cargo-flower queue --endpoint "$FLOWER_URL" --db "$FLOWER_DB" stats --queue delivery_events
+```
+
+A version gap releases the job for a later poll and preserves its attempt budget. Repeated lease expiry can put a job in the dead state. With its queue item ID, inspect the payload and retry after restoring the recipient. Reconciliation during cutover also accounts for unapplied commands from Flower’s ledger.
+
+```sh
+../../target/release/cargo-flower queue --endpoint "$FLOWER_URL" --db "$FLOWER_DB" peek --queue delivery_events --id "$ITEM_ID"
+../../target/release/cargo-flower queue --endpoint "$FLOWER_URL" --db "$FLOWER_DB" retry --queue delivery_events --id "$ITEM_ID"
 ```
 
 ## Reconcile, recover and return authority
@@ -94,7 +104,7 @@ PG_DSN="$READER_DSN" python logical.py checkpoint.jsonl
 
 python outbound.py cutover handback.jsonl
 python outbound.py status
-psql "$PG_DSN" -c "SELECT * FROM delivery_bridge.mark('next-arrival','parcel-7')"
+psql "$CLIENT_DSN" -c "SELECT * FROM delivery_bridge.mark('next-arrival','parcel-7')"
 ```
 
 Cutover first captures an independent PostgreSQL planning snapshot under a brief table lock and commits its marker. It catches Flower to that marker, persists the proof and fences new Flower decisions. It exports every plan and every immutable command receipt, including decisions for removed plans. It reconstructs a private PostgreSQL generation and checks plan keys and values, then reconciles missing recipient effects and compares the complete receipt and effect tables. An already claimed event can be included in this reconciliation. The worker is sealed before the final PostgreSQL transaction installs the verified data in `delivery_exit`, folds in subsequent planning commits, compares the live plan sets, and opens PostgreSQL. That last local transaction locks the planning table for the post-boundary update, comparison and authority switch. Future planning mutations mirror to the exit tables in the same commit.
@@ -105,6 +115,7 @@ Cutover first captures an independent PostgreSQL planning snapshot under a brief
 | Interrupted copy or pruning, lost WAL or missing slot on the same history | Run `python inbound.py rebuild`. This replaces the generation from a fresh exported snapshot. |
 | Incompatible source schema | Restore the supported schema/publication, then run `python inbound.py rebuild`. |
 | Wrong source identity, or a restore that lost accepted decisions | Reconnect the matching source and recover the authoritative decision history before resuming. |
+| Missing authority record in an existing installation | Recover the original control state and confirm its receipts and authority with the original Flower deployment before resuming. Setup initializes authority only when creating a new domain. |
 | Interrupted adoption | Run `python outbound.py adopt` with the original endpoints. |
 | Interrupted exit, including a completed Flower fence | Run `python outbound.py cutover handback.jsonl` again. The stored proof and write-path fence stay in force. |
 | Export interrupted before cutover | Repeat `python outbound.py export checkpoint.jsonl`. A truncated file fails validation. |
@@ -118,23 +129,29 @@ FROM delivery_exit.route_plan p LEFT JOIN delivery_exit.effects e USING (id)
 ORDER BY p.id;
 ```
 
+## Upgrade an installed domain
+
+Read `python outbound.py status` and `python inbound.py status` with the installed revision and the original endpoints. Pause the periodic inbound job and finish any running operator command.
+
+- **Through `e6146bc`**, queued events contain bare receipts. If adoption has started, finish it and run `python outbound.py cutover handback.jsonl` with that revision, its worker and its original guest. Confirm PostgreSQL shows `postgres_exit` and `slot_released=true` before updating. An installation still in `postgres` before adoption can upgrade directly. Its version 1 logical files remain readable.
+- **From `5d52ead`**, queued events already carry the adoption identity. An installation in `postgres` or `flower` can upgrade on the same deployment. Resume an interrupted `adopting` transition with `python outbound.py adopt` on the original endpoints. For an exit already under way (`exiting`, `verified` or a fenced guest), finish the original cutover first. A completed `postgres_exit` needs only the PostgreSQL setup and grants below.
+
+If a lost adoption response was retried against a different Flower deployment on the older revision, inspect both command ledgers before upgrading. If both accepted decisions, suspend new delivery commands and reconcile those histories with the application owner. An automatic rebuild reads only its original deployment.
+
+For a domain still using Flower, stop the old worker, build the new guest and use the deployment command above with the existing Flower database and module. Apply the PostgreSQL installation and grants from the example directory.
+
+```sh
+PG_DSN="$INSTALLER_DSN" python outbound.py setup
+psql "$INSTALLER_DSN" -X -v ON_ERROR_STOP=1 --single-transaction -f operator.sql
+export PG_DSN="$OPERATOR_DSN"
+```
+
+Setup upgrades the origin-only DDL guards and advances the schema epoch. Run `python inbound.py rebuild` once for an existing planning generation, or `python inbound.py bootstrap` for an empty guest with a free slot. Confirm `python inbound.py status` reports `current=true`, then restart the updated inbound and worker commands. Skip these Flower steps after completed handback. A separate inbound-only login also needs the control-table column grants in the [source privilege instructions](INBOUND.md).
+
+On the original Flower-owned ledger, rebuild replaces the plans and preserves the adoption, accepted decisions, command receipts and queued events. New delivery commands retry while the generation is unavailable. Already accepted command IDs keep their original result. If two deployments have already accepted conflicting decisions, recovering their authoritative ledger requires separate reconciliation.
+
 ### PostgreSQL transfer operator privileges
 
-Run `outbound.py setup` as an installer with superuser privileges for the event triggers. Then connect **psql** to the domain database as the installer and run the following once. The transfer process uses this separate login for bootstrap, catch-up, adoption, reconciliation, handback and slot cleanup. Set its password or certificate and `pg_hba.conf` access according to the deployment. The login owns the private `delivery_stage` schema and objects it creates on its first import. Use that same login on subsequent imports.
-
-```sql
-CREATE ROLE delivery_transfer_operator LOGIN REPLICATION;
-GRANT CONNECT, CREATE ON DATABASE :"DBNAME" TO delivery_transfer_operator;
-GRANT USAGE ON SCHEMA public, delivery_bridge, delivery_exit TO delivery_transfer_operator;
-GRANT SELECT, MAINTAIN ON public.route_plan TO delivery_transfer_operator;
-GRANT SELECT ON delivery_bridge.plan_schema_epoch, delivery_bridge.receipts,
-                delivery_bridge.effects TO delivery_transfer_operator;
-GRANT SELECT, UPDATE ON delivery_bridge.control TO delivery_transfer_operator;
-GRANT EXECUTE ON FUNCTION delivery_bridge.supported_plan_publication(),
-    delivery_bridge.apply_event(text,text,integer),
-    pg_catalog.pg_logical_emit_message(boolean,text,text,boolean) TO delivery_transfer_operator;
-GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE ON delivery_exit.route_plan TO delivery_transfer_operator;
-GRANT SELECT, INSERT, TRUNCATE ON delivery_exit.receipts, delivery_exit.effects TO delivery_transfer_operator;
-```
+The [grant script](operator.sql) creates the replication login `delivery_transfer_operator`. Set its credential and configure `pg_hba.conf` for the deployment. Set `OPERATOR_DSN` to that login. It owns the private `delivery_stage` schema it creates on first import. Use that same login on subsequent imports.
 
 The operator takes PostgreSQL 17 table locks with `MAINTAIN`. Business clients continue to use their distinct planner, client and worker roles. Give an independent reader CREATE on its destination database so it can create and own its private staging schema. [PostgreSQL 17 table lock privileges](https://www.postgresql.org/docs/17/sql-lock.html) · [Logical replication security](https://www.postgresql.org/docs/17/logical-replication-security.html)

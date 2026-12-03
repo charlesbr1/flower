@@ -1,8 +1,11 @@
 """Small synchronous adapter for the Flower v1 call and queue protocols."""
 
+import email.utils
 import http.client
 import json
+import math
 import os
+import ssl
 import threading
 import time
 import uuid
@@ -10,17 +13,32 @@ from urllib.parse import urlsplit
 
 
 class FlowerError(RuntimeError):
-    def __init__(self, code, message):
+    def __init__(self, code, message, retry_after_ms=0):
         super().__init__(f"{code}: {message}")
         self.code = code
+        self.message = message
+        self.retry_after_ms = retry_after_ms
+
+
+def retry_hint_ms(header):
+    if not header:
+        return 0
+    try:
+        if header.isascii() and header.isdigit():
+            return int(header) * 1000
+        deadline = email.utils.parsedate_to_datetime(header).timestamp()
+        return max(0, math.ceil((deadline - time.time()) * 1000))
+    except (ValueError, OverflowError, OSError):
+        return 0
 
 
 class Flower:
-    """One reusable HTTP connection per thread. Callers own business retries."""
+    """Reuse one HTTP connection per thread. Preserve identities on transport replay."""
 
     def __init__(self, subject="operator", token=None):
         self.url = urlsplit(os.environ.get("FLOWER_URL", "http://127.0.0.1:8080"))
-        if self.url.scheme not in ("http", "https") or not self.url.hostname:
+        if (self.url.scheme not in ("http", "https") or not self.url.hostname or
+                self.url.username is not None or self.url.query or self.url.fragment):
             raise ValueError("FLOWER_URL must be an HTTP(S) endpoint")
         self.token = token if token is not None else os.environ.get("FLOWER_TOKEN")
         self.db = os.environ.get("FLOWER_DB", "deliveries")
@@ -28,33 +46,70 @@ class Flower:
         self.subject = subject
         self.local = threading.local()
 
-    def post(self, path, body):
+    def close(self):
+        """Close this thread's connection, including after an interrupted request."""
         connection = getattr(self.local, "connection", None)
-        if connection is None:
-            transport = (http.client.HTTPSConnection if self.url.scheme == "https"
-                         else http.client.HTTPConnection)
-            connection = transport(self.url.hostname, self.url.port, timeout=30)
-            self.local.connection = connection
+        if connection is not None:
+            connection.close()
+            self.local.connection = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def _post(self, path, body, *, replay=False):
         headers = {"Content-Type": "application/json"}
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
+        payload = json.dumps(body, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode()
+        endpoint = self.url.path.rstrip("/") + path
+        for attempt in range(2):
+            connection = getattr(self.local, "connection", None)
+            if connection is None:
+                transport = (http.client.HTTPSConnection if self.url.scheme == "https"
+                             else http.client.HTTPConnection)
+                connection = transport(self.url.hostname, self.url.port, timeout=30)
+                self.local.connection = connection
+            try:
+                connection.request("POST", endpoint, payload, headers)
+                reply = connection.getresponse()
+                raw = reply.read()
+            except (OSError, http.client.HTTPException) as exc:
+                self.close()
+                if isinstance(exc, ssl.SSLCertVerificationError):
+                    raise FlowerError("tls_certificate", f"Flower certificate verification failed: {exc}") from exc
+                if replay and attempt == 0 and isinstance(exc, (ConnectionError, http.client.IncompleteRead)):
+                    continue
+                raise FlowerError("transport", f"Connection interrupted during {path}: {exc}") from exc
+            break
         try:
-            connection.request("POST", path, json.dumps(body, allow_nan=False).encode(), headers)
-            reply = connection.getresponse()
-            result = json.loads(reply.read())
-        except (OSError, ValueError, http.client.HTTPException):
-            connection.close()
-            self.local.connection = None
-            raise
-        if not result.get("ok"):
-            raise FlowerError(result.get("code", f"HTTP_{reply.status}"),
-                              result.get("message", "Request failed"))
+            result = json.loads(raw)
+        except ValueError:
+            result = None
+        # A reverse proxy may return HTML, an empty body or its own JSON
+        # envelope while the Flower member restarts. Only Flower's envelope
+        # can confirm success. A claim with an unknown outcome is not replayed.
+        success = 200 <= reply.status < 300
+        if not isinstance(result, dict):
+            if success:
+                raise FlowerError("invalid_response", f"HTTP {reply.status} at {path} without a JSON object")
+            result = {}
+        if not success or result.get("ok") is not True:
+            fallback = {429: "overloaded", 502: "unavailable", 503: "unavailable", 504: "unavailable"}
+            code = result.get("code") if result.get("ok") is False else None
+            delay = result.get("retry_after_ms")
+            delay = delay if type(delay) is int and delay > 0 else 0
+            raise FlowerError(code or fallback.get(reply.status, f"HTTP_{reply.status}"),
+                              result.get("message") or f"HTTP {reply.status} at {path}",
+                              max(delay, retry_hint_ms(reply.getheader("Retry-After"))))
         return result
 
     def _call(self, path, name, args, **extra):
         body = {"db": self.db, "module": self.module, "name": name,
                 "args": {} if args is None else args, "principal": {"subject": self.subject}}
-        return self.post(path, dict(body, **extra))["value"]
+        return self._post(path, dict(body, **extra), replay=True)["value"]
 
     def query(self, name, args=None):
         # A concurrent commit can invalidate the server's query snapshot. The
@@ -67,19 +122,19 @@ class Flower:
                     raise
                 time.sleep(.01 * 2 ** attempt)
 
-    def mutate(self, name, args=None, request_id=None):
+    def mutate(self, name, args=None):
         return self._call("/v1/mutate", name, args,
-                          idempotency_key=request_id or str(uuid.uuid4()))
+                          idempotency_key=str(uuid.uuid4()))
 
     def poll(self, queue, owner, limit, lease_ms):
-        return self.post("/v1/queue/poll", {"db": self.db, "queue": queue, "owner": owner,
+        return self._post("/v1/queue/poll", {"db": self.db, "queue": queue, "owner": owner,
                                             "limit": limit, "lease_ms": lease_ms})["items"]
 
     def complete(self, queue, id, token):
-        self.post("/v1/queue/complete", {"db": self.db, "queue": queue, "id": id, "token": token})
+        self._post("/v1/queue/complete", {"db": self.db, "queue": queue, "id": id, "token": token})
 
     def release(self, queue, id, token, delay_ms=0):
-        self.post("/v1/queue/release", {"db": self.db, "queue": queue, "id": id, "token": token,
+        self._post("/v1/queue/release", {"db": self.db, "queue": queue, "id": id, "token": token,
                                         "delay_ms": delay_ms})
 
 
@@ -90,6 +145,7 @@ if __name__ == "__main__":
     parser.add_argument("id", help="Delivery identity")
     args = parser.parse_args()
     try:
-        print(json.dumps(Flower("delivery").mutate("mark", vars(args))))
-    except (FlowerError, OSError) as exc:
-        raise SystemExit(str(exc))
+        with Flower("delivery") as client:
+            print(json.dumps(client.mutate("mark", vars(args))))
+    except (FlowerError, ValueError) as exc:
+        raise SystemExit(str(exc)) from exc

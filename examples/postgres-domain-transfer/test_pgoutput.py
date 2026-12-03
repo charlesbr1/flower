@@ -55,6 +55,12 @@ class PgoutputTest(unittest.TestCase):
         with self.assertRaisesRegex(RebuildRequired, "TRUNCATE"):
             transaction().feed(b"T" + struct.pack("!IBI", 1, 0, OID))
 
+    def test_only_a_toastable_column_can_be_absent_in_a_new_tuple(self):
+        for stops in (None, ...):
+            update = b"U" + struct.pack("!I", OID) + b"N" + row("first", ..., stops)
+            with self.assertRaisesRegex(SchemaMismatch, "non-null bigint"):
+                transaction().feed(update)
+
     def test_bad_relation_and_false_commit(self):
         decoder = transaction()
         with self.assertRaisesRegex(SchemaMismatch, "unknown relation"):

@@ -5,6 +5,9 @@ BEGIN
        OR current_setting('server_encoding') <> 'UTF8' THEN
         RAISE EXCEPTION 'This profile requires PostgreSQL 17 with UTF8 encoding';
     END IF;
+    IF current_setting('fsync')<>'on' OR current_setting('full_page_writes')<>'on' THEN
+        RAISE EXCEPTION 'Durable transfer requires fsync=on and full_page_writes=on';
+    END IF;
     IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname='delivery_worker') THEN
         CREATE ROLE delivery_worker;
     END IF;
@@ -30,15 +33,36 @@ END $$;
 
 CREATE SCHEMA IF NOT EXISTS delivery_bridge;
 CREATE SCHEMA IF NOT EXISTS delivery_exit;
-CREATE TABLE IF NOT EXISTS delivery_bridge.control (
-    singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
-    phase text NOT NULL CHECK (phase IN ('postgres','adopting','flower','exiting','verified','postgres_exit')),
-    proof jsonb,
-    slot_released boolean NOT NULL DEFAULT false,
-    fenced_at timestamptz,
-    opened_at timestamptz
-);
-INSERT INTO delivery_bridge.control (phase) VALUES ('postgres') ON CONFLICT DO NOTHING;
+-- Only a newly created gate can default to PostgreSQL authority. An existing
+-- table with a missing record may have lost a committed Flower fence.
+DO $$
+BEGIN
+    IF to_regclass('delivery_bridge.control') IS NULL THEN
+        IF EXISTS (SELECT FROM pg_class WHERE relnamespace IN
+                   ('delivery_bridge'::regnamespace,'delivery_exit'::regnamespace)) THEN
+            RAISE EXCEPTION 'Missing delivery authority table; recover the original control state before setup';
+        END IF;
+        CREATE TABLE delivery_bridge.control (
+            singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+            phase text NOT NULL CHECK (phase IN ('postgres','adopting','flower','exiting','verified','postgres_exit')),
+            proof jsonb,
+            slot_released boolean NOT NULL DEFAULT false,
+            fenced_at timestamptz,
+            opened_at timestamptz,
+            adoption text
+        );
+        INSERT INTO delivery_bridge.control (phase) VALUES ('postgres');
+    ELSE
+        IF NOT EXISTS (SELECT FROM delivery_bridge.control WHERE singleton) THEN
+            RAISE EXCEPTION 'Missing delivery authority record; recover the original control state before setup';
+        END IF;
+        ALTER TABLE delivery_bridge.control ADD COLUMN IF NOT EXISTS adoption text;
+        IF EXISTS (SELECT FROM delivery_bridge.control
+                   WHERE phase NOT IN ('postgres','postgres_exit') AND adoption IS NULL) THEN
+            RAISE EXCEPTION 'Finish the existing handback with its original connector before upgrading';
+        END IF;
+    END IF;
+END $$;
 
 -- Effects and receipts outlive a worker lease and a route deletion.
 CREATE TABLE IF NOT EXISTS delivery_bridge.receipts (
@@ -57,24 +81,40 @@ CREATE TABLE IF NOT EXISTS delivery_exit.route_plan (LIKE public.route_plan INCL
 CREATE TABLE IF NOT EXISTS delivery_exit.receipts (LIKE delivery_bridge.receipts INCLUDING ALL);
 CREATE TABLE IF NOT EXISTS delivery_exit.effects (LIKE delivery_bridge.effects INCLUDING ALL);
 
+-- Keep a caller's enclosing transaction durable after its command function
+-- returns. Preserve stronger standby policies such as remote_apply.
+CREATE OR REPLACE FUNCTION delivery_bridge.require_durable_commit() RETURNS void
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+BEGIN
+    IF current_setting('fsync')<>'on' OR current_setting('full_page_writes')<>'on' THEN
+        RAISE EXCEPTION 'Durable transfer requires fsync=on and full_page_writes=on';
+    END IF;
+    IF current_setting('synchronous_commit')='off' THEN
+        PERFORM set_config('synchronous_commit','on',true);
+    END IF;
+END $$;
+REVOKE ALL ON FUNCTION delivery_bridge.require_durable_commit() FROM PUBLIC;
+
 -- Both entry points serialize a command identity and the operation fence.
 -- The primary and unique constraints independently enforce identity and sequence.
+-- Callers can pass collated columns. Lookup, replay and lock keys use byte identity.
 CREATE OR REPLACE FUNCTION delivery_bridge.mark(p_command text,p_id text)
 RETURNS TABLE(command_id text,id text,version integer)
-LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog SET row_security=off AS $$
 DECLARE
     mode text;
     result delivery_bridge.receipts;
     state_schema text;
 BEGIN
+    PERFORM delivery_bridge.require_durable_commit();
     SELECT phase INTO STRICT mode FROM delivery_bridge.control WHERE singleton FOR SHARE;
     IF p_command IS NULL OR p_id IS NULL THEN RAISE EXCEPTION 'Missing command identity or delivery key'; END IF;
-    PERFORM pg_advisory_xact_lock(hashtextextended(p_command, 207));
+    PERFORM pg_advisory_xact_lock(hashtextextended(p_command COLLATE "C", 207));
     state_schema := CASE WHEN mode = 'postgres_exit' THEN 'delivery_exit' ELSE 'delivery_bridge' END;
-    EXECUTE format('SELECT * FROM %I.receipts WHERE command_id=$1',state_schema)
+    EXECUTE format('SELECT * FROM %I.receipts WHERE command_id=$1 COLLATE "C"',state_schema)
         INTO result USING p_command;
     IF result.command_id IS NOT NULL THEN
-        IF result.id <> p_id THEN RAISE EXCEPTION 'Command identity conflicts with the original delivery'; END IF;
+        IF result.id <> p_id COLLATE "C" THEN RAISE EXCEPTION 'Command identity conflicts with the original delivery'; END IF;
         RETURN QUERY SELECT result.command_id,result.id,result.version;
         RETURN;
     END IF;
@@ -82,9 +122,9 @@ BEGIN
         RAISE EXCEPTION 'Delivery writer is fenced in PostgreSQL (phase %); retry the same command identity',mode;
     END IF;
     IF mode = 'postgres' THEN
-        PERFORM 1 FROM public.route_plan p WHERE p.id=p_id FOR KEY SHARE;
+        PERFORM 1 FROM public.route_plan p WHERE p.id=p_id COLLATE "C" FOR KEY SHARE;
     ELSE
-        PERFORM 1 FROM delivery_exit.route_plan p WHERE p.id=p_id FOR KEY SHARE;
+        PERFORM 1 FROM delivery_exit.route_plan p WHERE p.id=p_id COLLATE "C" FOR KEY SHARE;
     END IF;
     IF NOT FOUND THEN RAISE EXCEPTION 'Unknown delivery key'; END IF;
 
@@ -96,28 +136,37 @@ BEGIN
     RETURN QUERY SELECT result.command_id,result.id,result.version;
 END $$;
 
-CREATE OR REPLACE FUNCTION delivery_bridge.apply_event(p_command text,p_id text,p_version integer)
-RETURNS text LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DROP FUNCTION IF EXISTS delivery_bridge.apply_event(text,text,integer);
+CREATE OR REPLACE FUNCTION delivery_bridge.apply_event(p_adoption text,p_command text,p_id text,p_version integer)
+RETURNS text LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog SET row_security=off AS $$
 DECLARE
     mode text;
+    expected_adoption text;
     previous delivery_bridge.receipts;
     latest integer;
 BEGIN
-    SELECT phase INTO STRICT mode FROM delivery_bridge.control WHERE singleton FOR SHARE;
+    PERFORM delivery_bridge.require_durable_commit();
+    SELECT phase,adoption INTO STRICT mode,expected_adoption FROM delivery_bridge.control WHERE singleton FOR SHARE;
     IF mode NOT IN ('adopting','flower','exiting') THEN
         RAISE EXCEPTION 'Recipient fenced (phase %)',mode;
     END IF;
+    IF expected_adoption IS NULL OR p_adoption COLLATE "C" IS DISTINCT FROM expected_adoption THEN
+        RAISE EXCEPTION 'Event belongs to a different delivery adoption';
+    END IF;
+    -- Preserve the previous writer's frozen ledger while it is being seeded.
+    -- A claim racing the final enable response can be retried after adoption.
+    IF mode='adopting' THEN RETURN 'deferred'; END IF;
     IF p_command IS NULL OR p_id IS NULL THEN RAISE EXCEPTION 'Missing command identity or delivery key'; END IF;
-    PERFORM pg_advisory_xact_lock(hashtextextended(p_command, 207));
-    PERFORM pg_advisory_xact_lock(hashtextextended(p_id, 208));
-    SELECT * INTO previous FROM delivery_bridge.receipts WHERE command_id=p_command;
+    PERFORM pg_advisory_xact_lock(hashtextextended(p_command COLLATE "C", 207));
+    PERFORM pg_advisory_xact_lock(hashtextextended(p_id COLLATE "C", 208));
+    SELECT * INTO previous FROM delivery_bridge.receipts WHERE command_id=p_command COLLATE "C";
     IF FOUND THEN
-        IF (previous.id,previous.version) IS DISTINCT FROM (p_id,p_version) THEN
+        IF previous.id IS DISTINCT FROM p_id COLLATE "C" OR previous.version IS DISTINCT FROM p_version THEN
             RAISE EXCEPTION 'Event identity conflicts with the original receipt';
         END IF;
         RETURN 'duplicate';
     END IF;
-    SELECT version INTO latest FROM delivery_bridge.effects WHERE id=p_id;
+    SELECT version INTO latest FROM delivery_bridge.effects WHERE id=p_id COLLATE "C";
     IF p_version <= COALESCE(latest,0) THEN RAISE EXCEPTION 'Conflicting event at decided version'; END IF;
     IF p_version::bigint > COALESCE(latest,0)::bigint+1 THEN RETURN 'deferred'; END IF;
     INSERT INTO delivery_bridge.receipts VALUES (p_command,p_id,p_version);
@@ -129,7 +178,7 @@ END $$;
 -- Route planning stays at its original endpoint throughout the cutover. The
 -- final transaction installs a fully reconciled independent PostgreSQL copy.
 CREATE OR REPLACE FUNCTION delivery_bridge.mirror_plan() RETURNS trigger
-LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog SET row_security=off AS $$
 DECLARE mode text;
 BEGIN
     SELECT phase INTO STRICT mode FROM delivery_bridge.control WHERE singleton FOR SHARE;
@@ -137,27 +186,52 @@ BEGIN
         IF TG_OP='TRUNCATE' THEN
             TRUNCATE delivery_exit.route_plan;
         ELSE
-            IF TG_OP IN ('UPDATE','DELETE') THEN
+            IF TG_OP='UPDATE' THEN
+                -- Keep the tuple's update chain: a concurrent mark waiting in
+                -- SELECT FOR KEY SHARE can then find this same delivery.
+                UPDATE delivery_exit.route_plan SET id=NEW.id,route=NEW.route,stops=NEW.stops WHERE id=OLD.id;
+            ELSIF TG_OP='DELETE' THEN
                 DELETE FROM delivery_exit.route_plan WHERE id=OLD.id;
-            END IF;
-            IF TG_OP IN ('UPDATE','INSERT') THEN
+            ELSE
                 INSERT INTO delivery_exit.route_plan VALUES (NEW.id,NEW.route,NEW.stops);
             END IF;
         END IF;
     END IF;
     RETURN NULL;
 END $$;
-CREATE OR REPLACE TRIGGER delivery_plan_mirror AFTER INSERT OR UPDATE OR DELETE
-    ON public.route_plan FOR EACH ROW EXECUTE FUNCTION delivery_bridge.mirror_plan();
-CREATE OR REPLACE TRIGGER delivery_plan_truncate AFTER TRUNCATE
-    ON public.route_plan FOR EACH STATEMENT EXECUTE FUNCTION delivery_bridge.mirror_plan();
+DO $$
+BEGIN
+    -- Avoid source DDL (and changing its replication epoch) when setup repeats.
+    IF NOT EXISTS (SELECT FROM pg_trigger WHERE tgrelid='public.route_plan'::regclass
+                   AND tgname='delivery_plan_mirror' AND tgtype=29 AND tgqual IS NULL
+                   AND tgattr=''::int2vector AND tgnargs=0 AND tgconstraint=0
+                   AND tgfoid='delivery_bridge.mirror_plan()'::regprocedure) THEN
+        CREATE OR REPLACE TRIGGER delivery_plan_mirror AFTER INSERT OR UPDATE OR DELETE
+            ON public.route_plan FOR EACH ROW EXECUTE FUNCTION delivery_bridge.mirror_plan();
+    END IF;
+    IF NOT EXISTS (SELECT FROM pg_trigger WHERE tgrelid='public.route_plan'::regclass
+                   AND tgname='delivery_plan_truncate' AND tgtype=32 AND tgqual IS NULL
+                   AND tgattr=''::int2vector AND tgnargs=0 AND tgconstraint=0
+                   AND tgfoid='delivery_bridge.mirror_plan()'::regprocedure) THEN
+        CREATE OR REPLACE TRIGGER delivery_plan_truncate AFTER TRUNCATE
+            ON public.route_plan FOR EACH STATEMENT EXECUTE FUNCTION delivery_bridge.mirror_plan();
+    END IF;
+    IF EXISTS (SELECT FROM pg_trigger WHERE tgrelid='public.route_plan'::regclass
+               AND tgname='delivery_plan_mirror' AND tgenabled<>'A') THEN
+        ALTER TABLE public.route_plan ENABLE ALWAYS TRIGGER delivery_plan_mirror;
+    END IF;
+    IF EXISTS (SELECT FROM pg_trigger WHERE tgrelid='public.route_plan'::regclass
+               AND tgname='delivery_plan_truncate' AND tgenabled<>'A') THEN
+        ALTER TABLE public.route_plan ENABLE ALWAYS TRIGGER delivery_plan_truncate;
+    END IF;
+END $$;
 
 REVOKE ALL ON FUNCTION delivery_bridge.mark(text,text),
-    delivery_bridge.apply_event(text,text,integer),delivery_bridge.mirror_plan() FROM PUBLIC;
+    delivery_bridge.apply_event(text,text,text,integer),delivery_bridge.mirror_plan() FROM PUBLIC;
 GRANT USAGE ON SCHEMA public TO delivery_planner;
 GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE ON public.route_plan TO delivery_planner;
 GRANT USAGE ON SCHEMA delivery_bridge TO delivery_client,delivery_worker;
 GRANT EXECUTE ON FUNCTION delivery_bridge.mark(text,text) TO delivery_client;
-GRANT EXECUTE ON FUNCTION delivery_bridge.apply_event(text,text,integer) TO delivery_worker;
+GRANT EXECUTE ON FUNCTION delivery_bridge.apply_event(text,text,text,integer) TO delivery_worker;
 GRANT USAGE ON SCHEMA delivery_exit TO delivery_client;
 GRANT SELECT ON ALL TABLES IN SCHEMA delivery_exit TO delivery_client;

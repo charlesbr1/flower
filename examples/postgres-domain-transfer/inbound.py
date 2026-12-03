@@ -12,18 +12,26 @@ from pathlib import Path
 from typing import NamedTuple
 
 import psycopg2
-from psycopg2.extras import LogicalReplicationConnection
-
 from flower import FlowerError
 from pgoutput import COLUMNS, PREFIX, RebuildRequired, SchemaMismatch, Transactions
+from psycopg2.extras import LogicalReplicationConnection
 
 PUBLICATION = "flower_delivery_plan"
+SLOT_PREFIX = "flower_delivery_v1_"
 BATCH_ROWS = 32
 BATCH_BYTES = 96 * 1024
 
 
 class HistoryLost(RebuildRequired):
     pass
+
+
+class UnsafeSource(SchemaMismatch):
+    """The source cannot guarantee recovery across a crash."""
+
+
+class DifferentSource(HistoryLost):
+    """The configured endpoints disagree. Do not mutate the target or its slot."""
 
 
 def lsn_value(text):
@@ -36,7 +44,7 @@ def lsn_text(value):
 
 
 def _session(dsn):
-    conn = psycopg2.connect(dsn, application_name="flower-domain-transfer")
+    conn = psycopg2.connect(dsn, application_name="flower-domain-transfer", client_encoding="UTF8")
     conn.autocommit = True
     return conn
 
@@ -51,113 +59,135 @@ def exclusive(dsn):
         yield conn
 
 
-def emit_marker(cur, token=None):
+def emit_marker(cur):
     """Call inside the boundary transaction, then commit it."""
-    token = token or uuid.uuid4().hex
-    cur.execute("SELECT pg_logical_emit_message(true, %s, %s::text)", (PREFIX, token))
+    token = uuid.uuid4().hex
+    # The marker flushes this boundary and all earlier local WAL. Changing
+    # the commit mode in the same statement also covers autocommit sessions.
+    cur.execute("""
+        SELECT pg_logical_emit_message(true, %s, %s::text),
+               CASE WHEN current_setting('synchronous_commit')='off'
+                    THEN set_config('synchronous_commit','on',true) END
+    """, (PREFIX, token))
     return token
 
 
 def _replication(dsn):
     return psycopg2.connect(dsn, connection_factory=LogicalReplicationConnection,
-                            application_name="flower-domain-slot")
+                            application_name="flower-domain-slot", client_encoding="UTF8")
 
 
 class Catalog(NamedTuple):
-    database: str
     database_oid: int
     relation_oid: int
     epoch: int
+    identity: str
 
 
-def _schema(cur):
+def _source(cur, expected=None):
+    # This first query uses only built-ins: even an unconfigured endpoint must
+    # be identified before a shape error can invalidate the original guest.
     cur.execute("""
-        SELECT current_setting('server_version_num')::int / 10000,
+        SELECT current_database(), d.oid, to_regclass('public.route_plan')::oid,
+               (pg_control_system()).system_identifier::text, pg_is_in_recovery(),
+               CASE WHEN NOT pg_is_in_recovery() THEN
+                   left(pg_walfile_name(pg_current_wal_insert_lsn()),8) END,
+               current_setting('server_version_num')::int / 10000,
                current_setting('server_encoding'),
-               (SELECT setting::int FROM pg_settings WHERE name='max_slot_wal_keep_size'),
-               current_database(), (SELECT oid FROM pg_database WHERE datname=current_database())
+               current_setting('fsync')::boolean AND current_setting('full_page_writes')::boolean,
+               (SELECT setting::int FROM pg_settings WHERE name='max_slot_wal_keep_size')
+        FROM pg_database d WHERE d.datname=current_database()
     """)
-    major, encoding, cap_mb, db, db_oid = cur.fetchone()
+    name, db, table, system, recovering, timeline, major, encoding, crash_safe, cap_mb = cur.fetchone()
+    if recovering:
+        raise DifferentSource("select the original writable PostgreSQL primary")
+    identity = {"system": system, "timeline": int(timeline, 16), "database": name,
+                    "database_oid": db, "relation_oid": table}
+    if expected:
+        try:
+            bound = json.loads(expected)
+        except (ValueError, TypeError) as e:
+            raise DifferentSource("target does not name a PostgreSQL planning history") from e
+        if not isinstance(bound, dict) or any(
+            value != bound.get(key) for key, value in identity.items()
+            if key != "relation_oid" or table is not None
+        ):
+            raise DifferentSource("source system, timeline, database or relation identity changed")
     if major != 17 or encoding != "UTF8":
         raise SchemaMismatch("requires PostgreSQL 17 and a UTF8 database")
+    if not crash_safe:
+        raise UnsafeSource("the durable delivery profile requires fsync=on and full_page_writes=on")
     if cap_mb < 0:
         raise SchemaMismatch("set a finite max_slot_wal_keep_size before setup")
-    cur.execute("""
-        SELECT c.oid, c.relkind, c.relreplident, a.attname, a.atttypid, a.atttypmod,
-               a.attnotnull, a.attgenerated, COALESCE(coll.collisdeterministic, true)
-                   AND (a.attname <> 'id' OR a.attcollation='pg_catalog."C"'::regcollation),
-               EXISTS (SELECT FROM pg_index i WHERE i.indrelid=c.oid AND i.indisprimary
-                       AND i.indnkeyatts=1 AND i.indkey[0]=a.attnum)
-        FROM pg_class c JOIN pg_attribute a ON a.attrelid=c.oid
-        LEFT JOIN pg_collation coll ON coll.oid=a.attcollation
-        WHERE c.oid=to_regclass('public.route_plan') AND a.attnum>0 AND NOT a.attisdropped
-        ORDER BY a.attnum
-    """)
-    rows = cur.fetchall()
-    expected = [("id", 25, -1, True, "", True, True),
-                ("route", 25, -1, False, "", True, False),
-                ("stops", 20, -1, True, "", True, False)]
-    if not rows or rows[0][1:3] != ("r", "d") or [r[3:] for r in rows] != expected:
-        raise SchemaMismatch("restore public.route_plan(id text PRIMARY KEY, route text, "
-                             "stops bigint NOT NULL) with default replica identity")
-    cur.execute("""
-        SELECT pg_get_expr(conbin,conrelid) FROM pg_constraint
-        WHERE conrelid='public.route_plan'::regclass AND contype='c' AND convalidated
-    """)
-    checks = {r[0] for r in cur.fetchall()}
+    return identity
+
+
+def _schema(cur, expected=None):
+    return _catalog(cur, _source(cur, expected))
+
+
+def _catalog(cur, identity):
+    # Inspect the relation, constraints, publication and DDL guards in one
+    # statement snapshot. Concurrent DDL cannot produce a mix of old and new
+    # catalog observations. The publication function checks its catalogs
+    # directly, without expanding a database-wide pg_publication_tables view.
+    try:
+        cur.execute("""
+            SELECT c.relkind='r' AND c.relpersistence='p' AND c.relreplident='d'
+                       AND NOT (c.relrowsecurity OR c.relforcerowsecurity)
+                       AND NOT EXISTS (SELECT FROM pg_inherits WHERE c.oid IN (inhparent,inhrelid))
+                       AND NOT EXISTS (SELECT FROM pg_constraint WHERE conrelid=c.oid
+                                       AND contype='p' AND condeferrable),
+                   (SELECT jsonb_agg(jsonb_build_array(a.attname,a.atttypid::int,a.atttypmod,
+                              a.attnotnull,a.attgenerated,COALESCE(coll.collisdeterministic,true)
+                              AND (a.attname<>'id' OR a.attcollation='pg_catalog."C"'::regcollation),
+                              EXISTS (SELECT FROM pg_index i WHERE i.indrelid=c.oid AND i.indisprimary
+                                      AND i.indnkeyatts=1 AND i.indkey[0]=a.attnum))
+                              ORDER BY a.attnum)
+                    FROM pg_attribute a LEFT JOIN pg_collation coll ON coll.oid=a.attcollation
+                    WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped),
+                   ARRAY(SELECT pg_get_expr(conbin,conrelid) FROM pg_constraint
+                         WHERE conrelid=c.oid AND contype='c' AND convalidated),
+                   w.epoch, w.relation_oid=c.oid AND w.supported_oid=delivery_bridge.supported_plan_publication(),
+                   (SELECT count(*)=2 FROM pg_event_trigger e
+                    WHERE (e.evtname,e.evtevent) IN (('flower_plan_ddl','ddl_command_end'),
+                                                      ('flower_plan_drop','sql_drop'))
+                      AND e.evtenabled='A' AND e.evttags IS NULL
+                      AND e.evtfoid='delivery_bridge.note_plan_ddl()'::regprocedure)
+            FROM pg_class c CROSS JOIN delivery_bridge.plan_schema_epoch w
+            WHERE c.oid=to_regclass('public.route_plan') AND c.oid=%s AND w.singleton
+        """, (identity["relation_oid"],))
+    except (psycopg2.errors.UndefinedTable, psycopg2.errors.UndefinedFunction,
+            psycopg2.errors.InvalidSchemaName) as e:
+        raise SchemaMismatch("restore the installed delivery profile and DDL guards") from e
+    row = cur.fetchone()
+    if not row:
+        raise SchemaMismatch("restore the registered public.route_plan and delivery schema epoch")
+    ordinary, shape, constraints, epoch, published, guarded = row
+    if not ordinary or shape != [["id", 25, -1, True, "", True, True],
+                                 ["route", 25, -1, False, "", True, False],
+                                 ["stops", 20, -1, True, "", True, False]]:
+        raise SchemaMismatch("restore the ordinary v1 planning table, columns and primary key")
     if not {"((octet_length(id) >= 1) AND (octet_length(id) <= 100))",
-            "(octet_length(route) <= 16384)"}.issubset(checks):
+            "(octet_length(route) <= 16384)"}.issubset(constraints):
         raise SchemaMismatch("restore the validated id and route byte limits from setup.sql")
-    cur.execute("""
-        SELECT pt.schemaname, pt.tablename, pt.attnames::text[], pt.rowfilter,
-               p.pubinsert AND p.pubupdate AND p.pubdelete AND p.pubtruncate
-        FROM pg_publication_tables pt JOIN pg_publication p ON p.pubname=pt.pubname
-        WHERE p.pubname=%s LIMIT 2
-    """, (PUBLICATION,))
-    if cur.fetchall() != [("public", "route_plan", list(COLUMNS), None, True)]:
-        raise SchemaMismatch(f"restore unfiltered publication {PUBLICATION} for public.route_plan")
-    cur.execute("""
-        SELECT c.relrowsecurity OR c.relforcerowsecurity
-               OR EXISTS (SELECT FROM pg_inherits WHERE c.oid IN (inhparent,inhrelid))
-               OR EXISTS (SELECT FROM pg_constraint WHERE conrelid=c.oid AND contype='p'
-                          AND condeferrable)
-        FROM pg_class c WHERE c.oid=%s
-    """, (rows[0][0],))
-    if cur.fetchone()[0]:
-        raise SchemaMismatch("inheritance, row security and deferred primary keys are unsupported")
-    cur.execute("SELECT to_regclass('delivery_bridge.plan_schema_epoch') IS NOT NULL, "
-                "to_regprocedure('delivery_bridge.note_plan_ddl()') IS NOT NULL")
-    if cur.fetchone() != (True, True):
-        raise SchemaMismatch("run setup to install the delivery schema epoch and DDL guards")
-    cur.execute("""
-        SELECT epoch, relation_oid, supported_oid,
-               delivery_bridge.supported_plan_publication(),
-               (SELECT count(*) FROM pg_event_trigger WHERE
-                    evtname IN ('flower_plan_ddl','flower_plan_drop') AND evtenabled IN ('O','A')
-                    AND evtfoid='delivery_bridge.note_plan_ddl()'::regprocedure)
-        FROM delivery_bridge.plan_schema_epoch WHERE singleton
-    """)
-    version = cur.fetchone()
-    if (not version or version[1] != rows[0][0] or not version[2] or
-            version[2] != version[3] or version[4] != 2):
-        raise SchemaMismatch("restore the installed delivery schema epoch and DDL guards")
-    return Catalog(db, db_oid, rows[0][0], version[0])
+    if not published or not guarded:
+        raise SchemaMismatch(f"restore unfiltered publication {PUBLICATION} and its delivery DDL guards")
+    return Catalog(identity["database_oid"], identity["relation_oid"], epoch,
+                   json.dumps(identity, sort_keys=True, separators=(",", ":")))
 
 
-def _identity(rep, catalog):
-    db, db_oid, table_oid, _ = catalog
+def _check_sender(rep, catalog):
     rep.execute("IDENTIFY_SYSTEM")
     system, timeline, _, name = rep.fetchone()
-    if name != db:
-        raise HistoryLost("replication and catalog connections use different databases")
-    return json.dumps(dict(system=system, timeline=int(timeline), database=db,
-                           database_oid=db_oid, relation_oid=table_oid), sort_keys=True,
-                      separators=(",", ":"))
+    origin = json.loads(catalog.identity)
+    if (system, int(timeline), name) != (origin["system"], origin["timeline"], origin["database"]):
+        raise DifferentSource("replication and SQL sessions use different PostgreSQL histories")
 
 
 def _slot(db_oid):
     # Reserve exactly this name in the operator-owned cluster.
-    return f"flower_delivery_v1_{db_oid}"
+    return f"{SLOT_PREFIX}{db_oid}"
 
 
 def _slot_status(cur, name, db_oid):
@@ -172,56 +202,121 @@ def _slot_status(cur, name, db_oid):
         raise HistoryLost(f"replication slot {name} is missing")
     if row[:2] != (db_oid, "pgoutput"):
         raise HistoryLost(f"reserved slot {name} has a different database or plugin")
-    if row[3]:
-        raise HistoryLost(f"replication slot {name} invalidated: {row[3]}")
-    return {"slot": name, "active": row[2], "confirmed": row[4], "retained_wal_bytes": row[5],
+    return {"slot": name, "active": row[2], "invalidation_reason": row[3],
+            "confirmed": row[4], "retained_wal_bytes": row[5],
             "wal_status": row[6], "safe_wal_bytes": row[7], "source_head": row[8]}
 
 
-def _verify(cur, rep, state):
-    catalog = _schema(cur)
-    if _identity(rep, catalog) != state["source"]:
-        raise HistoryLost("source system, timeline, database or relation identity changed")
+def _check_adoption(cur, state):
+    """Return a legacy adoption that must be bound before replacing its original generation."""
+    cur.execute("SELECT phase, adoption FROM delivery_bridge.control WHERE singleton")
+    gate = cur.fetchone()
+    if gate:
+        phase, adoption = gate
+        if phase == "postgres" and state["authority"] == "postgres":
+            return None
+        if phase in ("adopting", "flower", "exiting") and adoption:
+            if adoption == state["adoption"]:
+                return None
+            if (phase == "adopting" and state["authority"] == "postgres" and
+                    not state["adoption"] and adoption == state["generation"]):
+                return adoption
+    raise DifferentSource("PostgreSQL authority does not identify this Flower installation for planning")
+
+
+def _recoverable_slot(cur, catalog, position):
+    slot = _slot_status(cur, _slot(catalog.database_oid), catalog.database_oid)
+    if slot["invalidation_reason"]:
+        raise HistoryLost(f"replication slot {slot['slot']} invalidated: {slot['invalidation_reason']}")
+    if lsn_value(position) > lsn_value(slot["source_head"]):
+        raise HistoryLost("durable target checkpoint is ahead of the source history")
+    if not slot["confirmed"] or lsn_value(slot["confirmed"]) > lsn_value(position):
+        raise HistoryLost("source confirmation is ahead of durable target progress")
+    return slot
+
+
+def _bound_catalog(cur, state):
+    source = _source(cur, state["source"])
+    try:
+        legacy = _check_adoption(cur, state)
+    except psycopg2.errors.UndefinedTable as e:
+        raise DifferentSource("missing PostgreSQL authority record; check the endpoints and installed profile") from e
+    # Check installation identity before a shape error may invalidate a guest.
+    return _catalog(cur, source), legacy
+
+
+def _verify(cur, state):
+    catalog, _ = _bound_catalog(cur, state)
     if state["generation"].partition("-")[0] != str(catalog.epoch):
         raise SchemaMismatch("planning schema or publication changed since snapshot; run rebuild")
-    slot = _slot_status(cur, _slot(catalog.database_oid), catalog.database_oid)
-    if lsn_value(state["position"]) > lsn_value(slot["source_head"]):
-        raise HistoryLost("durable target checkpoint is ahead of the source history")
-    if not slot["confirmed"] or lsn_value(slot["confirmed"]) > lsn_value(state["position"]):
-        raise HistoryLost("source confirmation is ahead of durable target progress")
-    return catalog, slot
+    return catalog, _recoverable_slot(cur, catalog, state["position"])
 
 
 def _recovery(error):
-    return ("restore the v1 source schema and run rebuild" if isinstance(error, SchemaMismatch)
-            else "run rebuild with a fresh slot snapshot on the original source history")
+    if isinstance(error, DifferentSource):
+        return "reconnect the original PostgreSQL primary and Flower deployment"
+    if isinstance(error, UnsafeSource):
+        return "restore and verify durable PostgreSQL storage, then run rebuild"
+    if isinstance(error, SchemaMismatch):
+        return "restore the v1 source schema and run rebuild"
+    return "run rebuild with a fresh slot snapshot on the original source history"
+
+
+def _busy_observation(cur, state):
+    # A rebuild can replace both slot and generation between reads. Return
+    # only source-local measurements, without comparing positions to Flower.
+    if not state["source"]:
+        return None
+    try:
+        source = _source(cur, state["source"])
+        if source["relation_oid"] is None:
+            return None
+        slot = _slot_status(cur, _slot(source["database_oid"]), source["database_oid"])
+    except (RebuildRequired, psycopg2.Error):
+        return None
+    confirmed = slot["confirmed"]
+    slot["unconfirmed_wal_bytes"] = (lsn_value(slot["source_head"]) - lsn_value(confirmed)
+                                     if confirmed is not None else None)
+    return slot
 
 
 def status(dsn, flower):
-    state = flower.query("status")
-    result = dict(state, current=False)
-    if state["authority"] == "retired":
-        return dict(result, transfer_state="retired", recovery="run cleanup if the slot still exists")
-    if state["phase"] == "empty":
-        return dict(result, transfer_state="empty", recovery="run bootstrap")
     try:
-        with closing(_session(dsn)) as conn, conn.cursor() as cur, \
-                closing(_replication(dsn)) as repl, repl.cursor() as rep:
+        with closing(_session(dsn)) as conn, conn.cursor() as cur:
             cur.execute("SELECT pg_try_advisory_lock_shared(16980755, 19)")
-            if not cur.fetchone()[0]:
-                return dict(result, transfer_state="busy", recovery="wait for the active operator")
-            # Sample again under the lock so slot confirmation and target progress
-            # cannot move between the two independent observations.
+            locked = cur.fetchone()[0]
             state = flower.query("status")
-            result.update(state)
-            _, slot = _verify(cur, rep, state)
-            cur.execute("SELECT pg_wal_lsn_diff(pg_current_wal_lsn(), %s)::bigint",
-                        (state["position"],))
-            result.update(slot, lag_bytes=cur.fetchone()[0])
-    except RebuildRequired as e:
-        return dict(result, transfer_state=type(e).__name__, detail=str(e), recovery=_recovery(e))
+            result = dict(state, current=False)
+            if not locked:
+                return dict(result, transfer_state="busy", source_observation=_busy_observation(cur, state),
+                            recovery="wait for the active operator")
+            if state["authority"] == "retired":
+                return dict(result, transfer_state="retired", recovery="finish cutover and slot cleanup")
+            if state["authority"] == "fenced":
+                return dict(result, transfer_state="fenced", recovery="resume cutover at the frozen boundary")
+            if state["phase"] == "empty":
+                try:
+                    _check_adoption(cur, state)
+                except DifferentSource as e:
+                    return dict(result, transfer_state=type(e).__name__, detail=str(e), recovery=_recovery(e))
+                except psycopg2.errors.UndefinedTable:
+                    return dict(result, transfer_state="unconfigured", recovery="run outbound.py setup")
+                cur.execute("SELECT slot_name FROM pg_replication_slots WHERE slot_name = "
+                            "(%s || (SELECT oid::text FROM pg_database WHERE datname=current_database()))",
+                            (SLOT_PREFIX,))
+                prior = cur.fetchone()
+                if prior:
+                    return dict(result, transfer_state="orphan_slot", slot=prior[0],
+                                recovery="verify the reserved slot is unused, then run rebuild")
+                return dict(result, transfer_state="empty", recovery="run bootstrap")
+            try:
+                _, slot = _verify(cur, state)
+            except RebuildRequired as e:
+                return dict(result, transfer_state=type(e).__name__, detail=str(e), recovery=_recovery(e))
+            result.update(slot, lag_bytes=lsn_value(slot["source_head"]) - lsn_value(state["position"]))
     except psycopg2.OperationalError as e:
-        return dict(result, transfer_state="Interrupted", detail=str(e), recovery="restore connection and run resume")
+        return dict(flower.query("status"), current=False, transfer_state="Interrupted", detail=str(e),
+                    recovery="restore connectivity and inspect status before resuming")
     phase = state["phase"]
     suggested = {"pruning": "run rebuild", "copy": "run rebuild", "invalid": "run rebuild",
                  "catchup": "run resume"}
@@ -255,20 +350,18 @@ def _copy_batches(cursor):
 def bootstrap(dsn, flower, *, hook=None, rebuild=False):
     """Create one new generation from the slot's own exported snapshot."""
     with exclusive(dsn) as owner, owner.cursor() as ctl, closing(_replication(dsn)) as repl, \
-            repl.cursor() as rep, closing(psycopg2.connect(dsn)) as copy:
+            repl.cursor() as rep, closing(psycopg2.connect(dsn, client_encoding="UTF8")) as copy:
         old = flower.query("status")
         if old["phase"] != "empty" and not rebuild:
             raise RuntimeError("generation exists; run resume or explicitly run rebuild")
         if old["authority"] in ("fenced", "retired"):
             raise RuntimeError("handoff is fenced; resume cutover")
         try:
-            catalog = _schema(ctl)
+            catalog, legacy = _bound_catalog(ctl, old)
         except SchemaMismatch as e:
             _invalidate(flower, old, e)
             raise
-        source = _identity(rep, catalog)
-        if old["source"] and source != old["source"]:
-            raise HistoryLost("refusing to rebuild a different source identity")
+        _check_sender(rep, catalog)
         slot = _slot(catalog.database_oid)
         ctl.execute("SELECT datoid, plugin, active FROM pg_replication_slots WHERE slot_name=%s", (slot,))
         prior = ctl.fetchone()
@@ -276,32 +369,35 @@ def bootstrap(dsn, flower, *, hook=None, rebuild=False):
             raise HistoryLost(f"reserved slot {slot} already exists; verify the owner before rebuild")
         if prior and prior != (catalog.database_oid, "pgoutput", False):
             raise RuntimeError(f"reserved slot {slot} belongs to another database, plugin or active reader")
+        # A previous connector could fence PG before binding the ledger. Only
+        # that exact original generation can carry its identity across a rebuild.
+        if legacy:
+            flower.mutate("import_receipts", {"generation": old["generation"], "adoption": legacy, "receipts": []})
         # A rebuild revokes eligibility before replacing any old slot or clearing a row.
         _invalidate(flower, old, "starting a fresh generation")
         if prior:
             ctl.execute("SELECT pg_drop_replication_slot(%s)", (slot,))
-        # Pin the physical relation against rewrite/TRUNCATE from before the
-        # slot boundary until the imported transaction acquires its own lock.
-        # ACCESS SHARE permits ordinary planning writes throughout.
-        with closing(psycopg2.connect(dsn)) as guard, guard.cursor() as lock:
-            lock.execute("LOCK TABLE ONLY public.route_plan IN ACCESS SHARE MODE")
-            if _schema(lock) != catalog:
-                raise SchemaMismatch("source changed before snapshot acquisition")
-            rep.execute(f"CREATE_REPLICATION_SLOT {slot} LOGICAL pgoutput (SNAPSHOT 'export')")
-            _, point, snapshot, _ = rep.fetchone()
-            generation = f"{catalog.epoch}-{uuid.uuid4().hex}"
-            with copy.cursor() as cur:
-                cur.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
-                cur.execute("SET TRANSACTION SNAPSHOT %s", (snapshot,))
-                cur.execute("LOCK TABLE ONLY public.route_plan IN ACCESS SHARE MODE")
-                if _schema(cur) != catalog:
-                    raise SchemaMismatch("source schema changed across snapshot acquisition")
+        # Slot creation may wait for an older XID. Holding a relation lock
+        # while it waits can deadlock a concurrent rewrite in that transaction.
+        rep.execute(f"CREATE_REPLICATION_SLOT {slot} LOGICAL pgoutput (SNAPSHOT 'export')")
+        _, point, snapshot, _ = rep.fetchone()
+        _hook(hook, "snapshot_exported", position=point)
+        generation = f"{catalog.epoch}-{uuid.uuid4().hex}"
+        with copy.cursor() as cur:
+            cur.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            cur.execute("SET TRANSACTION SNAPSHOT %s", (snapshot,))
+            cur.execute("LOCK TABLE ONLY public.route_plan IN ACCESS SHARE MODE")
+            if _schema(cur, catalog.identity) != catalog:
+                raise SchemaMismatch("source schema changed across snapshot acquisition")
+        # A TRUNCATE or table rewrite between export and the copy lock can
+        # affect this MVCC view. Its WAL truncate or DDL epoch marker refuses
+        # the hidden generation before the same commit that makes it current.
         # The imported transaction now owns its view. Release the exporter
         # and its catalog snapshot before copying or waiting for catch-up.
         rep.close()
         repl.close()
-        flower.mutate("begin", dict(previous=old["generation"], generation=generation,
-                                    source=source, snapshot=point))
+        flower.mutate("begin", {"previous": old["generation"], "generation": generation,
+                                    "source": catalog.identity, "snapshot": point})
         while flower.mutate("prune", {"generation": generation, "limit": 64}):
             pass
         start = time.monotonic()
@@ -345,15 +441,18 @@ def _catch_up(dsn, flower, owner, marker, hook):
     start = time.monotonic()
     try:
         with owner.cursor() as cur, closing(_replication(dsn)) as repl, repl.cursor() as rep:
-            catalog, slot = _verify(cur, rep, state)
-            decoder = Transactions(catalog.relation_oid, marker or uuid.uuid4().hex)
-            if marker is None:
-                marker = emit_marker(cur, decoder.marker.decode("ascii"))
-            cur.execute("SELECT pg_wal_lsn_diff(pg_current_wal_lsn(), %s)::bigint", (previous,))
-            lag_before = cur.fetchone()[0]
+            catalog, slot = _verify(cur, state)
+            _check_sender(rep, catalog)
+            marker = marker or emit_marker(cur)
+            decoder = Transactions(catalog.relation_oid, marker)
             rep.start_replication(slot_name=slot["slot"], start_lsn=slot["confirmed"],
                                   options={"proto_version": "1", "publication_names": PUBLICATION,
                                            "messages": "true"}, status_interval=1)
+            # PG starts at max(requested, confirmed_flush_lsn). A former reader
+            # may have advanced/replaced the slot since preflight. Recheck while
+            # this sender owns the slot, before applying or confirming anything.
+            slot = _recoverable_slot(cur, catalog, previous)
+            lag_before = lsn_value(slot["source_head"]) - lsn_value(previous)
             deadline = time.monotonic() + 60
             while True:
                 message = rep.read_message()
@@ -370,8 +469,9 @@ def _catch_up(dsn, flower, owner, marker, hook):
                 peak_tx_bytes = max(peak_tx_bytes, tx_bytes)
                 position = lsn_text(end)
                 if at_marker:
-                    _schema(cur)
-                    if end < lsn_value(previous):
+                    if _schema(cur, catalog.identity) != catalog:
+                        raise SchemaMismatch("planning DDL crossed the requested boundary; run rebuild")
+                    if end < lsn_value(previous) or (end == lsn_value(previous) and state["phase"] == "catchup"):
                         raise RuntimeError("marker precedes the target; establish a new boundary")
                 if end > lsn_value(previous):
                     _hook(hook, "before_apply", previous=previous, position=position, changes=len(changes))
@@ -380,8 +480,9 @@ def _catch_up(dsn, flower, owner, marker, hook):
                         path = Path(archive) / f"{generation}-{position.replace('/', '-')}.jsonl"
                         write_transaction(path, state, previous, position, changes)
                     try:
-                        flower.mutate("apply", dict(generation=generation, previous=previous,
-                                                    position=position, changes=changes))
+                        operation = "publish" if at_marker and state["phase"] == "catchup" else "apply"
+                        flower.mutate(operation, {"generation": generation, "previous": previous,
+                                                      "position": position, "changes": changes})
                     except FlowerError as e:
                         if e.code in ("DIVERGED", "UNSUPPORTED_VALUE", "INVALID_CHANGE"):
                             raise RebuildRequired(str(e)) from e
@@ -396,31 +497,27 @@ def _catch_up(dsn, flower, owner, marker, hook):
                 # Flower effects and its position already share one durable commit.
                 rep.send_feedback(write_lsn=end, flush_lsn=end, apply_lsn=end, force=True)
                 if at_marker:
-                    if state["phase"] == "catchup":
-                        flower.mutate("publish", {"generation": generation})
                     seconds = time.monotonic() - start
-                    return dict(generation=generation, position=previous, marker=marker,
-                                changes=changes_count, transactions=txs, replayed_transactions=replays,
-                                seconds=seconds, changes_per_second=changes_count / seconds,
-                                lag_before_bytes=lag_before, peak_transaction_payload_bytes=peak_tx_bytes,
-                                retained_wal_bytes_at_start=slot["retained_wal_bytes"])
+                    return {"generation": generation, "position": previous, "marker": marker,
+                                "changes": changes_count, "transactions": txs, "replayed_transactions": replays,
+                                "seconds": seconds, "changes_per_second": changes_count / seconds,
+                                "lag_before_bytes": lag_before, "peak_transaction_payload_bytes": peak_tx_bytes,
+                                "retained_wal_bytes_at_start": slot["retained_wal_bytes"]}
+    except DifferentSource:
+        raise
     except RebuildRequired as e:
         _invalidate(flower, state, e)
         raise
 
 
-def validate_exit_source(dsn, cur, state):
-    """Bind the install connection to the frozen history before locking live plans."""
-    catalog = _schema(cur)
-    with closing(_replication(dsn)) as repl, repl.cursor() as rep:
-        if _identity(rep, catalog) != state["source"]:
-            raise HistoryLost("final PostgreSQL source differs from the frozen Flower history")
-    return catalog
+def validate_source(cur, state):
+    """Bind the caller's SQL session to the selected Flower planning history."""
+    return _schema(cur, state["source"])
 
 
 def lock_exit_plans(cur, expected):
     cur.execute("LOCK TABLE public.route_plan IN SHARE ROW EXCLUSIVE MODE")
-    if _schema(cur) != expected:
+    if _schema(cur, expected.identity) != expected:
         raise SchemaMismatch("planning schema changed during exit installation; inspect and retry cutover")
 
 
@@ -430,17 +527,20 @@ def cleanup(dsn, flower, owner=None):
         state = flower.query("status")
         if state["authority"] != "retired":
             raise RuntimeError("slot cleanup requires the retired Flower authority")
-        catalog = _schema(cur)
-        with closing(_replication(dsn)) as repl, repl.cursor() as rep:
-            if _identity(rep, catalog) != state["source"]:
-                raise HistoryLost("refusing slot cleanup on a different source history")
-        slot = _slot(catalog.database_oid)
+        source = _source(cur, state["source"])
+        cur.execute("SELECT phase, proof FROM delivery_bridge.control WHERE singleton")
+        gate = cur.fetchone()
+        if (not gate or gate[0] != "postgres_exit" or not gate[1] or
+                (gate[1].get("generation"), gate[1].get("position")) !=
+                (state["generation"], state["position"])):
+            raise HistoryLost("PostgreSQL must have installed the matching retired Flower boundary")
+        slot = _slot(source["database_oid"])
         cur.execute("SELECT datoid, plugin, active, confirmed_flush_lsn::text "
                     "FROM pg_replication_slots WHERE slot_name=%s", (slot,))
         row = cur.fetchone()
         if row is None:
             return {"slot": slot, "removed": False}
-        if (row[:3] != (catalog.database_oid, "pgoutput", False) or
+        if (row[:3] != (source["database_oid"], "pgoutput", False) or
                 (row[3] and lsn_value(row[3]) > lsn_value(state["position"]))):
             raise HistoryLost("reserved slot was reassigned or is active; inspect pg_replication_slots")
         cur.execute("SELECT pg_drop_replication_slot(%s)", (slot,))
@@ -458,7 +558,8 @@ if __name__ == "__main__":
     if not os.getenv("PG_DSN"):
         parser.error("set PG_DSN to the PostgreSQL source connection string")
     try:
-        result = commands[args.command](os.environ["PG_DSN"], Flower())
+        with Flower() as flower:
+            result = commands[args.command](os.environ["PG_DSN"], flower)
     except (OSError, RuntimeError, ValueError, psycopg2.Error) as error:
         action = (_recovery(error) if isinstance(error, RebuildRequired) else
                   "inspect status for the current phase and recovery command")

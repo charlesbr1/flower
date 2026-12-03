@@ -4,19 +4,19 @@ import hashlib
 import json
 import os
 import re
-import tempfile
+import stat
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 import psycopg2
 from psycopg2.extras import Json, execute_values
-
 
 FORMAT = "flower.delivery"
 SCHEMA = {"plans": [["id", "text:key"], ["route", "nullable:text"], ["stops", "int64:string"]],
           "receipts": [["command_id", "text:key"], ["id", "text"], ["version", "positive:int32"]]}
 BOUNDARY = ("source", "generation", "snapshot", "position")
 MAX_LINE = 128 * 1024
-MAX_BYTES = 1024 ** 3
+DEFAULT_FILE_BYTES = 1024 ** 3
 BATCH = 64
 STAGE = """
 CREATE SCHEMA IF NOT EXISTS delivery_stage;
@@ -36,6 +36,29 @@ BEGIN
     IF affected<>1 THEN RAISE EXCEPTION 'Change references a missing plan'; END IF;
 END $$;
 """
+
+
+@contextmanager
+def session(dsn):
+    """Own a PostgreSQL connection with fresh per-statement snapshots and durable commits."""
+    with closing(psycopg2.connect(dsn, client_encoding="UTF8")) as conn:
+        conn.set_session(isolation_level="READ COMMITTED", autocommit=True)
+        with conn.cursor() as cur:
+            cur.execute("""SELECT current_setting('fsync'),current_setting('full_page_writes'),
+                set_config('row_security','off',false),
+                CASE WHEN current_setting('synchronous_commit')='off'
+                     THEN set_config('synchronous_commit','on',false) END""")
+            if cur.fetchone()[:2] != ("on", "on"):
+                raise ValueError("Durable transfer requires fsync=on and full_page_writes=on")
+        conn.autocommit = False
+        yield conn
+
+
+def file_budget():
+    limit = int(os.environ.get("DELIVERY_MAX_FILE_BYTES", DEFAULT_FILE_BYTES))
+    if limit <= 0:
+        raise ValueError("DELIVERY_MAX_FILE_BYTES must be positive")
+    return limit
 
 
 def record(data):
@@ -112,62 +135,96 @@ def header(kind, state):
             "boundary": boundary(state)}
 
 
+@contextmanager
+def pending_file(path):
+    """Reuse the same private staging file if an export was killed before rename."""
+    import fcntl  # The writer runs on POSIX. The independent reader needs no file lock.
+
+    prefix = ".flower-partial-"
+    if path.name.startswith(prefix):
+        raise ValueError("This filename is reserved for an incomplete delivery export")
+    suffix = hashlib.sha256(os.fsencode(path.name)).hexdigest()
+    pending = path.with_name(prefix + suffix)
+    fd = os.open(pending, os.O_CREAT | os.O_RDWR | os.O_NONBLOCK | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "r+b") as output:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            named = pending.stat(follow_symlinks=False)
+        except (BlockingIOError, FileNotFoundError) as exc:
+            raise ValueError("Another export owns this destination; retry after it finishes") from exc
+        # A writer may have renamed or unlinked our inode between open and flock.
+        # Never truncate a previously published output or another hard link.
+        if not os.path.samestat(named, os.fstat(fd)) or not stat.S_ISREG(named.st_mode) or named.st_nlink != 1:
+            raise ValueError("The export staging file changed; check the destination and retry")
+        os.fchmod(fd, 0o600)
+        try:
+            output.truncate(0)
+            yield output
+            output.flush()
+            os.fsync(fd)
+        except BaseException:
+            pending.unlink(missing_ok=True)
+            raise
+        os.replace(pending, path)
+        directory = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+
+
 def write_file(path, head, body):
-    path = Path(path)
+    budget = file_budget()
     digest = hashlib.sha256()
     size = 0
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
-        temp = out.name
-        try:
-            def append(obj):
-                nonlocal size
-                data = record(obj)
-                size += len(data)
-                if len(data) > MAX_LINE or size > MAX_BYTES:
-                    raise ValueError("Delivery artifact exceeds the v1 file or record limit")
-                out.write(data)
-                digest.update(data)
-            append(head)
-            count = 0
-            for entry in body:
-                append(entry)
-                count += 1
-            tail = record({"commit": {"sha256": digest.hexdigest(), "records": count}})
-            if size + len(tail) > MAX_BYTES:
-                raise ValueError("Delivery artifact exceeds the v1 file limit")
-            out.write(tail)
-            out.flush()
-            os.fsync(out.fileno())
-            os.replace(temp, path)
-            with_dir = os.open(path.parent, os.O_RDONLY)
-            try:
-                os.fsync(with_dir)
-            finally:
-                os.close(with_dir)
-        finally:
-            Path(temp).unlink(missing_ok=True)
+    with pending_file(Path(path)) as out:
+        def append(obj):
+            nonlocal size
+            data = record(obj)
+            size += len(data)
+            if len(data) > MAX_LINE:
+                raise ValueError("Delivery artifact exceeds the v1 record limit")
+            if size > budget:
+                raise ValueError("Artifact exceeds DELIVERY_MAX_FILE_BYTES; increase the storage budget and retry")
+            out.write(data)
+            digest.update(data)
+
+        append(head)
+        count = 0
+        for entry in body:
+            append(entry)
+            count += 1
+        tail = record({"commit": {"sha256": digest.hexdigest(), "records": count}})
+        if size + len(tail) > budget:
+            raise ValueError("Artifact exceeds DELIVERY_MAX_FILE_BYTES; increase the storage budget and retry")
+        out.write(tail)
     return digest.hexdigest()
 
 
 def write_snapshot(path, state, rows, receipts):
+    serial = integer(state["serial"], 2 ** 32 - 1)
     def entries():
         for row in rows:
             plan(row)
             yield {"row": row}
+        count = 0
         for item in receipts:
             receipt(item)
+            count += 1
             yield {"receipt": item}
-    return write_file(path, dict(header("snapshot", state), serial=state["serial"]), entries())
+        if count != serial:
+            raise ValueError("Decision serial differs from exported receipts")
+    return write_file(path, dict(header("snapshot", state), serial=serial), entries())
 
 
 def write_transaction(path, state, previous, position, changes):
     head = header("plan_tx", dict(state, position=position))
-    if lsn(previous) >= lsn(position) or len(changes) > BATCH:
+    if not lsn(head["boundary"]["snapshot"]) <= lsn(previous) < lsn(position) or len(changes) > BATCH:
         raise ValueError("Invalid transaction range or size")
-    return write_file(path, dict(head, previous=previous), ({"change": c} for c in changes))
+    return write_file(path, dict(head, previous=previous), ({"change": check_change(c)} for c in changes))
 
 
-def objects(stream):
+def decode_line(raw):
     def unique(pairs):
         obj = {}
         for k, v in pairs:
@@ -175,170 +232,286 @@ def objects(stream):
                 raise ValueError(f"Duplicate member {k}")
             obj[k] = v
         return obj
-    read = 0
+    return json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
+
+
+def raw_lines(stream, remaining):
     while data := stream.readline(MAX_LINE + 1):
-        read += len(data)
-        if read > MAX_BYTES or len(data) > MAX_LINE or not data.endswith(b"\n"):
-            raise ValueError("Oversized or unterminated delivery stream")
-        yield data, json.loads(data.decode("utf-8"), object_pairs_hook=unique)
+        remaining -= len(data)
+        if remaining < 0:
+            raise ValueError("Artifact exceeds DELIVERY_MAX_FILE_BYTES; increase the storage budget and retry")
+        if len(data) > MAX_LINE or not data.endswith(b"\n"):
+            raise ValueError("Oversized or unterminated delivery record")
+        yield data
+
+
+def check_commit(entry, digest, count, budget):
+    exact(entry, ("commit",))
+    tail = entry["commit"]
+    exact(tail, ("sha256", "records"))
+    if tail["sha256"] != digest or integer(tail["records"], budget) != count:
+        raise ValueError("Commit checksum or record count differs")
+
+
+def snapshot_replay(stream, header_bytes, budget, stored_digest):
+    """Recognize a validated regular-file retry without rewriting the published tables."""
+    start = stream.tell()
+    lines = raw_lines(stream, budget - len(header_bytes))
+    pending = next(lines, None)
+    if pending is None:
+        raise ValueError("Missing commit at end of delivery stream")
+    digest = hashlib.sha256(header_bytes)
+    count = 0
+    for raw in lines:
+        digest.update(pending)
+        count += 1
+        pending = raw
+    checksum = digest.hexdigest()
+    check_commit(decode_line(pending), checksum, count, budget)
+    if checksum == stored_digest:
+        return count
+    # Another producer may encode the same boundary in a different record order.
+    # Process that snapshot normally. Only the digest of already-validated bytes
+    # lets us skip decoding the data rows and their database writes.
+    stream.seek(start)
+    return None
 
 
 def check_projection(cur):
-    # Receipts survive deletion and must form a gapless history for each key.
-    cur.execute("""SELECT 1 FROM delivery_stage.receipts GROUP BY id
-                   HAVING MIN(version)<>1 OR MAX(version)<>COUNT(*) LIMIT 1""")
-    if cur.fetchone():
-        raise ValueError("Incomplete receipt history")
-    cur.execute("""SELECT p.id FROM delivery_stage.plans p
-        LEFT JOIN LATERAL (SELECT command_id,version FROM delivery_stage.receipts r
-            WHERE r.id=p.id ORDER BY version DESC LIMIT 1) r ON true
-        WHERE (p.command_id,p.version) IS DISTINCT FROM (r.command_id,COALESCE(r.version,0)) LIMIT 1""")
-    if cur.fetchone():
-        raise ValueError("Plan decision differs from the last receipt")
+    # Positive unique versions give a gapless 1..n history iff its largest
+    # version equals n. Deleted plans still participate in that history check.
+    cur.execute("""WITH histories AS (
+            SELECT id,max(version) AS last,count(*) AS n FROM delivery_stage.receipts GROUP BY id
+        )
+        SELECT CASE WHEN h.last<>h.n THEN 'Incomplete receipt history'
+                    ELSE 'Plan decision differs from the last receipt' END
+        FROM histories h FULL JOIN delivery_stage.plans p USING(id)
+        LEFT JOIN delivery_stage.receipts r ON r.command_id=p.command_id
+        WHERE h.last<>h.n OR (p.id IS NOT NULL AND (
+            p.version<>COALESCE(h.last,0) OR
+            (p.version>0 AND (r.id,r.version) IS DISTINCT FROM (p.id,p.version))))
+        LIMIT 1""")
+    failure = cur.fetchone()
+    if failure:
+        raise ValueError(failure[0])
 
 
-def change_statement(cur, change):
-    """Prepare an individually checked statement for an ordered one-trip PG batch."""
-    if not isinstance(change, dict):
-        raise ValueError("Expected a planning change")
-    op = change.get("op")
+def check_change(change):
+    """Validate the same v1 operation at both the file producer and the reader."""
+    op = change.get("op") if isinstance(change, dict) else None
+    if op not in ("put", "patch", "move", "delete"):
+        raise ValueError("Unknown planning operation")
     key = string(change.get("id"), 100)
     if op == "put":
         exact(change, ("op", "id", "route", "stops"))
+    elif op == "delete":
+        exact(change, ("op", "id"))
+    else:
+        required = {"op", "id", "old_id"} if op == "move" else {"op", "id"}
+        if not required <= change.keys() <= required | {"route", "stops"}:
+            raise ValueError("Invalid patch members")
+        if op == "move" and string(change["old_id"], 100) == key:
+            raise ValueError("A move requires a different old key")
+    if "route" in change:
+        nullable_route(change["route"])
+    if "stops" in change:
+        value_stops(change["stops"])
+    return change
+
+
+def change_statement(cur, change):
+    """Prepare a validated operation for an ordered one-trip PG batch."""
+    op, key = change["op"], change["id"]
+    if op == "put":
         statement = """INSERT INTO delivery_stage.plans SELECT %s,%s,%s,r.command_id,COALESCE(r.version,0)
             FROM (VALUES (1)) one(x) LEFT JOIN LATERAL (SELECT command_id,version FROM delivery_stage.receipts
                 WHERE id=%s ORDER BY version DESC LIMIT 1) r ON true"""
-        args = (key, nullable_route(change["route"]), value_stops(change["stops"]), key)
+        args = (key, change["route"], change["stops"], key)
     elif op == "delete":
-        exact(change, ("op", "id"))
         statement, args = "DELETE FROM delivery_stage.plans WHERE id=%s", (key,)
-    elif op in ("patch", "move"):
-        required = {"op", "id"} | ({"old_id"} if op == "move" else set())
-        if not required <= change.keys() <= required | {"route", "stops"}:
-            raise ValueError("Invalid patch members")
-        old = string(change["old_id"], 100) if op == "move" else key
-        if op == "move" and key == old:
-            raise ValueError("A move requires a different old key")
+    else:
+        old = change.get("old_id", key)
         assignments, args = ["id=%s"], [key]
         if "route" in change:
             assignments.append("route=%s")
-            args.append(nullable_route(change["route"]))
+            args.append(change["route"])
         if "stops" in change:
             assignments.append("stops=%s")
-            args.append(value_stops(change["stops"]))
+            args.append(change["stops"])
         if op == "move":
             assignments.extend(["command_id=(SELECT command_id FROM delivery_stage.receipts WHERE id=%s ORDER BY version DESC LIMIT 1)",
                                 "version=COALESCE((SELECT max(version) FROM delivery_stage.receipts WHERE id=%s),0)"])
             args.extend([key, key])
         statement = "UPDATE delivery_stage.plans SET " + ",".join(assignments) + " WHERE id=%s"
         args.append(old)
-    else:
-        raise ValueError("Unknown planning operation")
     query = "WITH changed AS (" + statement + " RETURNING 1) SELECT delivery_stage.expect_one(count(*)) FROM changed"
     return cur.mogrify(query, args)
 
 
+def check_private_tables(cur, expected, recovery):
+    """Match stored columns and all unique keys before relying on an existing private table."""
+    cur.execute("""SELECT name,
+        c.relkind='r' AND c.relpersistence='p' AND NOT EXISTS
+            (SELECT FROM pg_inherits h WHERE c.oid IN (h.inhrelid,h.inhparent)),
+        NOT (c.relrowsecurity OR c.relforcerowsecurity)
+          AND NOT EXISTS (SELECT FROM pg_rewrite r WHERE r.ev_class=c.oid)
+          AND NOT EXISTS (SELECT FROM pg_trigger t WHERE t.tgrelid=c.oid),
+        ARRAY(SELECT a.attname || ':' || format_type(a.atttypid,a.atttypmod) ||
+                     CASE WHEN a.attnotnull THEN '!' ELSE '' END ||
+                     CASE WHEN a.attgenerated<>'' OR a.attidentity<>'' OR NOT col.collisdeterministic
+                              THEN '/unsupported'
+                          WHEN a.attname='id' OR (c.relname='receipts' AND a.attname='command_id')
+                              THEN CASE WHEN a.attcollation='pg_catalog."C"'::regcollation
+                                        THEN '/C' ELSE '/unsupported' END
+                          ELSE '' END
+              FROM pg_attribute a LEFT JOIN pg_collation col ON col.oid=a.attcollation
+              WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped ORDER BY a.attnum),
+        ARRAY(SELECT CASE WHEN i.indimmediate AND i.indisvalid AND i.indisready AND i.indislive
+                               AND i.indpred IS NULL AND i.indexprs IS NULL AND am.amname='btree'
+                     THEN (SELECT string_agg(a.attname,',' ORDER BY k.n)
+                           FROM unnest(i.indkey,i.indcollation,i.indclass) WITH ORDINALITY
+                               k(attnum,coll_oid,class_oid,n)
+                           JOIN pg_attribute a ON a.attrelid=c.oid AND a.attnum=k.attnum
+                           JOIN pg_opclass op ON op.oid=k.class_oid
+                           WHERE k.n<=i.indnkeyatts
+                           HAVING bool_and(op.opcdefault AND a.attcollation=k.coll_oid)) END
+              FROM pg_index i JOIN pg_class idx ON idx.oid=i.indexrelid JOIN pg_am am ON am.oid=idx.relam
+              WHERE i.indrelid=c.oid AND i.indisunique)
+        FROM unnest(%s::text[]) required(name) LEFT JOIN pg_class c ON c.oid=to_regclass(name)
+        ORDER BY name""", (list(expected),))
+    for name, ordinary, plain_writes, columns, keys in cur:
+        expected_columns, expected_keys = expected[name]
+        if not ordinary:
+            reason = "expected an ordinary logged table without inheritance"
+        elif not plain_writes:
+            reason = "private tables must have no triggers, rewrite rules or row security"
+        elif columns != expected_columns:
+            reason = "restore the exact column types, order, nullability and collations"
+        elif set(keys) != set(expected_keys):
+            reason = "restore the immediate unique keys defined by the profile"
+        else:
+            continue
+        raise ValueError(f"Incompatible private {name}: {reason}; {recovery}")
+
+
+def check_stage_schema(cur):
+    check_private_tables(cur, {
+        "delivery_stage.control": (["singleton:boolean!", "ready:boolean!", "boundary:jsonb", "serial:bigint",
+                                    "digest:text"], ["singleton"]),
+        "delivery_stage.plans": (["id:text!/C", "route:text", "stops:bigint!", "command_id:text", "version:integer!"],
+                                 ["id"]),
+        "delivery_stage.receipts": (["command_id:text!/C", "id:text!/C", "version:integer!"],
+                                    ["command_id", "id,version"]),
+    }, "import the snapshot into a fresh database")
+
+
 def load(dsn, path):
-    conn = psycopg2.connect(dsn)
-    try:
-        # Only readers/installers of this private staging schema serialize.
-        with conn.cursor() as cur, open(path, "rb") as stream:
-            cur.execute("SELECT pg_advisory_lock(800719, 2)")
-            cur.execute("SELECT to_regprocedure('delivery_stage.expect_one(bigint)') IS NOT NULL")
-            if not cur.fetchone()[0]:
-                cur.execute(STAGE)
+    # Only readers/installers of this private staging schema serialize.
+    with session(dsn) as conn, conn.cursor() as cur, open(path, "rb") as stream:
+        cur.execute("SELECT pg_advisory_lock(800719, 2)")
+        cur.execute("SELECT to_regprocedure('delivery_stage.expect_one(bigint)') IS NOT NULL")
+        if not cur.fetchone()[0]:
+            cur.execute(STAGE)
+        check_stage_schema(cur)
+        cur.execute("SELECT singleton,ready,boundary,serial,digest FROM delivery_stage.control LIMIT 2")
+        control = cur.fetchall()
+        if len(control) != 1 or not control[0][0]:
+            raise ValueError("Missing or invalid delivery_stage control row; import into a fresh database")
+        _, ready, current, previous_serial, old_digest = control[0]
+        conn.commit()  # The session-level stage lock stays held during file I/O.
+        budget = file_budget()
+        lines = raw_lines(stream, budget)
+        data = next(lines, None)
+        if data is None:
+            raise ValueError("Empty delivery stream")
+        head = decode_line(data)
+        kind = head.get("kind") if isinstance(head, dict) else None
+        if kind not in ("snapshot", "plan_tx"):
+            raise ValueError("Unknown delivery stream kind")
+        snapshot = kind == "snapshot"
+        exact(head, ("format", "version", "kind", "schema", "boundary", "serial" if snapshot else "previous"))
+        if head["format"] != FORMAT or type(head["version"]) is not int or head["version"] != 1 or head["schema"] != SCHEMA:
+            raise ValueError("Unsupported delivery format version or schema")
+        exact(head["boundary"], BOUNDARY)
+        bound = boundary(head["boundary"])
+        replay = False
+        if snapshot:
+            serial = integer(head["serial"], 2 ** 32 - 1)
+            if stream.seekable() and ready and current == bound and previous_serial == serial:
+                count = snapshot_replay(stream, data, budget, old_digest)
+                if count is not None:
+                    return {"boundary": bound, "serial": serial, "records": count, "sha256": old_digest}
+            cur.execute("UPDATE delivery_stage.control SET ready=false,boundary=NULL,serial=NULL,digest=NULL")
+            # Readers may have observed readiness in an older MVCC snapshot
+            # without reading the data tables yet. Preserve their tuple versions.
+            cur.execute("DELETE FROM delivery_stage.plans")
+            cur.execute("DELETE FROM delivery_stage.receipts")
             conn.commit()
-            lines = objects(stream)
-            first = next(lines, None)
-            if first is None:
-                raise ValueError("Empty delivery stream")
-            data, head = first
-            kind = head.get("kind") if isinstance(head, dict) else None
-            if kind not in ("snapshot", "plan_tx"):
-                raise ValueError("Unknown delivery stream kind")
-            snapshot = kind == "snapshot"
-            exact(head, ("format", "version", "kind", "schema", "boundary", "serial" if snapshot else "previous"))
-            if head["format"] != FORMAT or type(head["version"]) is not int or head["version"] != 1 or head["schema"] != SCHEMA:
-                raise ValueError("Unsupported delivery format version or schema")
-            exact(head["boundary"], BOUNDARY)
-            bound = boundary(head["boundary"])
-            replay = False
+        else:
+            if not lsn(bound["snapshot"]) <= lsn(head["previous"]) < lsn(bound["position"]):
+                raise ValueError("Transaction does not advance its checkpoint")
+            if not ready:
+                raise ValueError("Import a complete snapshot before a transaction")
+            serial = previous_serial
+            replay = current == bound
+            if not replay and current != dict(bound, position=head["previous"]):
+                raise ValueError("Transaction gap or different source history")
+        digest = hashlib.sha256(data)
+        plans, receipts, changes = [], [], []
+        def flush():
+            if plans:
+                execute_values(cur, "INSERT INTO delivery_stage.plans VALUES %s", plans)
+                plans.clear()
+            if receipts:
+                execute_values(cur, "INSERT INTO delivery_stage.receipts VALUES %s", receipts)
+                receipts.clear()
+        count = receipt_count = 0
+        for raw in lines:
+            entry = decode_line(raw)
+            if isinstance(entry, dict) and "commit" in entry:
+                check_commit(entry, digest.hexdigest(), count, budget)
+                if next(lines, None) is not None:
+                    raise ValueError("Trailing records after the commit")
+                break
+            digest.update(raw)
+            count += 1
             if snapshot:
-                serial = integer(head["serial"], 2 ** 32 - 1)
-                cur.execute("UPDATE delivery_stage.control SET ready=false,boundary=NULL,serial=NULL,digest=NULL")
-                # Readers may have observed readiness in an older MVCC snapshot
-                # without reading the data tables yet. Preserve their tuple versions.
-                cur.execute("DELETE FROM delivery_stage.plans")
-                cur.execute("DELETE FROM delivery_stage.receipts")
-                conn.commit()
-            else:
-                if lsn(head["previous"]) >= lsn(bound["position"]):
-                    raise ValueError("Transaction does not advance its checkpoint")
-                cur.execute("SELECT boundary,serial,digest FROM delivery_stage.control WHERE ready FOR UPDATE")
-                item = cur.fetchone()
-                if not item:
-                    raise ValueError("Import a complete snapshot before a transaction")
-                current, serial, old_digest = item
-                replay = current == bound
-                if not replay and current != dict(bound, position=head["previous"]):
-                    raise ValueError("Transaction gap or different source history")
-            digest = hashlib.sha256(data)
-            plans, receipts, changes = [], [], []
-            def flush():
-                if plans:
-                    execute_values(cur, "INSERT INTO delivery_stage.plans VALUES %s", plans)
-                    plans.clear()
-                if receipts:
-                    execute_values(cur, "INSERT INTO delivery_stage.receipts VALUES %s", receipts)
-                    receipts.clear()
-            count = 0
-            for raw, entry in lines:
-                if isinstance(entry, dict) and "commit" in entry:
-                    exact(entry, ("commit",))
-                    tail = entry["commit"]
-                    exact(tail, ("sha256", "records"))
-                    if (tail["sha256"] != digest.hexdigest() or
-                            integer(tail["records"], MAX_BYTES) != count or next(lines, None) is not None):
-                        raise ValueError("Commit checksum, record count or trailing bytes differ")
-                    break
-                digest.update(raw)
-                count += 1
-                if snapshot:
-                    if isinstance(entry, dict) and "row" in entry:
-                        exact(entry, ("row",))
-                        plans.append(plan(entry["row"]))
-                    else:
-                        exact(entry, ("receipt",))
-                        receipts.append(receipt(entry["receipt"]))
-                    if len(plans) + len(receipts) == BATCH:
-                        flush()
-                        conn.commit()
+                if isinstance(entry, dict) and "row" in entry:
+                    exact(entry, ("row",))
+                    plans.append(plan(entry["row"]))
                 else:
-                    exact(entry, ("change",))
-                    if count > BATCH:
-                        raise ValueError("Transaction exceeds 64 operations")
-                    if not replay:
-                        changes.append(change_statement(cur, entry["change"]))
+                    exact(entry, ("receipt",))
+                    receipts.append(receipt(entry["receipt"]))
+                    receipt_count += 1
+                if len(plans) + len(receipts) == BATCH:
+                    flush()
+                    conn.commit()
             else:
-                raise ValueError("Missing commit at end of delivery stream")
-            if replay and old_digest != digest.hexdigest():
+                exact(entry, ("change",))
+                if count > BATCH:
+                    raise ValueError("Transaction exceeds 64 operations")
+                if not replay:
+                    changes.append(change_statement(cur, check_change(entry["change"])))
+        else:
+            raise ValueError("Missing commit at end of delivery stream")
+        result = {"boundary": bound, "serial": serial, "records": count, "sha256": digest.hexdigest()}
+        if replay:
+            if old_digest != result["sha256"]:
                 raise ValueError("Conflicting replay at the same checkpoint")
-            if changes:
-                # The driver quotes each bound value. PostgreSQL executes up to 64 SQL
-                # statements in order and rolls back the whole transaction on any error.
-                cur.execute(b";".join(changes))
-            flush()
-            if snapshot:
-                check_projection(cur)
-                cur.execute("SELECT count(*) FROM delivery_stage.receipts")
-                if cur.fetchone()[0] != serial:
-                    raise ValueError("Decision serial differs from exported receipts")
-            cur.execute("UPDATE delivery_stage.control SET ready=true,boundary=%s,serial=%s,digest=%s",
-                        (Json(bound), serial, digest.hexdigest()))
-            conn.commit()
-            return {"boundary": bound, "serial": serial, "records": count, "sha256": digest.hexdigest()}
-    finally:
-        conn.close()
+            return result
+        if changes:
+            # The driver quotes each bound value. PostgreSQL executes up to 64 SQL
+            # statements in order and rolls back the whole transaction on any error.
+            cur.execute(b";".join(changes))
+        flush()
+        if snapshot:
+            if receipt_count != serial:
+                raise ValueError("Decision serial differs from exported receipts")
+            check_projection(cur)
+        cur.execute("UPDATE delivery_stage.control SET ready=true,boundary=%s,serial=%s,digest=%s",
+                    (Json(bound), serial, digest.hexdigest()))
+        conn.commit()
+        return result
 
 
 if __name__ == "__main__":

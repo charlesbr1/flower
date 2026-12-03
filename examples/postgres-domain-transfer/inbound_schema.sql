@@ -34,6 +34,9 @@ DECLARE
     changed boolean;
     version bigint;
 BEGIN
+    -- COMMENT reports the planning relation/publication as its command object.
+    -- Editing a description cannot change the contents of the logical stream.
+    IF TG_TAG = 'COMMENT' THEN RETURN; END IF;
     IF TG_EVENT = 'sql_drop' THEN
         SELECT EXISTS (
             SELECT FROM pg_event_trigger_dropped_objects() d, delivery_bridge.plan_schema_epoch w
@@ -69,6 +72,8 @@ END $$;
 REVOKE ALL ON FUNCTION delivery_bridge.note_plan_ddl() FROM PUBLIC;
 
 DO $$
+DECLARE
+    version bigint;
 BEGIN
     IF NOT EXISTS (SELECT FROM pg_event_trigger WHERE evtname='flower_plan_ddl') THEN
         CREATE EVENT TRIGGER flower_plan_ddl ON ddl_command_end
@@ -77,5 +82,16 @@ BEGIN
     IF NOT EXISTS (SELECT FROM pg_event_trigger WHERE evtname='flower_plan_drop') THEN
         CREATE EVENT TRIGGER flower_plan_drop ON sql_drop
             EXECUTE FUNCTION delivery_bridge.note_plan_ddl();
+    END IF;
+    -- Migration and subscriber sessions can run with session_replication_role
+    -- set to replica. DDL there must fence exactly the same stream. A prior
+    -- origin-only installation cannot attest to its intervening history.
+    IF EXISTS (SELECT FROM pg_event_trigger WHERE evtname IN ('flower_plan_ddl','flower_plan_drop')
+               AND evtenabled <> 'A') THEN
+        ALTER EVENT TRIGGER flower_plan_ddl ENABLE ALWAYS;
+        ALTER EVENT TRIGGER flower_plan_drop ENABLE ALWAYS;
+        UPDATE delivery_bridge.plan_schema_epoch SET epoch=epoch+1
+            RETURNING epoch INTO STRICT version;
+        PERFORM pg_logical_emit_message(true,'flower.domain.ddl.v1',version::text);
     END IF;
 END $$;

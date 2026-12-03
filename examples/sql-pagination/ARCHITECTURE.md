@@ -49,6 +49,33 @@ Residual predicates can be checked during a bounded keyset traversal when the
 physical order still holds. Exhausting candidates or bytes fails the operation.
 [Plan matching](../../crates/flower-sql/src/pagination.rs) · [Host evaluator](../../crates/flower-engine/src/host/sql/page.rs)
 
+### Physical order and the SQL comparator
+
+Inside one equality partition each physical key encodes the ordered scalar
+and the decoded String primary key. SQL NULL (including a missing sort
+field) has a leading byte below every non-NULL encoding. Integers declared
+as decimal strings are parsed at full signed/unsigned width and encoded in
+big endian. Signed integers flip their sign bit. For finite binary64 the encoder
+complements every bit for negatives and flips the sign bit for nonnegatives.
+Both signed zeros share a sort value. Booleans map to 0 and 1. UTF-8 bytes escape NUL
+as `00 ff` and terminate each string with `00 00`. This preserves byte order
+for embedded NUL, unequal lengths, prefix strings and non-ASCII text.
+Appending the unique primary key breaks every scalar tie in SQL order.
+[Encoding](../../crates/flower-engine/src/pagination.rs)
+
+With matching directions the sequential seek can start directly at an
+exclusive physical key. With mixed directions the sort field determines the
+order of tie groups, and the key direction determines order inside each group.
+For a group occupying physical ranks [L,U), reflecting physical rank r inside
+the group gives L + U − 1 − r. Lower and upper bounds also locate a deleted
+boundary between remaining keys. Reversing the sequence of groups handles
+descending sort independently of the tie breaker. Numbered selection uses
+the same ordering, including when a page begins or ends in the middle of a
+large tie. A declared partition equality with NULL has no matches under
+SQL three-valued logic. The differential tests compare values and occurrences
+with the ordinary SELECT on the same redb snapshot after commits, rollbacks
+and restore. [Properties and reference queries](../../crates/flower-engine/src/storage/rank/tests.rs)
+
 ## Choose a consistency contract
 
 Elasticsearch's search_after uses sort values to identify a boundary. A PIT

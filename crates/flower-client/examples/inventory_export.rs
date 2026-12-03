@@ -67,20 +67,26 @@ fn private_file(path: &Path) -> io::Result<File> {
 impl Files {
     fn open(destination: PathBuf, scope: String) -> Result<Self, Failure> {
         let staging = sibling(&destination, ".flower-attempt");
-        let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
-        {
+        let created = {
             use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        match builder.create(&staging) {
+            fs::DirBuilder::new().mode(0o700).create(&staging)
+        };
+        #[cfg(not(unix))]
+        let created = fs::create_dir(&staging);
+        match created {
             Ok(()) => sync_directory(staging.parent().unwrap_or(Path::new(".")))?,
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
             Err(err) => return Err(err.into()),
         }
         let lock = private_file(&staging.join("lock"))?;
-        lock.try_lock()
-            .map_err(|_| "another exporter owns this destination")?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => {
+                return Err("another exporter owns this destination".into());
+            }
+            Err(fs::TryLockError::Error(err)) => return Err(err.into()),
+        }
         if destination.try_exists()? {
             return Err("destination already exists".into());
         }
@@ -91,6 +97,16 @@ impl Files {
             _lock: lock,
             output: None,
         })
+    }
+
+    fn link_validated_file(&mut self) -> io::Result<()> {
+        drop(self.output.take());
+        // Retire the append checkpoint before a second name can refer to these bytes.
+        // On restart, an attempt with no checkpoint unlinks its staging name first.
+        self.remove("checkpoint")?;
+        sync_directory(&self.staging)?;
+        fs::hard_link(self.staging.join("rows"), &self.destination)?;
+        sync_directory(self.destination.parent().unwrap_or(Path::new(".")))
     }
 
     fn remove(&self, name: &str) -> io::Result<()> {
@@ -117,6 +133,11 @@ impl ExportSink<Value> for Files {
         };
         if checkpoint.as_ref().is_some_and(|c| c.scope != self.scope) {
             return Err("checkpoint belongs to a different query or identity".into());
+        }
+        if checkpoint.is_none() {
+            // A previous process may have published this inode just before it died.
+            // A consumer can move that published name and reuse the destination.
+            self.remove("rows")?;
         }
         let mut file = private_file(&self.staging.join("rows"))?;
         let bytes = checkpoint.as_ref().map_or(0, |c| c.bytes);
@@ -156,11 +177,13 @@ impl ExportSink<Value> for Files {
     }
 
     fn publish(&mut self) -> Result<(), Failure> {
-        drop(self.output.take());
-        // Atomic create-if-absent. Staging and destination are on the same filesystem.
-        fs::hard_link(self.staging.join("rows"), &self.destination)?;
-        sync_directory(self.destination.parent().unwrap_or(Path::new(".")))?;
-        self.discard()
+        self.link_validated_file()?;
+        // A Windows reader can temporarily deny deletion through either hard link.
+        // Publication has committed. A later fresh attempt retries staging cleanup.
+        if let Err(error) = self.discard() {
+            eprintln!("Published inventory; staging cleanup pending: {error}");
+        }
+        Ok(())
     }
 
     fn discard(&mut self) -> Result<(), Failure> {
@@ -241,25 +264,51 @@ mod tests {
         }
     }
     #[test]
+    fn crash_after_publication_preserves_a_moved_inventory_on_path_reuse() {
+        let dir = tempfile::tempdir().unwrap();
+        let dst = dir.path().join("inventory.ndjson");
+        let archive = dir.path().join("archive.ndjson");
+        let mut sink = Files::open(dst.clone(), "alice".into()).unwrap();
+        sink.begin().unwrap();
+        sink.append(&page("A", Some("opaque"))).unwrap();
+        sink.append(&page("B", None)).unwrap();
+        sink.link_validated_file().unwrap();
+        drop(sink); // The process died before removing the staging hard link.
+        fs::rename(&dst, &archive).unwrap();
+
+        let mut next = Files::open(dst.clone(), "alice".into()).unwrap();
+        assert_eq!(next.begin().unwrap(), None);
+        next.append(&page("C", None)).unwrap();
+        next.publish().unwrap();
+        assert_eq!(fs::read_to_string(dst).unwrap(), "{\"id\":\"C\"}\n");
+        assert_eq!(
+            fs::read_to_string(archive).unwrap(),
+            "{\"id\":\"A\"}\n{\"id\":\"B\"}\n"
+        );
+    }
+
+    #[test]
     fn crash_after_last_write_replays_from_checkpoint() {
         let dir = tempfile::tempdir().unwrap();
         let dst = dir.path().join("inventory.ndjson");
         let mut sink = Files::open(dst.clone(), "alice".into()).unwrap();
         assert_eq!(sink.begin().unwrap(), None);
-        sink.append(&page("A", Some("opaque"))).unwrap();
-        sink.append(&page("B", None)).unwrap();
+        assert!(Files::open(dst.clone(), "alice".into()).is_err());
+        sink.append(&page("A", Some("first"))).unwrap();
+        sink.append(&page("B", Some("second"))).unwrap();
+        sink.append(&page("C", None)).unwrap();
         assert!(!dst.exists());
         drop(sink);
         let mut wrong = Files::open(dst.clone(), "karim".into()).unwrap();
         assert!(wrong.begin().is_err());
         drop(wrong);
         let mut sink = Files::open(dst.clone(), "alice".into()).unwrap();
-        assert_eq!(sink.begin().unwrap().as_deref(), Some("opaque"));
-        sink.append(&page("B", None)).unwrap();
+        assert_eq!(sink.begin().unwrap().as_deref(), Some("second"));
+        sink.append(&page("C", None)).unwrap();
         sink.publish().unwrap();
         assert_eq!(
             fs::read_to_string(dst).unwrap(),
-            "{\"id\":\"A\"}\n{\"id\":\"B\"}\n"
+            "{\"id\":\"A\"}\n{\"id\":\"B\"}\n{\"id\":\"C\"}\n"
         );
     }
 }

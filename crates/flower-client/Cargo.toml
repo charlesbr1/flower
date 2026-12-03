@@ -36,6 +36,10 @@ default = []
 replica = ["dep:flower-engine"]
 conformance = ["dep:axum", "dep:rcgen", "dep:tempfile", "tokio/net", "tokio/rt-multi-thread"]
 
+[[example]]
+name = "inventory_export"
+test = true
+
 [[test]]
 name = "conformance"
 required-features = ["conformance"]

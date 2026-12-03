@@ -1,9 +1,11 @@
 # A live route and a validated inventory
 
-Run these commands from the workspace root with the repository's Rust toolchain, its
-`wasm32-unknown-unknown` target, Node 24 or later and npm installed.
+Run these commands from the workspace root with rustup, Node 24 or later
+and npm installed. The release measurements use the same Rust version as CI.
 
 ```sh
+export RUSTUP_TOOLCHAIN=1.99.1
+rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target wasm32-unknown-unknown
 cargo build --locked --release -p cargo-flower
 npm ci --prefix sdk/typescript
 npm run build --prefix sdk/typescript
@@ -72,8 +74,8 @@ and [release measurements](../../crates/flower-bench/pagination/README.md).
 | Additional numbered subscription | Page N, its exact authorized total, navigation and visible fields change atomically. A contraction sticks to the effective page. Reconnection replaces a lost baseline. An obsolete gesture cannot replace the current screen. | The Alice/Karim scenario in headless Chrome, the native test and a three-voter test that isolates and heals a follower. |
 
 Run these after the builds in this guide. `FLOWER_TEST_CLI` may point to a
-release binary outside the current target directory. CI uses the native export
-binary path explicitly when running debug builds.
+release binary outside the current target directory. `FLOWER_TEST_EXPORTER` can point to the native
+export binary when running debug builds.
 
 ```sh
 cargo build --release --locked -p flower-client --example inventory_export

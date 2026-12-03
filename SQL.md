@@ -367,8 +367,8 @@ LIMIT positive_integer_or_named_parameter
   parameters, rather than referring to projection aliases.
 - Keywords ignore case. Collection names, wire fields and parameters retain
   their exact case. Quoted identifiers and SQL comments are not supported.
-- The total `LIMIT` is mandatory and lies in `1..=10_000`. There is no `OFFSET`.
-  The result is a complete `Vec<R>` at one snapshot; there is no cursor.
+- Bounded reads require a total `LIMIT` in `1..=10_000`. Named paginated reads also accept `LIMIT ALL`. There is no `OFFSET`.
+  A bounded `run` returns a complete `Vec<R>` at one snapshot.
 - Parameters form a closed object, with required members; nullable members may
   carry explicit `NULL`. Use `()` when a plan has no parameters. Unknown,
   omitted, mistyped or out-of-range parameters fail before collection scanning.
@@ -499,7 +499,7 @@ cargo test --release --locked -p flower-engine --test numeric_key_bench -- --ign
 
 ## Logical types and order
 
-Stored index order remains canonical-JSON **length then bytes**, and still omits
+The ordinary native index order remains canonical-JSON **length then bytes**, and still omits
 missing and null components. It is not SQL order. SQL's executor uses its own
 logical comparisons, including for `_key` and deterministic ties:
 
@@ -553,7 +553,7 @@ component proves coverage: a redacted predicate field cannot become `TRUE`, and
 missing/NULL fields cannot satisfy the equality. Hidden sort/projection fields
 do not suppress otherwise visible rows. This preserves scan/filter/sort results
 without relying on the native range operation's extra index-field visibility
-guard. Logical range ordering and incomplete index prefixes remain scan paths.
+guard. The ordinary bounded evaluator scans for logical range ordering and incomplete index prefixes. Ranked page invocations have their own order proof.
 
 The same rule excludes automatic reuse of definer-maintained aggregates. Matching
 `GROUP BY` columns is insufficient: input predicates, row policies, field
@@ -645,7 +645,11 @@ ORDER BY priority ASC, _key ASC LIMIT 10000
 ```
 
 The example checks both requested arguments against the authenticated
-courier and organization before reading this partition. All read fields must
+courier and organization before reading this partition. For totals and navigation,
+the public method must authorize the entire requested range. A guest check
+such as `rows.iter().all(is_mine)` observes only this window and cannot establish
+access to the other matching rows. Use a check on the authenticated partition
+arguments or a collection policy and SQL predicate the engine can prove. All read fields must
 satisfy the plan's policy proof. Gaps in that proof cannot yield a raw count.
 The indexed suffix supports an ordered scalar followed by a String primary
 key. Each column independently supports ASC or DESC. Mixed directions use the

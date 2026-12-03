@@ -284,7 +284,7 @@ test(
     t.after(() => rm(tmp, { force: true, recursive: true }));
     const output = join(tmp, "inventory.ndjson");
     await promisify(execFile)(
-      process.env.FLOWER_EXPORT_BIN || join(root, "target/release/examples/inventory_export"),
+      process.env.FLOWER_TEST_EXPORTER || join(root, "target/release/examples/inventory_export"),
       [output],
       {
         env: {

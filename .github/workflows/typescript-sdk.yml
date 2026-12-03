@@ -66,13 +66,16 @@ jobs:
           export FLOWER_TEST_ARCHIVE="$RUNNER_TEMP/$archive"
           npm run test:integration
           npm run test:browsers
-      - name: Compare live SQL pages and a native export with SQLite
+      - name: Verify live SQL pages, crash recovery and restored ranks
         env:
           CHROME_BIN: /usr/bin/google-chrome
         run: |
           cd ../..
           cargo build --locked -p cargo-flower
           cargo build --locked -p flower-client --example inventory_export
-          FLOWER_TEST_CLI="$PWD/target/debug/cargo-flower" \
-            FLOWER_EXPORT_BIN="$PWD/target/debug/examples/inventory_export" \
-            node --test sdk/typescript/integration/pagination-node.test.mjs
+          export FLOWER_TEST_CLI="$PWD/target/debug/cargo-flower"
+          export FLOWER_TEST_EXPORTER="$PWD/target/debug/examples/inventory_export"
+          node --test sdk/typescript/integration/pagination-node.test.mjs
+          node examples/sql-pagination/native-test.mjs
+          node examples/sql-pagination/export-crash.test.mjs
+          node examples/sql-pagination/storage-test.mjs

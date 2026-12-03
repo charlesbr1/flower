@@ -6,6 +6,7 @@ mod fixtures;
 
 use fixtures::{hc, s};
 
+use futures_util::{StreamExt, future::BoxFuture};
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -263,7 +264,7 @@ async fn a_watch_ending_on_a_failure_returns_its_details() {
 /// they were opened with.
 struct Scripted {
     paths: Mutex<Vec<String>>,
-    stream: Box<dyn Fn(usize) -> String + Send + Sync>,
+    stream: Box<dyn Fn(usize) -> BoxFuture<'static, StreamResponse> + Send + Sync>,
 }
 
 #[async_trait::async_trait]
@@ -296,24 +297,33 @@ impl Transport for Scripted {
             paths.push(format!("{path} {}", String::from_utf8_lossy(body)));
             paths.len() - 1
         };
-        let text = (self.stream)(connect);
-        Ok(StreamResponse {
-            status: 200,
-            retry_after_ms: None,
-            body: Box::pin(futures_util::StreamExt::chain(
-                futures_util::stream::iter(vec![Ok(text.into_bytes())]),
-                futures_util::stream::pending(),
-            )),
-        })
+        Ok((self.stream)(connect).await)
+    }
+}
+
+fn response(text: String) -> StreamResponse {
+    StreamResponse {
+        status: 200,
+        retry_after_ms: None,
+        body: Box::pin(
+            futures_util::stream::once(async { Ok(text.into_bytes()) })
+                .chain(futures_util::stream::pending()),
+        ),
     }
 }
 
 fn scripted(
     stream: impl Fn(usize) -> String + Send + Sync + 'static,
 ) -> (Arc<Scripted>, FlowerClient) {
+    scripted_response(move |connect| std::future::ready(response(stream(connect))))
+}
+
+fn scripted_response<F: Future<Output = StreamResponse> + Send + 'static>(
+    stream: impl Fn(usize) -> F + Send + Sync + 'static,
+) -> (Arc<Scripted>, FlowerClient) {
     let transport = Arc::new(Scripted {
         paths: Mutex::new(Vec::new()),
-        stream: Box::new(stream),
+        stream: Box::new(move |i| Box::pin(stream(i))),
     });
     let client = FlowerClient::builder("http://scripted.invalid")
         .transport(transport.clone())
@@ -551,4 +561,187 @@ async fn repeated_gaps_stop_asking_for_deltas() {
             "connection {connect}: {path}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_cancelled_poll_resumes_resync_without_the_abandoned_body() {
+    let lane = Arc::new(());
+    let signal = Arc::new(tokio::sync::Notify::new());
+    let (transport, client) = scripted_response({
+        let lane = Arc::downgrade(&lane);
+        let signal = signal.clone();
+        move |connect| {
+            let lane = lane.upgrade().unwrap();
+            let signal = signal.clone();
+            async move {
+                match connect {
+                    0 => {
+                        let mut reply = response(
+                            [
+                                snapshot(1, 1, "1"),
+                                patch(2, 2, 0, "[]"),
+                                snapshot(3, 3, "999"),
+                            ]
+                            .concat(),
+                        );
+                        reply.body = Box::pin(reply.body.map(move |chunk| {
+                            let _guard = &lane;
+                            chunk
+                        }));
+                        reply
+                    }
+                    1 => {
+                        signal.notify_one();
+                        std::future::pending().await
+                    }
+                    _ => {
+                        assert_eq!(
+                            Arc::strong_count(&lane),
+                            2,
+                            "abandoned response still owns its lane"
+                        );
+                        response(snapshot(4, 4, "4"))
+                    }
+                }
+            }
+        }
+    });
+    let mut watch = client
+        .watch_deltas(
+            "db",
+            "app",
+            "list",
+            &serde_json::Value::Null,
+            &WatchOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        next(&mut watch).await,
+        WatchEvent::Snapshot { revision: 1, .. }
+    ));
+    tokio::select! {
+        _ = signal.notified() => {}
+        _ = watch.next_event() => panic!("the recovery request must still be waiting for headers"),
+    }
+    assert!(matches!(
+        next(&mut watch).await,
+        WatchEvent::Reset { revision: 4, .. }
+    ));
+    assert_eq!(transport.paths.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn a_snapshot_downgrade_survives_a_later_clean_eof() {
+    let (transport, client) = scripted_response(|connect| async move {
+        if connect == MAX_GAPS as usize {
+            let mut reply = response(String::new());
+            reply.body = Box::pin(futures_util::stream::iter([Ok(
+                snapshot(1, 1, "1").into_bytes()
+            )]));
+            reply
+        } else if connect < MAX_GAPS as usize {
+            response([snapshot(1, 1, "1"), patch(2, 3, 2, "[]")].concat())
+        } else {
+            response(snapshot(2, 2, "2"))
+        }
+    });
+    let mut watch = client.subscribe::<u64>(
+        "db",
+        "app",
+        "list",
+        &serde_json::Value::Null,
+        &SubscribeOptions::default(),
+    );
+    for _ in 0..MAX_GAPS + 2 {
+        watch.next().await.unwrap().unwrap();
+    }
+    let paths = transport.paths.lock().unwrap();
+    assert_eq!(paths.len(), MAX_GAPS as usize + 2);
+    for (index, path) in paths.iter().enumerate() {
+        assert_eq!(
+            path.contains(r#""exact_deltas":true"#),
+            index < MAX_GAPS as usize,
+            "connection {index}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_refusal_with_a_stalled_body_obeys_connect_timeout_and_status() {
+    let (transport, client) = scripted_response(|_| async {
+        let mut reply = response(String::new());
+        reply.status = 403;
+        reply
+    });
+    let options = WatchOptions {
+        timeout: Some(Duration::from_millis(10)),
+        ..Default::default()
+    };
+    let error = tokio::time::timeout(
+        Duration::from_secs(1),
+        client.watch_deltas("db", "app", "list", &serde_json::Value::Null, &options),
+    )
+    .await
+    .expect("connect timeout includes the refusal body")
+    .unwrap_err();
+    assert_eq!(error.problem().unwrap().status, 403);
+    assert_eq!(transport.paths.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn monotonic_filter_preserves_the_reset_for_the_first_delivered_update() {
+    fn same_history(revision: u64, id: u64) -> String {
+        snapshot(revision, id, "5").replace(
+            r#""value":"#,
+            r#""history":{"group":"g","incarnation":"1"},"value":"#,
+        )
+    }
+    let (_, client) = scripted_response(|connect| async move {
+        if connect == 0 {
+            let mut first = response(String::new());
+            first.body = Box::pin(futures_util::stream::iter([Ok(
+                same_history(5, 1).into_bytes()
+            )]));
+            first
+        } else {
+            response([same_history(4, 2), patch(5, 3, 2, "[]")].concat())
+        }
+    });
+    let options = SubscribeOptions {
+        monotonic: true,
+        ..Default::default()
+    };
+    let mut watch =
+        client.subscribe::<u64>("db", "app", "list", &serde_json::Value::Null, &options);
+    for _ in 0..2 {
+        let update = watch.next().await.unwrap().unwrap();
+        assert_eq!(update.revision, 5);
+        assert!(update.reset);
+    }
+}
+
+#[tokio::test]
+async fn filtered_values_do_not_replenish_the_reconnect_budget() {
+    let (transport, client) = scripted_response(|connect| async move {
+        // A later connection would eventually catch up if the budget were ignored.
+        let revision = if connect == 0 || connect > 2 { 5 } else { 4 };
+        let frame = snapshot(revision, 1, "1").replace(
+            r#""value":"#,
+            r#""history":{"group":"g","incarnation":"1"},"value":"#,
+        );
+        let mut reply = response(String::new());
+        reply.body = Box::pin(futures_util::stream::iter([Ok(frame.into_bytes())]));
+        reply
+    });
+    let options = SubscribeOptions {
+        monotonic: true,
+        max_reconnects: Some(1),
+        ..Default::default()
+    };
+    let mut watch =
+        client.subscribe::<u64>("db", "app", "list", &serde_json::Value::Null, &options);
+    assert_eq!(watch.next().await.unwrap().unwrap().revision, 5);
+    assert!(watch.next().await.is_none());
+    assert_eq!(transport.paths.lock().unwrap().len(), 2);
 }

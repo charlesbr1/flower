@@ -20,6 +20,7 @@ use std::collections::VecDeque;
 use std::marker::PhantomData;
 use std::time::Duration;
 
+use flower_sdk::value::MAX_VALUE_DEPTH;
 use futures_util::StreamExt;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -179,6 +180,8 @@ fn connect_error(status: u16, body: &[u8]) -> FlowerError {
 struct SseParser {
     /// Maximum buffered bytes per event.
     limit: usize,
+    /// A UTF-8 BOM is recognized only at the start of the connection.
+    first_line: bool,
     /// The current line, without its terminator.
     line: Vec<u8>,
     /// Whether the current line had any bytes, buffered or not.
@@ -196,8 +199,9 @@ struct SseParser {
 }
 
 /// One event as the server sent it.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug)]
 enum Wire {
+    End(FlowerError),
     /// A whole value: `snapshot`, or `reset` with `reset` set.
     Value {
         reset: bool,
@@ -242,6 +246,7 @@ impl SseParser {
     fn new(limit: usize) -> Self {
         SseParser {
             limit,
+            first_line: true,
             line: Vec::new(),
             line_seen: false,
             after_cr: false,
@@ -312,6 +317,11 @@ impl SseParser {
     /// Process one complete line.
     fn end_line(&mut self) {
         let line = std::mem::take(&mut self.line);
+        let line = if std::mem::take(&mut self.first_line) {
+            line.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&line)
+        } else {
+            &line
+        };
         if !std::mem::take(&mut self.line_seen) {
             self.dispatch();
             return;
@@ -324,7 +334,7 @@ impl SseParser {
                 let value = &line[colon + 1..];
                 (&line[..colon], value.strip_prefix(b" ").unwrap_or(value))
             }
-            None => (line.as_slice(), &[][..]),
+            None => (line, &[][..]),
         };
         match field {
             b"event" => self.kind = value.to_vec(),
@@ -356,11 +366,11 @@ impl SseParser {
         }
         data.pop();
         let event = match kind.as_slice() {
-            b"error" => Err(stream_error(&data)),
+            b"error" => Ok(Wire::End(stream_error(&data))),
             b"snapshot" => decode_value(&data, false),
             b"reset" => decode_value(&data, true),
-            b"patch" => Ok(match serde_json::from_slice(&data) {
-                Ok(patch) => Wire::Patch(patch),
+            b"patch" => Ok(match decode_frame(&data) {
+                Ok((patch, _)) => Wire::Patch(patch),
                 Err(error) => Wire::InvalidPatch(error.to_string()),
             }),
             // Unknown events are forward-compatible noise.
@@ -397,6 +407,63 @@ where
     T::deserialize(d).map(Some)
 }
 
+// A Flower value can reach serde_json's default depth limit before accounting
+// for the envelope, operation list and operation object. Keep the default fast
+// path and retry only if the container stack of the entire frame fits.
+fn bounded_deep_frame(data: &[u8]) -> bool {
+    let mut depth = 0usize;
+    let mut max_depth = 0;
+    let mut quoted = false;
+    let mut bytes = data.iter().copied();
+    while let Some(byte) = bytes.next() {
+        match (quoted, byte) {
+            (true, b'\\') => {
+                bytes.next();
+            }
+            (_, b'"') => quoted = !quoted,
+            (false, b'[' | b'{') => {
+                depth += 1;
+                // An empty container can itself occur at maximum value depth.
+                if depth > MAX_VALUE_DEPTH + 4 {
+                    return false;
+                }
+                max_depth = max_depth.max(depth);
+            }
+            (false, b']' | b'}') => {
+                let Some(next) = depth.checked_sub(1) else {
+                    return false;
+                };
+                depth = next;
+            }
+            _ => {}
+        }
+    }
+    depth == 0 && !quoted && max_depth >= MAX_VALUE_DEPTH
+}
+
+fn decode_frame<T: DeserializeOwned>(data: &[u8]) -> serde_json::Result<(T, bool)> {
+    match serde_json::from_slice(data) {
+        Ok(value) => Ok((value, false)),
+        Err(error) if error.is_syntax() && bounded_deep_frame(data) => {
+            let mut de = serde_json::Deserializer::from_slice(data);
+            de.disable_recursion_limit();
+            let value = T::deserialize(&mut de)?;
+            de.end()?;
+            Ok((value, true))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn fits_depth(value: &serde_json::Value, depth: usize) -> bool {
+    depth <= MAX_VALUE_DEPTH
+        && match value {
+            serde_json::Value::Object(map) => map.values().all(|v| fits_depth(v, depth + 1)),
+            serde_json::Value::Array(items) => items.iter().all(|v| fits_depth(v, depth + 1)),
+            _ => true,
+        }
+}
+
 /// Decode the value and its history together. A single body chunk can queue
 /// several histories before the application asks for the first value.
 fn decode_value(data: &[u8], reset: bool) -> Result<Wire, FlowerError> {
@@ -408,8 +475,13 @@ fn decode_value(data: &[u8], reset: bool) -> Result<Wire, FlowerError> {
         history: Option<flower_protocol::WatchHistory>,
         value: serde_json::Value,
     }
-    let snapshot: Snapshot = serde_json::from_slice(data)
+    let (snapshot, deep) = decode_frame::<Snapshot>(data)
         .map_err(|error| FlowerError::Decode(format!("watch snapshot: {error}")))?;
+    if deep && !fits_depth(&snapshot.value, 0) {
+        return Err(FlowerError::Decode(
+            "watch snapshot exceeds Flower's depth limit".into(),
+        ));
+    }
     if let Some(history) = &snapshot.history {
         history.validate().map_err(FlowerError::Decode)?;
     }
@@ -442,6 +514,16 @@ fn apply_patch(
             return Err("watch patch exceeds pointer budget".into());
         }
         remaining -= path.len();
+        let depth = path.bytes().filter(|&b| b == b'/').count();
+        let fits = match &operation {
+            PatchOperation::Add { value, .. } | PatchOperation::Replace { value, .. } => {
+                fits_depth(value, depth)
+            }
+            PatchOperation::Remove { .. } => depth <= MAX_VALUE_DEPTH,
+        };
+        if !fits {
+            return Err("watch patch exceeds Flower's depth limit".into());
+        }
         if path.is_empty() {
             match operation {
                 PatchOperation::Add { value: new, .. }
@@ -532,7 +614,8 @@ struct Delivered {
 /// to the value it holds; a gap reopens the connection once for a fresh
 /// snapshot, yielded as [`WatchEvent::Reset`].
 pub struct DeltaStream {
-    stream: ByteStream,
+    // None during a gap reopen or after termination.
+    stream: Option<ByteStream>,
     parser: SseParser,
     finished: bool,
     current: Option<Delivered>,
@@ -561,7 +644,7 @@ impl DeltaStream {
     /// Parse a connected body stream.
     fn new(stream: ByteStream, reopen: Option<Reopen>, deltas: bool) -> Self {
         DeltaStream {
-            stream,
+            stream: Some(stream),
             parser: SseParser::new(MAX_EVENT_BYTES),
             finished: false,
             current: None,
@@ -576,11 +659,15 @@ impl DeltaStream {
         self.current.as_ref()?.history.as_ref()
     }
 
-    fn finish(&mut self) {
-        self.finished = true;
+    fn discard_connection(&mut self) {
+        self.stream = None;
         self.current = None;
-        self.parser.ready.clear();
-        self.stream = Box::pin(futures_util::stream::empty());
+        self.parser = SseParser::new(MAX_EVENT_BYTES);
+    }
+
+    fn finish(&mut self) {
+        self.discard_connection();
+        self.finished = true;
     }
 
     /// Poll the next event: `None` is a clean EOF.
@@ -606,37 +693,66 @@ impl DeltaStream {
 
     /// Poll one step: a buffered event, else the next chunk read.
     /// Cancel-safe while reading: a dropped poll loses no bytes. A
-    /// resync dropped mid-reconnect keeps the old connection without a
-    /// value, so its next patch resyncs again.
+    /// dropped gap reopen resumes on the next poll with the old body and
+    /// queued frames already discarded.
     async fn next_frame(&mut self) -> Option<Frame> {
         if let Some(wire) = self.parser.pop() {
             return match self.absorb(wire) {
                 Ok(event) => Some(Frame::Event(Ok(event))),
-                Err(Gap::Event(error)) => {
-                    if !matches!(error, FlowerError::Decode(_)) {
-                        self.finish();
-                    }
-                    Some(Frame::Event(Err(error)))
+                Err(Gap::Event(error)) => Some(Frame::Event(Err(error))),
+                Err(Gap::Resync(reason)) if !self.deltas || self.reopen.is_none() => {
+                    let message = if self.deltas {
+                        format!("{reason}; reconnect to resync")
+                    } else {
+                        "unexpected patch on snapshot-only watch".into()
+                    };
+                    self.finish();
+                    Some(Frame::Event(Err(FlowerError::Decode(message))))
                 }
-                Err(Gap::Resync(reason)) => match self.resync(&reason).await {
-                    Ok(()) => Some(Frame::Activity),
-                    Err(error) => {
-                        self.finish();
-                        Some(Frame::Event(Err(error)))
-                    }
-                },
+                Err(Gap::Resync(_)) => {
+                    // Release the old transport lane before opening its replacement.
+                    self.discard_connection();
+                    self.gaps += 1;
+                    self.deltas = self.gaps < MAX_GAPS;
+                    self.resynced = true;
+                    Some(Frame::Activity)
+                }
             };
         }
         if self.finished {
             return None;
         }
-        match self.stream.next().await {
+        if self.stream.is_none() {
+            let reopen = self
+                .reopen
+                .as_ref()
+                .expect("a gap requires a reopen request");
+            match reopen
+                .client
+                .open_watch(
+                    &reopen.db,
+                    &reopen.module,
+                    &reopen.name,
+                    &reopen.args,
+                    &reopen.options,
+                    self.deltas,
+                )
+                .await
+            {
+                Ok(stream) => self.stream = Some(stream),
+                Err(error) => {
+                    self.finish();
+                    return Some(Frame::Event(Err(error)));
+                }
+            }
+        }
+        match self.stream.as_mut().expect("open above").next().await {
             None => {
-                self.finished = true;
+                self.finish();
                 None
             }
             Some(Err(error)) => {
-                self.finished = true;
+                self.finish();
                 Some(Frame::Event(Err(error)))
             }
             Some(Ok(chunk)) => {
@@ -650,6 +766,10 @@ impl DeltaStream {
     /// stream holds, patches apply to it.
     fn absorb(&mut self, wire: Result<Wire, FlowerError>) -> Result<WatchEvent, Gap> {
         match wire {
+            Ok(Wire::End(error)) => {
+                self.finish();
+                Err(Gap::Event(error))
+            }
             // A decode failure loses an event, which may be a value the
             // next patch builds on: forget the value so that patch resyncs.
             Err(error) => {
@@ -732,41 +852,6 @@ impl DeltaStream {
             }
         }
     }
-
-    /// Reconnect for a fresh snapshot after a gap, without deltas once
-    /// [`MAX_GAPS`] gaps came in a row.
-    async fn resync(&mut self, reason: &str) -> Result<(), FlowerError> {
-        if !self.deltas {
-            return Err(FlowerError::Decode(
-                "unexpected patch on snapshot-only watch".into(),
-            ));
-        }
-        let Some(reopen) = &self.reopen else {
-            return Err(FlowerError::Decode(format!(
-                "{reason}; reconnect to resync"
-            )));
-        };
-        self.gaps += 1;
-        let deltas = self.deltas && self.gaps < MAX_GAPS;
-        let stream = reopen
-            .client
-            .open_watch(
-                &reopen.db,
-                &reopen.module,
-                &reopen.name,
-                &reopen.args,
-                &reopen.options,
-                deltas,
-            )
-            .await?;
-        self.stream = stream;
-        self.parser = SseParser::new(MAX_EVENT_BYTES);
-        self.finished = false;
-        self.deltas = deltas;
-        self.current = None;
-        self.resynced = true;
-        Ok(())
-    }
 }
 
 /// Why an event could not become a value.
@@ -816,6 +901,7 @@ pub struct Subscription<T> {
     args: serde_json::Value,
     options: SubscribeOptions,
     deltas: Option<DeltaStream>,
+    gaps: u32,
     max_revision: Option<u64>,
     history: Option<flower_protocol::WatchHistory>,
     fresh: bool,
@@ -889,6 +975,7 @@ impl<T: DeserializeOwned> Subscription<T> {
                     next.await
                 }
             };
+            self.gaps = deltas.gaps;
             let frame = match frame {
                 Ok(frame) => frame,
                 Err(_) => {
@@ -944,9 +1031,6 @@ impl<T: DeserializeOwned> Subscription<T> {
                 }
                 Some(Frame::Event(Ok(event))) => event,
             };
-            // A connection that delivers data is healthy: the
-            // reconnect budget and backoff start over.
-            self.reconnects = 0;
             let (revision, value, reset) = match event {
                 WatchEvent::Snapshot { revision, value } => (revision, value, self.fresh),
                 WatchEvent::Reset { revision, value } => (revision, value, true),
@@ -958,36 +1042,39 @@ impl<T: DeserializeOwned> Subscription<T> {
             }
             self.history = history.clone();
             let reset = reset || changed;
-            self.fresh = false;
+            self.fresh = reset;
             if self.options.monotonic && self.max_revision.is_some_and(|max| revision < max) {
                 continue;
             }
+            let value = match serde_json::from_value(value) {
+                Ok(value) => value,
+                Err(error) => return Some(Err(FlowerError::Decode(error.to_string()))),
+            };
             self.max_revision = Some(self.max_revision.map_or(revision, |max| max.max(revision)));
-            return Some(
-                serde_json::from_value(value)
-                    .map(|value| Update {
-                        revision,
-                        value,
-                        reset,
-                        read_token: history
-                            .as_ref()
-                            .map(|history| watch_token(&self.db, history, revision)),
-                        history,
-                    })
-                    .map_err(|error| FlowerError::Decode(error.to_string())),
-            );
+            self.fresh = false;
+            self.reconnects = 0; // A typed value was actually delivered to the subscriber.
+            return Some(Ok(Update {
+                revision,
+                value,
+                reset,
+                read_token: history
+                    .as_ref()
+                    .map(|history| watch_token(&self.db, history, revision)),
+                history,
+            }));
         }
     }
 
     /// Open one watch connection.
     async fn connect(&self) -> Result<DeltaStream, FlowerError> {
         self.client
-            .watch_deltas(
+            .open_delta_stream(
                 &self.db,
                 &self.module,
                 &self.name,
                 &self.args,
                 &self.options.watch,
+                self.gaps,
             )
             .await
     }
@@ -1036,8 +1123,22 @@ impl FlowerClient {
         args: &serde_json::Value,
         options: &WatchOptions,
     ) -> Result<DeltaStream, FlowerError> {
+        self.open_delta_stream(db, module, name, args, options, 0)
+            .await
+    }
+
+    async fn open_delta_stream(
+        &self,
+        db: &str,
+        module: &str,
+        name: &str,
+        args: &serde_json::Value,
+        options: &WatchOptions,
+        gaps: u32,
+    ) -> Result<DeltaStream, FlowerError> {
+        let deltas = gaps < MAX_GAPS;
         let stream = self
-            .open_watch(db, module, name, args, options, true)
+            .open_watch(db, module, name, args, options, deltas)
             .await?;
         let reopen = Reopen {
             client: self.clone(),
@@ -1047,7 +1148,9 @@ impl FlowerClient {
             args: args.clone(),
             options: options.clone(),
         };
-        Ok(DeltaStream::new(stream, Some(reopen), true))
+        let mut connection = DeltaStream::new(stream, Some(reopen), deltas);
+        connection.gaps = gaps;
+        Ok(connection)
     }
 
     /// Open one watch connection's body, asking for deltas when
@@ -1064,23 +1167,38 @@ impl FlowerClient {
         let body = watch_body(db, module, name, args, deltas)?;
         let timeout = options.timeout.unwrap_or(self.timeout);
         let credentials = options.credentials.as_ref().or(self.credentials.as_ref());
+        let start = tokio::time::Instant::now();
         let request = tokio::time::timeout(
             timeout,
             self.transport.post_stream("/v1/watch", &body, credentials),
         );
         let response = if let Some(cancel) = &options.cancel {
-            tokio::select! {biased;()=cancel.cancelled()=>return Err(FlowerError::Cancelled),response=request=>response}
+            tokio::select! { biased; () = cancel.cancelled() => return Err(FlowerError::Cancelled), response = request => response }
         } else {
             request.await
         };
         let response = response.map_err(|_| FlowerError::Timeout)??;
         if response.status != 200 {
-            let mut body = Vec::new();
+            // The status already establishes refusal. A broken or stalled detail
+            // body must not turn a 403 into a retryable transport failure.
             let mut stream = response.body;
-            while let Some(chunk) = stream.next().await {
-                let chunk = chunk?;
-                body.extend_from_slice(&chunk);
-            }
+            let read = async {
+                let mut body = Vec::new();
+                while let Some(chunk) = stream.next().await {
+                    let chunk = chunk.ok()?;
+                    if chunk.len() > MAX_EVENT_BYTES - body.len() {
+                        return None;
+                    }
+                    body.extend_from_slice(&chunk);
+                }
+                Some(body)
+            };
+            let details = tokio::time::timeout(timeout.saturating_sub(start.elapsed()), read);
+            let body = if let Some(cancel) = &options.cancel {
+                tokio::select! { biased; () = cancel.cancelled() => return Err(FlowerError::Cancelled), result = details => result }
+            } else {
+                details.await
+            }.ok().flatten().unwrap_or_default();
             let error = connect_error(response.status, &body);
             return Err(match error {
                 FlowerError::Http(mut p) => {
@@ -1126,6 +1244,7 @@ impl FlowerClient {
             args: args.clone(),
             options: options.clone(),
             deltas: None,
+            gaps: 0,
             max_revision: None,
             history: None,
             fresh: true,
@@ -1358,6 +1477,78 @@ mod tests {
             Some(Err(FlowerError::Decode(message))) if message.contains("base 11")
         ));
         assert!(stream.next_event().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn malformed_error_details_still_end_the_connection() {
+        let mut stream = canned(
+            "event: error\ndata: truncated\n\nevent: snapshot\ndata: {\"revision\":2,\"value\":2}\n\n",
+        );
+        assert!(matches!(
+            stream.next_event().await,
+            Some(Err(FlowerError::Decode(_)))
+        ));
+        assert!(stream.next_event().await.is_none());
+    }
+
+    #[test]
+    fn sse_dispatches_a_first_event_with_a_split_utf8_bom() {
+        let frames = parse(
+            1024,
+            &[
+                b"\xef",
+                b"\xbb",
+                b"\xbfevent: snapshot\ndata: {\"revision\":1,\"value\":0}\n\n",
+            ],
+        );
+        assert_eq!(frames.iter().map(revision).collect::<Vec<_>>(), vec![1]);
+    }
+
+    #[tokio::test]
+    async fn envelope_depth_does_not_reduce_the_flower_value_limit() {
+        let depth = flower_sdk::value::MAX_VALUE_DEPTH;
+        let nested = format!("{}0{}", "[".repeat(depth), "]".repeat(depth));
+        let input = format!(
+            "event: snapshot\ndata: {{\"revision\":1,\"id\":1,\"value\":{nested}}}\n\nevent: patch\ndata: {{\"revision\":1,\"id\":2,\"base\":1,\"patch\":[{{\"op\":\"replace\",\"path\":\"\",\"value\":{nested}}}]}}\n\n"
+        );
+        let mut stream = canned(&input);
+        for _ in 0..2 {
+            match stream.next_event().await {
+                Some(Ok(WatchEvent::Snapshot { value, .. })) => {
+                    assert_eq!(value.to_string(), nested)
+                }
+                other => panic!("missing full-depth value: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn deep_frame_validation_counts_json_containers_outside_strings() {
+        let quoted = serde_json::to_string(&r#"[[[[[[{{\"}}]]"#).unwrap();
+        let data = |depth: usize| {
+            format!(
+                r#"{{"revision":1,"value":{}{quoted}{}}}"#,
+                "[".repeat(depth),
+                "]".repeat(depth)
+            )
+        };
+        assert!(decode_value(data(MAX_VALUE_DEPTH).as_bytes(), false).is_ok());
+        assert!(decode_value(data(MAX_VALUE_DEPTH + 1).as_bytes(), false).is_err());
+        assert!(decode_value(data(MAX_VALUE_DEPTH + 4).as_bytes(), false).is_err());
+    }
+
+    #[test]
+    fn patch_depth_includes_the_path_to_the_inserted_value() {
+        let mut value = serde_json::json!({"a": null});
+        let nested = (0..flower_sdk::value::MAX_VALUE_DEPTH)
+            .fold(serde_json::Value::Null, |v, _| {
+                serde_json::Value::Array(vec![v])
+            });
+        let op = PatchOperation::Replace {
+            path: "/a".into(),
+            value: nested,
+        };
+        assert!(apply_patch(&mut value, vec![op]).is_err());
     }
 
     #[test]

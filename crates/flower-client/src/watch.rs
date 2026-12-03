@@ -144,6 +144,7 @@ fn watch_body(
     serde_json::to_vec(&flower_protocol::request::WatchRequest {
         call: flower_protocol::request::QueryRequest::new(db, module, name, args.clone()),
         deltas,
+        watch_envelope: Some(2),
     })
     .map_err(|error| FlowerError::Decode(error.to_string()))
 }

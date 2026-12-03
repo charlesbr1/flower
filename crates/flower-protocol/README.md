@@ -27,8 +27,16 @@ versions, malformed histories and empty sync batches.
 
 The optional boolean `deltas` defaults to false. With `deltas: true`, the server may
 send `add`, `remove` and `replace` operations against the last delivered frame.
-Each full snapshot carries `revision`, `id`, `history` and `value`. An uninitialized
-database has a null history. Patches inherit history from their snapshot.
+The browser and native SDKs request `watch_envelope: 2` on each open, including
+snapshot-only retries. A supporting server acknowledges version 2 with
+`Content-Type: text/event-stream; flower-envelope=2`. Each version 2 snapshot
+carries `revision`, `id`, `history` and `value`. An uninitialized database has
+a null history. Terminal errors carry `ok: false`, `code`, `message` and the
+originating `problem`. Patches inherit history from their snapshot.
+
+Without the acknowledgement, a snapshot-only browser watch accepts older v1
+frames with optional ID and history and a terminal code/message refusal. Delta
+requests retain their strict frame checks, including on earlier delta peers.
 
 The Rust protocol crate enables `serde_json/float_roundtrip`. The native watch
 reader therefore decodes Flower’s canonical finite binary64 values bit for bit,

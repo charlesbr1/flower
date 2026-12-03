@@ -401,6 +401,7 @@
       ]
     },
     "WatchSnapshot": {
+      "description": "Complete snapshot for a negotiated version 2 envelope or a delta stream. An older snapshot-only v1 peer may omit id and history.",
       "type": "object",
       "properties": {
         "revision": {
@@ -512,6 +513,7 @@
       ]
     },
     "WatchError": {
+      "description": "Terminal failure for a negotiated version 2 envelope or a delta stream. An older snapshot-only v1 peer may omit ok and problem.",
       "type": "object",
       "properties": {
         "ok": {
@@ -727,6 +729,12 @@
               "type": "boolean",
               "default": false,
               "description": "Allow a patch against the last delivered frame on this connection."
+            },
+            "watch_envelope": {
+              "type": ["integer", "null"],
+              "minimum": 0,
+              "maximum": 255,
+              "description": "Request an SSE envelope version independently of deltas. Version 2 is acknowledged with Content-Type: text/event-stream; flower-envelope=2."
             }
           }
         }

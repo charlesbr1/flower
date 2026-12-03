@@ -73,6 +73,30 @@
     }
   },
   {
+    "name": "watch-request-strict-snapshots",
+    "kind": "watch_request",
+    "valid": true,
+    "payload": {
+      "db": "db",
+      "module": "tasks",
+      "name": "list",
+      "args": {},
+      "watch_envelope": 2
+    }
+  },
+  {
+    "name": "watch-request-malformed-envelope-version",
+    "kind": "watch_request",
+    "valid": false,
+    "payload": {
+      "db": "db",
+      "module": "tasks",
+      "name": "list",
+      "args": {},
+      "watch_envelope": "2"
+    }
+  },
+  {
     "name": "watch-request-malformed-deltas",
     "kind": "watch_request",
     "valid": false,

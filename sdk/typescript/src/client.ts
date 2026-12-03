@@ -385,7 +385,11 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
         if (checkCredentials) currentCredentials();
         checkCredentials = true;
         signal.throwIfAborted();
-        return post("watch", `${request.payload.slice(0, -1)},"deltas":${deltas}}`, signal);
+        return post(
+          "watch",
+          `${request.payload.slice(0, -1)},"deltas":${deltas},"watch_envelope":2}`,
+          signal,
+        );
       },
       request.owner,
       options,

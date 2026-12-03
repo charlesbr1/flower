@@ -18,8 +18,8 @@ export const credentialsUnavailable = Symbol("credentialsUnavailable");
 export interface WatchSnapshot<T> {
   readonly value: T;
   readonly revision: bigint;
-  readonly id: bigint;
-  readonly history: { readonly group: string; readonly incarnation: string } | null;
+  readonly id?: bigint;
+  readonly history?: { readonly group: string; readonly incarnation: string } | null;
   /** The first full value on this connection or in a newly established history. */
   readonly reset: boolean;
 }
@@ -43,24 +43,48 @@ export function isWatchScopeChanged<E>(error: CallError<E>): boolean {
   return error.origin === "host" && error.status === 503 && error.code === "watch_scope_changed";
 }
 
-function snapshot<T>(text: string, reset: boolean): WatchSnapshot<T> {
+function snapshot<T>(text: string, reset: boolean, strict: boolean): WatchSnapshot<T> {
   const body = parseWireObject(text, "snapshot");
   if (!Object.hasOwn(body, "value")) throw new TypeError("Watch snapshot has no value");
   return {
     value: body.value as T,
     revision: counter(body, "revision"),
-    id: counter(body, "id"),
-    history: watchHistory(body.history),
+    ...((strict || Object.hasOwn(body, "id")) && { id: counter(body, "id") }),
+    ...((strict || Object.hasOwn(body, "history")) && { history: watchHistory(body.history) }),
     reset,
   };
 }
 
-function eventError<E>(text: string, headers: Headers): CallError<E> {
+// Before the problem extension, SSE failures carried only a code and a message.
+function legacyWatchStatus(code: unknown): number {
+  switch (code) {
+    case "unauthorized":
+    case "forbidden":
+    case "ACCESS_DENIED":
+      return 403;
+    case "shutdown":
+    case "forward":
+    case "overloaded":
+    case "watch_scope_changed":
+    case "quorum":
+    case "partition_moving":
+      return 503;
+    default:
+      return 500;
+  }
+}
+
+function eventError<E>(text: string, headers: Headers, strict: boolean): CallError<E> {
   const body = parseWireObject(text);
+  if ((strict || Object.hasOwn(body, "ok")) && body.ok !== false) {
+    throw new TypeError("Invalid watch error discriminator");
+  }
+  if (!strict && !Object.hasOwn(body, "problem")) {
+    return decodeFailure<E>(body, { status: legacyWatchStatus(body.code), headers });
+  }
   const problem = body.problem;
   if (
-    body.ok !== false ||
-    typeof body.message !== "string" ||
+    (strict && typeof body.message !== "string") ||
     !problem ||
     typeof problem !== "object" ||
     !("status" in problem) ||
@@ -75,6 +99,7 @@ async function consume<T, E>(
   response: Response,
   signal: AbortSignal,
   deltas: boolean,
+  clearView: () => void,
   deliver: (update: WatchSnapshot<T>, patched: boolean) => void,
 ): Promise<CallError<E> | { gap: CallError<E> }> {
   try {
@@ -92,15 +117,22 @@ async function consume<T, E>(
       if (!result.ok) return result.error;
       return invalidResponse("Watch refused with a success envelope", response);
     }
-    const contentType = response.headers
-      .get("content-type")
-      ?.split(";", 1)[0]
-      ?.trim()
-      .toLowerCase();
-    if (contentType !== "text/event-stream" || !response.body) {
+    // A quoted MIME parameter can itself contain a semicolon.
+    const [contentType, ...parameters] =
+      response.headers.get("content-type")?.match(/(?:[^;"]|"(?:\\.|[^"\\])*")+/g) ?? [];
+    if (contentType?.trim().toLowerCase() !== "text/event-stream" || !response.body) {
       void response.body?.cancel().catch(() => {});
       return invalidResponse("Watch requires a text/event-stream body", response);
     }
+    const envelopes = parameters.filter((param) => /^\s*flower-envelope\s*(?:=|$)/i.test(param));
+    if (
+      envelopes.length > 1 ||
+      (envelopes[0] !== undefined && !/^\s*flower-envelope\s*=\s*(?:2|"2")\s*$/i.test(envelopes[0]))
+    ) {
+      void response.body.cancel().catch(() => {});
+      return invalidResponse("Unsupported watch envelope", response);
+    }
+    const strict = envelopes.length === 1 || deltas;
     let first = true;
     let baseline: WatchSnapshot<T> | undefined;
     let byteBound = 0;
@@ -111,7 +143,7 @@ async function consume<T, E>(
       try {
         switch (frame.type) {
           case "error":
-            return eventError<E>(frame.data, response.headers);
+            return eventError<E>(frame.data, response.headers, strict);
           case "patch":
             if (!deltas)
               return invalidResponse("Unexpected patch on a snapshot-only watch", response);
@@ -123,8 +155,12 @@ async function consume<T, E>(
                 throw new TypeError("Patched watch result exceeds 16 MiB");
             }
             break;
+          case "reset":
+            if (strict) continue; // Only the snapshot-only v1 stream defines reset.
+            update = snapshot<T>(frame.data, true, false);
+            break;
           case "snapshot":
-            update = snapshot<T>(frame.data, first);
+            update = snapshot<T>(frame.data, first, strict);
             if (deltas) byteBound = Math.min(MAX_EVENT_BYTES, patchSizeBound(frame.data));
             break;
           default:
@@ -142,6 +178,8 @@ async function consume<T, E>(
         baseline = deltas ? update : undefined;
         if (baseline) update = structuredClone(update);
       } catch (cause) {
+        // A malformed terminal refusal cannot establish continued access.
+        if (strict && frame.type === "error") clearView();
         const error = invalidResponse(
           cause instanceof Error ? cause.message : "Invalid watch event",
           response,
@@ -318,17 +356,25 @@ export function startWatch<T, E>(
           void response?.body?.cancel().catch(() => {});
           throw request.signal.reason;
         }
-        if (response?.status === 401 || response?.status === 403) {
+        const clearView = () => {
+          if (signal.aborted) return;
           latest = undefined;
           onAccessRefused?.();
-        }
-        const result = await consume<T, E>(response, request.signal, deltas, (update, patched) => {
-          if (signal.aborted) return;
-          if (patched) gaps = 0;
-          latest = update;
-          delay = INITIAL_DELAY;
-          notify((listener) => listener.onSnapshot, update);
-        });
+        };
+        if (response?.status === 401 || response?.status === 403) clearView();
+        const result = await consume<T, E>(
+          response,
+          request.signal,
+          deltas,
+          clearView,
+          (update, patched) => {
+            if (signal.aborted) return;
+            if (patched) gaps = 0;
+            latest = update;
+            delay = INITIAL_DELAY;
+            notify((listener) => listener.onSnapshot, update);
+          },
+        );
         if ("gap" in result) {
           if (++gaps >= MAX_GAPS) deltas = false;
           notify((listener) => listener.onError, result.gap, true);

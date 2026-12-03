@@ -1479,13 +1479,20 @@ async fn post_watch(
         }
         hub_event(message, &group)
     });
-    Ok(Sse::new(first.chain(rest))
+    let mut response = Sse::new(first.chain(rest))
         .keep_alive(
             KeepAlive::new()
                 .interval(Duration::from_secs(15))
                 .text("watching"),
         )
-        .into_response())
+        .into_response();
+    if body.watch_envelope == Some(2) {
+        response.headers_mut().insert(
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("text/event-stream; flower-envelope=2"),
+        );
+    }
+    Ok(response)
 }
 
 /// Write directly into axum's SSE buffer, without an intermediate copy of

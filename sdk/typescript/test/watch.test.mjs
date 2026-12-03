@@ -12,7 +12,7 @@ const headers = { "content-type": "text/event-stream; charset=utf-8" };
 const snapshot = (revision, value) =>
   `event: snapshot\ndata: ${JSON.stringify({ revision, id: revision, history: null, value })}\n\n`;
 
-function stream() {
+function stream(contentType = headers["content-type"]) {
   let controller;
   let canceled = false;
   const body = new ReadableStream({
@@ -24,7 +24,7 @@ function stream() {
     },
   });
   return {
-    response: new Response(body, { headers }),
+    response: new Response(body, { headers: { "content-type": contentType } }),
     send: (text) => controller.enqueue(typeof text === "string" ? encoder.encode(text) : text),
     close: () => controller.close(),
     fail: () => controller.error(new TypeError("connection lost")),
@@ -34,10 +34,11 @@ function stream() {
   };
 }
 
-function observe(open, signal = new AbortController().signal) {
+function observe(open, signal = new AbortController().signal, deltas = false) {
   const values = [];
   const errors = [];
   const sub = startWatch(open, signal, {
+    deltas,
     onSnapshot: (value) => values.push(value),
     onError: (error, reconnecting) => errors.push({ error, reconnecting }),
   });
@@ -437,6 +438,8 @@ test("rejects an incompatible protocol or media type before reading", async () =
   for (const invalid of [
     { ...headers, "x-flower-protocol-version": "2" },
     { "content-type": "text/plain" },
+    { "content-type": "text/event-stream; flower-envelope=3" },
+    { "content-type": "text/event-stream; flower-envelope=2; flower-envelope=2" },
   ]) {
     const source = stream();
     const response = new Response(source.response.body, { headers: invalid });
@@ -479,6 +482,7 @@ test("public watch freezes query arguments and invalidates a changed identity be
     name: "pizza.world",
     args: { after: null },
     deltas: false,
+    watch_envelope: 2,
     credentials: { bearer: "user-A" },
   };
   args.after = "changed";
@@ -1049,7 +1053,9 @@ test("negotiates on each public open, resets the gap budget only on a patch and 
     module: "test",
     fetch: async (_url, init) => {
       assert.equal(new Headers(init.headers).has("last-event-id"), false);
-      modes.push(JSON.parse(init.body).deltas);
+      const body = JSON.parse(init.body);
+      assert.equal(body.watch_envelope, 2);
+      modes.push(body.deltas);
       return sources[modes.length - 1].response;
     },
   });
@@ -1324,22 +1330,48 @@ test("full snapshots enforce the same value depth in both delivery modes", async
   }
 });
 
-test("incomplete snapshots and error envelopes cannot produce a confirmed result", async () => {
-  for (const data of [
-    'snapshot\ndata: {"revision":1,"id":1,"value":null}',
-    'snapshot\ndata: {"revision":1,"history":null,"value":null}',
-    'error\ndata: {"ok":false,"code":"unauthorized","message":"denied"}',
-    'error\ndata: {"code":"unauthorized","message":"denied","problem":{"status":403}}',
+test("snapshot-only streams accept v1 snapshots and explicit resets without history", async (t) => {
+  const source = stream('text/event-stream; extension="a; flower-envelope=2; b"');
+  const { sub, values, errors } = observe(async () => source.response);
+  t.after(() => sub.cancel());
+  source.send(
+    'event: snapshot\ndata: {"revision":1,"id":5,"value":"first"}\n\n' +
+      'event: snapshot\ndata: {"revision":2,"value":"next"}\n\n' +
+      'event: reset\ndata: {"revision":1,"value":"reset"}\n\n',
+  );
+  await settled();
+  assert.deepEqual(values, [
+    { revision: 1n, id: 5n, value: "first", reset: true },
+    { revision: 2n, value: "next", reset: false },
+    { revision: 1n, value: "reset", reset: true },
+  ]);
+  assert.deepEqual(errors, []);
+});
+
+test("negotiated envelopes require complete snapshots and refusals in both delivery modes", async (t) => {
+  for (const [deltas, type] of [
+    [false, 'text/event-stream; charset="utf-8"; flower-envelope=2'],
+    [true, "text/event-stream; flower-envelope=2"],
+    [true, "text/event-stream"],
   ]) {
-    const source = stream();
-    const { values, errors } = observe(async () => source.response);
-    source.send(`event: ${data}\n\n`);
-    await settled();
-    assert.deepEqual(values, []);
-    assert.deepEqual(
-      errors.map(({ error, reconnecting }) => [error.kind, reconnecting]),
-      [["invalid-response", false]],
-    );
-    assert.ok(source.canceled);
+    for (const data of [
+      'snapshot\ndata: {"revision":1,"id":1,"value":null}',
+      'snapshot\ndata: {"revision":1,"history":null,"value":null}',
+      'error\ndata: {"code":"unauthorized","message":"denied"}',
+      'error\ndata: {"ok":false,"code":"unauthorized","message":"denied"}',
+      'error\ndata: {"code":"unauthorized","message":"denied","problem":{"status":403}}',
+    ]) {
+      const source = stream(type);
+      const { sub, values, errors } = observe(async () => source.response, undefined, deltas);
+      t.after(() => sub.cancel());
+      source.send(`event: ${data}\n\n`);
+      await settled();
+      assert.deepEqual(values, []);
+      assert.deepEqual(
+        errors.map(({ error, reconnecting }) => [error.kind, reconnecting]),
+        [["invalid-response", false]],
+      );
+      assert.ok(source.canceled);
+    }
   }
 });

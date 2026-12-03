@@ -1272,6 +1272,63 @@ test("rotating a credential reuses the same local view and the exact serialized 
   assert.doesNotMatch(JSON.stringify(claimCalls[0].arguments), /credential/);
 });
 
+test("a v1 SSE refusal clears a confirmed route and its saved copy", async (t) => {
+  for (const deltas of [false, true])
+    await t.test(deltas ? "strict delta stream" : "legacy snapshot-only stream", async (t) => {
+      const store = memoryStore();
+      for (const [name, method] of Object.entries(store)) {
+        if (typeof method === "function") t.mock.method(offlineStore, name, method.bind(store));
+      }
+      let source;
+      const stream = new ReadableStream({
+        start(controller) {
+          source = controller;
+        },
+      });
+      const app = createClient({
+        endpoint: "https://flower.test",
+        db: "db",
+        module: "test",
+        fetch: async (_url, init) => {
+          const body = JSON.parse(init.body);
+          assert.equal(body.deltas, deltas);
+          assert.equal(body.watch_envelope, 2);
+          return new Response(stream, { headers: { "content-type": "text/event-stream" } });
+        },
+      });
+      const states = [];
+      const errors = [];
+      const sub = app.watchOffline(
+        "routes",
+        {},
+        {
+          deltas,
+          scope: { account: "driver" },
+          version: "v1",
+          onState: (state) => states.push(state),
+          onError: (error, retry) => errors.push([error.kind, error.code, retry]),
+          onStorageError: assert.fail,
+        },
+      );
+      t.after(() => sub.cancel());
+      const send = (frame) => source.enqueue(new TextEncoder().encode(frame));
+      send(
+        'event: snapshot\ndata: {"revision":1,"id":1,"history":null,"value":"private route"}\n\n',
+      );
+      await settled();
+      assert.equal(sub.latest.kind, "confirmed");
+      assert.equal(store.entry.snapshot.value, "private route");
+      send('event: error\ndata: {"code":"unauthorized","message":"route revoked"}\n\n');
+      await settled();
+      assert.deepEqual(sub.latest, { kind: "empty" });
+      assert.deepEqual(states.at(-1), { kind: "empty" });
+      assert.equal(store.entry, undefined);
+      assert.deepEqual(errors, [
+        deltas ? ["invalid-response", undefined, false] : ["authorization", "unauthorized", false],
+      ]);
+    });
+});
+
 test("an opted-in offline watch persists complete views and never uses a disk ID as a live base", async (t) => {
   const cached = { snapshot: snapshot(["disk"]), confirmedAt: 0 };
   const store = memoryStore(cached);

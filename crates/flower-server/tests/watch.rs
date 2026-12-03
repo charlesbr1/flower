@@ -669,18 +669,26 @@ async fn sse_streams_carry_identities_and_patches_when_asked() {
     let long = "a title long enough that a patch beats the whole list";
     served.put("a", long).await;
     let args: serde_json::Value = serde_json::from_slice(b"null").unwrap();
-    let open = |deltas: bool| {
+    let open = |deltas: bool, envelope: Option<u8>| {
+        let mut body = serde_json::json!({
+            "db": "db", "module": "app", "name": "list", "args": args, "deltas": deltas
+        });
+        if let Some(version) = envelope {
+            body["watch_envelope"] = version.into();
+        }
         served
             .http
-            .post(format!(
-            "{}/v1/watch",
-                served.base
-        ))
-        .json(&serde_json::json!({"db": "db", "module": "app", "name": "list", "args": args, "deltas": deltas}))
+            .post(format!("{}/v1/watch", served.base))
+            .json(&body)
             .send()
     };
-    let mut patched = open(true).await.unwrap();
-    let mut whole = open(false).await.unwrap();
+    let mut patched = open(true, None).await.unwrap();
+    let mut whole = open(false, Some(2)).await.unwrap();
+    assert_eq!(patched.headers()["content-type"], "text/event-stream");
+    assert_eq!(
+        whole.headers()["content-type"],
+        "text/event-stream; flower-envelope=2"
+    );
     // Read until the initial snapshot arrived on both.
     let mut patched_text = String::new();
     let mut whole_text = String::new();

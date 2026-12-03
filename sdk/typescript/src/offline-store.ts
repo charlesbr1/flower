@@ -493,9 +493,9 @@ function storedView<T>(record: StoredView<T> | undefined): StoredView<T> | undef
   )
     return undefined;
   const { value, revision, id, reset, history } = snapshot;
-  if (!u64(revision) || !u64(id) || history === undefined || typeof reset !== "boolean")
+  if (!u64(revision) || (id !== undefined && !u64(id)) || typeof reset !== "boolean")
     return undefined;
-  if (history !== null) {
+  if (history != null) {
     if (typeof history.group !== "string" || !history.group) return undefined;
     try {
       if (decimalCounter(history.incarnation) === "0") return undefined;
@@ -511,8 +511,10 @@ function storedView<T>(record: StoredView<T> | undefined): StoredView<T> | undef
       value,
       revision,
       reset,
-      id,
-      history: history && { group: history.group, incarnation: history.incarnation },
+      ...(id === undefined ? {} : { id }),
+      ...(history === undefined
+        ? {}
+        : { history: history && { group: history.group, incarnation: history.incarnation } }),
     },
   };
 }
@@ -650,7 +652,7 @@ export const offlineStore = {
   save<T>(lease: ViewLease, view: StoredView<T>, resetBaseline = false): Promise<boolean> {
     return transaction([LEASES, VIEWS], "readwrite", async (tx) => {
       const previous = await requireCurrent(tx, lease);
-      const { history, revision } = view.snapshot;
+      const { history = null, revision } = view.snapshot;
       const key = address(lease);
       const views = tx.objectStore(VIEWS);
       let baseline: Pick<LeaseRecord, "history" | "revision"> = previous;

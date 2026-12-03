@@ -213,11 +213,10 @@ test(
           { ...good, snapshot: { ...good.snapshot, history: { group: "", incarnation: "1" } } },
           { ...good, snapshot: { ...good.snapshot, history: { group: "g", incarnation: "01" } } },
         ];
-        for (const key of ["id", "history"]) {
-          const snapshot = { ...good.snapshot };
-          delete snapshot[key];
-          invalid.push({ ...good, snapshot });
-        }
+        // Old snapshot-only clients persisted neither id nor history.
+        const legacy = { confirmedAt: 12, snapshot: { value: null, revision: 0n, reset: true } };
+        const restored = await replace(legacy);
+        if (!restored || "id" in restored.snapshot || "history" in restored.snapshot) return false;
         for (const entry of invalid) {
           if ((await replace(entry)) !== undefined) return false;
         }

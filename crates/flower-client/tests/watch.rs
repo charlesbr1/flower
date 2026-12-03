@@ -660,6 +660,7 @@ async fn repeated_gaps_stop_asking_for_deltas() {
     let paths = transport.paths.lock().unwrap().clone();
     assert_eq!(paths.len(), MAX_GAPS as usize + 1);
     for (connect, path) in paths.iter().enumerate() {
+        assert!(path.contains(r#""watch_envelope":2"#));
         assert_eq!(
             path.contains(r#""deltas":true"#),
             connect < MAX_GAPS as usize,

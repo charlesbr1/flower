@@ -236,37 +236,43 @@ async fn serve_bundle(
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    let deployed = http
-        .post(format!("{base}/v1/deploy"))
-        .header("authorization", "Bearer secret")
-        .json(&serde_json::json!({
-            "db": "db",
-            "module": "app",
-            "wasm_b64": wasm_b64,
-            "manifest": manifest,
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(deployed.status(), 200);
-    (
-        dir,
-        Served {
-            node,
-            base,
-            hub,
-            http,
-        },
-    )
+    let served = Served {
+        node,
+        base,
+        hub,
+        http,
+    };
+    served.deploy("db", wasm_b64, manifest).await;
+    (dir, served)
 }
 
 impl Served {
+    async fn deploy(&self, db: &str, wasm_b64: String, manifest: serde_json::Value) {
+        let deployed = self
+            .http
+            .post(format!("{}/v1/deploy", self.base))
+            .header("authorization", "Bearer secret")
+            .json(&serde_json::json!({
+                "db": db,
+                "module": "app",
+                "wasm_b64": wasm_b64,
+                "manifest": manifest,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(deployed.status(), 200);
+    }
     async fn put(&self, key: &str, title: &str) {
+        self.put_in("db", key, title).await;
+    }
+
+    async fn put_in(&self, db: &str, key: &str, title: &str) {
         let response = self
             .http
             .post(format!("{}/v1/mutate", self.base))
             .json(&serde_json::json!({
-                "db": "db",
+                "db": db,
                 "module": "app",
                 "name": "put",
                 "args": {"key": key, "title": title},
@@ -405,6 +411,41 @@ async fn declared_instants_refresh_without_commits() {
 }
 
 #[tokio::test]
+async fn a_registration_after_a_deadline_cannot_hide_the_change_from_an_existing_subscriber() {
+    let (_dir, served) = serve_node(|hub| hub).await;
+    // Keep this pump paused across the deadline, as when another entry's
+    // refresh is still running. Neither subscription depends on a later write.
+    let hub = Arc::new(Hub::new(served.node.clone()));
+    let at = flower_cluster::exec::now_ms() + 300;
+    let args = obj(vec![("at", n(at as f64))]);
+    let options = CallOptions {
+        external: true,
+        ..CallOptions::default()
+    };
+    let (before, mut first) = hub
+        .subscribe_with(b"db", "app", "gate", &args, &options, true)
+        .await
+        .unwrap();
+    assert_eq!(before.value.as_ref(), b"false");
+    tokio::time::sleep(Duration::from_millis(
+        at.saturating_sub(flower_cluster::exec::now_ms()) + 1,
+    ))
+    .await;
+    let (after, mut second) = hub
+        .subscribe(b"db", "app", "gate", &args, &options)
+        .await
+        .unwrap();
+    assert_eq!(after.revision, before.revision);
+    assert_eq!(after.value.as_ref(), b"true");
+    let (stop, signal) = tokio::sync::watch::channel(false);
+    let pump = tokio::spawn(hub.run(signal));
+    assert_eq!(snapshot(&mut first).await, serde_json::json!(true));
+    assert!(second.try_recv().is_err());
+    stop.send(true).unwrap();
+    pump.await.unwrap();
+}
+
+#[tokio::test]
 async fn clock_polls_refresh_on_the_poll_interval() {
     let (_dir, served) = serve_node(|hub| hub.with_poll_interval(Duration::from_millis(100))).await;
     let (first, mut watch) = served.watch("now", Value::Null, false).await;
@@ -525,6 +566,94 @@ async fn commits_handled_before_a_subscriber_registers_still_reach_it() {
     let (first, mut watch) = subscribing.await.unwrap();
     assert_eq!(first.value.as_ref(), br#""first""#);
     assert_eq!(snapshot(&mut watch).await, serde_json::json!("second"));
+}
+
+#[tokio::test]
+async fn registration_straddling_a_commit_notice_overrun_catches_up() {
+    // Pin the first application view across the pump's recovery scan.
+    let (pinned, captured) = tokio::sync::oneshot::channel();
+    let (release, resume) = std::sync::mpsc::channel();
+    let gate = std::sync::Mutex::new(Some((pinned, resume)));
+    let app = handler(Arc::new(AtomicBool::new(true)));
+    let blocking: Handler = Arc::new(move |kind, module, name, args, host| {
+        if kind == CallKind::Query
+            && name == "slow"
+            && let Some((pinned, resume)) = gate.lock().unwrap().take()
+        {
+            pinned.send(()).unwrap();
+            resume.recv_timeout(Duration::from_secs(30)).unwrap();
+        }
+        app(kind, module, name, args, host)
+    });
+    let (_dir, served) = serve_bundle(
+        |hub| hub,
+        Arc::new(TestFactory { handler: blocking }),
+        "e30=".to_owned(),
+        manifest(),
+    )
+    .await;
+    served
+        .deploy("traffic", "e30=".to_owned(), manifest())
+        .await;
+    served.put("a", "initial").await;
+    let hub = Arc::new(Hub::new(served.node.clone()));
+    let (_, mut witness) = hub
+        .subscribe(b"traffic", "app", "get", &key("a"), &CallOptions::default())
+        .await
+        .unwrap();
+    let registering = tokio::spawn({
+        let hub = hub.clone();
+        async move {
+            hub.subscribe_with(
+                b"db",
+                "app",
+                "slow",
+                &key("a"),
+                &CallOptions::default(),
+                true,
+            )
+            .await
+            .unwrap()
+        }
+    });
+    captured.await.unwrap();
+    served.put("a", "changed").await;
+    // Overflow the node's 64-notice channel before starting the pump.
+    // Surviving notices belong exclusively to another database.
+    for i in 0..70 {
+        served.put_in("traffic", "a", &i.to_string()).await;
+    }
+    let (stop, signal) = tokio::sync::watch::channel(false);
+    let pump = tokio::spawn(hub.run(signal));
+    assert_eq!(snapshot(&mut witness).await, serde_json::json!("69"));
+    release.send(()).unwrap();
+    let (initial, mut rx) = registering.await.unwrap();
+    assert_eq!(initial.value.as_ref(), br#""initial""#);
+    assert_eq!(snapshot(&mut rx).await, serde_json::json!("changed"));
+    stop.send(true).unwrap();
+    pump.await.unwrap();
+}
+
+#[tokio::test]
+async fn stopping_the_hub_ends_subscriptions_even_if_they_register_after_the_drain() {
+    let (_dir, served) = serve_node(|hub| hub).await;
+    let hub = Arc::new(Hub::new(served.node.clone()));
+    let (_stop, stopped) = tokio::sync::watch::channel(true);
+    hub.clone().run(stopped).await;
+    // At registration an in-flight request whose first read finished after
+    // shutdown sees the same closed hub as this request.
+    let (_, mut rx) = hub
+        .subscribe(b"db", "app", "get", &key("a"), &CallOptions::default())
+        .await
+        .unwrap();
+    assert!(
+        matches!(rx.try_recv(), Ok(HubMessage::Error { status: 503, ref code, .. }) if code == "shutdown")
+    );
+    assert!(matches!(
+        rx.try_recv(),
+        Err(mpsc::error::TryRecvError::Disconnected)
+    ));
+    assert_eq!(hub.keys().await, 0);
 }
 
 #[tokio::test]

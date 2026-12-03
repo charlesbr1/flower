@@ -42,7 +42,7 @@
 //! [`REAUTHORIZE_INTERVAL`], which bounds how long such a stream outlives
 //! its credentials.
 //!
-//! When a re-evaluation renders different bytes at a newer revision, the
+//! When a re-evaluation renders different bytes (even at the same revision), the
 //! hub sends it to each subscriber authorized at that revision; one that
 //! joined during the refresh, and so was authorized earlier, is held back
 //! and caught up by another round. Publications never go backwards in
@@ -74,7 +74,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use axum::body::Bytes;
@@ -145,17 +145,8 @@ pub struct HubEvent {
     /// The value's identity on the stream that carries it: a later
     /// delta names the identity it applies to.
     pub id: u64,
-    /// The clock the evaluation read: at one revision, a later clock is
-    /// the newer value.
+    /// The clock shared by the evaluation and its access decisions.
     evaluated_ms: u64,
-}
-
-impl HubEvent {
-    /// Whether it reflects a later state than `other`: a newer revision,
-    /// or the same one at a later clock.
-    fn newer_than(&self, other: &HubEvent) -> bool {
-        (self.revision, self.evaluated_ms) > (other.revision, other.evaluated_ms)
-    }
 }
 
 /// A change from the value a stream holds to a newer one.
@@ -231,12 +222,26 @@ impl HubMessage {
         }
     }
 
-    /// The terminal message for a subscriber access now refuses.
-    fn denied(failure: &Failure) -> Self {
+    /// Rechecking access can fail because the hook could not run. Only
+    /// revocation (including a removed alias) should clear the caller's cache.
+    fn authorization_error(failure: &Failure) -> Self {
         HubMessage::Error {
-            status: 403,
+            status: if failure.code == flower_sdk::error::codes::UNKNOWN_METHOD {
+                403
+            } else {
+                crate::api::status_of(&failure.code)
+            },
             code: failure.code.clone(),
             message: failure.message.clone(),
+            details: None,
+        }
+    }
+
+    fn shutdown() -> Self {
+        HubMessage::Error {
+            status: 503,
+            code: "shutdown".to_string(),
+            message: "server shutting down".to_string(),
             details: None,
         }
     }
@@ -481,9 +486,9 @@ impl Entry {
         if self.observed.as_ref().is_none_or(|observed| {
             missed(&mut observed.clone()) || observed.due_ms(Some(poll)).is_some_and(|at| at <= now)
         }) || self.last.as_ref().is_none_or(|last| {
-            self.subscribers.iter().any(|subscriber| {
-                last.incarnation != subscriber.last.incarnation || last.newer_than(&subscriber.last)
-            })
+            self.subscribers
+                .iter()
+                .any(|subscriber| last.id != subscriber.last.id)
         }) {
             return Some(Mode::Evaluate);
         }
@@ -496,32 +501,26 @@ impl Entry {
             .then_some(Mode::Reauthorize)
     }
 
-    /// Offer an evaluation to every subscriber: each gets it when it is
-    /// newer than what it holds, renders differently, and its access was
-    /// decided at or after the evaluation's revision; as `delta` when it
-    /// takes deltas and holds the value the delta applies to. A full or
-    /// closed queue drops that subscriber. The evaluation becomes the
-    /// entry's newest, with what it `observed`, unless one is newer.
-    /// Returns whether some subscriber was held back for want of a fresh
-    /// decision.
+    /// Publish for a test round that captured every subscriber.
+    #[cfg(test)]
     fn publish(
         &mut self,
         event: Arc<HubEvent>,
         delta: Option<&Delta>,
         observed: Option<Observed>,
     ) -> bool {
-        self.publish_reporting(event, delta, observed, &mut |_, _, _| {})
+        self.publish_reporting(event, delta, observed, u64::MAX, &mut |_, _, _| {})
     }
 
-    /// [`Entry::publish`], reporting how each subscriber's delivery
-    /// ended (`delivered` with the bytes sent, `unchanged`, or `ended`
-    /// when its queue was full or closed); a subscriber held back for a
-    /// fresh decision is not reported.
+    /// Publish to the subscribers captured by this round, with their own
+    /// decisions. Report each delivery or closed/full queue, and return true
+    /// when a later subscriber needs a fresh round.
     fn publish_reporting(
         &mut self,
         event: Arc<HubEvent>,
         delta: Option<&Delta>,
         observed: Option<Observed>,
+        next_subscriber: u64,
         report: &mut dyn FnMut(u64, Delivery, usize),
     ) -> bool {
         let mut held = false;
@@ -538,8 +537,15 @@ impl Entry {
                 report(subscriber.id, Delivery::Ended, 0);
                 return false;
             }
+            // The serial pump decides every captured subscriber on its read view.
+            // A later registration can have the same revision and millisecond on
+            // another key catalog. Its initial decision cannot authorize this frame.
+            if subscriber.id >= next_subscriber {
+                held = true;
+                return true;
+            }
             let history_changed = event.incarnation != subscriber.last.incarnation;
-            if !history_changed && !event.newer_than(&subscriber.last) {
+            if !history_changed && event.revision < subscriber.last.revision {
                 report(subscriber.id, Delivery::Unchanged, 0);
                 return true;
             }
@@ -594,11 +600,9 @@ impl Entry {
             }
             sent
         });
-        if self
-            .last
-            .as_ref()
-            .is_none_or(|last| last.incarnation != event.incarnation || !last.newer_than(&event))
-        {
+        if self.last.as_ref().is_none_or(|last| {
+            last.incarnation != event.incarnation || event.revision >= last.revision
+        }) {
             self.last = Some(event);
             if observed.is_some() {
                 self.observed = observed;
@@ -798,7 +802,7 @@ impl Round {
                     };
                     let verdict = match view.authorize_certified(db, module, name, args, &presented)
                     {
-                        Err(failure) => Verdict::End(HubMessage::denied(&failure)),
+                        Err(failure) => Verdict::End(HubMessage::authorization_error(&failure)),
                         Ok((decision, _))
                             if principal_bytes(decision.principal())? != self.key.principal =>
                         {
@@ -1013,6 +1017,15 @@ async fn sleep_until_ms(at: Option<u64>) {
 /// The watch hub over a node.
 pub struct Hub {
     node: Arc<Node>,
+    /// Start observing commits before any first snapshot can pin its view.
+    notices: std::sync::Mutex<
+        Option<tokio::sync::broadcast::Receiver<flower_cluster::types::CommitNotice>>,
+    >,
+    /// Advanced before rescanning after an overrun. A concurrent first
+    /// evaluation may predate a lost notice even for a newly registered key.
+    notice_gaps: AtomicU64,
+    /// Set under the entry lock before the final drain.
+    stopped: AtomicBool,
     entries: Mutex<HashMap<QueryKey, Entry>>,
     next_id: AtomicU64,
     /// The last identity given a published value.
@@ -1040,6 +1053,9 @@ impl Hub {
     /// Open a hub; [`Hub::run`] pumps it until stopped.
     pub fn new(node: Arc<Node>) -> Self {
         Hub {
+            notices: std::sync::Mutex::new(Some(node.subscribe_commits())),
+            notice_gaps: AtomicU64::new(0),
+            stopped: AtomicBool::new(false),
             node,
             entries: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(0),
@@ -1288,6 +1304,7 @@ impl Hub {
             ReadPlan::Local { declared, .. } => Some(declared),
             ReadPlan::Proved(_) => None,
         };
+        let gaps = self.notice_gaps.load(Ordering::Acquire);
         let first = match self
             .first(db, module, name, args, options, declared)
             .await?
@@ -1329,6 +1346,12 @@ impl Hub {
         let (tx, rx) = mpsc::channel(SUBSCRIBER_BUFFER);
         let behind = {
             let mut entries = self.entries.lock().await;
+            if self.stopped.load(Ordering::Relaxed) {
+                // A first read that finished during shutdown gets the same
+                // terminal frame as a registration just before the drain.
+                let _ = tx.try_send(HubMessage::shutdown());
+                return Ok(((*event).clone(), rx));
+            }
             // Commits the pump handled before this registration were
             // checked against what the entry held, not against this
             // evaluation or decision.
@@ -1348,31 +1371,24 @@ impl Hub {
                 observed: None,
                 subscribers: Vec::new(),
             });
-            // A refresh may have evaluated something newer while this
-            // evaluation ran, without deciding this subscriber's access:
-            // another round catches it up.
-            let behind = entry.last.as_ref().is_some_and(|last| {
-                last.incarnation != event.incarnation || last.newer_than(&event)
-            });
-            // A value the entry already holds keeps the entry's identity
-            // for it, so the entry's next delta applies to this stream
-            // too; the stream itself names the value by the `id` it got.
-            let held = match entry
-                .last
-                .as_ref()
-                .filter(|last| last.incarnation == event.incarnation)
-            {
-                Some(last) if last.value == event.value && behind => last.clone(),
-                Some(last) if last.value == event.value => Arc::new(HubEvent {
-                    id: last.id,
-                    ..(*event).clone()
-                }),
-                _ => event.clone(),
+            // The pump owns an active entry's certificate and due time. Installing
+            // this new subscriber's observation could hide a pending wake from all
+            // older subscribers. Equal bytes can share the hub's base identity.
+            let (held, different) = match &entry.last {
+                None => {
+                    self.schedule(observed.due_ms(Some(self.poll)));
+                    entry.last = Some(event.clone());
+                    entry.observed = Some(observed);
+                    (event.clone(), false)
+                }
+                Some(last) if last.incarnation == incarnation && last.value == event.value => {
+                    (last.clone(), false)
+                }
+                Some(_) => (event.clone(), true),
             };
-            if !behind {
-                self.schedule(observed.due_ms(Some(self.poll)));
-                entry.last = Some(held.clone());
-                entry.observed = Some(observed);
+            let gap = self.notice_gaps.load(Ordering::Acquire) != gaps;
+            if gap {
+                entry.observed = None;
             }
             self.schedule(access.due_ms(None));
             entry.subscribers.push(Subscriber {
@@ -1388,7 +1404,7 @@ impl Hub {
                 trace: telemetry::current_context(),
                 _charge: charge,
             });
-            behind || missed
+            different || missed || gap
         };
         if behind {
             self.catch_up(key);
@@ -1401,7 +1417,14 @@ impl Hub {
     /// reauthorization tick reauthorizes every subscriber. Stopping ends
     /// every subscriber's stream.
     pub async fn run(self: Arc<Self>, mut stop: watch::Receiver<bool>) {
-        let mut notices = self.node.subscribe_commits();
+        let Some(mut notices) = self
+            .notices
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        else {
+            return;
+        };
         let mut sweep = tokio::time::interval(SWEEP_INTERVAL);
         let mut reauthorize = tokio::time::interval_at(
             tokio::time::Instant::now() + self.reauthorize,
@@ -1419,6 +1442,7 @@ impl Hub {
                             self.commit(&notice.db, notice.revision, notice.batch).await
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            self.notice_gaps.fetch_add(1, Ordering::Release);
                             self.refresh_where(|_, _| Some(Mode::Evaluate)).await
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -1449,13 +1473,10 @@ impl Hub {
                 }
             }
         }
-        let stopped = HubMessage::Error {
-            status: 503,
-            code: "shutdown".to_string(),
-            message: "server shutting down".to_string(),
-            details: None,
-        };
-        for (_, entry) in self.entries.lock().await.drain() {
+        let stopped = HubMessage::shutdown();
+        let mut entries = self.entries.lock().await;
+        self.stopped.store(true, Ordering::Relaxed);
+        for (_, entry) in entries.drain() {
             entry.fail(&stopped);
         }
     }
@@ -1606,9 +1627,9 @@ impl Hub {
         let mut deliveries = wake
             .filter(|_| telemetry::enabled())
             .map(|wake| Deliveries::new(self.node.observer().clone(), wake));
-        let rounds: Vec<Round> = {
+        let (rounds, next_subscriber) = {
             let entries = self.entries.lock().await;
-            entries
+            let rounds: Vec<Round> = entries
                 .iter()
                 .filter_map(|(key, entry)| {
                     let mode = select(key, entry)?;
@@ -1619,7 +1640,8 @@ impl Hub {
                     }
                     Some(Round::new(mode, key, entry))
                 })
-                .collect()
+                .collect();
+            (rounds, self.next_id.load(Ordering::Relaxed))
         };
         if rounds.is_empty() {
             return;
@@ -1741,11 +1763,18 @@ impl Hub {
                                 event,
                                 delta.as_ref(),
                                 Some(observed),
+                                next_subscriber,
                                 &mut |id, outcome, bytes| {
                                     deliveries.report(id, outcome, revision, bytes);
                                 },
                             ),
-                            None => entry.publish(event, delta.as_ref(), Some(observed)),
+                            None => entry.publish_reporting(
+                                event,
+                                delta.as_ref(),
+                                Some(observed),
+                                next_subscriber,
+                                &mut |_, _, _| {},
+                            ),
                         };
                         if held {
                             behind.insert(key.clone());
@@ -1836,6 +1865,23 @@ mod tests {
             };
             assert_eq!(code, "forward");
             assert_eq!(status, expected, "{error}");
+        }
+    }
+
+    #[test]
+    fn reauthorization_host_failures_do_not_revoke_offline_access() {
+        for (code, expected) in [
+            (flower_engine::error::IO_FAILURE, 503),
+            (flower_engine::runtime::wasm::FUEL_EXHAUSTED, 422),
+            (flower_engine::auth::UNAUTHORIZED, 403),
+            (flower_sdk::error::codes::UNKNOWN_METHOD, 403),
+        ] {
+            let HubMessage::Error { status, .. } =
+                HubMessage::authorization_error(&flower_sdk::fail(code, "could not reauthorize"))
+            else {
+                panic!("expected an error frame");
+            };
+            assert_eq!(status, expected, "{code}");
         }
     }
 
@@ -1983,6 +2029,22 @@ mod tests {
     }
 
     #[test]
+    fn a_key_change_can_publish_within_one_clock_millisecond_at_the_same_revision() {
+        let (mut only, mut rx) = subscriber(0, 1);
+        only.last = event_with(1, "old", 10);
+        let mut entry = entry(vec![only]);
+        entry.last = Some(entry.subscribers[0].last.clone());
+        // Key rotations move the key catalog without advancing either the
+        // database revision or necessarily the wall clock.
+        let changed = event_with(1, "new", 11);
+        assert!(!entry.publish(changed.clone(), None, None));
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            HubMessage::Snapshot((*changed).clone())
+        );
+    }
+
+    #[test]
     fn publishing_reports_how_each_delivery_ended() {
         let (sends, _sends_rx) = subscriber(1, 9);
         let (holds, _holds_rx) = subscriber(2, 9);
@@ -1993,9 +2055,15 @@ mod tests {
         // The second subscriber already holds the value.
         entry.subscribers[1].last = event(2, "b");
         let mut reported = Vec::new();
-        let held = entry.publish_reporting(event(4, "b"), None, None, &mut |id, outcome, bytes| {
-            reported.push((id, outcome, bytes));
-        });
+        let held = entry.publish_reporting(
+            event(4, "b"),
+            None,
+            None,
+            u64::MAX,
+            &mut |id, outcome, bytes| {
+                reported.push((id, outcome, bytes));
+            },
+        );
         // The one decided before the revision is held back, unreported.
         assert!(held);
         assert_eq!(
@@ -2047,6 +2115,28 @@ mod tests {
     }
 
     #[test]
+    fn equal_revision_and_clock_do_not_authorize_another_rounds_frame_for_a_late_join() {
+        let (current, mut current_rx) = subscriber(0, 2);
+        let (mut joined, mut joined_rx) = subscriber(1, 2);
+        joined.last = event_with(2, "joined after rotation", 10);
+        let mut entry = entry(vec![current, joined]);
+        let old_view = event_with(2, "before rotation", 11);
+        assert!(entry.publish_reporting(old_view.clone(), None, None, 1, &mut |_, _, _| {}));
+        assert_eq!(
+            current_rx.try_recv().unwrap(),
+            HubMessage::Snapshot((*old_view).clone())
+        );
+        assert!(joined_rx.try_recv().is_err());
+        let current_view = event_with(2, "joined after rotation", 12);
+        assert!(!entry.publish(current_view.clone(), None, None));
+        assert_eq!(
+            current_rx.try_recv().unwrap(),
+            HubMessage::Snapshot((*current_view).clone())
+        );
+        assert!(joined_rx.try_recv().is_err());
+    }
+
+    #[test]
     fn history_replacement_requires_a_fresh_decision_and_a_full_value() {
         let (mut only, mut rx) = subscriber(1, 100);
         only.last = Arc::new(HubEvent {
@@ -2087,7 +2177,8 @@ mod tests {
             );
         }
         assert_eq!(rx.len(), SUBSCRIBER_BUFFER - 1);
-        let refused = HubMessage::denied(&flower_sdk::fail("unauthorized", "session ended"));
+        let refused =
+            HubMessage::authorization_error(&flower_sdk::fail("unauthorized", "session ended"));
         entry.fail(&refused);
         for _ in 0..SUBSCRIBER_BUFFER - 1 {
             assert!(matches!(rx.try_recv(), Ok(HubMessage::Snapshot(_))));

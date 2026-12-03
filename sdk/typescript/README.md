@@ -51,6 +51,7 @@ Queries that use foreign-key joins and mutations that update or delete a bounded
 
 ```ts
 const subscription = app.watch("pizza.shop", shop, {
+  deltas: true, // Optional. Request compact updates on this connection.
   onSnapshot({ value, reset }) {
     console.log(reset ? "Current snapshot" : "Update", value.tips);
   },
@@ -63,7 +64,11 @@ const latest = subscription.latest; // undefined until the first snapshot
 subscription.cancel();
 ```
 
-Flower delivers full snapshots. The first snapshot on each connection has `reset: true`, so a view can replace its state after missed updates. Reconnects use increasing, cancellable delays and honor the server's retry hint. If the server reports a leader transition as `forward` with `retryable: false`, reopen the subscription after election.
+The callback always receives the complete typed query result. By default the wire carries full snapshots. Set `deltas: true` on `watch` or `watchOffline` to let the server send compact updates when they save bytes. Servers that send only full snapshots work with either setting. A full snapshot can replace the result at any point. Each identified value on an opted-in connection has a private copy so application edits and retained callback objects stay isolated. Upgrade the sender before enabling deltas for arbitrary numeric results. An older sender can round a number while building its patch. For example, it can send `2.0` for a snapshot value of `1.9999999999999998`. Leave `deltas` at its default on those nodes for snapshot-equivalent numbers.
+
+The SDK applies each patch to the last frame ID it delivered on this connection. IDs and revisions are `bigint`. IDs may skip and two updates can share a revision. A missing base or invalid patch triggers `onError(error, true)` and a fresh authorized connection. After three such gaps without a successful patch, the subscription reopens in snapshot-only mode. An unexpected patch in that mode ends the subscription. Offline watches persist complete confirmed views and always wait for a fresh server snapshot before applying a patch.
+
+The first snapshot on each connection has `reset: true`, so a view can replace its state after missed updates. Reconnects use increasing, cancellable delays and honor the server's retry hint. If the server reports a leader transition as `forward` with `retryable: false`, reopen the subscription after election.
 
 An access refusal stops the subscription and clears its in-memory snapshot. Call `app.invalidateIdentity()` synchronously when switching accounts or signing out, then open a watch for the new account. A credential change observed on another call or reconnect clears watches from the old context and calls `onError` with `client_identity_changed` and `reconnecting: false`. If reading the credentials throws, active watches clear their cached values and report `client_credentials_unavailable` once. Pass a `signal` or call `cancel()` to end a watch.
 

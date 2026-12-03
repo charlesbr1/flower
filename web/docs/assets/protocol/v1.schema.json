@@ -451,8 +451,55 @@
         "patch": {
           "type": "array",
           "items": {
-            "type": "object"
-          }
+            "type": "object",
+            "required": [
+              "op",
+              "path"
+            ],
+            "properties": {
+              "op": {
+                "enum": [
+                  "add",
+                  "remove",
+                  "replace"
+                ]
+              },
+              "path": {
+                "type": "string",
+                "anyOf": [
+                  {
+                    "const": ""
+                  },
+                  {
+                    "pattern": "^/"
+                  }
+                ],
+                "not": {
+                  "pattern": "~(?![01])"
+                }
+              }
+            },
+            "if": {
+              "properties": {
+                "op": {
+                  "const": "remove"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "path": {
+                  "minLength": 1
+                }
+              }
+            },
+            "else": {
+              "required": [
+                "value"
+              ]
+            }
+          },
+          "maxItems": 256
         }
       },
       "required": [
@@ -674,9 +721,19 @@
           "properties": {
             "deltas": {
               "type": "boolean"
+            },
+            "exact_deltas": {
+              "type": "boolean",
+              "description": "Offer snapshot-equivalent numbers in RFC 6902 watch updates. An older receiver ignores this field and defaults to full snapshots."
             }
           },
-          "required": []
+          "required": [],
+          "not": {
+            "required": [
+              "deltas",
+              "exact_deltas"
+            ]
+          }
         }
       ]
     },

@@ -386,7 +386,9 @@ async fn a_patch_for_another_base_resyncs_from_a_fresh_snapshot() {
     let paths = transport.paths.lock().unwrap().clone();
     assert_eq!(paths.len(), 2);
     assert!(
-        paths.iter().all(|path| path.contains(r#""deltas":true"#)),
+        paths
+            .iter()
+            .all(|path| path.contains(r#""exact_deltas":true"#)),
         "{paths:?}"
     );
 }
@@ -429,6 +431,89 @@ async fn patches_that_do_not_apply_resync_subscriptions_as_resets() {
 }
 
 #[tokio::test]
+async fn batched_frames_deliver_their_own_history_and_clear_legacy_metadata() {
+    let (_transport, client) = scripted(|_| {
+        let start = snapshot(30, 1, "1").replace(
+            r#""value":"#,
+            r#""history":{"group":"g","incarnation":"1"},"value":"#,
+        );
+        let reset = snapshot(1, 3, "3").replace(
+            r#""value":"#,
+            r#""history":{"group":"g","incarnation":"2"},"value":"#,
+        );
+        [
+            start,
+            patch(30, 2, 1, r#"[{"op":"replace","path":"","value":2}]"#),
+            reset,
+            snapshot(0, 4, "4"),
+        ]
+        .concat()
+    });
+    let mut watch = client.subscribe::<u64>(
+        "db",
+        "app",
+        "list",
+        &serde_json::Value::Null,
+        &SubscribeOptions::default(),
+    );
+    for (value, incarnation, reset) in [
+        (1, Some(1), true),
+        (2, Some(1), false),
+        (3, Some(2), true),
+        (4, None, true),
+    ] {
+        let update = tokio::time::timeout(Duration::from_secs(2), watch.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(update.value, value);
+        assert_eq!(update.reset, reset);
+        assert_eq!(update.history.map(|h| h.incarnation.0), incarnation);
+        assert_eq!(update.read_token.map(|t| t.incarnation.0), incarnation);
+    }
+}
+
+#[tokio::test]
+async fn conflicting_patch_history_or_duplicate_operations_discard_buffered_values() {
+    let (transport, client) = scripted(|connect| {
+        let snapshot = snapshot(1, 1, "1");
+        let patch = match connect {
+            0 => {
+                r#"{"revision":1,"id":2,"base":1,"history":{"group":"g","incarnation":"2"},"patch":[]}"#
+            }
+            1 => {
+                r#"{"revision":1,"id":2,"base":1,"patch":[{"op":"replace","path":"","path":"/","value":2}]}"#
+            }
+            _ => return snapshot,
+        };
+        format!(
+            "{snapshot}event: patch\ndata: {patch}\n\nevent: snapshot\ndata: {{\"revision\":2,\"value\":999}}\n\n"
+        )
+    });
+    let mut watch = client
+        .watch_deltas(
+            "db",
+            "app",
+            "list",
+            &serde_json::Value::Null,
+            &WatchOptions::default(),
+        )
+        .await
+        .unwrap();
+    for index in 0..3 {
+        let frame = next(&mut watch).await;
+        assert_eq!(matches!(frame, WatchEvent::Reset { .. }), index > 0);
+        match frame {
+            WatchEvent::Reset { value, .. } | WatchEvent::Snapshot { value, .. } => {
+                assert_eq!(value, 1)
+            }
+        }
+    }
+    assert_eq!(transport.paths.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
 async fn repeated_gaps_stop_asking_for_deltas() {
     // Every connection sends a patch that never applies.
     let (transport, client) = scripted(|connect| {
@@ -451,11 +536,17 @@ async fn repeated_gaps_stop_asking_for_deltas() {
     for _ in 0..=MAX_GAPS {
         next(&mut watch).await;
     }
+    // A server ignoring the downgrade cannot keep reopening the connection.
+    assert!(matches!(
+        watch.next_event().await,
+        Some(Err(flower_client::FlowerError::Decode(_)))
+    ));
+    assert!(watch.next_event().await.is_none());
     let paths = transport.paths.lock().unwrap().clone();
     assert_eq!(paths.len(), MAX_GAPS as usize + 1);
     for (connect, path) in paths.iter().enumerate() {
         assert_eq!(
-            path.contains(r#""deltas":true"#),
+            path.contains(r#""exact_deltas":true"#),
             connect < MAX_GAPS as usize,
             "connection {connect}: {path}"
         );

@@ -56,3 +56,26 @@ fn discovery_and_typed_capabilities_share_the_advertised_vocabulary() {
         );
     }
 }
+
+#[test]
+fn exact_delta_offers_default_to_snapshots_on_legacy_receivers() {
+    #[derive(serde::Deserialize)]
+    struct LegacyWatch {
+        #[serde(default)]
+        deltas: bool,
+    }
+
+    let call = request::QueryRequest::new("db", "app", "list", Value::Null);
+    let request = serde_json::to_value(request::WatchRequest { call, deltas: true }).unwrap();
+    assert_eq!(request["exact_deltas"], true);
+    assert!(
+        !serde_json::from_value::<LegacyWatch>(request.clone())
+            .unwrap()
+            .deltas
+    );
+    assert!(
+        serde_json::from_value::<request::WatchRequest>(request)
+            .unwrap()
+            .deltas
+    );
+}

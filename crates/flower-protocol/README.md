@@ -25,6 +25,11 @@ these cases through the shared DTO validators. They include explicit null versus
 missing request fields, typed request parameters, mutation ordering metadata, maximum-width counters, unknown
 versions, malformed histories and empty sync batches.
 
+Watch requests may contain either `exact_deltas` or the legacy `deltas` boolean.
+Both are optional. The current native and browser SDKs offer `exact_deltas`
+when requesting patches. Older receivers ignore that field and send snapshots.
+Both offers use the same SSE frame and JSON Pointer operations.
+
 The same files are served from the documentation site's `assets/protocol/`:
 
 ```text

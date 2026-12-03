@@ -52,10 +52,12 @@ export RUSTUP_TOOLCHAIN=1.99.1 CARGO_INCREMENTAL=0
 cargo build --locked --release -p cargo-flower
 python3 crates/flower-bench/watch/measure.py --base ad6be8291902389c5b12280db5a8c76c18bd589e
 cargo fmt --all -- --check
-cargo clippy --release --locked -p flower-server -p flower-client -p flower-protocol -p sdk-test-routes --all-targets --features flower-client/replica,flower-client/conformance -- -D warnings
+cargo clippy --release --locked -p flower-engine -p flower-server -p flower-client -p flower-protocol -p sdk-test-routes --all-targets --features flower-client/replica,flower-client/conformance -- -D warnings
 cargo test --release --locked -p flower-server -p flower-client -p flower-protocol --lib --test watch --test watch_keys --test watch_clear --test sql_write_watch --test auth --test dashboard --test telemetry
 cargo test --release --locked -p flower-protocol
 cargo test --release --locked -p flower-server --test api a_watch_
+cargo test --release --locked -p flower-client --test conformance --features conformance
+cargo test --release --locked -p flower-client --test client --features replica watch
 (cd sdk/typescript && npm ci && npm run check && npm test && npm run test:pack)
 ```
 
@@ -71,4 +73,15 @@ export FLOWER_MATRIX_TARGETS=chrome,firefox,webkit,chrome-android-emulated,firef
 (cd sdk/typescript && npx playwright-core install firefox webkit)
 bash sdk/typescript/integration/run.sh --watch-deltas
 npm --prefix sdk/typescript run test:browsers
+```
+
+To verify deployed native-client interoperability, build the small typed subscriber against
+the clean base checkout and run it against the release node. Use the same binaries,
+archives and environment as the browser reproduction. The HTTP probe records the original
+`deltas: true` offer, a 339-byte snapshot and a 104-byte patch. The old client checks its
+typed values against independent queries, reconnects at the same revision with a reset,
+and terminates with HTTP problem status 403 after its test credential expires.
+
+```sh
+python3 crates/flower-bench/watch/legacy-native/run.py "$scratch/base" --cli "$scratch/candidate-cli" --archive "$candidate_pkg"
 ```

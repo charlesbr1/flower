@@ -52,7 +52,7 @@ use flower_cluster::timing::{RaftTiming, SnapshotSettings, TimingSettings, raft_
 use flower_cluster::tls::PeerTls;
 use flower_cluster::wasm::WasmFactory;
 use flower_crypto::replicated::ManagedKeys;
-use flower_engine::descriptors::{ModuleDef, load_module};
+use flower_engine::descriptors::{ModuleDef, load_deployment_module};
 use flower_engine::json::parse_value;
 use flower_engine::runtime::wasm;
 use flower_engine::storage::compact::CompactionSettings;
@@ -2210,9 +2210,7 @@ async fn run(command: Command) -> Result<(), String> {
     match command {
         Command::Dev(options) => dev::run(options).await,
         Command::SqlExplain { manifest, plan } => {
-            let bytes = std::fs::read(&manifest).map_err(|e| e.to_string())?;
-            let manifest = parse_value(&bytes).map_err(|e| e.to_string())?;
-            let module = load_module(&manifest).map_err(|e| e.to_string())?;
+            let module = load_manifest(&manifest)?;
             let plan = module
                 .sql
                 .get(&plan)
@@ -3327,7 +3325,7 @@ async fn run_timer(
 fn load_manifest(path: &Path) -> Result<ModuleDef, String> {
     let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
     let value = parse_value(&bytes).map_err(|error| error.to_string())?;
-    load_module(&value).map_err(|error| error.to_string())
+    load_deployment_module(&value).map_err(|error| error.to_string())
 }
 
 fn run_contract(command: ContractCommand) -> Result<(), String> {
@@ -3343,8 +3341,13 @@ fn run_contract(command: ContractCommand) -> Result<(), String> {
                 println!("  {}:", collection.name);
                 println!("    key: {:?}", collection.key_schema);
                 println!("    value: {:?}", collection.value_schema);
-                for index in &collection.indexes {
-                    println!("    index {}: {}", index.name, index.fields.join(", "));
+                for (index, ranked) in collection.declared_indexes() {
+                    let capability = if ranked { " (ranked)" } else { "" };
+                    println!(
+                        "    index {}{capability}: {}",
+                        index.name,
+                        index.fields.join(", ")
+                    );
                 }
                 for reference in &collection.references {
                     println!(
@@ -3440,24 +3443,34 @@ fn diff_modules(old: &ModuleDef, current: &ModuleDef) -> bool {
                     println!("! collection {name} value schema changed");
                 }
                 let old_indexes: BTreeMap<&str, _> = old
-                    .indexes
-                    .iter()
-                    .map(|index| (index.name.as_str(), index))
+                    .declared_indexes()
+                    .map(|(index, ranked)| (index.name.as_str(), (index, ranked)))
                     .collect();
                 let current_indexes: BTreeMap<&str, _> = current
-                    .indexes
-                    .iter()
-                    .map(|index| (index.name.as_str(), index))
+                    .declared_indexes()
+                    .map(|(index, ranked)| (index.name.as_str(), (index, ranked)))
                     .collect();
                 let mut index_names = BTreeSet::new();
                 index_names.extend(old_indexes.keys().copied());
                 index_names.extend(current_indexes.keys().copied());
                 for index in index_names {
                     match (old_indexes.get(index), current_indexes.get(index)) {
-                        (None, Some(_)) => println!("+ collection {name} index {index}"),
-                        (Some(_), None) => println!("- collection {name} index {index} removed"),
-                        (Some(old), Some(current)) if old.fields != current.fields => {
-                            println!("~ collection {name} index {index} fields changed")
+                        (None, Some((_, ranked))) => {
+                            let capability = if *ranked { " (ranked)" } else { "" };
+                            println!("+ collection {name} index {index}{capability}");
+                        }
+                        (Some((_, ranked)), None) => {
+                            let capability = if *ranked { " (ranked)" } else { "" };
+                            println!("- collection {name} index {index}{capability} removed");
+                        }
+                        (Some((old, was_ranked)), Some((current, is_ranked))) => {
+                            if old.fields != current.fields {
+                                println!("~ collection {name} index {index} fields changed");
+                            }
+                            if was_ranked != is_ranked {
+                                let change = if *is_ranked { "enabled" } else { "disabled" };
+                                println!("~ collection {name} index {index} ranked {change}");
+                            }
                         }
                         _ => {}
                     }

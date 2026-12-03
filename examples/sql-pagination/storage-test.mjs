@@ -2,7 +2,7 @@
 // from an authenticated backup with the same cursor encryption key.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolve, join } from "node:path";
 import { fixtureParcel, org, provision, root } from "./node.mjs";
@@ -28,17 +28,21 @@ try {
     executable: process.env.FLOWER_BASE_CLI,
   });
   try {
-    if (process.env.FLOWER_BASE_CLI) {
-      await n.restart(
-        undefined,
-        process.env.FLOWER_TEST_CLI || resolve(root, "target/release/cargo-flower"),
-      );
-    }
+    const currentCli = process.env.FLOWER_TEST_CLI || resolve(root, "target/release/cargo-flower");
+    const stagingCli = process.env.FLOWER_STAGING_CLI;
+    if (process.env.FLOWER_BASE_CLI || stagingCli) await n.restart(undefined, stagingCli || currentCli);
     let ranked = process.env.FLOWER_RANKED_WASM;
     if (!ranked) {
       await n.operator(["build", "--locked", "-p", "pagination-parcels", "--out-dir", dir]);
       ranked = join(dir, "pagination-parcels.wasm");
     }
+    const generated = join(dir, "parcels.d.ts");
+    await n.operator(["contract", "typescript", "--manifest", ranked.replace(/\.wasm$/, ".manifest.json"), "--out", generated]);
+    assert.equal(
+      await readFile(generated, "utf8"),
+      (await readFile(join(root, "examples/sql-pagination/parcels.d.ts"), "utf8")).replaceAll("\r\n", "\n"),
+      "the browser contract must match the deployed guest",
+    );
     const deployment = async (...args) =>
       (
         await n.operator(["deployment", "--db", "dispatch", "--module", "parcels", ...args])
@@ -66,6 +70,17 @@ try {
       ranked.replace(/\.wasm$/, ".manifest.json"),
     );
     assert.match(await advance(17), /scanned=17\b/);
+    if (stagingCli) {
+      const cursor = await deployment("status");
+      await n.restart(undefined, currentCli);
+      assert.equal(await deployment("status"), cursor);
+    }
+    const pausedAt = await deployment("status");
+    assert.match(await advance(0), /scanned=0\b/);
+    assert.equal(await deployment("status"), pausedAt);
+    // The durable cursor may disappear between two bounded steps.
+    await n.update([{ id: reassignment[16].id, parcel: null }]);
+    assert.match(await advance(1), /scanned=1\b/);
     await n.update(reassignment.slice(0, 40));
     await inactive();
     await assert.rejects(deployment("activate"), (err) => /HTTP 409 deployment/.test(err.stderr));
@@ -76,7 +91,7 @@ try {
     await inactive();
     const [resumed] = await Promise.all([advance(61), n.update(reassignment.slice(40))]);
     let progress = resumed;
-    let scanned = 17;
+    let scanned = 18;
     for (;;) {
       const match = /scanned=(\d+)/.exec(progress);
       assert.ok(match, progress);

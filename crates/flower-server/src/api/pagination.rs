@@ -39,6 +39,13 @@ use zeroize::Zeroizing;
 const LIFETIME_MS: u64 = 10 * 60 * 1000;
 const TOKEN_VERSION: u32 = 1;
 
+// Reserve the largest possible v2 snapshot envelope. All groups use ASCII
+// names and a non-root identity appends '#' and 16 hexadecimal uid digits.
+// A delta is sent only when its complete frame is smaller than the snapshot.
+const SNAPSHOT_OVERHEAD: usize = b"event: snapshot\ndata: {\"revision\":,\"id\":,\"history\":{\"group\":\"\",\"incarnation\":\"\"},\"value\":}\n\n".len()
+    + 3 * 20 + flower_cluster::group::MAX_NAME + 17;
+pub(crate) const MAX_WINDOW_BYTES: usize = MAX_PAGE_BYTES - SNAPSHOT_OVERHEAD;
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) struct Window {
     pub number: u64,
@@ -128,7 +135,7 @@ impl CursorKey {
         Ok(URL_SAFE_NO_PAD.encode(sealed))
     }
 
-    fn open(&self, token: &str, now: u64) -> Result<Cursor, NodeError> {
+    fn open(&self, token: &str) -> Result<Cursor, NodeError> {
         if token.len() > MAX_CURSOR_BYTES {
             return Err(restart());
         }
@@ -137,11 +144,28 @@ impl CursorKey {
         if version != TOKEN_VERSION {
             return Err(restart());
         }
-        let cursor: Cursor = serde_json::from_slice(&plain).map_err(|_| restart())?;
-        if now < cursor.issued || now - cursor.issued >= LIFETIME_MS {
+        serde_json::from_slice(&plain).map_err(|_| restart())
+    }
+}
+
+impl Cursor {
+    fn validate(
+        &self,
+        scope: &[u8; 32],
+        request: &[u8; 32],
+        incarnation: u64,
+        now: u64,
+    ) -> Result<(), NodeError> {
+        if self.scope != *scope {
+            return Err(error("cursor_scope", "access to this traversal was lost"));
+        }
+        if self.request != *request || self.incarnation != incarnation {
+            return Err(restart());
+        }
+        if now < self.issued || now - self.issued >= LIFETIME_MS {
             return Err(error("cursor_expired", "the traversal expired"));
         }
-        Ok(cursor)
+        Ok(())
     }
 }
 
@@ -168,7 +192,7 @@ fn page_failure(failure: flower_sdk::Failure) -> NodeError {
         "SQL_PAGE_UNSUPPORTED" => unsupported(),
         "cursor_restart" => restart(),
         flower_sdk::error::codes::SQL_BUDGET | "page_budget" => budget(),
-        _ => NodeError::application(failure),
+        _ => NodeError::failure(failure),
     }
 }
 
@@ -280,7 +304,7 @@ pub(crate) fn window_bytes(
     let binding = Some(page.binding);
     let (model, clamped) = numbered(page, window)?;
     let bytes = serde_json::to_vec(&model).map_err(|_| budget())?;
-    if bytes.len() > MAX_PAGE_BYTES {
+    if bytes.len() > MAX_WINDOW_BYTES {
         return Err(budget());
     }
     Ok(crate::watch::Rendered {
@@ -421,16 +445,11 @@ impl ReadPage {
             .fields
             .cursor
             .as_ref()
-            .map(|s| self.key.open(s, now))
+            .map(|s| self.key.open(s))
             .transpose()?;
         if let Some(c) = &prior {
-            if c.scope != scope {
-                return Err(error("cursor_scope", "access to this traversal was lost"));
-            }
-            if c.request != request
-                || c.incarnation != incarnation
-                || (export && c.revision != revision)
-            {
+            c.validate(&scope, &request, incarnation, now)?;
+            if export && c.revision != revision {
                 return Err(restart());
             }
         }
@@ -536,9 +555,7 @@ impl ReadPage {
 pub(super) fn page_error(node: &Node, error: NodeError) -> Result<Response, ApiError> {
     match &error {
         NodeError::Forward { .. } | NodeError::Overloaded { .. } => Err(ApiError::node(error)),
-        NodeError::Failure { code, .. } | NodeError::Call { code, .. }
-            if crate::groups::placement_status(code).is_some() =>
-        {
+        NodeError::Failure { code, .. } if crate::groups::placement_status(code).is_some() => {
             Err(ApiError::node(error))
         }
         _ => super::watch_problem(&error, MAX_PAGE_BYTES, Some(node)),
@@ -659,21 +676,36 @@ mod tests {
         assert_ne!(cursor, key.seal(&token(100)).unwrap());
         let sealed = URL_SAFE_NO_PAD.decode(&cursor).unwrap();
         assert!(!sealed.windows(17).any(|s| s == b"courier-secret-id"));
-        assert_eq!(
-            key.open(&cursor, 100 + LIFETIME_MS - 1).unwrap().remaining,
-            Some(999)
-        );
-        assert_eq!(code(key.open(&cursor, 100 + LIFETIME_MS)), "cursor_expired");
-        assert_eq!(code(key.open(&cursor, 99)), "cursor_expired");
-        assert_eq!(
-            code(CursorKey::default().open(&cursor, 100)),
-            "cursor_restart"
-        );
+        let opened = key.open(&cursor).unwrap();
+        let expiry = 100 + LIFETIME_MS;
+        assert_eq!(opened.remaining, Some(999));
+        opened.validate(&[3; 32], &[7; 32], 18, expiry - 1).unwrap();
+        for now in [99, expiry] {
+            assert_eq!(
+                code(opened.validate(&[3; 32], &[7; 32], 18, now)),
+                "cursor_expired"
+            );
+        }
+        for now in [100, expiry] {
+            assert_eq!(
+                code(opened.validate(&[4; 32], &[7; 32], 18, now)),
+                "cursor_scope"
+            );
+            assert_eq!(
+                code(opened.validate(&[3; 32], &[8; 32], 18, now)),
+                "cursor_restart"
+            );
+            assert_eq!(
+                code(opened.validate(&[3; 32], &[7; 32], 19, now)),
+                "cursor_restart"
+            );
+        }
+        assert_eq!(code(CursorKey::default().open(&cursor)), "cursor_restart");
         for i in [0, aead::HEADER_LEN - 1, aead::HEADER_LEN, sealed.len() - 1] {
             let mut corrupted = sealed.clone();
             corrupted[i] ^= 0x80;
             assert_eq!(
-                code(key.open(&URL_SAFE_NO_PAD.encode(corrupted), 100)),
+                code(key.open(&URL_SAFE_NO_PAD.encode(corrupted))),
                 "cursor_restart"
             );
         }
@@ -681,7 +713,7 @@ mod tests {
         too_large.after = vec![255; MAX_CURSOR_BYTES];
         assert_eq!(code(key.seal(&too_large)), "page_budget");
         assert_eq!(
-            code(key.open(&"A".repeat(MAX_CURSOR_BYTES + 1), 100)),
+            code(key.open(&"A".repeat(MAX_CURSOR_BYTES + 1))),
             "cursor_restart"
         );
     }

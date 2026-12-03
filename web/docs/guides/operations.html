@@ -131,7 +131,7 @@ cargo flower membership \
 
 <pre><code class="language-console">compatibility=wire8-state22294-snapshot1-value8-wasmtime-49.0.0 build=0.0.20261105</code></pre>
 
-<p>Ranked SQL requires <code>value8</code> on every member. Stop the old members before upgrading. A marked 0x5715/format-7 local store upgrades when opened. Restore older backups with their matching binary before upgrading the local files.</p>
+<p>Ranked SQL requires <code>value8</code> on every member. Stop the old members before upgrading. Marked local stores from 0x5715/format 7 and 0x5716/format 8 upgrade when opened. Restore older backups with their matching binary before upgrading the local files.</p>
 
 <ul>
   <li><strong>Same contract, new build</strong> (a bugfix release): roll the cluster one member at a time — move leadership away, stop the member, start the new binary on the same directory, wait for it to be ready. Members of one contract join each other whatever their build.</li>

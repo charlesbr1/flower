@@ -271,6 +271,8 @@ export function dependentSignal(source: AbortSignal): AbortSignal {
 }
 
 interface WatchLifecycle {
+  // Page observers receive disposable screen models and expose no latest-value getter.
+  retainLatest?: boolean;
   source?: AbortSignal | null;
   onAccessRefused?: (() => void) | undefined;
   onHeartbeat?: () => void;
@@ -280,7 +282,12 @@ export function startWatch<T, E>(
   open: (signal: AbortSignal, deltas: boolean) => Promise<Response>,
   identity: AbortSignal,
   options: WatchOptions<T, E>,
-  { onAccessRefused, source = options.signal ?? null, onHeartbeat }: WatchLifecycle = {},
+  {
+    onAccessRefused,
+    source = options.signal ?? null,
+    onHeartbeat,
+    retainLatest = true,
+  }: WatchLifecycle = {},
 ): WatchSubscription<T> {
   let deltas = options.deltas === true;
   let latest: WatchSnapshot<T> | undefined;
@@ -377,7 +384,7 @@ export function startWatch<T, E>(
           (update, patched) => {
             if (signal.aborted) return;
             if (patched) gaps = 0;
-            latest = update;
+            if (retainLatest) latest = update;
             delay = INITIAL_DELAY;
             notify((listener) => listener.onSnapshot, update);
           },

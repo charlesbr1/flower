@@ -150,3 +150,23 @@ or activity notification to healthy screens. A known terminal refusal takes
 priority over an unread initial snapshot and queued page frames. Bytes already
 handed to the transport retain their original read's authorization.
 [Five-voter isolation test](../../crates/flower-server/tests/fixtures/page_follower.rs)
+
+
+On a contraction, the hub keeps the underlying subscription eligible for
+revocation until the HTTP body consumes the clamped model. At installation it
+compares the authorization proof from the opening view with changes already
+observed by the hub. A stale access proof requires a fresh authorized read
+before the first frame. The browser clears rows and totals before its document
+enters the back/forward cache. Returning to the document opens the effective
+page again under the current credentials.
+[HTTP and watch tests](../../crates/flower-server/tests/fixtures/page_follower.rs) ·
+[Browser and SQL oracle](../../sdk/typescript/integration/pagination-node.test.mjs)
+
+Backfill commands from state machine 0x5717 resume at the smallest byte key
+strictly greater than their durable record cursor. The bound also works when
+a writer deletes that record. Older `Advance` entries retain their original
+inclusive behavior during replay, including the extra slot they could consume
+after deletion. Group and log files from 0x5715 and 0x5716 can advance their
+format marker once every old member has stopped.
+[Staging and replay](../../crates/flower-engine/src/engine/staged.rs) ·
+[Real-node upgrade and restore](storage-test.mjs)

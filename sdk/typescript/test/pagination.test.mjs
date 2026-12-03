@@ -439,3 +439,254 @@ test("denied HTTP status survives incomplete and malformed page detail bodies", 
     assert.equal(error.retryable, false);
   }
 });
+
+test("late response metadata cannot deliver rows or diagnostics to a retired owner", async () => {
+  for (const status of [200, 409]) {
+    const reply = status === 200 ? ok(fixture.page2) : refusal(fixture.restart);
+    const original = reply.headers;
+    let active = true;
+    const api = client(async () => reply);
+    Object.defineProperty(reply, "headers", {
+      get() {
+        if (active) {
+          active = false;
+          api.invalidateIdentity();
+        }
+        return original;
+      },
+    });
+    const result = await api.numberedPage("route", args, number);
+    assert.equal(result.ok, false);
+    assert.equal(result.error.code, "client_identity_changed");
+    assert.equal(result.error.details, undefined);
+  }
+});
+
+test("export retries retain the original destination and retire each discarded attempt's signal", async () => {
+  const values = [ok(fixture.open), refusal(fixture.restart), ok(fixture.after_move)];
+  const api = client(async () => values.shift());
+  const opened = [];
+  const committed = [];
+  const options = {
+    pageSize: 2,
+    maxAttempts: 2,
+    async begin(signal) {
+      opened.push(signal);
+      assert.equal(this, options);
+      options.begin = () => {
+        throw new Error("another operation's destination");
+      };
+      return {
+        async append() {},
+        async discard() {
+          assert.equal(signal.aborted, true);
+        },
+        async publish() {
+          assert.equal(signal.aborted, false);
+          committed.push(signal);
+        },
+      };
+    },
+  };
+  await api.exportSql("route", args, options);
+  assert.equal(opened.length, 2);
+  assert.notEqual(opened[0], opened[1]);
+  assert.equal(opened[0].aborted, true);
+  assert.deepEqual(committed, [opened[1]]);
+});
+
+test("a sink publish getter can retire the owner before the atomic commit", async () => {
+  const api = client(async () => ok(fixture.after_move));
+  let published = false,
+    discarded = false;
+  await assert.rejects(
+    api.exportSql("route", args, {
+      pageSize: 2,
+      async begin() {
+        return {
+          async append() {},
+          async discard() {
+            discarded = true;
+          },
+          get publish() {
+            api.invalidateIdentity();
+            return async () => {
+              published = true;
+            };
+          },
+        };
+      },
+    }),
+    (error) => error.cause?.code === "client_identity_changed",
+  );
+  assert.equal(published, false);
+  assert.equal(discarded, true);
+});
+
+test("an explicit overloaded business refusal keeps its details and does not replay", async () => {
+  let calls = 0;
+  let discarded = false;
+  const problem = {
+    status: 422,
+    code: "overloaded",
+    message: "guest reason",
+    origin: "application",
+    execution: "decided",
+    retryable: false,
+    details: { id: "example" },
+  };
+  const api = client(async () => {
+    ++calls;
+    return refusal({
+      status: 422,
+      body: { ok: false, code: problem.code, message: problem.message, problem },
+    });
+  });
+  await assert.rejects(
+    api.exportSql("route", args, {
+      pageSize: 2,
+      async begin() {
+        return {
+          async append() {
+            assert.fail();
+          },
+          async publish() {
+            assert.fail();
+          },
+          async discard() {
+            discarded = true;
+          },
+        };
+      },
+    }),
+    (error) =>
+      error.cause.kind === "business" &&
+      error.cause.code === "overloaded" &&
+      error.cause.details.id === "example",
+  );
+  assert.equal(calls, 1);
+  assert.equal(discarded, true);
+});
+
+test("changing account during export backoff reports the identity loss", async () => {
+  for (const failed of [
+    fixture.restart,
+    { status: 503, body: { ok: false, code: "overloaded", message: "busy" } },
+  ]) {
+    let calls = 0;
+    const api = client(async () => {
+      ++calls;
+      setImmediate(() => api.invalidateIdentity());
+      return refusal(failed);
+    });
+    await assert.rejects(
+      api.exportSql("route", args, {
+        pageSize: 2,
+        async begin() {
+          return {
+            async append() {
+              assert.fail();
+            },
+            async publish() {
+              assert.fail();
+            },
+            async discard() {},
+          };
+        },
+      }),
+      (error) => error.cause?.code === "client_identity_changed",
+    );
+    assert.equal(calls, 1);
+  }
+});
+
+test("retiring a request cannot supersede a gesture made by its abort listener", async () => {
+  const lanes = [stream(), stream(), stream()];
+  const states = [];
+  let requests = 0;
+  const api = client(async (_url, init) => {
+    const index = requests++;
+    if (index === 1) init.signal.addEventListener("abort", () => view.goTo(2), { once: true });
+    if (index === 2) init.signal.addEventListener("abort", () => view.cancel(), { once: true });
+    return lanes[index].response;
+  });
+  const view = api.watchPage("route", args, number, (state) => states.push(state));
+  await tick();
+  lanes[0].snapshot(fixture.page2);
+  await tick();
+  view.goTo(1);
+  await tick();
+  // Closing this stale stream synchronously requests page two.
+  lanes[1].snapshot({ ...fixture.page1, revision: 1 });
+  await tick();
+  lanes[2].snapshot(fixture.page2);
+  await tick();
+  assert.equal(states.at(-1).status, "live");
+  assert.equal(states.at(-1).value.page, 2);
+  // Closing this stream synchronously cancels the entire view.
+  view.goTo(1);
+  assert.equal(states.at(-1).status, "closed");
+  await tick();
+  assert.equal(requests, 3);
+});
+
+test("HTTP and SSE page_resync clear the screen and open a fresh authorized page", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const problem = {
+    status: 503,
+    origin: "host",
+    code: "page_resync",
+    message: "reopen the page",
+    execution: "unknown",
+    retryable: true,
+  };
+  const body = { ok: false, code: problem.code, message: problem.message, problem };
+  const first = stream(),
+    next = stream();
+  const responses = [refusal({ status: 503, body }), first.response, next.response];
+  const requests = [],
+    states = [];
+  const api = client(async (_url, init) => {
+    requests.push(JSON.parse(init.body));
+    return responses.shift();
+  });
+  const view = api.watchPage("route", args, number, (state) => states.push(state));
+  t.after(() => view.cancel());
+  function expectOffline() {
+    const state = states.at(-1);
+    assert.equal(state.status, "offline");
+    assert.equal(state.error.code, "page_resync");
+    assert.equal(state.error.status, 503);
+    assert.equal(state.error.origin, "host");
+    assert.equal(state.error.retryable, true);
+    assert.equal("value" in state, false);
+  }
+  await tick();
+  expectOffline();
+  t.mock.timers.tick(250);
+  await tick();
+  first.snapshot(fixture.page2);
+  await tick();
+  assert.equal(states.at(-1).value.revision, 20n);
+  first.send("error", body);
+  await tick();
+  expectOffline();
+  t.mock.timers.tick(250);
+  await tick();
+  next.snapshot({
+    ...fixture.page2,
+    revision: 23,
+    rows: fixture.page2.rows.map((r) => ({ ...r, label: "reauthorized" })),
+  });
+  await tick();
+  assert.deepEqual(
+    states.map((s) => s.status),
+    ["synchronizing", "offline", "live", "offline", "live"],
+  );
+  assert.deepEqual(
+    requests.map((r) => r.page),
+    [2, 2, 2],
+  );
+  assert.equal(states.at(-1).value.revision, 23n);
+  assert.equal(states.at(-1).value.rows[0].label, "reauthorized");
+});

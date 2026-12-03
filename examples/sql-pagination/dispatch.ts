@@ -5,18 +5,9 @@ import {
   type FlowerClient,
 } from "../../sdk/typescript/dist/index.js";
 
-interface Parcel {
-  id: string;
-  priority: number;
-  label: string;
-}
-interface Queries {
-  route: {
-    args: { org: string; driver: string };
-    result: Parcel[];
-    errors: unknown;
-  };
-}
+import type { Queries } from "./parcels.js";
+type Parcel = Queries["route"]["result"][number];
+
 function el(id: string): HTMLElement {
   const element = document.getElementById(id);
   if (!element) throw new Error("Missing element " + id);
@@ -26,6 +17,9 @@ const input = (id: string) => el(id) as HTMLInputElement;
 const button = (id: string) => el(id) as HTMLButtonElement;
 let view: PageNavigation | undefined,
   client: FlowerClient<Queries, Record<never, never>> | undefined;
+type Route = Queries["route"]["args"] & { credential: string; size: number; page: number };
+let route: Route | undefined;
+let suspended: Route | undefined;
 let display = 0;
 const labels = {
   live: "Live",
@@ -83,6 +77,8 @@ function render(state: PageState<Parcel, unknown>) {
   const appliedAt = performance.now();
   const version = ++display;
   const page = state.status === "live" ? state.value : undefined;
+  if (route && page) route.page = page.page;
+  if (state.status === "denied" || state.status === "error") route = undefined;
   el("status").textContent = labels[state.status];
   el("status").title = "error" in state ? state.error.message : "";
   el("total").textContent = page?.total.toString() ?? "—";
@@ -98,7 +94,7 @@ function render(state: PageState<Parcel, unknown>) {
   for (const [id, enabled, target] of actions) {
     button(id).disabled = !enabled;
     el(id).onclick = () => {
-      if (target !== undefined) view?.goTo(target);
+      if (target !== undefined) goTo(target);
     };
   }
   button("go").disabled = !page;
@@ -129,39 +125,72 @@ function render(state: PageState<Parcel, unknown>) {
         );
     });
 }
-el("route").onsubmit = (event) => {
-  event.preventDefault();
-  if (!input("size").reportValidity()) return;
+function disconnect() {
+  suspended = undefined;
+  route = undefined;
   view?.cancel();
   client?.invalidateIdentity();
-  const credential = input("credential").value;
+  view = undefined;
+  client = undefined;
+}
+function readRoute(page: number): Route {
+  return {
+    org: input("org").value,
+    driver: input("driver").value,
+    credential: input("credential").value,
+    size: input("size").valueAsNumber,
+    page,
+  };
+}
+function connect(target: Route) {
+  disconnect();
+  route = target;
   client = createClient<Queries, Record<never, never>>({
     endpoint: new URL("/flower/", location.origin),
     db: "dispatch",
     module: "parcels",
-    credentials: () => credential,
+    credentials: () => target.credential,
   });
   view = client.watchPage(
     "route",
-    { org: input("org").value, driver: input("driver").value },
-    { page: 1, pageSize: input("size").valueAsNumber },
+    { org: target.org, driver: target.driver },
+    { page: target.page, pageSize: target.size },
     render,
   );
+}
+function goTo(page: number) {
+  if (route) route.page = page;
+  view?.goTo(page);
+}
+el("route").onsubmit = (event) => {
+  event.preventDefault();
+  if (input("size").reportValidity()) connect(readRoute(1));
 };
 el("navigation").onsubmit = (event) => {
   event.preventDefault();
-  view?.goTo(input("page").valueAsNumber);
+  goTo(input("page").valueAsNumber);
 };
 el("size").onchange = () => {
-  if (input("size").validity.valid) view?.resize(input("size").valueAsNumber);
+  const size = input("size");
+  if (route && size.validity.valid) {
+    route.size = size.valueAsNumber;
+    route.page = 1;
+    view?.resize(route.size);
+  }
 };
-for (const id of ["org", "driver", "credential"]) {
-  el(id).oninput = () => {
-    view?.cancel();
-    client?.invalidateIdentity();
-  };
-}
-window.addEventListener("pagehide", () => {
-  view?.cancel();
-  client?.invalidateIdentity();
+for (const id of ["org", "driver", "credential"]) el(id).oninput = disconnect;
+window.addEventListener("pagehide", (event) => {
+  const previous = event.persisted ? route : undefined;
+  disconnect();
+  suspended = previous;
+});
+window.addEventListener("pageshow", (event) => {
+  const previous = suspended;
+  suspended = undefined;
+  if (!event.persisted || !previous) return;
+  const current = readRoute(previous.page);
+  if (current.org === previous.org && current.driver === previous.driver &&
+      current.credential === previous.credential && current.size === previous.size) {
+    connect(current);
+  }
 });

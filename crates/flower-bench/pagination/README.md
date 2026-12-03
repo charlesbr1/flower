@@ -2,6 +2,24 @@
 
 The release measurements used an Apple M4 with 16 GiB RAM, macOS arm64, Rust 1.99.1 and Node 26.8.1. Each end-to-end trial used a fresh single-member database, a deployed Wasm module and loopback HTTP. The end-to-end trials and the three-trial table below were rerun after local builds and tests. The host still ran its usual operating-system services. Times include scheduling, durable storage, Wasm, JSON and transport. The HTTP and browser harnesses use nearest-rank percentiles. With 30 samples the reported p99 is the slowest sample.
 
+## Release-node revalidation
+
+A second release-node matrix exercised the revised residual scan and delivery paths. The original measurements below remain available for comparison. Each cell in this table shows the median of three trial medians and their minimum and maximum, in milliseconds, for 2,000 parcels. The trials used the same crossover order, release controls and 30 iterations per cell as the original matrix.
+
+| Workload | PR 17 baseline | Feature, ordinary index | Feature, ranked index |
+| --- | ---: | ---: | ---: |
+| Projected field edit, one writer | 12.79 (8.01–17.74) | 7.81 (7.09–8.38) | 10.95 (6.69–10.96) |
+| Priority move, one writer | 12.12 (7.71–13.49) | 9.43 (6.09–9.54) | 9.86 (6.44–11.98) |
+| Priority moves, four writers | 16.88 (13.84–19.79) | 19.66 (11.87–22.16) | 18.73 (10.90–21.75) |
+| Cached ordinary query | 1.96 (1.88–2.83) | 1.85 (1.84–3.03) | 1.81 (1.78–2.62) |
+| Ordinary query after a field edit | 9.22 (8.39–11.59) | 8.11 (7.76–14.24) | 8.02 (7.73–8.56) |
+
+The three-trial ranges for the ordinary index and the baseline overlapped on every workload. The change for four concurrent writers at 2,000 rows was +16.5%, with paired changes ranging from -29.7% to +60.2%. At 201 rows the median invalidated-query time went from 2.490 to 2.769 ms (+11.2%). Three trials on one host do not establish small performance differences. The four-second profiles contained 0 and 0 counted-index stack lines for the two ordinary paths and 23 for the numbered positive control.
+
+At page 80, HTTP p50 was 1.90 ms for a numbered jump, 1.71 ms for key continuation, 2.44 ms for the full SQL control. Both indexed paths examined 25 candidates. With four distinct screens, commit-to-SDK p50/p95/p99 was 1.69 / 1.98 / 2.04 ms, with 14.90 / 22.33 / 22.97 ms to presentation. Chromium reported 270 paints and 270 presentations for 270 expected visible changes. The 32-screen fan-out cells recorded 30 shared evaluations and 960 distinct-page evaluations for 30 commits. All delayed-reader cells converged within 258.2 ms after resumption.
+
+Each five-run export cell published five runs under stable data, one forced conflict or a slow sink. All five runs under continuing conflicts exhausted their three-attempt bound. Median elapsed time was 45.38 ms for stable data and 164.10 ms with a forced conflict. The combined artifact retains the 16 harness outputs and hashes for the executables and Wasm guests. Each input SHA-256 covers the harness's two-space-indented JSON and final newline. Measurements cover loopback on a single member. [Revalidation results](results/revalidation.json)
+
 ## Depth and order
 
 The storage microbenchmark used to choose the index compares an exact count-and-OFFSET scan, a native seek, a counted seek and a numbered selection on identical fixture keys. It reads 25 of 20,000 parcels, including a jump to zero-based rank 19,975, and times record materialization separately. The storage tables isolate the algorithm and record reads. The following tables use independent release-node trials with authorization, SQL projection and HTTP. [Storage experiment, amplification and commands](storage.md)

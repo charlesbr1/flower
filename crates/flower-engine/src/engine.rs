@@ -37,7 +37,9 @@ use crate::auth::{
 };
 use crate::certificate::{Anchor, Certificate, ChangeJournal, ChangeSet, KeySequence, Validity};
 use crate::decisions::{DecisionMemo, DecisionMemoStats};
-use crate::descriptors::{DefKind, ModuleDef, ReadConsistency, load_module};
+use crate::descriptors::{
+    DefKind, ModuleDef, ReadConsistency, load_deployment_module, load_module,
+};
 use crate::error::{Error, HostResult};
 use crate::history::{EmptyHistory, HistoryProvider};
 use crate::host::{Env, PermissivePolicy, Policy};
@@ -2221,7 +2223,7 @@ impl Engine {
         if module.is_empty() || module.contains('\0') || module.starts_with('$') {
             return Err(Error::Manifest("invalid module identity".to_string()).into());
         }
-        let target = load_module(manifest).map_err(Failure::from)?;
+        let target = load_deployment_module(manifest).map_err(Failure::from)?;
         Self::check_triggers(&target)?;
         crate::contracts::check_links(&self.modules(db).descriptors, module, &target)?;
         let read = self.shared.store.begin_read().map_err(Failure::from)?;
@@ -2338,7 +2340,8 @@ impl Engine {
         {
             return Err(Error::corrupt("staged code is missing").into());
         }
-        let scanned = staged::drain_in(&write, db, &mut state, budget).map_err(Failure::from)?;
+        let scanned =
+            staged::drain_in(&write, db, &mut state, budget, false).map_err(Failure::from)?;
         put_staging(&write, db, module, Some(&state)).map_err(Failure::from)?;
         write.commit().map_err(Failure::from)?;
         Ok(StagingProgress {

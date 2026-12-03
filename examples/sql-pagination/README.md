@@ -90,8 +90,12 @@ cargo test --locked -p flower-engine --test sql_pagination
 
 The storage exercise seeds an ordinary index, backfills the ranked version
 while the dispatcher writes, kills the member after a partial advance and
-checks that the remaining scan resumes at the durable position. It verifies
+checks that the remaining scan resumes at the durable position. Deleting the
+last scanned row between steps still leaves a one-record step bounded to one. It verifies
 that the plan becomes available only at activation, crosses a gap in the
 volatile journal, takes a backup and checks the restored rank and history.
 To exercise an existing PR 17 store, set `FLOWER_BASE_CLI` to that version's
-release CLI and `FLOWER_UNRANKED_WASM` to the unranked fixture.
+release CLI and `FLOWER_UNRANKED_WASM` to the unranked fixture. Set
+`FLOWER_STAGING_CLI` to a 0x5716 CLI to exercise an upgrade while the ranked
+backfill is open. The browser uses declarations generated from the same guest
+manifest. The storage test regenerates them and verifies the checked-in types.

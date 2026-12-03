@@ -8,8 +8,36 @@ use flower_protocol::{Incarnation, WatchHistory};
 async fn frame(message: HubMessage, history: &WatchHistory) -> String {
     let events = tokio_stream::once(crate::api::hub_event(message, &history.group));
     let body = Sse::new(events).into_response().into_body();
-    let bytes = axum::body::to_bytes(body, 64 * 1024).await.unwrap();
+    let bytes = axum::body::to_bytes(body, flower_protocol::pagination::MAX_PAGE_BYTES)
+        .await
+        .unwrap();
     String::from_utf8(bytes.to_vec()).unwrap()
+}
+
+#[tokio::test]
+async fn maximum_numbered_snapshot_includes_its_entire_wire_envelope() {
+    let group =
+        flower_cluster::group::GroupId::new(&"g".repeat(flower_cluster::group::MAX_NAME), u64::MAX)
+            .unwrap()
+            .to_string();
+    let history = WatchHistory {
+        group,
+        incarnation: Incarnation(u64::MAX),
+    };
+    let value = format!(
+        r#""{}""#,
+        "x".repeat(crate::api::pagination::MAX_WINDOW_BYTES - 2)
+    );
+    let event = HubEvent {
+        clamped: false,
+        incarnation: u64::MAX,
+        revision: u64::MAX,
+        id: u64::MAX,
+        evaluated_ms: 0,
+        value: value.into(),
+    };
+    let wire = frame(HubMessage::Snapshot(event), &history).await;
+    assert_eq!(wire.len(), flower_protocol::pagination::MAX_PAGE_BYTES);
 }
 
 fn document(step: usize) -> Value {
@@ -58,6 +86,7 @@ async fn shared_live_watch_frames_match_the_sender() {
         .enumerate()
     {
         let next = Arc::new(HubEvent {
+            clamped: false,
             incarnation: history.incarnation.0,
             id: first_id + 3 * i as u64,
             revision: revision + (i / 2) as u64,

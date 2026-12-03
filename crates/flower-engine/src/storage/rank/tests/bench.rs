@@ -159,10 +159,11 @@ fn compare_sql_rank_paths() {
                         let rows = if seek {
                             tree.seek(
                                 depth.checked_sub(1).map(|d| expected[d].0.as_slice()),
-                                25,
+                                SeekLength::Rows(25),
                                 false,
                             )
                             .unwrap()
+                            .0
                         } else {
                             assert_eq!(tree.total().unwrap(), expected.len() as u64);
                             tree.window(depth as u64, 25).unwrap()

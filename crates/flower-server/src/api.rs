@@ -711,7 +711,10 @@ fn failure_status(code: &str) -> StatusCode {
         "cursor_restart" => return StatusCode::CONFLICT,
         "cursor_expired" => return StatusCode::GONE,
         "cursor_scope" => return StatusCode::FORBIDDEN,
-        "page_group_unavailable" | "page_history_unavailable" | crate::watch::SCOPE_CHANGED => {
+        "page_group_unavailable"
+        | "page_history_unavailable"
+        | crate::watch::PAGE_RESYNC
+        | crate::watch::SCOPE_CHANGED => {
             return StatusCode::SERVICE_UNAVAILABLE;
         }
         "page_budget" | "page_unsupported" => return StatusCode::UNPROCESSABLE_ENTITY,
@@ -1594,14 +1597,22 @@ fn watch_problem(
 ) -> Result<Response, ApiError> {
     let HubMessage::Error {
         status,
+        origin,
         code,
         message,
         details,
-    } = HubMessage::from_error_bounded(error, limit)
+    } = HubMessage::problem(error, limit, page_node.is_some())
     else {
         unreachable!()
     };
-    let json = crate::watch::error::body(status, &code, &message, details.as_deref(), limit);
+    let json = crate::watch::error::with_origin(
+        status,
+        &code,
+        &message,
+        details.as_deref(),
+        limit,
+        origin,
+    );
     let status = StatusCode::from_u16(status).expect("valid watch status");
     let headers = [(axum::http::header::CONTENT_TYPE, "application/json")];
     let mut response = if let Some(node) = page_node {
@@ -1666,16 +1677,18 @@ pub(super) fn hub_event(
         ),
         HubMessage::Error {
             status,
+            origin,
             code,
             message,
             details,
         } => {
-            let json = crate::watch::error::body(
+            let json = crate::watch::error::with_origin(
                 status,
                 &code,
                 &message,
                 details.as_deref(),
                 crate::watch::error::SSE_LIMIT,
+                origin,
             );
             Event::default().event("error").data(json)
         }
@@ -2530,6 +2543,7 @@ mod tests {
     async fn watch_application_failures_preserve_their_origin_and_details() {
         let event = hub_event(
             HubMessage::Error {
+                origin: None,
                 status: 422,
                 code: "task_locked".into(),
                 message: "task is locked".into(),

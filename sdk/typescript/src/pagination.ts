@@ -207,17 +207,18 @@ export async function receivePage<T, E>(
     30_000,
   );
   let response: Response | undefined;
-  try {
+  let sent = false;
+  async function receive(): Promise<CallResult<T, E>> {
     if (!verifyOwner()) return { ok: false, error: identityChanged("not_started") };
     clientSignal.throwIfAborted();
     signal = request.signal;
+    sent = true;
     response = await waitForHeaders(send(read.fields, AbortSignal.any([signal])), request);
     if (signal.aborted) {
       void response.body?.cancel().catch(() => {});
       signal.throwIfAborted();
     }
     const raw = await readErrorText(response.body, signal, 256 * 1024);
-    if (!verifyOwner()) return { ok: false, error: identityChanged("unknown") };
     signal.throwIfAborted();
     try {
       const protocol = response.headers.get("x-flower-protocol-version");
@@ -232,10 +233,9 @@ export async function receivePage<T, E>(
       const history = Object.hasOwn(p, "history") && watchHistory(p.history);
       if (!history) throw new TypeError("Page requires a database history");
       const version = { history, revision: counter(p, "revision") };
-      const value = read.decode(p, version);
       return {
         ok: true,
-        value,
+        value: read.decode(p, version),
         revision: version.revision,
         status: response.status,
         headers: response.headers,
@@ -249,15 +249,26 @@ export async function receivePage<T, E>(
         ),
       };
     }
+  }
+  let outcome: CallResult<T, E>;
+  try {
+    outcome = await receive();
   } catch (cause) {
-    if (!verifyOwner()) return { ok: false, error: identityChanged("unknown") };
-    if (clientSignal.aborted)
-      return { ok: false, error: { ...transportError(clientSignal.reason), retryable: false } };
-    return { ok: false, error: pageReadError(cause, response) };
+    outcome = { ok: false, error: pageReadError(cause, response) };
   } finally {
     clearTimeout(deadline);
     clientSignal.removeEventListener("abort", cancel);
   }
+  // Response metadata and transport errors can invoke application getters.
+  // Fence success and refusal after every such hook has completed.
+  const execution = sent ? "unknown" : "not_started";
+  if (!verifyOwner()) return { ok: false, error: identityChanged(execution) };
+  if (clientSignal.aborted)
+    return {
+      ok: false,
+      error: { ...transportError(clientSignal.reason, execution), retryable: false },
+    };
+  return outcome;
 }
 
 /** Every subscription owns its credentials, connection-local patch baseline and absolute target.
@@ -279,13 +290,20 @@ export function navigate<T, E>(
   let closed = false;
   let version: PageVersion | undefined;
   let subscription: WatchSubscription<unknown> | undefined;
+  function retireSubscription() {
+    // Aborting a fetch can synchronously navigate or cancel the entire view.
+    const id = ++generation;
+    const previous = subscription;
+    subscription = undefined;
+    previous?.cancel();
+    return id;
+  }
   function end() {
     if (closed) return false;
     closed = true;
     clearTimeout(retry);
-    ++generation;
     scope.removeEventListener("abort", aborted);
-    subscription?.cancel();
+    retireSubscription();
     return true;
   }
   function aborted() {
@@ -297,10 +315,10 @@ export function navigate<T, E>(
   function connect(announce: boolean) {
     if (closed) return;
     clearTimeout(retry);
-    const id = ++generation;
+    const id = retireSubscription();
+    if (id !== generation) return;
     // Calling a credentials provider may synchronously trigger another navigation.
     const active = () => id === generation && verifyOwner() && id === generation;
-    subscription?.cancel();
     if (announce) observe({ status: "synchronizing" });
     if (id !== generation) return;
     subscription = startWatch<unknown, E>(
@@ -318,8 +336,8 @@ export function navigate<T, E>(
               version?.history.group === snapshot.history.group &&
               version?.history.incarnation === snapshot.history.incarnation;
             if (version && sameHistory && snapshot.revision < version.revision) {
-              subscription?.cancel();
-              const retired = ++generation;
+              const retired = retireSubscription();
+              if (generation !== retired) return;
               observe({ status: "synchronizing" });
               if (generation === retired) {
                 retry = setTimeout(() => connect(false), retryDelay);
@@ -355,6 +373,7 @@ export function navigate<T, E>(
         },
       },
       {
+        retainLatest: false,
         onAccessRefused() {
           if (id === generation) observe({ status: "synchronizing" });
         },
@@ -420,10 +439,20 @@ export async function exportPages<T, E>(
   const limit = options.maxAttempts ?? 3;
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100)
     throw new RangeError("Invalid export attempt limit");
-  const sinkSignal = AbortSignal.any([signal]);
-  for (let attempt = 1; ; ++attempt) {
+  const begin = options.begin;
+  function verify() {
+    if (!verifyOwner()) {
+      const error = identityChanged("unknown");
+      throw new Error(error.message, { cause: error });
+    }
     signal.throwIfAborted();
-    const sink = await options.begin(sinkSignal);
+  }
+  const pause = (ms: number) => delay(ms, signal).finally(verify);
+  for (let attempt = 1; ; ++attempt) {
+    verify();
+    const staging = new AbortController();
+    const sinkSignal = AbortSignal.any([signal, staging.signal]);
+    const sink = await begin.call(options, sinkSignal);
     let published = false;
     try {
       let cursor: string | null = null;
@@ -432,17 +461,18 @@ export async function exportPages<T, E>(
       for (;;) {
         signal.throwIfAborted();
         const result = await read(cursor);
-        signal.throwIfAborted();
         if (!result.ok) {
+          verify();
           const error = result.error;
           const hint = error.retryAfterMs ?? 0n;
           if (
             error.kind !== "authorization" &&
+            error.kind !== "business" &&
             error.retryable &&
             retries++ < 2 &&
             hint <= 2_000n
           ) {
-            await delay(Math.max(100 * retries, Number(hint)), signal);
+            await pause(Math.max(100 * retries, Number(hint)));
             continue;
           }
           if (
@@ -464,20 +494,24 @@ export async function exportPages<T, E>(
         )
           throw new Error("Export reference revision changed");
         opened ??= { revision: page.revision, history: page.history };
-        if (!verifyOwner()) throw new Error("Export credentials changed");
-        await sink.append(page.rows, sinkSignal);
+        const append = sink.append;
+        verify();
+        await append.call(sink, page.rows, sinkSignal);
         if (page.done) {
-          signal.throwIfAborted();
-          if (!verifyOwner()) throw new Error("Export credentials changed");
-          await sink.publish(sinkSignal);
+          const publish = sink.publish;
+          verify();
+          await publish.call(sink, sinkSignal);
           published = true;
           return { revision: page.revision, history: page.history };
         }
         cursor = page.cursor;
       }
     } finally {
-      if (!published) await sink.discard();
+      if (!published) {
+        staging.abort();
+        await sink.discard();
+      }
     }
-    await delay(Math.min(2_000, 100 * 2 ** (attempt - 1)), signal);
+    await pause(Math.min(2_000, 100 * 2 ** (attempt - 1)));
   }
 }

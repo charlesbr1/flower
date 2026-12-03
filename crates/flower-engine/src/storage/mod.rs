@@ -288,12 +288,13 @@ impl SnapshotTable {
 pub use flower_protocol::VALUE_FORMAT;
 
 /// Replicated execution semantics shared by cluster members and standalone replicas.
-pub const STATE_MACHINE_VERSION: u32 = 0x5716;
+pub const STATE_MACHINE_VERSION: u32 = 0x5717;
 
-/// The one directly upgradable build. Its record, row and patch codecs are
-/// identical and it never emitted a ranked companion index or format-8 snapshot.
+/// These stores use the same record and patch codecs. The current state
+/// machine also replays their inclusive-cursor staging commands.
 pub fn upgradeable_contract(stored: &str, requested: &str) -> bool {
-    requested == current_storage_contract() && stored == storage_contract(0x5715, 1, 7)
+    requested == current_storage_contract()
+        && (stored == storage_contract(0x5716, 1, 8) || stored == storage_contract(0x5715, 1, 7))
 }
 
 /// File marker recognized by every reader of group data, including recovery tools.
@@ -412,7 +413,7 @@ impl GroupStore {
             match stored {
                 Some(stored) if stored == contract => Ok(()),
                 Some(stored) if upgradeable_contract(&stored, contract) => {
-                    // The preceding build has the same ten tables and record
+                    // The preceding builds use the same ten tables and record
                     // codecs. Upgrade the marker atomically before accepting
                     // new manifests. Older binaries then refuse this store.
                     table

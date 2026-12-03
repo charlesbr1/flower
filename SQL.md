@@ -630,13 +630,18 @@ returned rows. A plan name alone grants no HTTP access. Existing bounded
 `run` calls and request-time SQL endpoints retain their original semantics.
 
 Declare a ranked composite index on the equality partition and the ordered
-field. The primary key is the final tie breaker. For example:
+field. The primary key is the final tie breaker.
 
 ```rust
 #[collection(name = "parcels", key = String, value = Parcel,
     index(name = "by_route", fields(org, driver, priority), ranked))]
 pub struct Parcels;
 ```
+
+The operator CLI reports the rank capability on the declared index in
+`contract inspect` and `contract diff`. Each index name must be unique
+within its collection on a new deployment. Collection and index names reserve
+NUL as their storage namespace separator.
 
 ```sql
 SELECT _key AS id, priority, label FROM parcels
@@ -754,15 +759,21 @@ history, request, arguments, order/index and deployment generation, remaining
 limit, mode, size and exclusive position. The default key belongs to a serving
 process. Configure the same 32-byte binary secret with
 `--sql-cursor-key-file` on members that should accept each other's tokens.
-Expiry returns `cursor_expired`. A changed history or incompatible plan
+After verifying the principal scope, expiry returns `cursor_expired`. A changed history or incompatible plan
 requires a new attempt. Revocation returns an authorization failure and a
 different authorized principal cannot reuse the old scope. Data and totals
 are private to the reauthorized call. The wire caps a complete page at 256 KiB
-and the encoded cursor at 16 KiB. Reduce page size after a size refusal.
+and the encoded cursor at 16 KiB. Live numbered pages reserve room for the
+largest snapshot envelope within the frame limit. Reduce page size after a size refusal.
 A single oversized row needs a smaller projection. The serving member and
 any forwarding member charge the unary HTTP response body against their
 query byte budget until the last reference to that buffer is released.
 HTTP framing and socket buffers have separate transport limits.
+
+Page errors retain their origin on HTTP and SSE. A host refusal for a plan or
+resource budget and a guest-declared error can both use HTTP 422. SDK callers
+can check the origin before deciding whether to show a business error or change
+the request. Authorization failures clear the visible window.
 
 An application writes each page to private staging, persists a matching byte
 offset and input for the next page, and publishes only after validated completion.
@@ -773,11 +784,11 @@ one. Bound attempts and back off with cancellation. [Rust and browser usage](exa
 ## Compatibility and deployment
 
 Read plans use host operation 35, scoped endpoints use operation 36 and bounded
-writes use operation `0x57`. All members require state machine `0x5716`, Raft
+writes use operation `0x57`. All members require state machine `0x5717`, Raft
 wire 8 and value format 8. The engine requires correctly rounded binary64
 decoding in both standalone and workspace builds. Backups and recovery bases
-for ranked entries identify format 8. A marked format-7 group store from
-state machine 0x5715 can upgrade on open. Stop old members before upgrading. Restore an older backup with its matching binary
+for ranked entries identify format 8. Marked local stores from 0x5715/format 7 and 0x5716/format 8 upgrade on open.
+Replicated backfill steps recorded by those versions replay at their original boundaries. Stop old members before upgrading. Restore an older backup with its matching binary
 before opening the resulting store on the new version.
 Opening the upgraded store in an old member is unsupported.
 

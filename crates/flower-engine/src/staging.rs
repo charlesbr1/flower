@@ -511,8 +511,7 @@ pub enum StagingCommand {
         /// tag and the activation bindings' floor.
         counter_before: u32,
     },
-    /// Build up to `records` more of the index backfill, from the
-    /// replicated cursor.
+    /// Historical inclusive cursor, retained for replay of existing logs.
     Advance {
         /// Module name.
         module: String,
@@ -553,6 +552,15 @@ pub enum StagingCommand {
         /// Most keys to delete.
         keys: u32,
     },
+    /// Build at most `records` rows strictly past the replicated cursor.
+    AdvanceBounded {
+        /// Module name.
+        module: String,
+        /// The staging's target identity.
+        identity: [u8; HASH_LEN],
+        /// Most records to scan.
+        records: u32,
+    },
 }
 
 impl StagingCommand {
@@ -561,6 +569,7 @@ impl StagingCommand {
         match self {
             StagingCommand::Stage { module, .. }
             | StagingCommand::Advance { module, .. }
+            | StagingCommand::AdvanceBounded { module, .. }
             | StagingCommand::Graph { module, .. }
             | StagingCommand::Cancel { module, .. }
             | StagingCommand::Collect { module, .. } => module,
@@ -613,6 +622,7 @@ impl StagingCommand {
                     + 64
             }
             StagingCommand::Advance { module, .. }
+            | StagingCommand::AdvanceBounded { module, .. }
             | StagingCommand::Cancel { module, .. }
             | StagingCommand::Collect { module, .. } => module.len() + 48,
         }

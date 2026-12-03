@@ -333,7 +333,7 @@ A moving continuation seeks past the last ordered key. A parcel moved ahead of t
 
 A watch reports `synchronizing` during navigation, `offline` while recovering a lost stream, `denied` on loss of scope, `error` on terminal failures and `closed` on cancellation. Only `live` carries rows or counts. Call `cancel()` when removing the view or changing its query, arguments, sort or filters. On account changes call `invalidateIdentity()`, clear rendered data and create a fresh view. These page watches keep their active connection state in memory.
 
-Use `exportSql` with a destination that stages each attempt privately. A browser app might append a page to a new IndexedDB object, then publish its key in a single transaction. Its `discard` method removes the failed attempt. Each asynchronous destination method receives an abort signal. `begin` must create an isolated attempt, and `publish` must switch readers to its content atomically. An asynchronous publisher must check the supplied signal at its commit point.
+Use `exportSql` with a destination that stages each attempt privately. A browser app might append a page to a new IndexedDB object, then publish its key in a single transaction. Its `discard` method removes the failed attempt. The SDK captures the `begin` factory once. Each attempt receives a fresh abort signal shared by `begin`, `append` and `publish`. The SDK aborts that signal before calling `discard`. `begin` must create an isolated attempt, and `publish` must switch readers to its content atomically. An asynchronous publisher must check the supplied signal at its commit point.
 
 ```ts
 const receipt = await client.exportSql("route", args, {

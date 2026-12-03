@@ -321,6 +321,23 @@ pub(crate) struct Directions<'a> {
     pub tag: &'a str,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum SeekLength {
+    /// Fill a window of proven matching entries.
+    Rows(usize),
+    /// Scan one leaf for residual matches, up to the remaining candidate budget.
+    Leaf(usize),
+}
+
+impl SeekLength {
+    fn limit(self) -> usize {
+        match self {
+            Self::Rows(n) => n,
+            Self::Leaf(n) => n.min(FANOUT),
+        }
+    }
+}
+
 pub(crate) struct RankedRead {
     table: redb::ReadOnlyTable<&'static [u8], &'static [u8]>,
     scope: Vec<u8>,
@@ -353,6 +370,11 @@ impl RankedRead {
             budget,
         })
     }
+    /// Record reads and retained output share the request's input allowance.
+    pub fn limit_additional_bytes(&mut self, remaining: usize) {
+        self.budget = self.budget.min(self.bytes.saturating_add(remaining));
+    }
+
     fn load(&mut self, path: &[u8]) -> Result<Node> {
         self.nodes += 1;
         let key = node_key(&self.scope, path);
@@ -536,33 +558,36 @@ impl RankedRead {
     pub fn seek(
         &mut self,
         after: Option<&[u8]>,
-        take: usize,
+        length: SeekLength,
         descending: bool,
-    ) -> Result<Vec<Entry>> {
-        let mut out = Vec::with_capacity(take);
-        self.collect_after(&[], after, take, descending, &mut out)?;
-        Ok(out)
+    ) -> Result<(Vec<Entry>, bool)> {
+        let mut out = Vec::with_capacity(length.limit());
+        let more = self.collect_after(&[], after, length, descending, &mut out)?;
+        Ok((out, more))
     }
     fn collect_after(
         &mut self,
         path: &[u8],
         after: Option<&[u8]>,
-        take: usize,
+        length: SeekLength,
         descending: bool,
         out: &mut Vec<Entry>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         match self.load(path)? {
             Node::Leaf(rows) => {
-                let left = take - out.len();
+                let left = length.limit() - out.len();
                 if descending {
                     let end = after.map_or(rows.len(), |key| {
                         rows.partition_point(|(k, _)| k.as_slice() < key)
                     });
                     out.extend(rows.into_iter().take(end).rev().take(left));
+                    Ok(end > left)
                 } else {
                     let start =
                         after.map_or(0, |key| rows.partition_point(|(k, _)| k.as_slice() <= key));
+                    let more = rows.len() - start > left;
                     out.extend(rows.into_iter().skip(start).take(left));
+                    Ok(more)
                 }
             }
             Node::Branch { prefix, children } => {
@@ -579,26 +604,31 @@ impl RankedRead {
                                 start = children.partition_point(|(b, _)| *b < next);
                             }
                         } else if descending {
-                            return Ok(());
+                            return Ok(false);
                         }
                     } else if (descending && prefix.as_slice() > key)
                         || (!descending && prefix.as_slice() < key)
                     {
-                        return Ok(());
+                        return Ok(false);
                     }
                 }
                 for n in 0..end - start {
                     let i = if descending { end - 1 - n } else { start + n };
                     let b = children[i].0;
                     let bound = if boundary == Some(b) { after } else { None };
-                    self.collect_after(&child(&prefix, b), bound, take, descending, out)?;
-                    if out.len() == take {
-                        break;
+                    let more =
+                        self.collect_after(&child(&prefix, b), bound, length, descending, out)?;
+                    if more
+                        || out.len() == length.limit()
+                        || (matches!(length, SeekLength::Leaf(_)) && !out.is_empty())
+                    {
+                        // Every remaining child is strictly beyond the bound.
+                        return Ok(more || n + 1 < end - start);
                     }
                 }
+                Ok(false)
             }
         }
-        Ok(())
     }
 
     pub fn window(&mut self, skip: u64, take: usize) -> Result<Vec<Entry>> {

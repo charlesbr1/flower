@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     pagination::{INTERNAL, MARKER, PARTITION_BYTES, SqlPage, SqlPagePosition, SqlPageRequest},
-    storage::rank::{Directions, RankedRead},
+    storage::rank::{Directions, RankedRead, SeekLength},
 };
 use sha2::{Digest, Sha256};
 
@@ -155,11 +155,9 @@ impl Host<'_> {
         let cap = plan.page_limit(params)?;
         let limit = cap.unwrap_or(u64::MAX);
         let size = u64::from(request.size);
-        let max_bytes = plan
-            .input_bytes_limit(params)?
-            .min(self.session.fuel_left() as usize)
-            .min(plan.budget().work as usize)
-            .min(8 << 20);
+        let mut evaluator = plan.evaluator(params, 0)?;
+        evaluator.limit_page_bytes(8 << 20)?;
+        evaluator.limit_work(self.session.fuel_left());
         let order = Directions {
             sort_desc: order.descending,
             key_desc: order.key_descending,
@@ -167,63 +165,75 @@ impl Host<'_> {
                 .strip_prefix(INTERNAL)
                 .ok_or_else(unsupported)?,
         };
-        let mut tree = RankedRead::new(self.read, &db, id, &partition, max_bytes)?;
+        let mut tree = RankedRead::new(
+            self.read,
+            &db,
+            id,
+            &partition,
+            evaluator.remaining_input_bytes(),
+        )?;
         let direct = matches!(request.position, SqlPagePosition::After { .. })
             && order.sort_desc == order.key_desc;
         let mut after = match &request.position {
             SqlPagePosition::After { key, .. } => key.clone(),
             _ => None,
         };
-        let physical = if empty || direct {
-            0
-        } else {
-            tree.total().map_err(budget)?
-        };
-        let (total, page, mut start, remaining) = match &request.position {
-            SqlPagePosition::Numbered(wanted) => {
-                let total = physical.min(limit);
-                let page = (*wanted).min(total.div_ceil(size)).max(1);
-                (
-                    Some(total),
-                    Some(page),
-                    (page - 1) * size,
-                    total.saturating_sub((page - 1) * size),
-                )
-            }
-            SqlPagePosition::After { key, remaining } => {
-                let start = match key {
-                    Some(key) if !empty && !direct => {
-                        tree.after_key(key, order, physical).map_err(budget)?
-                    }
-                    _ => 0,
-                };
-                (None, None, start, remaining.unwrap_or(limit).min(limit))
-            }
-        };
-        let goal = remaining.min(size) as usize;
-        let mut evaluator = plan.evaluator(params, 0)?;
-        evaluator.limit_work(max_bytes as u64);
-
-        let mut examined = 0;
-        let mut last = None;
-        let lookahead = !exact && total.is_none() && (goal as u64) < remaining;
-        let target_rows = goal + usize::from(lookahead);
         let mut charged = 0;
-        let mut more = !empty && (direct || start < physical);
-        let result = (|| -> OpResult<()> {
-            while more && evaluator.page_len() < target_rows {
+        let mut examined = 0;
+        let result = (|| -> OpResult<_> {
+            let physical = if empty || direct {
+                0
+            } else {
+                tree.total().map_err(budget)?
+            };
+            let (total, page, mut start, remaining) = match &request.position {
+                SqlPagePosition::Numbered(wanted) => {
+                    let total = physical.min(limit);
+                    let page = (*wanted).min(total.div_ceil(size)).max(1);
+                    (
+                        Some(total),
+                        Some(page),
+                        (page - 1) * size,
+                        total.saturating_sub((page - 1) * size),
+                    )
+                }
+                SqlPagePosition::After { key, remaining } => {
+                    let start = match key {
+                        Some(key) if !empty && !direct => {
+                            tree.after_key(key, order, physical).map_err(budget)?
+                        }
+                        _ => 0,
+                    };
+                    (None, None, start, remaining.unwrap_or(limit).min(limit))
+                }
+            };
+            let goal = remaining.min(size) as usize;
+            charged = tree.bytes;
+            evaluator.charge_input(charged)?;
+
+            let mut last = None;
+            let lookahead = !exact && total.is_none() && (goal as u64) < remaining;
+            let target_rows = goal + usize::from(lookahead);
+            let mut found_next = false;
+            let mut more = !empty && (direct || start < physical);
+            while more && evaluator.page_len() < target_rows && !found_next {
                 let left = plan.budget().candidates.saturating_sub(examined) as usize;
                 if left == 0 {
                     return Err(scan_failure());
                 }
                 let take = (target_rows - evaluator.page_len()).min(left);
                 self.session.spend(0)?;
+                tree.limit_additional_bytes(evaluator.remaining_input_bytes());
                 let entries = if direct {
-                    let mut entries = tree
-                        .seek(after.as_deref(), take + 1, order.key_desc)
+                    let length = if exact {
+                        SeekLength::Rows(take)
+                    } else {
+                        SeekLength::Leaf(left)
+                    };
+                    let (entries, has_more) = tree
+                        .seek(after.as_deref(), length, order.key_desc)
                         .map_err(budget)?;
-                    more = entries.len() > take;
-                    entries.truncate(take);
+                    more = has_more;
                     after = entries.last().map(|(key, _)| key.clone());
                     entries
                 } else {
@@ -233,13 +243,15 @@ impl Host<'_> {
                     more = start + (entries.len() as u64) < physical;
                     entries
                 };
-                evaluator.charge_input(tree.bytes - charged)?;
+                let loaded = tree.bytes - charged;
                 charged = tree.bytes;
+                evaluator.charge_input(loaded)?;
                 for (key, primary) in entries {
                     self.session.spend(0)?;
                     examined += 1;
                     self.session
                         .record_dep(encode_record_dep(collection, &primary)?);
+                    evaluator.charge_input(key.len() + primary.len() + SQL_ENTRY_OVERHEAD)?;
                     let cap = evaluator
                         .remaining_input_bytes()
                         .min(self.session.fuel_left() as usize);
@@ -248,8 +260,7 @@ impl Host<'_> {
                         .get_record_bounded(&db, collection, &primary, cap)?
                         .ok_or_else(scan_failure)?
                         .ok_or_else(|| Error::corrupt("missing ranked SQL record"))?;
-                    evaluator
-                        .charge_input(row.len() + key.len() + primary.len() + SQL_ENTRY_OVERHEAD)?;
+                    evaluator.charge_input(row.len())?;
                     let stored = parse_value(&row)?;
                     let pk = parse_value(&primary)?;
                     let shown = match &guard {
@@ -258,26 +269,42 @@ impl Host<'_> {
                     };
                     let before = evaluator.page_len();
                     if let Some(row) = shown {
-                        evaluator.limit_work(self.session.fuel_left().min(max_bytes as u64));
-                        evaluator.push(pk, row)?;
+                        evaluator.limit_work(self.session.fuel_left());
+                        if before == goal {
+                            if evaluator.matches_candidate(&pk, &row)? {
+                                found_next = true;
+                                break;
+                            }
+                        } else {
+                            evaluator.push(pk, row)?;
+                        }
                     }
                     if exact && before == evaluator.page_len() {
                         return Err(Error::corrupt("ranked row failed its range proof").into());
                     }
                     start += 1;
-                    if evaluator.page_len() > before && evaluator.page_len() <= goal {
+                    if evaluator.page_len() > before {
                         last = Some(key);
+                        if !lookahead && evaluator.page_len() == goal {
+                            break;
+                        }
                     }
                 }
             }
-            Ok(())
+            let more = if lookahead { found_next } else { more };
+            Ok((total, page, remaining, last, more))
         })();
-        self.session
-            .spend(u64::from(evaluator.work()) + u64::from(tree.nodes))?;
-        result?;
-        let mut rows = evaluator.finish_page();
-        let confirmed_more = if lookahead { rows.len() > goal } else { more };
-        rows.truncate(goal);
+        // A rank or seek can stop midway through a descent, before the next
+        // batch reaches the evaluator. Debit that work even on a caught error.
+        let work =
+            u64::from(evaluator.work()) + u64::from(tree.nodes) + (tree.bytes - charged) as u64;
+        self.session.spend(if result.is_err() {
+            work.min(self.session.fuel_left())
+        } else {
+            work
+        })?;
+        let (total, page, remaining, last, confirmed_more) = result?;
+        let rows = evaluator.finish_page();
         let left = remaining - rows.len() as u64;
         let next_key = if total.is_none() && confirmed_more && left > 0 {
             last

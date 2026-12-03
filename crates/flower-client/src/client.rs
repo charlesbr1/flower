@@ -461,6 +461,8 @@ impl LeaderRouting {
     }
 }
 
+pub(crate) type AttemptCheck<'a> = &'a (dyn Fn() -> Result<(), FlowerError> + Sync);
+
 /// What bounds one call's retry loop besides its policy.
 pub(crate) struct Bounds<'a> {
     /// Timeout of each attempt, before the deadline cuts it.
@@ -469,6 +471,8 @@ pub(crate) struct Bounds<'a> {
     pub(crate) deadline: Option<Instant>,
     /// Caller cancellation, if any.
     pub(crate) cancel: Option<&'a CancellationToken>,
+    /// Recheck a captured credential context immediately before each dispatch.
+    before_attempt: Option<AttemptCheck<'a>>,
     /// Counts replies refusing a request for load, if given.
     pub(crate) overloads: Option<&'a AtomicU64>,
 }
@@ -482,6 +486,7 @@ impl Bounds<'_> {
             attempt_timeout,
             deadline: None,
             cancel: None,
+            before_attempt: None,
             overloads: None,
         }
     }
@@ -595,6 +600,9 @@ pub(crate) async fn send_call(
             .as_ref()
             .map_or(main, |(_, transport)| transport.as_ref());
         let request = async {
+            if let Some(check) = bounds.before_attempt {
+                check()?;
+            }
             match call.method {
                 Method::Post => {
                     transport
@@ -639,46 +647,36 @@ pub(crate) async fn send_call(
                         headers,
                     });
                 }
-                429 | 502 | 504 => (
-                    FlowerError::Http(Box::new(flower_protocol::Problem::from_body(
+                429 | 502 | 503 | 504 => {
+                    let problem = flower_protocol::Problem::from_body(
                         response.status,
                         &response.body,
                         response.retry_after_ms,
-                    ))),
-                    response.retry_after_ms,
-                    response.status != 429,
-                    response.status == 429,
-                ),
-                503 => {
-                    // Forwards name a leader and never retry on one
-                    // URL; other 503s (quorum, overload) retry.
-                    let envelope: Envelope =
-                        serde_json::from_slice(&response.body).unwrap_or_default();
-                    if envelope.code.as_deref() == Some("forward") {
+                    );
+                    if !problem.retryable {
+                        return Err(FlowerError::Http(Box::new(problem)));
+                    }
+                    if response.status == 503
+                        && problem.origin == flower_protocol::Origin::Host
+                        && problem.code == "forward"
+                    {
+                        let envelope: Envelope =
+                            serde_json::from_slice(&response.body).unwrap_or_default();
                         let forward = FlowerError::Forward {
                             leader: envelope.leader,
                         };
                         if routed.is_none() {
                             return Err(forward);
                         }
-                        // The routed leader stopped leading: the next
-                        // attempt goes through the main URL.
                         (forward, None, true, false)
                     } else {
-                        let overloaded = envelope.code.as_deref() == Some("overloaded");
-                        // The refusal says why (`KEYS_LOCKED`, say): the
-                        // error ending the retries keeps it.
-                        let problem = flower_protocol::Problem::from_body(
-                            503,
-                            &response.body,
-                            response.retry_after_ms,
-                        );
-                        if !problem.retryable {
-                            return Err(FlowerError::Http(Box::new(problem)));
-                        }
+                        let overloaded = response.status == 429
+                            || (problem.origin == flower_protocol::Origin::Admission
+                                && problem.code == "overloaded");
+                        let retry_after_ms = problem.retry_after_ms;
                         (
                             FlowerError::Http(Box::new(problem)),
-                            response.retry_after_ms,
+                            retry_after_ms,
                             !overloaded,
                             overloaded,
                         )
@@ -1064,12 +1062,6 @@ impl FlowerClient {
         headers: &[(&'static str, String)],
         options: &RequestOptions,
     ) -> Result<Reply, FlowerError> {
-        let retry = options.retry.as_ref().unwrap_or(&self.retry);
-        let policy = retry.policy();
-        let timeout = options
-            .timeout
-            .or_else(|| retry.attempt_timeout())
-            .unwrap_or(self.timeout);
         let credentials = options.credentials.as_ref().or(self.credentials.as_ref());
         let call = Call {
             method,
@@ -1079,16 +1071,32 @@ impl FlowerClient {
             credentials,
             db,
         };
+        self.send_request(&call, options, None).await
+    }
+
+    pub(crate) async fn send_request(
+        &self,
+        call: &Call<'_>,
+        options: &RequestOptions,
+        before_attempt: Option<AttemptCheck<'_>>,
+    ) -> Result<Reply, FlowerError> {
+        let retry = options.retry.as_ref().unwrap_or(&self.retry);
+        let policy = retry.policy();
+        let timeout = options
+            .timeout
+            .or_else(|| retry.attempt_timeout())
+            .unwrap_or(self.timeout);
         let bounds = Bounds {
             attempt_timeout: timeout,
             deadline: options.deadline,
             cancel: options.cancel.as_ref(),
             overloads: Some(&self.overloads),
+            before_attempt,
         };
         send_call(
             self.transport.as_ref(),
             self.routing.as_deref(),
-            &call,
+            call,
             policy.as_ref(),
             &bounds,
         )

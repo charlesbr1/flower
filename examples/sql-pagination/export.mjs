@@ -21,19 +21,13 @@ try {
     FLOWER_CREDENTIALS: JSON.stringify(n.tokens.Alice),
     FLOWER_PAGE_SIZE: "25",
   };
+  const binary = process.env.FLOWER_TEST_EXPORTER;
+  const output = resolve(destination);
   const child = spawn(
-    "cargo",
-    [
-      "run",
-      "--locked",
-      "--release",
-      "-p",
-      "flower-client",
-      "--example",
-      "inventory_export",
-      "--",
-      resolve(destination),
-    ],
+    binary || "cargo",
+    binary
+      ? [output]
+      : ["run", "--locked", "--release", "-p", "flower-client", "--example", "inventory_export", "--", output],
     { cwd: root, env, stdio: "inherit" },
   );
   const interrupt = () => child.kill("SIGINT");

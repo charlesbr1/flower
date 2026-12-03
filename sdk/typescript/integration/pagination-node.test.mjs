@@ -129,6 +129,7 @@ test(
     const browser = await chromium.launch({
       executablePath: process.env.CHROME_BIN || undefined,
       headless: true,
+      ignoreDefaultArgs: ["--disable-back-forward-cache"],
     });
     t.after(() => browser.close());
     const pageErrors = [];
@@ -200,10 +201,28 @@ test(
     await until(alice, 8, 201, rev); // a whole window shifts, without a write to its rows
     assert.equal(await retainedRows(), 24, "rows keep their identity when the window shifts");
     await previousRows.dispose();
+    // Navigate away with a live SSE request. The pagehide observer runs after
+    // the application's and records exactly what Chrome puts in its cache.
+    await alice.evaluate(() => {
+      window.addEventListener(
+        "pagehide",
+        (event) => {
+          window.frozenPage = [
+            event.persisted,
+            document.querySelector("#rows").rows.length,
+            document.querySelector("#total").textContent,
+          ];
+        },
+        { once: true },
+      );
+    });
+    await alice.goto(new URL("/?away=1", proxy.url).href, { waitUntil: "commit" });
     const edit = fixtureParcel(190);
     edit.parcel.label = "Fragile";
     rev = await write([edit]);
+    await alice.goBack({ waitUntil: "commit" });
     await until(alice, 8, 201, rev);
+    assert.deepEqual(await alice.evaluate(() => window.frozenPage), [true, 0, "—"]);
     const size = alice.locator("#size");
     await size.fill("");
     await size.blur();
@@ -351,6 +370,20 @@ test(
       .split("\n")
       .map((line) => JSON.parse(line));
     assert.deepEqual(published, oracle.rows("Alice", rev));
+    // Simulate an autofill change between persisted lifecycle events.
+    const transition = (tab, name) =>
+      tab.evaluate(
+        (name) => window.dispatchEvent(new PageTransitionEvent(name, { persisted: true })),
+        name,
+      );
+    await transition(karim, "pagehide");
+    await karim.evaluate(() => {
+      document.querySelector("#credential").value = "";
+    });
+    await transition(karim, "pageshow");
+    assert.equal(await karim.locator("#status").textContent(), "Closed");
+    assert.equal(await karim.locator("#rows tr").count(), 0);
+    assert.equal(await karim.locator("#total").textContent(), "—");
     assert.deepEqual(pageErrors, []);
     for (const [tab, driver] of [
       [alice, "Alice"],

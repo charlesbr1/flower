@@ -83,13 +83,37 @@ pub(crate) fn body(
     details: Option<&str>,
     limit: usize,
 ) -> String {
+    with_origin(status, code, message, details, limit, None)
+}
+
+pub(crate) fn with_origin(
+    status: u16,
+    code: &str,
+    message: &str,
+    details: Option<&str>,
+    limit: usize,
+    origin: Option<flower_protocol::Origin>,
+) -> String {
     let (code, message) = metadata(code, message, limit);
     let metadata = serde_json::json!({"ok":false, "code":code, "message":message});
-    let problem = Problem::from_body(
+    let mut problem = Problem::from_body(
         status,
         &serde_json::to_vec(&metadata).expect("metadata serializes"),
         None,
     );
+    if let Some(origin) = origin {
+        problem.origin = origin;
+        problem.execution = match origin {
+            flower_protocol::Origin::Application => flower_protocol::Execution::Decided,
+            flower_protocol::Origin::Authorization
+            | flower_protocol::Origin::Admission
+            | flower_protocol::Origin::Protocol => flower_protocol::Execution::NotStarted,
+            flower_protocol::Origin::Host => flower_protocol::Execution::Unknown,
+        };
+        if origin == flower_protocol::Origin::Application {
+            problem.retryable = false;
+        }
+    }
     let mut body = ErrorBody {
         ok: false,
         code,

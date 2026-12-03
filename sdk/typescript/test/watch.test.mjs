@@ -885,6 +885,34 @@ const identified = (id, value) =>
 const patch = (id, base, operations) =>
   `event: patch\ndata: {"revision":7,"id":${id},"base":${base},"patch":${operations.replaceAll("\n", "\ndata: ")}}\n\n`;
 
+test("an observer can apply deltas without retaining the last delivered value", async (t) => {
+  const source = stream();
+  const deliveries = [];
+  const view = startWatch(
+    async () => source.response,
+    new AbortController().signal,
+    {
+      deltas: true,
+      onSnapshot(snapshot) {
+        deliveries.push([...snapshot.value.rows]);
+        snapshot.value.rows[0] = "mutated by observer";
+      },
+    },
+    { retainLatest: false },
+  );
+  t.after(() => view.cancel());
+  source.send(identified(1, '{"rows":["A","B"]}'));
+  await settled();
+  assert.equal(view.latest, undefined);
+  source.send(patch(2, 1, '[{"op":"replace","path":"/rows/1","value":"C"}]'));
+  await settled();
+  assert.deepEqual(deliveries, [
+    ["A", "B"],
+    ["A", "C"],
+  ]);
+  assert.equal(view.latest, undefined);
+});
+
 test("matches independent full server frames for every retained result", async (t) => {
   const { frames, oracle, terminal } = JSON.parse(
     await readFile(

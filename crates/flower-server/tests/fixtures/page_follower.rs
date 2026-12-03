@@ -29,17 +29,29 @@ struct ReadGate {
     release: std::sync::mpsc::Receiver<()>,
 }
 static READ_GATE: Mutex<Option<ReadGate>> = Mutex::new(None);
+static ACCESS_GATE: Mutex<Option<ReadGate>> = Mutex::new(None);
 
 #[query(http, consistency = replica_local)]
 fn window(ctx: &mut QueryCtx<'_, '_>) -> Result<Vec<Item>> {
     let rows = ORDER.page(ctx, &())?;
-    let gate = READ_GATE.lock().unwrap().take();
+    wait_after_read(&READ_GATE);
+    Ok(rows)
+}
+
+fn wait_after_read(gate: &Mutex<Option<ReadGate>>) {
+    let gate = gate.lock().unwrap().take();
     if let Some(gate) = gate {
         let _ = gate.pinned.send(());
         gate.release
             .recv_timeout(Duration::from_secs(8))
             .expect("test released read");
     }
+}
+
+#[query(http)]
+fn gated(ctx: &mut QueryCtx<'_, '_>) -> Result<Vec<Item>> {
+    let rows = ORDER.page(ctx, &())?;
+    wait_after_read(&ACCESS_GATE);
     Ok(rows)
 }
 
@@ -89,6 +101,12 @@ fn authenticate_clock(
     _: &flower_sdk::auth::AuthRequest,
 ) -> Result<Option<flower_sdk::auth::Principal>> {
     if let Value::String(token) = credentials
+        && token == "with-grant"
+        && Items::get(ctx, &"grant".into())?.is_some_and(|grant| grant.label == "revoked")
+    {
+        return Err(flower_sdk::fail("expired_credentials", "session ended"));
+    }
+    if let Value::String(token) = credentials
         && let Some(expiry) = token
             .strip_prefix("until:")
             .and_then(|s| s.parse::<u64>().ok())
@@ -119,7 +137,7 @@ static CLOCK_AUTH: flower_sdk::auth::Authorization = flower_sdk::auth::Authoriza
     sessions: flower_sdk::auth::Access::Public,
     methods: &[],
 };
-static CLOCK_APP: App = App::new(&[&Items, &ORDER, &STABLE, &CLOCKED, &CLOCK_AUTH]);
+static CLOCK_APP: App = App::new(&[&Items, &ORDER, &STABLE, &GATED, &CLOCKED, &PUT, &CLOCK_AUTH]);
 
 struct Factory;
 impl RuntimeFactory for Factory {
@@ -229,7 +247,7 @@ async fn pages_recover_the_registration_gap_and_end_on_loss_of_authority() {
     let http = reqwest::Client::new();
     write(&http, &cluster.bases[leader], "b", 1, "behind").await;
     let initial = write(&http, &cluster.bases[leader], "a", 0, "opening").await;
-    // A clamped request immediately retires its sender. Hold the HTTP body
+    // A clamped request stays authorized until handoff. Hold the HTTP body
     // unpolled to model a transport that has no window to accept the frame.
     let isolated = flower_server::api::AppState::new(cluster.nodes[follower].clone());
     let charged = isolated.hub.clone();
@@ -502,7 +520,16 @@ async fn cursor_failures_keep_their_origin_across_http() {
             "mode":mode, "page_size":1, "cursor":cursor
         }))
     };
-    for code in ["cursor_restart", "cursor_expired", "SQL_PAGE_UNSUPPORTED"] {
+    for code in [
+        "cursor_restart",
+        "cursor_expired",
+        "SQL_PAGE_UNSUPPORTED",
+        "page_unsupported",
+        "page_budget",
+        "overloaded",
+        "quorum",
+        flower_engine::placement::PARTITION_MOVED,
+    ] {
         let args = json!({"code":code});
         let first: Json = page("export", "export_rule", &args, &Json::Null)
             .send()
@@ -523,6 +550,8 @@ async fn cursor_failures_keep_their_origin_across_http() {
         assert_eq!(body["code"], code);
         assert_eq!(body["details"], true);
         assert_eq!(body["problem"]["origin"], "application");
+        assert_eq!(body["problem"]["execution"], "decided");
+        assert_eq!(body["problem"]["retryable"], false);
     }
 
     let first: Json = page("moving", "stable", &json!({}), &Json::Null)
@@ -550,6 +579,46 @@ async fn cursor_failures_keep_their_origin_across_http() {
     let body: Json = next.json().await.unwrap();
     assert_eq!(body["code"], "cursor_restart");
     assert_eq!(body["problem"]["origin"], "host");
+
+    let watch = |name: &str, args: Json| {
+        http.post(format!("{base}/v1/watch-page")).json(&json!({
+            "db":"db", "module":"app", "name":name, "args":args,
+            "mode":"numbered", "page_size":1, "page":1
+        }))
+    };
+    let mut business = open(watch("export_rule", json!({"code":"quorum"}))).await;
+    assert_eq!(business.frame().await.0, "snapshot");
+    write(&http, base, "a", 2, "behind the page").await;
+    let (kind, problem) = business.frame().await;
+    assert_eq!(kind, "error");
+    assert_eq!(problem["code"], "quorum");
+    assert_eq!(problem["problem"]["origin"], "application");
+    assert_eq!(problem["problem"]["status"], 422);
+    assert_eq!(problem["details"], true);
+
+    let mut large = open(watch("stable", json!({}))).await;
+    assert_eq!(large.frame().await.0, "snapshot");
+    write(
+        &http,
+        base,
+        "b",
+        1,
+        &"x".repeat(flower_protocol::pagination::MAX_PAGE_BYTES),
+    )
+    .await;
+    let (kind, problem) = large.frame().await;
+    assert_eq!(kind, "error");
+    assert_eq!(problem["code"], "page_budget");
+    assert_eq!(problem["problem"]["origin"], "host");
+    assert!(problem.get("rows").is_none());
+    let refused = page("moving", "stable", &json!({}), &Json::Null)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), 422);
+    let problem: Json = refused.json().await.unwrap();
+    assert_eq!(problem["code"], "page_budget");
+    assert_eq!(problem["problem"]["origin"], "host");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -591,6 +660,8 @@ async fn export_rechecks_query_and_authorization_clock_reads_after_warm_numbered
         if refused {
             assert_eq!(status, 422, "{name}/{credentials}: {body}");
             assert_eq!(body["code"], "page_unsupported");
+            assert_eq!(body["problem"]["origin"], "host");
+            assert_eq!(body["problem"]["execution"], "unknown");
             assert!(body.get("rows").is_none());
         } else {
             assert_eq!(status, 200, "{body}");
@@ -610,6 +681,29 @@ async fn export_rechecks_query_and_authorization_clock_reads_after_warm_numbered
     assert_eq!(still_authorized.status(), 422);
     let problem: Json = still_authorized.json().await.unwrap();
     assert_eq!(problem["code"], "page_unsupported");
+    // Keep an initially clamped snapshot inside the HTTP body without polling
+    // it. Both sessions expire together, and the hub must discard that snapshot.
+    use tower::ServiceExt as _;
+    let mut isolated = flower_server::api::AppState::new(node.clone());
+    isolated.hub = Arc::new(
+        flower_server::watch::Hub::new(node.clone())
+            .with_reauthorize_interval(Duration::from_millis(70)),
+    );
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let pump = tokio::spawn(isolated.hub.clone().run(stopped));
+    let registration = isolated.hub.clone();
+    let mut clamped = call.clone();
+    clamped["page"] = json!(9);
+    let pending = flower_server::api::router(isolated)
+        .oneshot(
+            axum::http::Request::post("/v1/watch-page")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(clamped.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pending.status(), 200);
     let mut stream = open(
         client
             .post(format!("{}/v1/watch-page", cluster.bases[leader]))
@@ -620,6 +714,24 @@ async fn export_rechecks_query_and_authorization_clock_reads_after_warm_numbered
     let (kind, refusal) = stream.frame().await;
     assert_eq!(kind, "error");
     assert_eq!(refusal["problem"]["status"], 403, "{refusal}");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while registration.keys().await != 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("pending page was reauthorized and retired");
+    let bytes = axum::body::to_bytes(pending.into_body(), 262_144)
+        .await
+        .unwrap();
+    let wire = std::str::from_utf8(&bytes).unwrap();
+    assert!(
+        wire.contains("event: error") && wire.contains(r#""status":403"#),
+        "{wire}"
+    );
+    assert!(!wire.contains("event: snapshot"));
+    stop.send(true).unwrap();
+    pump.await.unwrap();
     for mode in ["numbered", "moving", "export"] {
         call["mode"] = json!(mode);
         if mode != "numbered" {
@@ -628,4 +740,77 @@ async fn export_rechecks_query_and_authorization_clock_reads_after_warm_numbered
         let result = client.post(&endpoint).json(&call).send().await.unwrap();
         assert_eq!(result.status(), 403, "{mode}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn registration_rejects_an_opening_snapshot_with_already_invalidated_access() {
+    let cluster = Cluster::start_with(Arc::new(Factory)).await;
+    let leader = cluster.leader().await;
+    let node = &cluster.nodes[leader];
+    let base = &cluster.bases[leader];
+    assert_ne!(node.establish_incarnation().await.unwrap(), 0);
+    let manifest = NativeRuntime::new(&CLOCK_APP).manifest().unwrap();
+    let deployed = node
+        .deploy(b"db", "clock_calls", [71; 32], b"", &manifest)
+        .await
+        .unwrap();
+    assert!(matches!(
+        deployed.outcome,
+        flower_cluster::types::ResponseOutcome::Value(_)
+    ));
+    let http = reqwest::Client::new();
+    let mutate = |label: &str| {
+        http.post(format!("{base}/v1/mutate")).json(&json!({
+            "db":"db", "module":"clock_calls", "name":"put",
+            "args":{"id":"grant","priority":0,"label":label}
+        }))
+    };
+    mutate("private")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let watch = |name: &str, credentials: &str| {
+        http.post(format!("{base}/v1/watch-page")).json(&json!({
+            "db":"db", "module":"clock_calls", "name":name, "credentials":credentials, "args":{},
+            "mode":"numbered", "page_size":25, "page":1
+        }))
+    };
+    let mut observer = open(watch("stable", "observer")).await;
+    assert_eq!(
+        observer.frame().await.1["value"]["rows"][0]["label"],
+        "private"
+    );
+
+    let (pinned, reached) = tokio::sync::oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    *ACCESS_GATE.lock().unwrap() = Some(ReadGate {
+        pinned,
+        release: wait,
+    });
+    let joining = tokio::spawn(watch("gated", "with-grant").send());
+    tokio::time::timeout(Duration::from_secs(8), reached)
+        .await
+        .unwrap()
+        .unwrap();
+    mutate("revoked")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(
+        observer.frame().await.1["value"]["rows"][0]["label"],
+        "revoked"
+    );
+    release.send(()).unwrap();
+    let open = joining.await.unwrap().unwrap();
+    assert_eq!(open.status(), 503);
+    let refusal: Json = open.json().await.unwrap();
+    assert_eq!(refusal["code"], "page_resync");
+    assert_eq!(refusal["problem"]["retryable"], true);
+    assert!(refusal.get("rows").is_none());
+    let fresh = watch("gated", "with-grant").send().await.unwrap();
+    assert_eq!(fresh.status(), 403);
 }

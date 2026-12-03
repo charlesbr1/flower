@@ -55,6 +55,61 @@ mod guest {
         "SELECT _key AS id, label FROM parcels WHERE org='north' AND driver='alice' ORDER BY priority DESC, _key ASC LIMIT 1000",
         BUDGET,
     );
+    static MIXED_LIMITED_ASC: SqlQuery<(), Row> = SqlQuery::new(
+        "mixed_limited_asc",
+        "SELECT _key AS id, label FROM parcels WHERE org='north' AND priority>=0 ORDER BY priority ASC, _key DESC LIMIT ALL",
+        SqlBudget::scan(1, 1 << 20, 1_000_000),
+    );
+    static MIXED_LIMITED_DESC: SqlQuery<(), Row> = SqlQuery::new(
+        "mixed_limited_desc",
+        "SELECT _key AS id, label FROM parcels WHERE org='north' AND priority>=0 ORDER BY priority DESC, _key ASC LIMIT ALL",
+        SqlBudget::scan(1, 1 << 20, 1_000_000),
+    );
+    #[query]
+    pub fn mixed_limited(ctx: &mut QueryCtx<'_, '_>, descending: bool) -> Result<Vec<Row>> {
+        if descending {
+            MIXED_LIMITED_DESC.page(ctx, &())
+        } else {
+            MIXED_LIMITED_ASC.page(ctx, &())
+        }
+    }
+
+    static SPARSE_PLAN: SqlQuery<(), Row> = SqlQuery::new(
+        "sparse",
+        "SELECT _key AS id, label FROM parcels WHERE org='north' AND priority>=4 ORDER BY priority ASC LIMIT ALL",
+        BUDGET,
+    );
+    #[query]
+    pub fn sparse(ctx: &mut QueryCtx<'_, '_>) -> Result<Vec<Row>> {
+        SPARSE_PLAN.page(ctx, &())
+    }
+
+    static PROBE_PLAN: SqlQuery<(), Row> = SqlQuery::new(
+        "probe",
+        "SELECT _key AS id, _key AS label FROM parcels WHERE org='probe' AND priority>=0 ORDER BY priority ASC LIMIT ALL",
+        SqlBudget::scan(10, 3800, 100_000),
+    );
+    #[query]
+    pub fn probe(ctx: &mut QueryCtx<'_, '_>) -> Result<Vec<Row>> {
+        PROBE_PLAN.page(ctx, &())
+    }
+
+    #[mutation]
+    pub fn seed_probe(ctx: &mut MutationCtx<'_, '_>) -> Result<()> {
+        for (key, priority) in [("a".to_string(), 0), ("z".repeat(450), 1)] {
+            Parcels::set(
+                ctx,
+                &key,
+                &Parcel {
+                    org: "probe".into(),
+                    driver: "alice".into(),
+                    priority,
+                    label: String::new(),
+                },
+            )?;
+        }
+        Ok(())
+    }
     #[query]
     pub fn explain(ctx: &mut QueryCtx<'_, '_>) -> Result<Value> {
         Ok(REFERENCE_PLAN.explain_typed(ctx)?.raw)
@@ -180,6 +235,14 @@ mod guest {
         &Parcels,
         &ROUTE_PLAN,
         &CANDIDATES_PLAN,
+        &MIXED_LIMITED_ASC,
+        &MIXED_LIMITED_DESC,
+        &MIXED_LIMITED,
+        &SPARSE_PLAN,
+        &SPARSE,
+        &PROBE_PLAN,
+        &PROBE,
+        &SEED_PROBE,
         &REFERENCE_PLAN,
         &REFERENCE,
         &EXPLAIN,
@@ -504,4 +567,140 @@ fn export_cannot_recall_an_unreported_clock_in_access_or_projection() {
     // Page authorization and window reads never replace ordinary derived
     // outcomes with host-observed, instant-specific results.
     assert_eq!(persisted(), original);
+}
+
+#[test]
+fn residual_lookahead_only_tests_visibility_and_the_predicate() {
+    let (_dir, mut engine, args, options) = seeded_engine();
+    engine
+        .invoke_mutation(
+            b"db",
+            "routes",
+            "seed_probe",
+            &args,
+            &MutationOptions {
+                call: options.clone(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let view = engine.reader().view().unwrap();
+    let auth = view
+        .authorize(b"db", "routes", "probe", &args, &options)
+        .unwrap();
+    let (page, _) = view
+        .sql_page(
+            b"db",
+            &auth,
+            &args,
+            &options,
+            SqlPageRequest {
+                size: 1,
+                position: SqlPagePosition::After {
+                    key: None,
+                    remaining: None,
+                },
+                expected_binding: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(page.rows.len(), 1);
+    assert_eq!(
+        page.rows[0].as_object().unwrap()["id"],
+        Value::String("a".into())
+    );
+    assert_eq!(page.examined, 2);
+    assert!(page.next_key.is_some());
+    let (last, _) = view
+        .sql_page(
+            b"db",
+            &auth,
+            &args,
+            &options,
+            SqlPageRequest {
+                size: 1,
+                position: SqlPagePosition::After {
+                    key: page.next_key,
+                    remaining: page.remaining,
+                },
+                expected_binding: Some(page.binding),
+            },
+        )
+        .unwrap();
+    assert_eq!(last.rows.len(), 1);
+    assert_eq!(
+        last.rows[0].as_object().unwrap()["id"],
+        Value::String("z".repeat(450))
+    );
+    assert!(last.next_key.is_none());
+}
+
+#[test]
+fn sparse_continuation_does_not_reread_the_leaf_for_each_filtered_row() {
+    let (_dir, engine, args, options) = seeded_engine();
+    let view = engine.reader().view().unwrap();
+    let auth = view
+        .authorize(b"db", "routes", "sparse", &args, &options)
+        .unwrap();
+    let (page, _) = view
+        .sql_page(
+            b"db",
+            &auth,
+            &args,
+            &options,
+            SqlPageRequest {
+                size: 1,
+                position: SqlPagePosition::After {
+                    key: None,
+                    remaining: None,
+                },
+                expected_binding: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        page.rows[0].as_object().unwrap()["id"],
+        Value::String("id-004".into())
+    );
+    eprintln!(
+        "sparse probe: {} node reads, {} bytes, {} candidates",
+        page.nodes_read, page.node_bytes_read, page.examined
+    );
+    assert_eq!(page.examined, 86);
+    assert!(
+        page.nodes_read < u64::from(page.examined),
+        "visited {} nodes for {} candidates",
+        page.nodes_read,
+        page.examined
+    );
+    assert!(page.next_key.is_some());
+}
+
+#[test]
+fn a_mixed_order_candidate_limit_does_not_certify_the_last_page() {
+    let (_dir, engine, _, options) = seeded_engine();
+    let view = engine.reader().view().unwrap();
+    for descending in [false, true] {
+        let args = Value::Object([("descending".into(), Value::Bool(descending))].into());
+        let auth = view
+            .authorize(b"db", "routes", "mixed_limited", &args, &options)
+            .unwrap();
+        let err = view
+            .sql_page(
+                b"db",
+                &auth,
+                &args,
+                &options,
+                SqlPageRequest {
+                    size: 1,
+                    position: SqlPagePosition::After {
+                        key: None,
+                        remaining: None,
+                    },
+                    expected_binding: None,
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err.code, flower_sql::SQL_BUDGET);
+    }
 }

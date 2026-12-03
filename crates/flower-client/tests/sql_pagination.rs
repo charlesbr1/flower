@@ -500,3 +500,260 @@ async fn incomplete_http_refusal_still_ends_the_page_read_as_denied() {
     assert!(!error.is_transient());
     peer.await.unwrap();
 }
+
+#[tokio::test(start_paused = true)]
+async fn credential_rotation_stops_the_next_transport_attempt_in_unary_reads_and_exports() {
+    use flower_client::{
+        CancellationToken, Credentials, FlowerClient, FlowerError,
+        pagination::{CursorPage, ExportSink},
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    #[derive(Default)]
+    struct Sink {
+        discarded: bool,
+    }
+    impl ExportSink<Value> for Sink {
+        type Error = FlowerError;
+        fn begin(&mut self) -> Result<Option<String>, FlowerError> {
+            Ok(None)
+        }
+        fn append(&mut self, _: &CursorPage<Value>) -> Result<(), FlowerError> {
+            panic!("a retired request has no rows")
+        }
+        fn publish(&mut self) -> Result<(), FlowerError> {
+            panic!("a retired attempt cannot publish")
+        }
+        fn discard(&mut self) -> Result<(), FlowerError> {
+            self.discarded = true;
+            Ok(())
+        }
+    }
+    for export in [false, true] {
+        let retired = Arc::new(AtomicBool::new(false));
+        let rotate = retired.clone();
+        let mock = MockTransport::with_handler(move |request| {
+            assert_eq!(request.authorization.as_deref(), Some("Bearer Alice"));
+            assert!(
+                !rotate.swap(true, Ordering::SeqCst),
+                "an old credential was replayed"
+            );
+            MockReply::error(503, "leader_busy", "retry after handoff")
+        });
+        let client = FlowerClient::builder("http://mock")
+            .transport(mock.clone())
+            .credentials(Credentials::from_fn(move || {
+                Some(
+                    if retired.load(Ordering::SeqCst) {
+                        "Karim"
+                    } else {
+                        "Alice"
+                    }
+                    .to_owned(),
+                )
+            }))
+            .build()
+            .unwrap();
+        let pages = client.sql_pages::<Value>("d", "m", "f", &()).unwrap();
+        let error = if export {
+            let mut sink = Sink::default();
+            let error = pages
+                .export(2, 2, &CancellationToken::new(), &mut sink)
+                .await
+                .unwrap_err();
+            assert!(sink.discarded);
+            error
+        } else {
+            pages
+                .numbered(2, 1, &RequestOptions::retrying())
+                .await
+                .unwrap_err()
+        };
+        assert!(error.is_auth(), "{error}");
+        assert_eq!(mock.requests().len(), 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_disconnected_watch_rechecks_ownership_after_backoff_and_honors_the_server_wait() {
+    use flower_client::Credentials;
+    use std::{
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
+    for rotate in [false, true] {
+        let owner = Arc::new(Mutex::new("Alice".to_owned()));
+        let provider = owner.clone();
+        let unavailable =
+            json!({"code":"overloaded","message":"retry later","retry_after_ms":3000,"ok":false});
+        let mock = MockTransport::scripted([
+            MockReply::json(503, &unavailable),
+            MockReply::events(&frame(fixture()["page1"].clone(), 1)),
+        ]);
+        let pages = mock
+            .client()
+            .sql_pages::<Value>("d", "m", "f", &())
+            .unwrap();
+        let mut watch = pages
+            .watch(
+                2,
+                1,
+                WatchOptions {
+                    credentials: Some(Credentials::from_fn(move || {
+                        Some(provider.lock().unwrap().clone())
+                    })),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(matches!(watch.next().await, PageState::Synchronizing));
+        assert!(matches!(watch.next().await, PageState::Offline(_)));
+        let start = tokio::time::Instant::now();
+        let change = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if rotate {
+                *owner.lock().unwrap() = "Karim".into();
+            }
+        };
+        let (state, ()) = tokio::join!(watch.next(), change);
+        assert!(start.elapsed() >= Duration::from_secs(3));
+        if rotate {
+            assert!(matches!(state, PageState::Denied(_)));
+            assert_eq!(mock.requests().len(), 1);
+        } else {
+            assert!(matches!(state, PageState::Live(_)));
+            assert_eq!(mock.requests().len(), 2);
+        }
+    }
+}
+
+#[tokio::test]
+async fn publication_preparation_cannot_commit_after_cancellation() {
+    use flower_client::{
+        CancellationToken, FlowerError,
+        pagination::{CursorPage, ExportSink},
+    };
+    struct Sink(CancellationToken);
+    impl ExportSink<Value> for Sink {
+        type Error = FlowerError;
+        fn begin(&mut self) -> Result<Option<String>, FlowerError> {
+            Ok(None)
+        }
+        fn append(&mut self, _: &CursorPage<Value>) -> Result<(), FlowerError> {
+            Ok(())
+        }
+        fn prepare_publish(&mut self) -> Result<(), FlowerError> {
+            self.0.cancel();
+            Ok(())
+        }
+        fn publish(&mut self) -> Result<(), FlowerError> {
+            panic!("cancelled during preparation")
+        }
+        fn discard(&mut self) -> Result<(), FlowerError> {
+            Ok(())
+        }
+    }
+    let mock = MockTransport::scripted([MockReply::json(200, &fixture()["after_move"])]);
+    let pages = mock
+        .client()
+        .sql_pages::<Value>("d", "m", "f", &())
+        .unwrap();
+    let cancel = CancellationToken::new();
+    assert!(matches!(
+        pages.export(2, 1, &cancel, &mut Sink(cancel.clone())).await,
+        Err(FlowerError::Cancelled)
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn explicit_problems_preserve_application_and_authorization_scope() {
+    use flower_client::FlowerError;
+    use flower_protocol::Origin;
+    for (code, status, origin) in [
+        ("overloaded", 422, "application"),
+        ("queue_purging", 422, "application"),
+        ("overloaded", 422, "authorization"),
+        ("overloaded", 429, "admission"),
+        ("overloaded", 503, "application"),
+    ] {
+        let problem = json!({"status":status,"origin":origin,"code":code,"message":"refused","execution":"not_started","retryable":false,"details":{"id":"example"}});
+        let body = json!({"ok":false,"code":code,"message":"refused","problem":problem});
+        let mock = MockTransport::scripted([
+            MockReply::json(status, &body),
+            MockReply::json(status, &body),
+        ]);
+        let pages = mock
+            .client()
+            .sql_pages::<Value>("d", "m", "f", &())
+            .unwrap();
+        let err = pages
+            .numbered(2, 1, &RequestOptions::retrying())
+            .await
+            .unwrap_err();
+        let p = err.problem().unwrap();
+        assert_eq!(serde_json::to_value(p).unwrap(), problem);
+        assert_eq!(mock.requests().len(), 1);
+        let mut watch = pages.watch(2, 1, WatchOptions::default()).unwrap();
+        assert!(matches!(watch.next().await, PageState::Synchronizing));
+        match (watch.next().await, status, p.origin) {
+            (PageState::Denied(err), _, Origin::Authorization) => assert!(err.is_auth()),
+            (
+                PageState::Failed(FlowerError::Business { details, .. }),
+                422,
+                Origin::Application,
+            ) => assert_eq!(details, p.details),
+            (PageState::Failed(err), _, _) => assert_eq!(err.problem().unwrap(), p),
+            _ => panic!("a structured refusal must preserve its ownership"),
+        }
+        assert_eq!(mock.requests().len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn cancellation_inside_row_decoding_retires_unary_and_watch_results() {
+    use flower_client::{CancellationToken, FlowerError};
+    use serde::Deserializer;
+    tokio::task_local! { static CANCEL: CancellationToken; }
+    #[derive(Debug)]
+    struct Row;
+    impl<'de> Deserialize<'de> for Row {
+        fn deserialize<D: Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+            Value::deserialize(input)?;
+            CANCEL.with(CancellationToken::cancel);
+            Ok(Self)
+        }
+    }
+    let page = fixture()["page1"].clone();
+    let mock = MockTransport::scripted([
+        MockReply::json(200, &page),
+        MockReply::events(&frame(page, 1)),
+    ]);
+    let query = mock.client().sql_pages::<Row>("d", "m", "f", &()).unwrap();
+    let first = CancellationToken::new();
+    let result = CANCEL
+        .scope(first.clone(), async {
+            query
+                .numbered(2, 1, &RequestOptions::default().cancel(first))
+                .await
+        })
+        .await;
+    assert!(matches!(result, Err(FlowerError::Cancelled)));
+    let second = CancellationToken::new();
+    let mut watch = query
+        .watch(
+            2,
+            1,
+            WatchOptions {
+                cancel: Some(second.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(matches!(watch.next().await, PageState::Synchronizing));
+    assert!(matches!(
+        CANCEL.scope(second, watch.next()).await,
+        PageState::Closed
+    ));
+}

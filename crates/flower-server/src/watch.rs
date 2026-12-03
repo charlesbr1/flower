@@ -75,8 +75,8 @@
 pub(crate) mod error;
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use crate::api::pagination::{Window, bounded_options, window_bytes};
@@ -92,6 +92,7 @@ use flower_engine::descriptors::ReadConsistency;
 use flower_engine::engine::{CallOptions, EngineReader, ReadView};
 use flower_engine::json::render;
 use flower_engine::query_cache::CodeVersion;
+use flower_protocol::Origin;
 use flower_sdk::{Failure, Principal, Value};
 use opentelemetry::trace::SpanContext;
 use tokio::sync::{Mutex, Notify, mpsc, oneshot, watch};
@@ -113,6 +114,8 @@ pub const POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// Failure code ending a watch whose subscriber now runs as another
 /// principal.
 pub const SCOPE_CHANGED: &str = "watch_scope_changed";
+/// A fresh read may grant the same principal a deliverable page again.
+pub(crate) const PAGE_RESYNC: &str = "page_resync";
 
 /// Default bound on the arguments and credentials every subscriber
 /// holds together, in bytes: 64 MiB.
@@ -139,6 +142,8 @@ fn failed(failure: Failure) -> NodeError {
 /// A hub publication: the rendered value at a revision.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HubEvent {
+    /// A page contraction ends this stream after the transport takes the model.
+    clamped: bool,
     /// Database revision at evaluation.
     pub revision: u64,
     /// Database history on the authorized view. Zero denotes an uninitialized history.
@@ -177,6 +182,9 @@ pub enum HubMessage {
     Error {
         /// Origin status, preserved even for payload-free application failures.
         status: u16,
+        /// A paged call can distinguish host refusals from application failures
+        /// even when both use the same HTTP status and code.
+        origin: Option<Origin>,
         /// Failure code (`forward`, `quorum`, `unauthorized`, an engine
         /// code, ...).
         code: String,
@@ -194,6 +202,10 @@ impl HubMessage {
     }
 
     pub(crate) fn from_error_bounded(error: &NodeError, limit: usize) -> Self {
+        Self::problem(error, limit, false)
+    }
+
+    pub(crate) fn problem(error: &NodeError, limit: usize, page: bool) -> Self {
         let leader_message;
         let (code, message): (&str, &str) = match error {
             NodeError::Forward { leader } => {
@@ -217,9 +229,28 @@ impl HubMessage {
         let status = crate::groups::placement_status(code)
             .map(|status| status.as_u16())
             .unwrap_or_else(|| crate::api::status_of(code));
+        let page_origin = if page {
+            match error {
+                // Both the host authorization hook and the SDK's explicit access
+                // denial clear an existing screen.
+                NodeError::Call { code, .. }
+                    if code == flower_engine::auth::UNAUTHORIZED
+                        || code == flower_sdk::error::codes::ACCESS_DENIED =>
+                {
+                    Some(Origin::Authorization)
+                }
+                NodeError::Call { .. } => Some(Origin::Application),
+                NodeError::Failure { .. } if status == 422 => Some(Origin::Host),
+                _ => None,
+            }
+        } else {
+            None
+        };
         let (code, message) = error::metadata(code, message, limit);
         HubMessage::Error {
+            origin: page_origin,
             status: match (error, status) {
+                _ if page_origin == Some(Origin::Application) => 422,
                 // A fence can lose its leader mid-stream. The native variant
                 // distinguishes this from an application failure named "forward".
                 (NodeError::Forward { .. } | NodeError::Overloaded { .. }, _) => 503,
@@ -232,6 +263,7 @@ impl HubMessage {
                             | "page_group_unavailable"
                             | "page_history_unavailable"
                             | SCOPE_CHANGED
+                            | PAGE_RESYNC
                     ) =>
                 {
                     422
@@ -247,14 +279,18 @@ impl HubMessage {
 
     /// Rechecking access can fail because the hook could not run. Only
     /// revocation (including a removed alias) should clear the caller's cache.
-    fn authorization_error(failure: &Failure, limit: usize) -> Self {
+    fn authorization_error(failure: &Failure, limit: usize, page: bool) -> Self {
         let (code, message) = error::metadata(&failure.code, &failure.message, limit);
+        let status = if failure.code == flower_sdk::error::codes::UNKNOWN_METHOD {
+            403
+        } else {
+            crate::api::status_of(&failure.code)
+        };
         HubMessage::Error {
-            status: if failure.code == flower_sdk::error::codes::UNKNOWN_METHOD {
-                403
-            } else {
-                crate::api::status_of(&failure.code)
-            },
+            // Evaluation limits from the hook are host failures. A denied
+            // decision is already normalized to an authorization status.
+            origin: (page && status == 422).then_some(Origin::Host),
+            status,
             code: code.to_owned(),
             message: message.to_owned(),
             details: None,
@@ -263,6 +299,7 @@ impl HubMessage {
 
     fn shutdown() -> Self {
         HubMessage::Error {
+            origin: None,
             status: 503,
             code: "shutdown".to_string(),
             message: "server shutting down".to_string(),
@@ -273,6 +310,7 @@ impl HubMessage {
     /// The terminal message for a subscriber now running as someone else.
     fn scope_changed() -> Self {
         HubMessage::Error {
+            origin: None,
             status: 503,
             code: SCOPE_CHANGED.to_string(),
             message: "the watch's principal changed; reconnect for a fresh snapshot".to_string(),
@@ -471,9 +509,38 @@ impl Subscriber {
     }
 }
 
+/// Retire the page's registration when the transport releases its stream.
+struct PageRegistration {
+    entries: Weak<Mutex<HashMap<QueryKey, Entry>>>,
+    key: QueryKey,
+    subscriber: u64,
+}
+
+impl Drop for PageRegistration {
+    fn drop(&mut self) {
+        // If a round holds this lock it can observe the closed receiver itself.
+        // The idle sweep also reclaims disconnected entries.
+        if let Some(entries) = self.entries.upgrade()
+            && let Ok(mut entries) = entries.try_lock()
+            && let Some(entry) = entries.get_mut(&self.key)
+        {
+            if let Ok(i) = entry
+                .subscribers
+                .binary_search_by_key(&self.subscriber, |s| s.id)
+            {
+                entry.subscribers.remove(i);
+            }
+            if entry.subscribers.is_empty() {
+                entries.remove(&self.key);
+            }
+        }
+    }
+}
+
 /// Keep the output budget charged until the HTTP body releases its queued pages.
 /// The hub can drop a slow sender or send a terminal error before that happens.
 pub(crate) struct DeliveryStream {
+    registration: Option<PageRegistration>,
     receiver: mpsc::Receiver<HubMessage>,
     terminal: Option<oneshot::Receiver<HubMessage>>,
     first: Option<HubMessage>,
@@ -506,10 +573,20 @@ impl futures_util::Stream for DeliveryStream {
                 return std::task::Poll::Ready(Some(error));
             }
         }
-        if let Some(first) = self.first.take() {
-            return std::task::Poll::Ready(Some(first));
+        let next = match self.first.take() {
+            Some(first) => std::task::Poll::Ready(Some(first)),
+            None => self.receiver.poll_recv(cx),
+        };
+        if let std::task::Poll::Ready(Some(HubMessage::Snapshot(event))) = &next
+            && event.clamped
+        {
+            // The SDK now opens the effective page as a new intention. Until
+            // this handoff, the hub may still supersede the model with a denial.
+            self.receiver.close();
+            self.terminal.take();
+            self.registration.take();
         }
-        self.receiver.poll_recv(cx)
+        next
     }
 }
 
@@ -654,9 +731,23 @@ impl Entry {
                 report(subscriber.id, Delivery::Unchanged, 0);
                 return true;
             }
+            if subscriber.last.clamped {
+                // A slow transport still holds the old effective page. If its
+                // result or history changes before handoff, discard it and reopen.
+                subscriber.end(HubMessage::Error {
+                    origin: None,
+                    status: 503,
+                    code: PAGE_RESYNC.into(),
+                    message: "the pending page changed; reopen the page".into(),
+                    details: None,
+                });
+                report(subscriber.id, Delivery::Ended, 0);
+                return false;
+            }
             let message = match delta {
                 Some(delta)
-                    if !history_changed
+                    if !event.clamped
+                        && !history_changed
                         && subscriber.deltas
                         && delta.from == subscriber.last.id
                         && patch_fits(
@@ -687,6 +778,7 @@ impl Entry {
             } else {
                 if subscriber.terminal.is_some() {
                     subscriber.end(HubMessage::Error {
+                        origin: None,
                         status: 503,
                         code: "overloaded".into(),
                         message: "page delivery fell behind; reopen the page".into(),
@@ -936,9 +1028,11 @@ impl Round {
                         ..(**presented).clone()
                     };
                     let verdict = match authorize(&view, db, module, name, args, &presented) {
-                        Err(failure) => {
-                            Verdict::End(HubMessage::authorization_error(&failure, error_limit))
-                        }
+                        Err(failure) => Verdict::End(HubMessage::authorization_error(
+                            &failure,
+                            error_limit,
+                            self.key.window.is_some(),
+                        )),
                         Ok((decision, _))
                             if principal_bytes(decision.principal())? != self.key.principal =>
                         {
@@ -997,7 +1091,7 @@ impl Round {
             Err(error) => {
                 // A failed authorized evaluation can contain application details.
                 // Subscribers denied on this view retain their own terminal error.
-                let message = HubMessage::from_error_bounded(&error, error_limit);
+                let message = HubMessage::problem(&error, error_limit, self.key.window.is_some());
                 for verdict in verdicts.values_mut() {
                     if matches!(verdict, Verdict::Keep(_)) {
                         *verdict = Verdict::End(message.clone());
@@ -1213,7 +1307,7 @@ pub struct Hub {
     notice_gaps: AtomicU64,
     /// Set under the entry lock before the final drain.
     stopped: AtomicBool,
-    entries: Mutex<HashMap<QueryKey, Entry>>,
+    entries: Arc<Mutex<HashMap<QueryKey, Entry>>>,
     next_id: AtomicU64,
     /// The last identity given a published value.
     next_event: AtomicU64,
@@ -1245,7 +1339,7 @@ impl Hub {
             notice_gaps: AtomicU64::new(0),
             stopped: AtomicBool::new(false),
             node,
-            entries: Mutex::new(HashMap::new()),
+            entries: Arc::new(Mutex::new(HashMap::new())),
             next_id: AtomicU64::new(0),
             next_event: AtomicU64::new(0),
             behind: std::sync::Mutex::new(HashSet::new()),
@@ -1576,6 +1670,7 @@ impl Hub {
         key.page_binding = binding;
         key.page_numeric_source = window.and_then(|_| options.numeric_inputs.get(db).cloned());
         let event = Arc::new(HubEvent {
+            clamped,
             incarnation,
             revision,
             value: value.into(),
@@ -1588,16 +1683,13 @@ impl Hub {
             SUBSCRIBER_BUFFER
         });
         let (terminal, signal) = window.map(|_| oneshot::channel()).unzip();
-        let rx = DeliveryStream {
+        let mut rx = DeliveryStream {
+            registration: None,
             receiver: rx,
             terminal: signal,
             first: None,
             _charge: window.map(|_| charge.clone()),
         };
-        if clamped {
-            // The replacement requests its effective page as a new query key.
-            return Ok(((*event).clone(), rx));
-        }
         let behind = {
             let mut entries = self.entries.lock().await;
             if self.stopped.load(Ordering::Relaxed) {
@@ -1613,7 +1705,24 @@ impl Hub {
             // Commits the pump handled before this registration were
             // checked against what the entry held, not against this
             // evaluation or decision.
-            let missed = self.missed(db, &mut observed) | self.missed(db, &mut access);
+            let access_missed = self.missed(db, &mut access);
+            let gap = self.notice_gaps.load(Ordering::Acquire) != gaps;
+            if window.is_some()
+                && (access_missed
+                    || gap
+                    || access
+                        .due_ms(Some(self.reauthorize))
+                        .is_some_and(|at| at <= now_ms()))
+            {
+                // A revocation or history transition may already have passed
+                // the pump while this read was in flight. Do not enqueue its
+                // historical first frame ahead of the fresh access decision.
+                return Err(NodeError::Failure {
+                    code: PAGE_RESYNC.into(),
+                    message: "page authorization changed while opening; reopen the page".into(),
+                });
+            }
+            let missed = self.missed(db, &mut observed) || access_missed;
             let entry = entries.entry(key.clone()).or_insert_with(|| Entry {
                 spec: Spec {
                     db: db.to_vec(),
@@ -1650,13 +1759,20 @@ impl Hub {
                 }
                 Some(_) => (event.clone(), true),
             };
-            let gap = self.notice_gaps.load(Ordering::Acquire) != gaps;
             if gap {
                 entry.observed = None;
             }
             self.schedule(access.due_ms(None));
+            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            if window.is_some() {
+                rx.registration = Some(PageRegistration {
+                    entries: Arc::downgrade(&self.entries),
+                    key: key.clone(),
+                    subscriber: id,
+                });
+            }
             entry.subscribers.push(Subscriber {
-                id: self.next_id.fetch_add(1, Ordering::Relaxed),
+                id,
                 tx,
                 terminal,
                 options: standing,
@@ -2068,6 +2184,7 @@ impl Hub {
                         }
                         self.schedule(observed.due_ms(Some(self.poll)));
                         let event = Arc::new(HubEvent {
+                            clamped,
                             incarnation: refreshed.incarnation,
                             revision: refreshed.revision,
                             value: value.into(),
@@ -2093,13 +2210,6 @@ impl Hub {
                                 &mut |_, _, _| {},
                             ),
                         };
-                        if clamped {
-                            // Drop captured senders after their final clamped frame. Later joins
-                            // made their own authority check and may already see another total.
-                            entry
-                                .subscribers
-                                .retain(|subscriber| subscriber.id >= next_subscriber);
-                        }
                         if held {
                             behind.insert(key.clone());
                         }
@@ -2208,6 +2318,7 @@ mod tests {
             let HubMessage::Error { status, .. } = HubMessage::authorization_error(
                 &flower_sdk::fail(code, "could not reauthorize"),
                 error::SSE_LIMIT,
+                true,
             ) else {
                 panic!("expected an error frame");
             };
@@ -2237,6 +2348,7 @@ mod tests {
 
     fn event_with(revision: u64, value: &str, id: u64) -> Arc<HubEvent> {
         Arc::new(HubEvent {
+            clamped: false,
             incarnation: 0,
             revision,
             value: Bytes::copy_from_slice(value.as_bytes()),
@@ -2536,6 +2648,7 @@ mod tests {
         let (terminal, signal) = oneshot::channel();
         only.terminal = Some(terminal);
         let mut stream = DeliveryStream {
+            registration: None,
             receiver,
             terminal: Some(signal),
             first: None,
@@ -2547,10 +2660,49 @@ mod tests {
         let refusal = HubMessage::authorization_error(
             &flower_sdk::fail("unauthorized", "session ended"),
             error::SSE_LIMIT,
+            true,
         );
         entry.fail(&refusal);
         assert_eq!(stream.next().await, Some(refusal));
         assert_eq!(stream.next().await, None);
+    }
+
+    #[tokio::test]
+    async fn a_contraction_ends_at_handoff_or_resynchronizes_an_obsolete_pending_page() {
+        use futures_util::StreamExt as _;
+
+        for change_before_handoff in [false, true] {
+            let (mut only, receiver) = subscriber(0, 3);
+            let (terminal, signal) = oneshot::channel();
+            only.terminal = Some(terminal);
+            only.deltas = true;
+            let mut stream = DeliveryStream {
+                receiver,
+                terminal: Some(signal),
+                first: None,
+                registration: None,
+                _charge: None,
+            };
+            let mut entry = entry(vec![only]);
+            let contracted = Arc::new(HubEvent {
+                clamped: true,
+                ..(*event(2, "contracted")).clone()
+            });
+            entry.publish(contracted.clone(), None, None);
+            if change_before_handoff {
+                entry.publish(event(3, "new page"), None, None);
+                assert!(matches!(
+                    stream.next().await,
+                    Some(HubMessage::Error { status: 503, .. })
+                ));
+            } else {
+                assert_eq!(
+                    stream.next().await,
+                    Some(HubMessage::Snapshot((*contracted).clone()))
+                );
+            }
+            assert_eq!(stream.next().await, None);
+        }
     }
 
     #[test]
@@ -2568,6 +2720,7 @@ mod tests {
         let refused = HubMessage::authorization_error(
             &flower_sdk::fail("unauthorized", "session ended"),
             error::SSE_LIMIT,
+            true,
         );
         entry.fail(&refused);
         for _ in 0..SUBSCRIBER_BUFFER - 1 {

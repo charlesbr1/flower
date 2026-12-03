@@ -1857,22 +1857,7 @@ impl Node {
         // a committed entry that fails there would halt each of them on
         // every replay: validate first, so a broken module never reaches
         // the log.
-        let (check_db, check_module, check_wasm, check_manifest) = (
-            db.to_vec(),
-            module.to_string(),
-            wasm.to_vec(),
-            manifest.clone(),
-        );
-        let runtimes = self.runtimes.clone();
-        tokio::task::spawn_blocking(move || {
-            runtimes.build(&check_db, &check_module, &check_wasm, &check_manifest)
-        })
-        .await
-        .map_err(|error| NodeError::Fatal(error.to_string()))?
-        .map_err(|message| NodeError::Failure {
-            code: "invalid_module".to_string(),
-            message,
-        })?;
+        self.validate_module(db, module, wasm, manifest).await?;
         // A deployment replaces the module's open staging: a replicated
         // one through the log, so every member abandons it alike.
         let open = self.staged_status(db, module).await?;

@@ -209,7 +209,9 @@ pub fn compatibility() -> &'static Compatibility {
         // Replicas must agree on indexed write selection, execution limits,
         // statement rollback, foreign-key actions and INNER/LEFT JOIN semantics.
         // 0x5714: exact decimal admission and typed descriptor key operands.
+        // 0x5715: modules use only the typed host-call ABI.
         // 0x5716: replicated counted SQL index pages.
+        // 0x5717: strict backfill limits with replay of older inclusive steps.
         state_machine: flower_engine::storage::STATE_MACHINE_VERSION,
         snapshot_format: SYNC_SNAPSHOT_VERSION,
         // 2: `$queue` rows split into ready (scope, priority, turn,
@@ -293,9 +295,9 @@ mod tests {
     fn join_manifests_require_homogeneous_members_and_a_fresh_store() {
         let current = compatibility();
         assert_eq!(current.stored(), storage_contract());
-        assert_eq!(current.state_machine, 0x5716);
+        assert_eq!(current.state_machine, 0x5717);
         for older in [
-            12, 13, 14, 15, 16, 17, 0x5706, 0x5711, 0x5712, 0x5713, 0x5714, 0x5715,
+            12, 13, 14, 15, 16, 17, 0x5706, 0x5711, 0x5712, 0x5713, 0x5714, 0x5715, 0x5716,
         ] {
             let previous = Compatibility {
                 state_machine: older,

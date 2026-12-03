@@ -90,6 +90,14 @@ fn retry_advice_and_execution_certainty_are_independent() {
     assert!(rejected.retryable);
     assert_eq!(rejected.execution, Execution::NotStarted);
     assert_eq!(rejected.retry_after_ms, Some(1200));
+    let business = Problem::from_body(
+        422,
+        br#"{"ok":false,"code":"overloaded","message":"route full","problem":{"code":"overloaded","message":"route full","status":422,"origin":"application","execution":"decided","retryable":false}}"#,
+        None,
+    );
+    assert_eq!(business.origin, Origin::Application);
+    assert_eq!(business.execution, Execution::Decided);
+    assert!(!business.retryable);
 }
 
 #[test]

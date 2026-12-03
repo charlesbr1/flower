@@ -167,6 +167,8 @@ fn watch_body(
 /// transient.
 fn connect_error(status: u16, body: &[u8]) -> FlowerError {
     if status == 503
+        && flower_protocol::Problem::from_body(status, body, None).origin
+            == flower_protocol::Origin::Host
         && let Ok(envelope) = serde_json::from_slice::<Envelope>(body)
         && envelope.code.as_deref() == Some("forward")
     {
@@ -185,7 +187,7 @@ fn connect_error(status: u16, body: &[u8]) -> FlowerError {
     if problem.status != status {
         return status_error(status, &[]);
     }
-    if status == 422 {
+    if status == 422 && problem.origin == flower_protocol::Origin::Application {
         return FlowerError::Business {
             code: problem.code,
             message: problem.message,

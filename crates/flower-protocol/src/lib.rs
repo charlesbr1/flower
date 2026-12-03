@@ -278,14 +278,6 @@ impl Problem {
             details: json.get("details").cloned(),
             retry_after_ms: retry_after_ms.or_else(|| json["retry_after_ms"].as_u64()),
         };
-        if let Some(value) = json.get("problem")
-            && let Ok(explicit) = serde_json::from_value::<Self>(value.clone())
-            && explicit.validate().is_ok()
-            && explicit.status == status
-        {
-            problem = explicit;
-            problem.retry_after_ms = retry_after_ms.or(problem.retry_after_ms);
-        }
         let recorded_refusal = decided
             && json["receipt_recorded"] == true
             && json["revision"].as_u64().is_some()
@@ -295,6 +287,14 @@ impl Problem {
         if problem.code == "overloaded" && !recorded_refusal {
             problem.origin = Origin::Admission;
             problem.execution = Execution::NotStarted;
+        }
+        if let Some(value) = json.get("problem")
+            && let Ok(explicit) = serde_json::from_value::<Self>(value.clone())
+            && explicit.validate().is_ok()
+            && explicit.status == status
+        {
+            problem = explicit;
+            problem.retry_after_ms = retry_after_ms.or(problem.retry_after_ms);
         }
         problem
     }

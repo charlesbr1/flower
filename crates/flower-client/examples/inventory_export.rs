@@ -99,12 +99,19 @@ impl Files {
         })
     }
 
+    fn seal(&mut self) -> io::Result<()> {
+        if self.output.is_some() {
+            // Retire the append checkpoint before a second name can refer to these bytes.
+            // A crash during sealing makes recovery open a fresh private attempt.
+            self.remove("checkpoint")?;
+            sync_directory(&self.staging)?;
+            drop(self.output.take());
+        }
+        Ok(())
+    }
+
     fn link_validated_file(&mut self) -> io::Result<()> {
-        drop(self.output.take());
-        // Retire the append checkpoint before a second name can refer to these bytes.
-        // On restart, an attempt with no checkpoint unlinks its staging name first.
-        self.remove("checkpoint")?;
-        sync_directory(&self.staging)?;
+        self.seal()?;
         fs::hard_link(self.staging.join("rows"), &self.destination)?;
         sync_directory(self.destination.parent().unwrap_or(Path::new(".")))
     }
@@ -178,6 +185,10 @@ impl ExportSink<Value> for Files {
         }
         // Keep the previous checkpoint for a final-page replay after a crash before publish.
         Ok(())
+    }
+
+    fn prepare_publish(&mut self) -> Result<(), Failure> {
+        Ok(self.seal()?)
     }
 
     fn publish(&mut self) -> Result<(), Failure> {
@@ -291,6 +302,25 @@ mod tests {
             fs::read_to_string(archive).unwrap(),
             "{\"id\":\"A\"}\n{\"id\":\"B\"}\n"
         );
+    }
+
+    #[test]
+    fn crash_after_sealing_starts_fresh_before_any_file_is_published() {
+        let dir = tempfile::tempdir().unwrap();
+        let dst = dir.path().join("inventory.ndjson");
+        let mut sink = Files::open(dst.clone(), "alice".into()).unwrap();
+        sink.begin().unwrap();
+        sink.append(&page("A", Some("opaque"))).unwrap();
+        sink.append(&page("B", None)).unwrap();
+        sink.prepare_publish().unwrap();
+        drop(sink);
+        assert!(!dst.exists());
+
+        let mut next = Files::open(dst.clone(), "alice".into()).unwrap();
+        assert_eq!(next.begin().unwrap(), None);
+        next.append(&page("C", None)).unwrap();
+        next.publish().unwrap();
+        assert_eq!(fs::read_to_string(dst).unwrap(), "{\"id\":\"C\"}\n");
     }
 
     #[test]

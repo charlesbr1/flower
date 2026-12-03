@@ -97,3 +97,44 @@ medians of 77–160 µs for distinct priorities, 32–58 µs for groups of 21 an
 all runs. Active record updates with unchanged index components generate no
 counted index patch entries. During a live rebuild the staging still performs
 remove and insert maintenance on row writes. This cost ends at activation.
+
+### Residual continuation costs
+
+The engine integration test seeds 103 parcels with IDs `id-000` through
+`id-102`. Priority is the row number modulo five. Every third row belongs
+to Karim and the others belong to Alice. Alice requests one row in ascending
+priority order with the additional predicate `priority >= 4`. The first
+visible row is `id-004`. Establishing that another visible match exists
+requires examining 86 candidates in this data set.
+
+| Reader | Candidate records examined | Counted index nodes read |
+| --- | ---: | ---: |
+| `46ab8ce` | 86 | 117 |
+| Residual scan by leaf | 86 | 17 |
+
+The second run read 7,021 bytes of counted index keys and node payloads.
+A same-direction residual scan examines the entries in each decoded leaf
+before seeking again. A proven exact range can report whether more entries
+exist from its remaining leaf entries and sibling subtrees. Mixed-direction
+residual scans still use rank windows and may exhaust their read or
+candidate budget when matches are far apart. An exhausted budget returns
+an error even after enough rows to fill the screen were found if an
+additional visible match still needs proof.
+
+A separate two-row fixture uses one-character and 450-character primary
+keys. Both keys are projected twice. With page size one, a 3,800-byte
+budget and 100,000 work units, both pages are delivered. The existence
+check evaluates visibility and the predicate without projecting the next
+row. The byte limit and expression-work limit are independently enforced.
+These are deterministic operation counts and return values. The timed
+storage comparisons above measure a different workload.
+
+```sh
+cargo test --locked -p flower-engine --test sql_pagination sparse_continuation -- --nocapture
+cargo test --locked -p flower-engine --test sql_pagination residual_lookahead
+cargo test --locked -p flower-engine --test sql_pagination a_mixed_order_candidate_limit
+```
+
+For the baseline comparison, use the same test fixture
+(`crates/flower-engine/tests/sql_pagination.rs`) on `46ab8ce`. The sparse
+test prints its observed counts before checking the improved bound.

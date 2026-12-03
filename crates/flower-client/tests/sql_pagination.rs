@@ -757,3 +757,134 @@ async fn cancellation_inside_row_decoding_retires_unary_and_watch_results() {
         PageState::Closed
     ));
 }
+
+#[tokio::test(start_paused = true)]
+async fn interrupted_polls_preserve_connection_timeout_backoff_and_the_last_byte_deadline() {
+    use std::{sync::Arc, time::Duration};
+    let (fresh, bytes) = MockReply::event_stream(&frame(fixture()["page1"].clone(), 1));
+    let mock = MockTransport::scripted([
+        MockReply::hang(),
+        MockReply::overloaded(Some(450)),
+        fresh,
+        MockReply::hang(),
+    ]);
+    let query = mock
+        .client()
+        .sql_pages::<Value>("d", "m", "f", &())
+        .unwrap();
+    let owners = Arc::strong_count(&mock);
+    let mut watch = query
+        .watch(
+            2,
+            1,
+            WatchOptions {
+                timeout: Some(Duration::from_millis(330)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(matches!(watch.next().await, PageState::Synchronizing));
+    // The UI can select a periodic event without abandoning its desired page.
+    async fn poll_in_slices(
+        view: &mut flower_client::pagination::PageWatch<Value>,
+        slice: Duration,
+        slices: usize,
+    ) -> PageState<Value> {
+        for _ in 0..slices {
+            if let Ok(state) = tokio::time::timeout(slice, view.next()).await {
+                return state;
+            }
+        }
+        panic!("the page watch stopped making progress");
+    }
+    let start = tokio::time::Instant::now();
+    let slice = Duration::from_millis(100);
+    assert!(
+        matches!(poll_in_slices(&mut watch, slice, 4).await, PageState::Offline(err) if err.is_timeout())
+    );
+    assert!(start.elapsed() >= Duration::from_millis(330));
+    assert_eq!(mock.requests().len(), 1);
+    assert!(
+        matches!(poll_in_slices(&mut watch, slice, 4).await, PageState::Offline(err) if err.code() == Some("overloaded"))
+    );
+    let refused = tokio::time::Instant::now();
+    assert!(matches!(
+        poll_in_slices(&mut watch, slice, 6).await,
+        PageState::Live(_)
+    ));
+    assert!(refused.elapsed() >= Duration::from_millis(450));
+    assert_eq!(mock.requests().len(), 3);
+
+    let quiet = Duration::from_secs(20);
+    assert!(tokio::time::timeout(quiet, watch.next()).await.is_err());
+    bytes.push(": heartbeat\n\n");
+    assert!(tokio::time::timeout(quiet, watch.next()).await.is_err());
+    bytes.push("");
+    let silence = tokio::time::Instant::now();
+    assert!(
+        matches!(poll_in_slices(&mut watch, quiet, 2).await, PageState::Offline(err) if err.is_timeout())
+    );
+    assert!((Duration::from_secs(24)..Duration::from_secs(26)).contains(&silence.elapsed()));
+    assert!(!bytes.open());
+
+    watch.go_to(2).unwrap();
+    assert!(matches!(watch.next().await, PageState::Synchronizing));
+    assert!(tokio::time::timeout(slice, watch.next()).await.is_err());
+    drop(watch);
+    assert_eq!(
+        Arc::strong_count(&mock),
+        owners,
+        "dropping the watch releases its pending transport"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn navigation_retires_pending_headers_and_repeated_gaps_keep_the_fallback() {
+    use std::time::Duration;
+    let (fresh, stream) = MockReply::event_stream(&frame(fixture()["page2"].clone(), 1));
+    let bad_base = "event: patch\ndata: {\"id\":5,\"base\":4,\"revision\":21,\"patch\":[]}\n\n";
+    let mock = MockTransport::scripted([
+        MockReply::hang(),
+        MockReply::events(bad_base),
+        MockReply::events(bad_base),
+        MockReply::events(bad_base),
+        fresh,
+    ]);
+    let query = mock
+        .client()
+        .sql_pages::<Value>("d", "m", "f", &())
+        .unwrap();
+    let mut watch = query.watch(2, 1, WatchOptions::default()).unwrap();
+    assert!(matches!(watch.next().await, PageState::Synchronizing));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(10), watch.next())
+            .await
+            .is_err()
+    );
+    watch.go_to(2).unwrap();
+    assert!(matches!(watch.next().await, PageState::Synchronizing));
+    for _ in 0..3 {
+        assert!(matches!(watch.next().await, PageState::Synchronizing));
+    }
+    let PageState::Live(current) = watch.next().await else {
+        panic!("expected a full page after the gaps")
+    };
+    assert_eq!(current.window.page, 2);
+    let requests: Vec<_> = mock
+        .requests()
+        .into_iter()
+        .map(|request| {
+            let json = request.json();
+            (
+                json["page"].as_u64().unwrap(),
+                json["deltas"].as_bool().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        requests,
+        [(1, true), (2, true), (2, true), (2, true), (2, false)]
+    );
+    watch.cancel();
+    assert!(!stream.open());
+}

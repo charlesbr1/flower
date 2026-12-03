@@ -29,7 +29,8 @@ credential. It accepts the following commands while both tabs are open.
 | Type `revoke` | Access lost, rows and totals cleared | Same parcel |
 
 Select another page directly, use the four navigation buttons, or change page
-size to restart at page one. After `insert`, Alice stays on 8 of 9 until she
+size to restart at page one. An incomplete size edit keeps the current size
+and leaves page navigation available. After `insert`, Alice stays on 8 of 9 until she
 navigates again. A live revision dates the rows and controls on screen. Silent
 commits leave that label unchanged. The screen clears its rows and counters
 while reconnecting or after access loss. A retryable `page_resync` opens a
@@ -108,9 +109,11 @@ cargo test --locked -p flower-engine --test sql_pagination
 The storage exercise seeds an ordinary index, backfills the ranked version
 while the dispatcher writes, kills the member after a partial advance and
 checks that the remaining scan resumes at the durable position. Deleting the
-last scanned row between steps still leaves a one-record step bounded to one. It verifies
-that the plan becomes available only at activation, crosses a gap in the
-volatile journal, takes a backup and checks the restored rank and history.
+last scanned row between steps still leaves a one-record step bounded to one.
+The test verifies activation, a gap in the volatile journal, backup restoration
+and history changes. It also disables the index, reuses its name after partial
+collection, cancels and restarts a rebuild under writes and checks the rebuilt
+window against ordinary SQL.
 To exercise an existing PR 17 store, set `FLOWER_BASE_CLI` to that version's
 release CLI and `FLOWER_UNRANKED_WASM` to the unranked fixture. Set
 `FLOWER_STAGING_CLI` to a 0x5716 CLI to exercise an upgrade while the ranked

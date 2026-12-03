@@ -101,8 +101,11 @@ read, then caps it by the global SQL LIMIT before clamping the page. It subtract
 rank, then reads the requested window. For a same-direction sequential call,
 `RankedRead::seek` starts at the exclusive key without reading the partition
 total. An exact range can establish that more keys exist from remaining leaf
-entries or sibling subtrees. For a residual predicate the seek consumes
-candidates from the current leaf before descending again. A mixed-direction
+entries or sibling subtrees. For a residual predicate, the seek keeps the
+remaining child iterators for the current descent and reads each visited node
+once. Child addresses grow by at least one byte, so the stack depth is bounded
+by the 512-byte key limit. Only the current leaf and pending branch frames
+survive between batches of one short read. The next request starts a new seek. A mixed-direction
 sequential call uses the partition count internally to locate the boundary
 and may need several ordered windows if matches are sparse. Sequential
 responses expose no total.
@@ -116,8 +119,8 @@ those candidates again. Candidate records, ordered keys, primary keys and
 index-node bytes count against their respective work and byte budgets during
 this proof. If a budget expires before the outcome is known, the call
 returns a failure without delivering the filled page. The 103-parcel fixture
-examines 86 candidates for a one-row residual page. Consuming the leaf
-reduces counted-node reads from 117 to 17 on that input.
+examines 86 candidates for a one-row residual page. The per-candidate seek
+read 117 counted nodes, a seek per leaf read 17, and the branch stack reads 7.
 [Operation counts and reproduction](../../crates/flower-bench/pagination/storage.md#residual-continuation-costs)
 
 ## Backfill and compatibility
@@ -211,8 +214,14 @@ dependency on the companion's partition for membership, rank and total, plus
 record dependencies for the candidates read. This covers a visible field
 edit with no index movement and an off-screen move that displaces the
 window. Hook and guest reads contribute their own dependencies. Sequential
-reads conservatively observe the whole collection as well as examined
-records. History and revision in the watch envelope apply to the entire
+SQL reads record one dependency on the entire source collection. The patch
+journal reports every write to a record in that collection, including payload
+edits and mutations outside the returned window. A per-row dependency would
+duplicate that coverage and could exhaust the 4,096-edge certificate limit.
+In the export regression, the first visible row and its lookahead require
+4,098 candidates. The certificate contains two dependencies, one for the SQL
+collection and one for the application’s pause setting. A write to another
+setting leaves the certificate valid. History and revision in the watch envelope apply to the entire
 model, including its count and navigation state. An unchanged model emits no
 revision-only notification.
 [Read barrier](../../crates/flower-cluster/src/node/reads.rs) · [Watch hub](../../crates/flower-server/src/watch.rs) ·

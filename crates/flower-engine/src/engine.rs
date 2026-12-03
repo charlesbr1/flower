@@ -1623,7 +1623,7 @@ impl ReadView {
         proof: crate::session::PageProof,
     ) -> HostResult<(Authorized, Certificate)> {
         let timestamp = options.timestamp_ms.unwrap_or_else(now_ms);
-        authorize_certified(
+        let (decision, certificate) = authorize_certified(
             None,
             &self.read,
             &self.catalog.env(db),
@@ -1633,7 +1633,21 @@ impl ReadView {
             args,
             &options.presented(timestamp),
             proof,
-        )
+        )?;
+        self.check_page_keys(certificate.reads_keys())?;
+        Ok((decision, certificate))
+    }
+
+    /// A managed key is published outside the database transaction. A live
+    /// page that consulted one needs a settled catalog spanning its read view.
+    pub fn check_page_keys(&self, reads_keys: bool) -> HostResult<()> {
+        if reads_keys && !self.shared.keys.settled(self.mark.keys) {
+            return Err(flower_sdk::fail(
+                "page_resync",
+                "the key catalog changed during the page read; reopen the page",
+            ));
+        }
+        Ok(())
     }
 
     /// Evaluate a query as `authorized`, a decision made on this view,
@@ -1796,7 +1810,7 @@ impl ReadView {
             &|| self.shared.current(&self.catalog) && self.shared.keys.settled(self.mark.keys),
         );
         if proof == crate::session::PageProof::Export
-            && (session.time_polled() || session.read_volatile())
+            && (session.time_polled() || session.read_volatile() || session.read_managed_keys)
         {
             return Err(flower_sdk::fail(
                 "SQL_PAGE_UNSUPPORTED",
@@ -1804,6 +1818,9 @@ impl ReadView {
             )
             .into());
         }
+        self.check_page_keys(
+            session.read_managed_keys || result.as_ref().is_ok_and(|(_, cert)| cert.reads_keys()),
+        )?;
         let (value, cert) = result.map_err(|failure| match &session.page_result {
             Some(Err(host)) if host == &failure => crate::pagination::SqlPageError::Host(failure),
             _ => crate::pagination::SqlPageError::Application(failure),

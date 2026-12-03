@@ -409,6 +409,7 @@ export interface ExportAttempt<T> {
 
 export interface ExportOptions<T> {
   pageSize: number;
+  /** If opening fails, the SDK aborts this attempt signal so partial resources can be released. */
   begin(signal: AbortSignal): Promise<ExportAttempt<T>>;
   maxAttempts?: number;
   signal?: AbortSignal;
@@ -452,9 +453,10 @@ export async function exportPages<T, E>(
     verify();
     const staging = new AbortController();
     const sinkSignal = AbortSignal.any([signal, staging.signal]);
-    const sink = await begin.call(options, sinkSignal);
+    let sink: ExportAttempt<T> | undefined;
     let published = false;
     try {
+      sink = await begin.call(options, sinkSignal);
       let cursor: string | null = null;
       let opened: PageVersion | undefined;
       let retries = 0;
@@ -508,8 +510,14 @@ export async function exportPages<T, E>(
       }
     } finally {
       if (!published) {
+        // begin may have acquired resources before failing to return a handle.
         staging.abort();
-        await sink.discard();
+        try {
+          await sink?.discard();
+        } finally {
+          // A destination can retire its account while opening, writing or discarding.
+          verify();
+        }
       }
     }
     await pause(Math.min(2_000, 100 * 2 ** (attempt - 1)));

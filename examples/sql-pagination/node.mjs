@@ -60,7 +60,8 @@ export async function provision({
     }
   };
   try {
-    let wasm = initialWasm || process.env.FLOWER_TEST_WASM;
+    let wasm =
+      initialWasm || (ranked ? process.env.FLOWER_TEST_WASM : process.env.FLOWER_UNRANKED_WASM);
     if (!wasm) {
       run([
         "build",
@@ -164,10 +165,12 @@ export async function provision({
         body: JSON.stringify({ db: "dispatch", module: "parcels", ...body }),
         signal: AbortSignal.timeout(15000),
       });
+      const bytes = Buffer.from(await response.arrayBuffer());
       return {
         status: response.status,
-        data: await response.json(),
+        data: JSON.parse(bytes.toString("utf8")),
         headers: response.headers,
+        bodyBytes: bytes.length,
       };
     }
     async function mutate(name, args) {
@@ -242,6 +245,7 @@ export async function provision({
     };
     return {
       data,
+      wasm,
       get endpoint() {
         return endpoint;
       },

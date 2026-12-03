@@ -338,6 +338,76 @@ impl SeekLength {
     }
 }
 
+/// Position within one pinned read. Each frame keeps one branch prefix and
+/// its remaining children. Strictly growing prefixes bound depth by KEY_BYTES.
+pub(crate) struct KeySeek<'a> {
+    after: Option<&'a [u8]>,
+    descending: bool,
+    root: bool,
+    branches: Vec<PendingBranch>,
+    leaf: std::vec::IntoIter<Entry>,
+}
+
+struct PendingBranch {
+    prefix: Vec<u8>,
+    children: std::vec::IntoIter<(u8, u64)>,
+}
+
+impl<'a> KeySeek<'a> {
+    pub fn new(after: Option<&'a [u8]>, descending: bool) -> Self {
+        Self {
+            after,
+            descending,
+            root: true,
+            branches: Vec::new(),
+            leaf: Vec::new().into_iter(),
+        }
+    }
+
+    fn next_path(&mut self) -> Option<Vec<u8>> {
+        if std::mem::take(&mut self.root) {
+            return Some(Vec::new());
+        }
+        let PendingBranch { prefix, children } = self.branches.last_mut()?;
+        let (byte, _) = if self.descending {
+            children.next_back()
+        } else {
+            children.next()
+        }?;
+        let path = child(prefix, byte);
+        if children.len() == 0 {
+            self.branches.pop();
+        }
+        Some(path)
+    }
+
+    fn branch(&mut self, prefix: Vec<u8>, mut children: Children, bound: Option<&[u8]>) {
+        if let Some(key) = bound {
+            if let Some(suffix) = key.strip_prefix(prefix.as_slice()) {
+                if let Some(next) = suffix.first() {
+                    if self.descending {
+                        children.truncate(children.partition_point(|(byte, _)| byte <= next));
+                    } else {
+                        children.drain(..children.partition_point(|(byte, _)| byte < next));
+                    }
+                } else if self.descending {
+                    return;
+                }
+            } else if (self.descending && prefix.as_slice() > key)
+                || (!self.descending && prefix.as_slice() < key)
+            {
+                return;
+            }
+        }
+        if !children.is_empty() {
+            self.branches.push(PendingBranch {
+                prefix,
+                children: children.into_iter(),
+            });
+        }
+    }
+}
+
 pub(crate) struct RankedRead {
     table: redb::ReadOnlyTable<&'static [u8], &'static [u8]>,
     scope: Vec<u8>,
@@ -553,80 +623,42 @@ impl RankedRead {
         }
         Ok(rows)
     }
-    /// Seek directly to an exclusive total key. All subtrees before that key
-    /// are skipped; a same-direction sequential traversal needs no rank/count.
+    /// Advance in physical order. The first call seeks the exclusive key.
+    /// Later batches in this read reuse the remaining branch iterators.
     pub fn seek(
         &mut self,
-        after: Option<&[u8]>,
+        cursor: &mut KeySeek<'_>,
         length: SeekLength,
-        descending: bool,
     ) -> Result<(Vec<Entry>, bool)> {
-        let mut out = Vec::with_capacity(length.limit());
-        let more = self.collect_after(&[], after, length, descending, &mut out)?;
-        Ok((out, more))
-    }
-    fn collect_after(
-        &mut self,
-        path: &[u8],
-        after: Option<&[u8]>,
-        length: SeekLength,
-        descending: bool,
-        out: &mut Vec<Entry>,
-    ) -> Result<bool> {
-        match self.load(path)? {
-            Node::Leaf(rows) => {
-                let left = length.limit() - out.len();
-                if descending {
-                    let end = after.map_or(rows.len(), |key| {
-                        rows.partition_point(|(k, _)| k.as_slice() < key)
-                    });
-                    out.extend(rows.into_iter().take(end).rev().take(left));
-                    Ok(end > left)
-                } else {
-                    let start =
-                        after.map_or(0, |key| rows.partition_point(|(k, _)| k.as_slice() <= key));
-                    let more = rows.len() - start > left;
-                    out.extend(rows.into_iter().skip(start).take(left));
-                    Ok(more)
+        let limit = length.limit();
+        let mut out = Vec::with_capacity(limit);
+        loop {
+            if !cursor.leaf.as_slice().is_empty() {
+                out.extend(cursor.leaf.by_ref().take(limit - out.len()));
+                if out.len() == limit || matches!(length, SeekLength::Leaf(_)) {
+                    return Ok((
+                        out,
+                        !cursor.leaf.as_slice().is_empty() || !cursor.branches.is_empty(),
+                    ));
                 }
             }
-            Node::Branch { prefix, children } => {
-                let mut start = 0;
-                let mut end = children.len();
-                let mut boundary = None;
-                if let Some(key) = after {
-                    if key.starts_with(&prefix) {
-                        if let Some(&next) = key.get(prefix.len()) {
-                            boundary = Some(next);
-                            if descending {
-                                end = children.partition_point(|(b, _)| *b <= next);
-                            } else {
-                                start = children.partition_point(|(b, _)| *b < next);
-                            }
-                        } else if descending {
-                            return Ok(false);
+            let Some(path) = cursor.next_path() else {
+                return Ok((out, false));
+            };
+            let bound = cursor.after.filter(|key| key.starts_with(&path));
+            match self.load(&path)? {
+                Node::Branch { prefix, children } => cursor.branch(prefix, children, bound),
+                Node::Leaf(mut rows) => {
+                    if cursor.descending {
+                        if let Some(key) = bound {
+                            rows.truncate(rows.partition_point(|(k, _)| k.as_slice() < key));
                         }
-                    } else if (descending && prefix.as_slice() > key)
-                        || (!descending && prefix.as_slice() < key)
-                    {
-                        return Ok(false);
+                        rows.reverse();
+                    } else if let Some(key) = bound {
+                        rows.drain(..rows.partition_point(|(k, _)| k.as_slice() <= key));
                     }
+                    cursor.leaf = rows.into_iter();
                 }
-                for n in 0..end - start {
-                    let i = if descending { end - 1 - n } else { start + n };
-                    let b = children[i].0;
-                    let bound = if boundary == Some(b) { after } else { None };
-                    let more =
-                        self.collect_after(&child(&prefix, b), bound, length, descending, out)?;
-                    if more
-                        || out.len() == length.limit()
-                        || (matches!(length, SeekLength::Leaf(_)) && !out.is_empty())
-                    {
-                        // Every remaining child is strictly beyond the bound.
-                        return Ok(more || n + 1 < end - start);
-                    }
-                }
-                Ok(false)
             }
         }
     }

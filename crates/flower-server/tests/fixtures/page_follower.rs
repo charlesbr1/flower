@@ -55,6 +55,11 @@ fn gated(ctx: &mut QueryCtx<'_, '_>) -> Result<Vec<Item>> {
     Ok(rows)
 }
 
+#[query(http, consistency = replica_local)]
+fn ordinary(ctx: &mut QueryCtx<'_, '_>) -> Result<Vec<Item>> {
+    ORDER.run(ctx, &())
+}
+
 #[query(http)]
 fn stable(ctx: &mut QueryCtx<'_, '_>) -> Result<Vec<Item>> {
     ORDER.page(ctx, &())
@@ -84,7 +89,16 @@ fn put(ctx: &mut MutationCtx<'_, '_>, id: String, priority: u32, label: String) 
     Items::set(ctx, &id, &Item { priority, label })
 }
 
-static APP: App = App::new(&[&Items, &ORDER, &WINDOW, &STABLE, &EXPORT_RULE, &TIMED, &PUT]);
+static APP: App = App::new(&[
+    &Items,
+    &ORDER,
+    &WINDOW,
+    &ORDINARY,
+    &STABLE,
+    &EXPORT_RULE,
+    &TIMED,
+    &PUT,
+]);
 
 #[query(http)]
 fn clocked(ctx: &mut QueryCtx<'_, '_>, hint: bool) -> Result<Vec<Item>> {
@@ -520,6 +534,31 @@ async fn cursor_failures_keep_their_origin_across_http() {
             "mode":mode, "page_size":1, "cursor":cursor
         }))
     };
+    // A caller asking for a causal log position must not receive an
+    // unacknowledged lower bound as a successful read or stream.
+    let floor = node
+        .read_token(b"db", 0, 0)
+        .await
+        .unwrap()
+        .unwrap()
+        .encode()
+        .unwrap();
+    for endpoint in ["page", "watch-page"] {
+        let response = http
+            .post(format!("{base}/v1/{endpoint}"))
+            .header(flower_protocol::AT_LEAST_HEADER, &floor)
+            .json(&json!({"db":"db","module":"app","name":"stable","args":{},
+                "mode":"numbered","page_size":25,"page":1}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 400);
+        let error = response.json::<Json>().await.unwrap();
+        assert_eq!(error["code"], "bad_request");
+        assert_eq!(error["problem"]["origin"], "protocol");
+        assert_eq!(error["problem"]["execution"], "not_started");
+        assert_eq!(error["problem"]["retryable"], false);
+    }
     for code in [
         "cursor_restart",
         "cursor_expired",
@@ -813,4 +852,44 @@ async fn registration_rejects_an_opening_snapshot_with_already_invalidated_acces
     assert!(refusal.get("rows").is_none());
     let fresh = watch("gated", "with-grant").send().await.unwrap();
     assert_eq!(fresh.status(), 403);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ordinary_local_reauthorization_survives_a_paginated_neighbors_lost_fence() {
+    let cluster =
+        Cluster::start_with_reauthorization(Arc::new(Factory), 3, Some(Duration::from_millis(60)))
+            .await;
+    let leader = cluster.leader().await;
+    let follower = cluster.follower().await;
+    let serving = &cluster.nodes[leader];
+    serving.establish_incarnation().await.unwrap();
+    let manifest = NativeRuntime::new(&APP).manifest().unwrap();
+    serving
+        .deploy(b"db", "app", [72; 32], b"", &manifest)
+        .await
+        .unwrap();
+    let http = reqwest::Client::new();
+    let base = &cluster.bases[follower];
+    let mut page = open(watch(&http, base, 1)).await;
+    assert_eq!(page.frame().await.0, "snapshot");
+    let mut ordinary = open(http.post(format!("{base}/v1/watch")).json(&json!({
+        "db":"db", "module":"app", "name":"ordinary", "args":{}
+    })))
+    .await;
+    assert_eq!(ordinary.frame().await.1["value"], json!([]));
+    let cut = cluster.nodes[follower].id();
+    for peer in cluster.nodes.iter().map(|n| n.id()).filter(|id| *id != cut) {
+        cluster.registry.block(cut, peer);
+        cluster.registry.block(peer, cut);
+    }
+    let (kind, refusal) = page.frame().await;
+    assert_eq!(kind, "error", "{refusal}");
+    assert_eq!(refusal["problem"]["status"], 503);
+    cluster.registry.heal();
+    let leader = cluster.leader().await;
+    let revision = write(&http, &cluster.bases[leader], "a", 0, "still connected").await;
+    let (kind, update) = ordinary.frame().await;
+    assert_eq!(kind, "snapshot", "{update}");
+    assert_eq!(update["revision"], revision);
+    assert_eq!(update["value"][0]["label"], "still connected");
 }

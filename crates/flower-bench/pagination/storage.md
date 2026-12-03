@@ -110,11 +110,12 @@ requires examining 86 candidates in this data set.
 | Reader | Candidate records examined | Counted index nodes read |
 | --- | ---: | ---: |
 | `46ab8ce` | 86 | 117 |
-| Residual scan by leaf | 86 | 17 |
+| Seek from the root for each leaf (`1bea509`) | 86 | 17 |
+| One branch stack per read | 86 | 7 |
 
-The second run read 7,021 bytes of counted index keys and node payloads.
-A same-direction residual scan examines the entries in each decoded leaf
-before seeking again. A proven exact range can report whether more entries
+The last two runs read 7,021 and 3,724 bytes of counted index keys and
+node payloads respectively. A same-direction residual scan consumes successive
+leaves from one traversal. A proven exact range can report whether more entries
 exist from its remaining leaf entries and sibling subtrees. Mixed-direction
 residual scans still use rank windows and may exhaust their read or
 candidate budget when matches are far apart. An exhausted budget returns
@@ -126,13 +127,20 @@ keys. Both keys are projected twice. With page size one, a 3,800-byte
 budget and 100,000 work units, both pages are delivered. The existence
 check evaluates visibility and the predicate without projecting the next
 row. The byte limit and expression-work limit are independently enforced.
-These are deterministic operation counts and return values. The timed
-storage comparisons above measure a different workload.
+In a second sparse range, 4,352 parcels have distinct priorities. The first
+17-row page examines 4,114 records in each direction, including one visible
+lookahead. Ascending order reads 3,237 nodes and 314,807 node bytes. Descending
+order reads 3,398 nodes and 321,238 node bytes. In each direction all 256
+exported rows match one ordinary SELECT on the same pinned snapshot, including
+order and field redaction. These are deterministic operation counts and return
+values. The timed storage comparisons above measure a different workload.
 
 ```sh
 cargo test --locked -p flower-engine --test sql_pagination sparse_continuation -- --nocapture
 cargo test --locked -p flower-engine --test sql_pagination residual_lookahead
 cargo test --locked -p flower-engine --test sql_pagination a_mixed_order_candidate_limit
+cargo test --locked -p flower-engine --test sql_pagination sparse_sorted_ranges -- --nocapture
+cargo test --locked -p flower-engine --test sql_pagination residual_export_keeps_collection_proof
 ```
 
 For the baseline comparison, use the same test fixture

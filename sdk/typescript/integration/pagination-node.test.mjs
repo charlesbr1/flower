@@ -228,6 +228,10 @@ test(
     await size.blur();
     await alice.locator("#connect").click();
     assert.equal(await size.evaluate((input) => input.validity.valueMissing), true);
+    // An unfinished resize must not block a jump in the currently shown size.
+    await alice.locator("#page").fill("3");
+    await alice.locator("#go").click();
+    await until(alice, 3, 201, rev);
     await size.fill("25");
     await size.blur();
     await until(alice, 1, 201, rev);

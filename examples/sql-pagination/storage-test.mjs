@@ -62,13 +62,9 @@ try {
       assert.equal(data.rows, undefined);
       assert.equal(data.total, undefined);
     };
-    await deployment(
-      "stage",
-      "--wasm",
-      ranked,
-      "--manifest",
-      ranked.replace(/\.wasm$/, ".manifest.json"),
-    );
+    const stage = (wasm) =>
+      deployment("stage", "--wasm", wasm, "--manifest", wasm.replace(/\.wasm$/, ".manifest.json"));
+    await stage(ranked);
     assert.match(await advance(17), /scanned=17\b/);
     if (stagingCli) {
       const cursor = await deployment("status");
@@ -142,8 +138,42 @@ try {
       cursor: atCut.data.cursor,
     });
     assert.equal(stale.data.code, "cursor_restart");
+    const beforeRetirement = await n.call("page", sequential);
+    assert.ok(beforeRetirement.data.cursor);
+    assert.match(await stage(n.wasm), /ready=true/);
+    await deployment("activate");
+    await inactive();
+    assert.match(await deployment("collect", "--max-keys", "1"), /collected=1\b/);
+
+    // Reuse the retired companion name while its old tree is only partly
+    // collected, then cancel a partially rebuilt tree and reuse it again.
+    const early = fixtureParcel(1000);
+    early.parcel.priority = 0;
+    await n.update([early]);
+    await stage(ranked);
+    assert.match(await advance(7), /scanned=7\b/);
+    await deployment("cancel");
+    await inactive();
+    const removed = fixtureParcel(970);
+    await n.update([{ id: removed.id, parcel: null }, fixtureParcel(1200)]);
+    await n.restart();
+    await stage(ranked);
+    let ready = false;
+    for (let step = 0; step < 20 && !ready; step++) {
+      ready = /ready=true/.test(await advance(83));
+    }
+    assert.ok(ready, "rebuilt rank becomes ready");
+    await deployment("activate");
+    const rebuilt = await window();
+    assert.notDeepEqual(rebuilt.rows, original.rows);
+    const obsolete = await n.call("page", {
+      ...sequential,
+      cursor: beforeRetirement.data.cursor,
+    });
+    assert.equal(obsolete.data.code, "cursor_restart");
+    assert.equal(obsolete.data.rows, undefined);
     console.log(
-      "Verified interrupted live backfill, durable resume, activation, backup restoration and old-history refusal.",
+      "Verified interrupted live backfill, durable resume, activation, backup restoration, retired rank reuse and obsolete-cursor refusal.",
     );
   } finally {
     await n.close();

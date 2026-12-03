@@ -478,6 +478,8 @@ struct Subscriber {
     id: u64,
     tx: mpsc::Sender<HubMessage>,
     terminal: Option<oneshot::Sender<HubMessage>>,
+    /// Latest validity of this subscriber's grant, also checked at transport handoff.
+    grant_until: Option<Arc<AtomicU64>>,
     /// Credentials and asserted principal, presented on every
     /// reauthorization: standing options, shared by every round.
     options: Arc<CallOptions>,
@@ -543,11 +545,37 @@ pub(crate) struct DeliveryStream {
     registration: Option<PageRegistration>,
     receiver: mpsc::Receiver<HubMessage>,
     terminal: Option<oneshot::Receiver<HubMessage>>,
+    grant_until: Option<Arc<AtomicU64>>,
     first: Option<HubMessage>,
     _charge: Option<Arc<Charge>>,
 }
 
 impl DeliveryStream {
+    fn end(&mut self) {
+        self.first = None;
+        self.terminal = None;
+        self.receiver.close();
+        while self.receiver.try_recv().is_ok() {}
+        self.registration.take();
+    }
+
+    fn grant_expired(&self) -> bool {
+        self.grant_until.as_ref().is_some_and(|until| {
+            let at = until.load(Ordering::Acquire);
+            at != u64::MAX && now_ms() >= at
+        })
+    }
+
+    fn renew_grant() -> HubMessage {
+        HubMessage::Error {
+            origin: None,
+            status: 503,
+            code: PAGE_RESYNC.into(),
+            message: "page authorization is due for renewal; reopen the page".into(),
+            details: None,
+        }
+    }
+
     pub(crate) fn with_initial(mut self, event: HubEvent) -> Self {
         self.first = Some(HubMessage::Snapshot(event));
         self
@@ -567,9 +595,14 @@ impl futures_util::Stream for DeliveryStream {
             if let Ok(error) = signal {
                 // A page whose revocation or loss of authority is already known
                 // must not flush older frames still waiting in this process.
-                self.first = None;
-                self.receiver.close();
-                while self.receiver.try_recv().is_ok() {}
+                let error = if self.grant_expired()
+                    && matches!(error, HubMessage::Error { status: 422, .. })
+                {
+                    Self::renew_grant()
+                } else {
+                    error
+                };
+                self.end();
                 return std::task::Poll::Ready(Some(error));
             }
         }
@@ -577,6 +610,10 @@ impl futures_util::Stream for DeliveryStream {
             Some(first) => std::task::Poll::Ready(Some(first)),
             None => self.receiver.poll_recv(cx),
         };
+        if matches!(next, std::task::Poll::Ready(Some(_))) && self.grant_expired() {
+            self.end();
+            return std::task::Poll::Ready(Some(Self::renew_grant()));
+        }
         if let std::task::Poll::Ready(Some(HubMessage::Snapshot(event))) = &next
             && event.clamped
         {
@@ -731,14 +768,15 @@ impl Entry {
                 report(subscriber.id, Delivery::Unchanged, 0);
                 return true;
             }
-            if subscriber.last.clamped {
-                // A slow transport still holds the old effective page. If its
-                // result or history changes before handoff, discard it and reopen.
+            if subscriber.last.clamped || (history_changed && subscriber.terminal.is_some()) {
+                // The old baseline may still be in the first frame or a queued
+                // patch. Retire that queue before a page from a new history is
+                // delivered, or if a pending contraction became obsolete.
                 subscriber.end(HubMessage::Error {
                     origin: None,
                     status: 503,
                     code: PAGE_RESYNC.into(),
-                    message: "the pending page changed; reopen the page".into(),
+                    message: "the page baseline changed; reopen the page".into(),
                     details: None,
                 });
                 report(subscriber.id, Delivery::Ended, 0);
@@ -946,6 +984,10 @@ fn delta(previous: &HubEvent, next: &[u8]) -> Option<Delta> {
 }
 
 impl Round {
+    fn needs_fence(&self) -> bool {
+        self.mode == Mode::Evaluate || self.key.window.is_some()
+    }
+
     /// Capture one round under the entry lock. Snapshot-only and access-only
     /// rounds release the prior value as soon as the hub advances.
     fn new(mode: Mode, key: &QueryKey, entry: &Entry) -> Self {
@@ -1086,6 +1128,16 @@ impl Round {
                 })
             })
             .transpose();
+        if self.key.window.is_some() {
+            for verdict in verdicts.values_mut() {
+                if let Verdict::Keep(access) = verdict
+                    && let Err(failure) = view.check_page_keys(access.certificate.reads_keys())
+                {
+                    *verdict =
+                        Verdict::End(HubMessage::problem(&failed(failure), error_limit, true));
+                }
+            }
+        }
         let evaluation = match result {
             Ok(evaluation) => evaluation,
             Err(error) => {
@@ -1534,12 +1586,16 @@ impl Hub {
                 };
                 let (authorized, access) =
                     authorize(&view, &db, &module, &name, &args, &options).map_err(failed)?;
+                let result = evaluate(&view, &db, &authorized, &args, &options, window);
+                if window.is_some() {
+                    view.check_page_keys(access.reads_keys()).map_err(failed)?;
+                }
                 let Rendered {
                     value,
                     certificate,
                     clamped,
                     binding,
-                } = evaluate(&view, &db, &authorized, &args, &options, window)?;
+                } = result?;
                 Ok(Some(First {
                     binding,
                     clamped,
@@ -1683,10 +1739,16 @@ impl Hub {
             SUBSCRIBER_BUFFER
         });
         let (terminal, signal) = window.map(|_| oneshot::channel()).unzip();
+        let grant_until = window.map(|_| {
+            Arc::new(AtomicU64::new(
+                access.due_ms(Some(self.reauthorize)).unwrap_or(u64::MAX),
+            ))
+        });
         let mut rx = DeliveryStream {
             registration: None,
             receiver: rx,
             terminal: signal,
+            grant_until: grant_until.clone(),
             first: None,
             _charge: window.map(|_| charge.clone()),
         };
@@ -1775,6 +1837,7 @@ impl Hub {
                 id,
                 tx,
                 terminal,
+                grant_until,
                 options: standing,
                 authorized_at: event.revision,
                 authorized_incarnation: incarnation,
@@ -2034,13 +2097,11 @@ impl Hub {
     }
 
     /// Refresh the entries `select` picks, each in the mode it picks. One
-    /// fresh-read barrier covers the batch when any round evaluates; an
-    /// evaluating round reauthorizes its subscribers and evaluates on one
-    /// view. Reauthorizing rounds read this member's own state with no
-    /// fresh-read proof: a revocation that committed is applied here once it
-    /// arrives, and a member cut off from its leader keeps the watches of
-    /// unbounded queries rather than ending them for want of a proof. Rounds
-    /// run in parallel on the reader, outside the entry table's lock.
+    /// fresh-read barrier covers all evaluations and numbered reauthorizations.
+    /// An evaluation reauthorizes its subscribers and reads the query on one
+    /// view. Ordinary access-only rounds install this member's own decisions
+    /// before the barrier, including revocations already applied here. Rounds
+    /// in each batch run in parallel outside the entry table's lock.
     async fn refresh_where(&self, select: impl Fn(&QueryKey, &Entry) -> Option<Mode>) {
         self.refresh_woken(select, None).await;
     }
@@ -2056,9 +2117,9 @@ impl Hub {
         let mut deliveries = wake
             .filter(|_| telemetry::enabled())
             .map(|wake| Deliveries::new(self.node.observer().clone(), wake));
-        let (rounds, next_subscriber) = {
+        let (fenced, local, next_subscriber) = {
             let entries = self.entries.lock().await;
-            let rounds: Vec<Round> = entries
+            let (fenced, local): (Vec<_>, Vec<_>) = entries
                 .iter()
                 .filter_map(|(key, entry)| {
                     let mode = select(key, entry)?;
@@ -2069,50 +2130,53 @@ impl Hub {
                     }
                     Some(Round::new(mode, key, entry))
                 })
-                .collect();
-            (rounds, self.next_id.load(Ordering::Relaxed))
+                .partition(Round::needs_fence);
+            (fenced, local, self.next_id.load(Ordering::Relaxed))
         };
-        if rounds.is_empty() {
-            return;
+        if !local.is_empty() {
+            // Install locally decided revocations before waiting for a neighbor's
+            // quorum or follower read fence. Both batches keep the same cutoff.
+            self.refresh_batch(local, next_subscriber, &mut deliveries, Ok(()))
+                .await;
         }
-        let barrier = if rounds
-            .iter()
-            .any(|round| round.mode == Mode::Evaluate || round.key.window.is_some())
-        {
-            self.node.read_barrier().await
-        } else {
-            Ok(())
-        };
-        let results: Vec<(QueryKey, Result<Refreshed, NodeError>)> = match barrier {
-            Err(error) => rounds
-                .into_iter()
-                .map(|round| (round.key, Err(error.clone())))
-                .collect(),
-            Ok(()) => {
-                let mut evaluations = tokio::task::JoinSet::new();
-                for round in rounds {
-                    let node = self.node.clone();
-                    let key = round.key.clone();
-                    let span = deliveries
-                        .as_ref()
-                        .map_or_else(tracing::Span::none, |deliveries| deliveries.round(&key));
-                    evaluations
-                        .spawn(async move { (key, round.refresh(&node).await) }.instrument(span));
-                }
-                let mut results = Vec::with_capacity(evaluations.len());
-                while let Some(evaluated) = evaluations.join_next().await {
-                    match evaluated {
-                        Ok(result) => results.push(result),
-                        Err(error) => {
-                            let error = NodeError::Fatal(format!("refresh failed: {error}"));
-                            self.fail_all(&error).await;
-                            return;
-                        }
-                    }
-                }
-                results
+        if !fenced.is_empty() {
+            let barrier = self.node.read_barrier().await;
+            self.refresh_batch(fenced, next_subscriber, &mut deliveries, barrier)
+                .await;
+        }
+    }
+
+    async fn refresh_batch(
+        &self,
+        rounds: Vec<Round>,
+        next_subscriber: u64,
+        deliveries: &mut Option<Deliveries>,
+        barrier: Result<(), NodeError>,
+    ) {
+        let mut evaluations = tokio::task::JoinSet::new();
+        let mut results = Vec::with_capacity(rounds.len());
+        for round in rounds {
+            if let Err(error) = &barrier {
+                results.push((round.key, Err(error.clone())));
+                continue;
             }
-        };
+            let node = self.node.clone();
+            let key = round.key.clone();
+            let span = deliveries
+                .as_ref()
+                .map_or_else(tracing::Span::none, |deliveries| deliveries.round(&key));
+            evaluations.spawn(async move { (key, round.refresh(&node).await) }.instrument(span));
+        }
+        while let Some(evaluated) = evaluations.join_next().await {
+            match evaluated {
+                Ok(result) => results.push(result),
+                Err(error) => {
+                    let error = NodeError::Fatal(format!("refresh failed: {error}"));
+                    self.fail_all(&error).await;
+                    return;
+                }
+            }
+        }
         let mut behind = HashSet::new();
         let mut entries = self.entries.lock().await;
         for (key, result) in results {
@@ -2139,8 +2203,8 @@ impl Hub {
                             .as_ref()
                             .is_some_and(|last| last.incarnation != refreshed.incarnation)
                     {
-                        // Access-only rounds have no fresh read barrier. Reevaluate
-                        // before publishing the replacement history's full snapshot.
+                        // A grant in the replacement history cannot authorize an old
+                        // value. Reevaluate the query before publishing a snapshot.
                         entry.observed = None;
                         behind.insert(key.clone());
                     }
@@ -2154,6 +2218,12 @@ impl Hub {
                                 self.schedule(access.due_ms(None));
                                 subscriber.authorized_at = refreshed.revision;
                                 subscriber.authorized_incarnation = refreshed.incarnation;
+                                if let Some(until) = &subscriber.grant_until {
+                                    until.store(
+                                        access.due_ms(Some(self.reauthorize)).unwrap_or(u64::MAX),
+                                        Ordering::Release,
+                                    );
+                                }
                                 subscriber.access = access;
                                 true
                             }
@@ -2389,6 +2459,7 @@ mod tests {
             id,
             tx,
             terminal: None,
+            grant_until: None,
             options: Arc::new(CallOptions::default()),
             authorized_at,
             authorized_incarnation: last.incarnation,
@@ -2651,6 +2722,7 @@ mod tests {
             registration: None,
             receiver,
             terminal: Some(signal),
+            grant_until: None,
             first: None,
             _charge: None,
         }
@@ -2668,6 +2740,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_expired_grant_discards_queued_pages_before_a_delayed_refresh_finishes() {
+        use futures_util::StreamExt as _;
+
+        for first in [true, false] {
+            let (mut only, receiver) = subscriber(0, 3);
+            let (terminal, signal) = oneshot::channel();
+            let until = Arc::new(AtomicU64::new(u64::MAX));
+            only.terminal = Some(terminal);
+            only.grant_until = Some(until.clone());
+            let mut stream = DeliveryStream {
+                receiver,
+                terminal: Some(signal),
+                grant_until: Some(until.clone()),
+                first: first.then(|| HubMessage::Snapshot((*only.last).clone())),
+                registration: None,
+                _charge: None,
+            };
+            let mut entry = entry(vec![only]);
+            entry.publish(event(2, "visible before the grant ended"), None, None);
+            until.store(now_ms(), Ordering::Release);
+            assert!(matches!(
+                stream.next().await,
+                Some(HubMessage::Error { status: 503, code, details: None, .. }) if code == PAGE_RESYNC
+            ));
+            assert_eq!(stream.next().await, None);
+        }
+    }
+
+    #[tokio::test]
     async fn a_contraction_ends_at_handoff_or_resynchronizes_an_obsolete_pending_page() {
         use futures_util::StreamExt as _;
 
@@ -2679,6 +2780,7 @@ mod tests {
             let mut stream = DeliveryStream {
                 receiver,
                 terminal: Some(signal),
+                grant_until: None,
                 first: None,
                 registration: None,
                 _charge: None,
@@ -2703,6 +2805,51 @@ mod tests {
             }
             assert_eq!(stream.next().await, None);
         }
+    }
+
+    #[tokio::test]
+    async fn a_replaced_history_discards_unread_numbered_frames_and_reopens() {
+        use futures_util::StreamExt as _;
+
+        let (mut only, receiver) = subscriber(0, 3);
+        let (terminal, signal) = oneshot::channel();
+        only.terminal = Some(terminal);
+        only.last = Arc::new(HubEvent {
+            incarnation: 7,
+            ..(*event(1, "old")).clone()
+        });
+        let mut stream = DeliveryStream {
+            receiver,
+            terminal: Some(signal),
+            grant_until: None,
+            first: None,
+            registration: None,
+            _charge: None,
+        }
+        .with_initial((*only.last).clone());
+        only.authorized_incarnation = 7;
+        let mut entry = entry(vec![only]);
+        entry.publish(
+            Arc::new(HubEvent {
+                incarnation: 7,
+                ..(*event(2, "old update")).clone()
+            }),
+            None,
+            None,
+        );
+        entry.subscribers[0].authorized_incarnation = 8;
+        entry.publish(
+            Arc::new(HubEvent {
+                incarnation: 8,
+                ..(*event(1, "new")).clone()
+            }),
+            None,
+            None,
+        );
+        assert!(
+            matches!(stream.next().await, Some(HubMessage::Error { status: 503, code, .. }) if code == PAGE_RESYNC)
+        );
+        assert_eq!(stream.next().await, None);
     }
 
     #[test]

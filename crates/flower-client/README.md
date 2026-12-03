@@ -286,6 +286,8 @@ Validation includes the default remote-only build and
 
 `sql_pages::<Row>` binds a declared query, its serialized arguments and its serde row type. With the dispatch example running, these calls use the JSON credential printed for Alice. The normal transport also supports bearer authentication.
 
+The inventory exporter preserves the numeric arguments supplied in `FLOWER_ARGS`, including decimals that would round to an integer. A checkpoint made with an older exporter remains usable when its argument encoding represents the same query. For a previously rounded argument, choose a fresh destination for the corrected query.
+
 ```rust
 use flower_client::{FlowerClient, RequestOptions, pagination::CursorMode};
 use serde_json::{Value, json};
@@ -307,7 +309,7 @@ println!("Page {} of {}", current.window.page, current.window.page_count);
 
 A moving cursor seeks past the previous total key. A row can move across that key between calls and be skipped or repeated. `numbered` resolves an absolute page from a single current read.
 
-For a live screen, create `let mut screen = route.watch(25, 9, WatchOptions::default())?` using `flower_client::watch::WatchOptions`, then poll `screen.next().await`. Replace the entire model on each `PageState::Live(page)`. `page.window` contains ordered rows, the authorized total and the navigation controls. `page.version` identifies the history and the read that last established or visibly changed that model. A commit outside the visible result can leave the displayed revision unchanged. For Next, call `screen.go_to(page.window.page + 1)?` when the displayed `has_next` is true. A contraction from page 9 to 8 keeps the screen on 8 when the total later grows. `screen.resize(size)?` returns to page 1.
+For a live screen, create `let mut screen = route.watch(25, 9, WatchOptions::default())?` using `flower_client::watch::WatchOptions`, then poll `screen.next().await`. A `tokio::select!` loop can temporarily stop polling while handling UI input. The watch retains its pending request and liveness deadline until the next poll. Replace the entire model on each `PageState::Live(page)`. `page.window` contains ordered rows, the authorized total and the navigation controls. `page.version` identifies the history and the read that last established or visibly changed that model. A commit outside the visible result can leave the displayed revision unchanged. For Next, call `screen.go_to(page.window.page + 1)?` when the displayed `has_next` is true. A contraction from page 9 to 8 keeps the screen on 8 when the total later grows. `screen.resize(size)?` returns to page 1.
 
 Clear rows, totals and controls on `Synchronizing`, `Offline`, `Denied`, `Failed` or `Closed`. A host `503 page_resync`, at open or in a terminal stream frame, yields `Offline`. Keep polling the same handle so it can back off, reopen and return a complete authorized window. `Denied`, `Failed` and `Closed` end the watch. Drop the handle when changing accounts, filters or ordering. For a dynamic bearer provider, the SDK also checks the captured identity before each retry, after reconnect delays, on heartbeats and before delivering a value or refusal.
 

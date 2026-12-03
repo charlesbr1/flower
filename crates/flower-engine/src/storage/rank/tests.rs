@@ -223,12 +223,18 @@ fn ranked_pages_match_sql_after_commits_rollbacks_and_restore() {
                         };
                         assert_eq!(
                             reader
-                                .seek(after.as_deref(), SeekLength::Rows(take), direction.key_desc)
+                                .seek(
+                                    &mut KeySeek::new(after.as_deref(), direction.key_desc),
+                                    SeekLength::Rows(take)
+                                )
                                 .unwrap(),
                             (page.clone(), k + take < ordered.len())
                         );
                         let (leaf, more) = reader
-                            .seek(after.as_deref(), SeekLength::Leaf(take), direction.key_desc)
+                            .seek(
+                                &mut KeySeek::new(after.as_deref(), direction.key_desc),
+                                SeekLength::Leaf(take),
+                            )
                             .unwrap();
                         assert!(!leaf.is_empty());
                         assert_eq!(leaf, page[..leaf.len()]);
@@ -349,9 +355,12 @@ fn moving_boundaries_survive_a_deleted_key_and_a_vanished_tie_group() {
                     .cloned()
                     .collect::<Vec<_>>();
                 let found = if sort_desc == key_desc {
-                    tree.seek(Some(&key), SeekLength::Rows(10), key_desc)
-                        .unwrap()
-                        .0
+                    tree.seek(
+                        &mut KeySeek::new(Some(&key), key_desc),
+                        SeekLength::Rows(10),
+                    )
+                    .unwrap()
+                    .0
                 } else {
                     let total = tree.total().unwrap();
                     let rank = tree.after_key(&key, direction, total).unwrap();

@@ -20,7 +20,41 @@ At page 80, HTTP p50 was 1.90 ms for a numbered jump, 1.71 ms for key continuati
 
 Each five-run export cell published five runs under stable data, one forced conflict or a slow sink. All five runs under continuing conflicts exhausted their three-attempt bound. Median elapsed time was 45.38 ms for stable data and 164.10 ms with a forced conflict. The combined artifact retains the 16 harness outputs and hashes for the executables and Wasm guests. Each input SHA-256 covers the harness's two-space-indented JSON and final newline. Measurements cover loopback on a single member. [Revalidation results](results/revalidation.json)
 
+## Continuation and watch review
+
+The next release-node comparison used the same 2,000-parcel Wasm fixture
+on an Apple M4, with 30 calls per mode and three interleaved trials for
+`1bea509` and the candidate. At page 80 the two indexed modes still examined
+25 rows. The numbered jump read 13 index nodes, the continuation read 12,
+and their response bodies were about 1.65 kB and 1.59 kB respectively, with
+1,351 bytes of row JSON in either case. The bounded SELECT returned 106,586
+bytes before slicing. The numbers below are medians of the trial p50s in
+milliseconds, with their minimum and maximum.
+
+| Page 80 mode | Before | After |
+| --- | ---: | ---: |
+| Numbered rank | 2.83 (2.75–3.04) | 2.95 (2.85–2.96) |
+| Moving continuation | 2.87 (2.86–2.88) | 2.86 (2.75–2.98) |
+| Bounded SELECT control | 3.09 (3.04–3.24) | 3.21 (3.10–3.24) |
+
+The trial ranges overlap in all three modes. The separate residual fixture
+shows the work reduction where it applies, from 17 index-node reads to 7
+for the same 86 candidates. [Residual continuation costs](storage.md#residual-continuation-costs)
+
+The live trial used the same updated SDK and browser with both server
+binaries. With four distinct screens, commit-to-SDK p99 was 1.80 ms before
+and 1.79 ms after. Commit-to-presentation p99 was 15.12 ms and 14.49 ms,
+with all 120 expected Chromium presentations in each trial. Five of five
+stable exports succeeded, with a 43.48 ms median for the updated server.
+All five exports under continuous relevant writes exhausted the three-attempt
+bound. These are single-trial loopback measurements. Run `depth.mjs` and
+`live.mjs` with the same `FLOWER_TEST_WASM` and `FLOWER_TEST_EXPORTER`, and
+point `FLOWER_TEST_CLI` to each release binary in turn.
+
 ## Depth and order
+
+`depth.mjs` records the received HTTP response body length. The useful JSON
+column measures re-encoding just the returned rows.
 
 The storage microbenchmark used to choose the index compares an exact count-and-OFFSET scan, a native seek, a counted seek and a numbered selection on identical fixture keys. It reads 25 of 20,000 parcels, including a jump to zero-based rank 19,975, and times record materialization separately. The storage tables isolate the algorithm and record reads. The following tables use independent release-node trials with authorization, SQL projection and HTTP. [Storage experiment, amplification and commands](storage.md)
 
@@ -97,7 +131,7 @@ node crates/flower-bench/pagination/fanout.mjs
 node crates/flower-bench/pagination/slow-watch.mjs
 node crates/flower-bench/pagination/measure.mjs ranked
 node crates/flower-bench/pagination/profile.mjs ranked
-export FLOWER_TEST_WASM="$PWD/target/control-guest/pagination-parcels.wasm"
+export FLOWER_UNRANKED_WASM="$PWD/target/control-guest/pagination-parcels.wasm"
 node crates/flower-bench/pagination/measure.mjs unranked
 node crates/flower-bench/pagination/profile.mjs unranked
 ```
@@ -105,7 +139,7 @@ node crates/flower-bench/pagination/profile.mjs unranked
 For the baseline, build `cargo-flower` with `cargo build --locked --release
 -p cargo-flower` in a separate clean checkout at
 `978a5045a5da6bf218e42e1293faeace8bbc689b`. Set `FLOWER_TEST_CLI` to its
-absolute binary path, retain the control guest and run `measure.mjs base`
+absolute binary path, retain `FLOWER_UNRANKED_WASM` and run `measure.mjs base`
 and `profile.mjs base`. The scripts accept `FLOWER_BENCH_OUT` for JSON output.
 `measure.mjs` accepts `FLOWER_BENCH_SIZES` and `FLOWER_BENCH_REPEATS`.
 The storage benchmark source includes its seed and controlled candidate layout.

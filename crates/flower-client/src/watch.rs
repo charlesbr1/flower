@@ -672,8 +672,8 @@ pub(crate) enum Frame {
     /// Bytes arrived without completing an event: heartbeats,
     /// comments or part of an event. Proof the connection lives.
     Activity,
-    /// The patch baseline is missing. A fresh registration is needed.
-    Resynchronizing,
+    /// The patch baseline is missing. Reopen with this consecutive gap count.
+    Resynchronizing(u32),
 }
 
 /// What reopening a watch connection needs.
@@ -799,7 +799,7 @@ impl DeltaStream {
                     self.gaps += 1;
                     self.deltas = self.gaps < MAX_GAPS;
                     self.resynced = true;
-                    Some(Frame::Resynchronizing)
+                    Some(Frame::Resynchronizing(self.gaps))
                 }
             };
         }
@@ -830,7 +830,17 @@ impl DeltaStream {
                 }
             }
         }
-        match self.stream.as_mut().expect("open above").next().await {
+        let stream = self.stream.as_mut().expect("open above");
+        let chunk = loop {
+            let chunk = stream.next().await;
+            if !matches!(&chunk, Some(Ok(bytes)) if bytes.is_empty()) {
+                break chunk;
+            }
+            // An empty transport read supplies no proof of liveness. Let cancellation
+            // and the stall timer run even when a transport keeps returning empty buffers.
+            tokio::task::yield_now().await;
+        };
+        match chunk {
             None => {
                 self.finish();
                 None
@@ -1083,7 +1093,7 @@ impl<T: DeserializeOwned> Subscription<T> {
                 }
             };
             let event = match frame {
-                Some(Frame::Activity | Frame::Resynchronizing) => continue,
+                Some(Frame::Activity | Frame::Resynchronizing(_)) => continue,
                 None => {
                     // Clean EOF (a lagged drop or server close):
                     // reconnect immediately for a fresh snapshot.

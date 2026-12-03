@@ -158,9 +158,11 @@ fn compare_sql_rank_paths() {
                         let mut tree = RankedRead::new(&read, DB, INDEX, &scoped, 8 << 20).unwrap();
                         let rows = if seek {
                             tree.seek(
-                                depth.checked_sub(1).map(|d| expected[d].0.as_slice()),
+                                &mut KeySeek::new(
+                                    depth.checked_sub(1).map(|d| expected[d].0.as_slice()),
+                                    false,
+                                ),
                                 SeekLength::Rows(25),
-                                false,
                             )
                             .unwrap()
                             .0

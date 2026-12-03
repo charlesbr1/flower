@@ -365,7 +365,9 @@ fn run_hook(
     })?;
     // A real denial above must still retire a client's visible data. An
     // otherwise granted decision needs a temporal proof before disclosure.
-    if proof == PageProof::Export && (session.time_polled() || session.read_volatile()) {
+    if proof == PageProof::Export
+        && (session.time_polled() || session.read_volatile() || session.read_managed_keys)
+    {
         return Err(fail(
             "page_unsupported",
             "authorization has no stable export proof",

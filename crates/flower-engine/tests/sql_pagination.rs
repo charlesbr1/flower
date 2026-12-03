@@ -84,6 +84,59 @@ mod guest {
         SPARSE_PLAN.page(ctx, &())
     }
 
+    static BULK_PLAN: SqlQuery<(), Row> = SqlQuery::new(
+        "bulk",
+        "SELECT _key AS id, label FROM parcels WHERE org='bulk' AND _key>='bulk-4096' ORDER BY priority ASC LIMIT 5000",
+        SqlBudget::scan(5000, 8 << 20, 10_000_000),
+    );
+    static BULK_DESC: SqlQuery<(), Row> = SqlQuery::new(
+        "bulk_desc",
+        "SELECT _key AS id, label FROM parcels WHERE org='bulk' AND _key<='bulk-0255' ORDER BY priority DESC, _key DESC LIMIT 5000",
+        SqlBudget::scan(5000, 8 << 20, 10_000_000),
+    );
+    #[query]
+    pub fn bulk_reverse(ctx: &mut QueryCtx<'_, '_>) -> Result<Vec<Row>> {
+        BULK_DESC.page(ctx, &())
+    }
+    #[query]
+    pub fn bulk_reference(ctx: &mut QueryCtx<'_, '_>, descending: bool) -> Result<Vec<Row>> {
+        if descending {
+            BULK_DESC.run(ctx, &())
+        } else {
+            BULK_PLAN.run(ctx, &())
+        }
+    }
+    #[collection(name = "settings", key = String, value = bool)]
+    pub struct Settings;
+    #[query]
+    pub fn bulk(ctx: &mut QueryCtx<'_, '_>) -> Result<Vec<Row>> {
+        if Settings::get(ctx, &"paused".into())?.unwrap_or(false) {
+            return Err(flower_sdk::fail("paused", "Export paused"));
+        }
+        BULK_PLAN.page(ctx, &())
+    }
+    #[mutation]
+    pub fn set_flag(ctx: &mut MutationCtx<'_, '_>, name: String) -> Result<()> {
+        Settings::set(ctx, &name, &true)
+    }
+
+    #[mutation]
+    pub fn seed_bulk(ctx: &mut MutationCtx<'_, '_>, start: u32, distinct: bool) -> Result<()> {
+        for i in start..start + 256 {
+            Parcels::set(
+                ctx,
+                &format!("bulk-{i:04}"),
+                &Parcel {
+                    org: "bulk".into(),
+                    driver: "alice".into(),
+                    priority: if distinct { i } else { 0 },
+                    label: String::new(),
+                },
+            )?;
+        }
+        Ok(())
+    }
+
     static PROBE_PLAN: SqlQuery<(), Row> = SqlQuery::new(
         "probe",
         "SELECT _key AS id, _key AS label FROM parcels WHERE org='probe' AND priority>=0 ORDER BY priority ASC LIMIT ALL",
@@ -238,6 +291,14 @@ mod guest {
         &MIXED_LIMITED_ASC,
         &MIXED_LIMITED_DESC,
         &MIXED_LIMITED,
+        &Settings,
+        &SET_FLAG,
+        &BULK_DESC,
+        &BULK_REVERSE,
+        &BULK_REFERENCE,
+        &BULK_PLAN,
+        &BULK,
+        &SEED_BULK,
         &SPARSE_PLAN,
         &SPARSE,
         &PROBE_PLAN,
@@ -702,5 +763,161 @@ fn a_mixed_order_candidate_limit_does_not_certify_the_last_page() {
             )
             .unwrap_err();
         assert_eq!(err.code, flower_sql::SQL_BUDGET);
+    }
+}
+
+fn seed_bulk(engine: &mut Engine, options: &CallOptions, distinct: bool) {
+    for start in (0..4352).step_by(256) {
+        engine
+            .invoke_mutation(
+                b"db",
+                "routes",
+                "seed_bulk",
+                &Value::Object(
+                    [
+                        ("start".into(), Value::Number(start as f64)),
+                        ("distinct".into(), Value::Bool(distinct)),
+                    ]
+                    .into(),
+                ),
+                &MutationOptions {
+                    call: options.clone(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+}
+
+#[test]
+fn residual_export_keeps_collection_proof_after_thousands_of_candidates() {
+    let (_dir, mut engine, args, options) = seeded_engine();
+    seed_bulk(&mut engine, &options, false);
+    let view = engine.reader().view().unwrap();
+    let (auth, _) = view
+        .authorize_export_certified(b"db", "routes", "bulk", &args, &options)
+        .unwrap();
+    let (page, cert) = view
+        .sql_export_page(
+            b"db",
+            &auth,
+            &args,
+            &options,
+            SqlPageRequest {
+                size: 1,
+                position: SqlPagePosition::After {
+                    key: None,
+                    remaining: None,
+                },
+                expected_binding: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(page.examined, 4098);
+    assert_eq!(
+        page.rows[0].as_object().unwrap()["id"].as_str(),
+        Some("bulk-4096")
+    );
+    assert!(page.next_key.is_some());
+    assert!(
+        !cert.is_broad(),
+        "sequential reads already observe the collection"
+    );
+    assert_eq!(cert.dependencies(), 2);
+
+    use flower_engine::{certificate::ChangeSet, engine::PrepareOutcome, patch::decode_patch};
+    for (method, args, touched) in [
+        (
+            "set_flag",
+            Value::Object([("name".into(), Value::String("other".into()))].into()),
+            false,
+        ),
+        (
+            "set_flag",
+            Value::Object([("name".into(), Value::String("paused".into()))].into()),
+            true,
+        ),
+        ("relabel", args, true),
+    ] {
+        let PrepareOutcome::Patch(prepared) = engine
+            .prepare_mutation(
+                b"db",
+                "routes",
+                method,
+                &args,
+                &MutationOptions {
+                    call: options.clone(),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        else {
+            panic!("expected a mutation patch");
+        };
+        let patch = decode_patch(&prepared.patch).unwrap();
+        assert_eq!(
+            cert.touched_by(&ChangeSet::of_patch(&patch).unwrap()),
+            touched
+        );
+    }
+}
+
+#[test]
+fn sparse_sorted_ranges_resume_across_leaves_in_both_directions() {
+    let (_dir, mut engine, args, options) = seeded_engine();
+    seed_bulk(&mut engine, &options, true);
+    let view = engine.reader().view().unwrap();
+    for (name, descending) in [("bulk", false), ("bulk_reverse", true)] {
+        let arguments = Value::Object([("descending".into(), Value::Bool(descending))].into());
+        let oracle = view
+            .authorize(b"db", "routes", "bulk_reference", &arguments, &options)
+            .unwrap();
+        let Value::Array(expected) = view.query_as(b"db", &oracle, &arguments, &options).unwrap()
+        else {
+            panic!("expected SQL rows")
+        };
+        assert_eq!(expected.len(), 256);
+        let (auth, _) = view
+            .authorize_export_certified(b"db", "routes", name, &args, &options)
+            .unwrap();
+        let mut position = SqlPagePosition::After {
+            key: None,
+            remaining: None,
+        };
+        let mut binding = None;
+        let mut exported = Vec::new();
+        loop {
+            let (page, cert) = view
+                .sql_export_page(
+                    b"db",
+                    &auth,
+                    &args,
+                    &options,
+                    SqlPageRequest {
+                        size: 17,
+                        position,
+                        expected_binding: binding,
+                    },
+                )
+                .unwrap();
+            assert!(!cert.is_broad());
+            if exported.is_empty() {
+                eprintln!(
+                    "{name}: {} examined, {} nodes, {} node bytes",
+                    page.examined, page.nodes_read, page.node_bytes_read
+                );
+                assert_eq!(page.examined, 4096 + 17 + 1);
+            }
+            exported.extend(page.rows);
+            let Some(key) = page.next_key else {
+                break;
+            };
+            binding = Some(page.binding);
+            position = SqlPagePosition::After {
+                key: Some(key),
+                remaining: page.remaining,
+            };
+        }
+        assert_eq!(exported, expected);
     }
 }

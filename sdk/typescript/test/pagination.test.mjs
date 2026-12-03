@@ -690,3 +690,65 @@ test("HTTP and SSE page_resync clear the screen and open a fresh authorized page
   assert.equal(states.at(-1).value.revision, 23n);
   assert.equal(states.at(-1).value.rows[0].label, "reauthorized");
 });
+
+test("a failed sink factory retires the private attempt before returning its error", async () => {
+  const api = client(async () => assert.fail("a failed begin cannot dispatch a read"));
+  let released = false;
+  const failure = new Error("local stage failed to open");
+  await assert.rejects(
+    api.exportSql("route", args, {
+      pageSize: 2,
+      async begin(signal) {
+        signal.addEventListener(
+          "abort",
+          () => {
+            released = true;
+          },
+          { once: true },
+        );
+        throw failure;
+      },
+    }),
+    (error) => error === failure,
+  );
+  assert.equal(released, true);
+});
+
+test("ending an export from sink code retires its rows and reports the owning scope", async () => {
+  for (const where of ["begin", "append", "discard"]) {
+    const api = client(async () =>
+      where === "discard" ? refusal(fixture.restart) : ok(fixture.after_move),
+    );
+    const calls = [];
+    await assert.rejects(
+      api.exportSql("route", args, {
+        pageSize: 2,
+        async begin(signal) {
+          if (where === "begin") api.invalidateIdentity();
+          return {
+            async append() {
+              calls.push("append");
+              if (where === "append") {
+                api.invalidateIdentity();
+                throw new Error("previous owner's staging diagnostic");
+              }
+            },
+            async publish() {
+              assert.fail("a retired destination cannot publish");
+            },
+            async discard() {
+              calls.push("discard");
+              assert.equal(signal.aborted, true);
+              if (where === "discard") {
+                api.invalidateIdentity();
+                throw new Error("previous owner's cleanup diagnostic");
+              }
+            },
+          };
+        },
+      }),
+      (error) => error.cause?.code === "client_identity_changed",
+    );
+    assert.deepEqual(calls, where === "append" ? ["append", "discard"] : ["discard"]);
+  }
+});

@@ -697,8 +697,9 @@ unavailable.
 
 **Sequential pages.** If the physical order is proven, a residual WHERE or a
 row/key-dependent policy can still be evaluated candidate by candidate. For
-matching directions, the engine seeks by key without requesting a total.
-With mixed directions it uses internal counts to locate the boundary and
+matching directions, the engine seeks by key without requesting a total and
+walks successive leaves using a branch stack local to that read. A new
+request seeks again from its exclusive continuation. With mixed directions it uses internal counts to locate the boundary and
 fetch ordered windows. A sparse filter can require several such windows.
 After filling a residual page, the engine checks visibility and the predicate
 until it finds one more match, reaches the physical end, or exhausts a
@@ -765,6 +766,10 @@ replay or the final page, uses a short pinned view to reauthorize the caller,
 check the opening history and revision, and verify the bound plan. Equal
 revision covers inserts, deletes, projected field edits, policy data and key
 moves throughout the database, including rows on either side of the cursor.
+The sequential SQL read records one dependency covering its source collection.
+A sparse predicate can examine thousands of rows without adding an edge per
+candidate. Reads performed elsewhere by the guest and its authorization hook
+retain their own dependencies.
 The authorization hook runs afresh on the same view. An explicit guest
 `clock()` or `now()` read in the hook, wrapper or projection precludes a
 successful export, even when the guest declares its next change. This also

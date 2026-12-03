@@ -73,7 +73,7 @@ try {
           oracle.data.value.slice((page - 1) * rowsPerPage, page * rowsPerPage),
         );
         details = r.data.diagnostics;
-        bytes = Buffer.byteLength(JSON.stringify(r.data));
+        bytes = r.bodyBytes;
         producedBytes = Buffer.byteLength(JSON.stringify(rows));
       }
       result.push({

@@ -465,7 +465,7 @@ impl ReadPage {
         } else {
             ReadView::sql_page_checked
         };
-        let (page, cert) = read(
+        let result = read(
             view,
             &self.db,
             &authorized,
@@ -476,8 +476,12 @@ impl ReadPage {
                 size: self.fields.page_size,
                 position,
             },
-        )
-        .map_err(|error| read_failure(error, prior.is_some()))?;
+        );
+        // A grant established through a managed key can change during the SQL
+        // call, including a call which returns application error details.
+        view.check_page_keys(access.reads_keys())
+            .map_err(NodeError::failure)?;
+        let (page, cert) = result.map_err(|error| read_failure(error, prior.is_some()))?;
         let diagnostics = self.explain.then(|| {
             serde_json::json!({
                 "plan":"ranked_index", "candidates_examined":page.examined,
@@ -562,11 +566,23 @@ pub(super) fn page_error(node: &Node, error: NodeError) -> Result<Response, ApiE
     }
 }
 
+/// Page replies identify the read by database revision, with no causal log
+/// position to acknowledge. Refuse an explicit floor instead of ignoring it.
+pub(super) fn check_read_headers(headers: &HeaderMap) -> Result<(), ApiError> {
+    if headers.contains_key(flower_protocol::AT_LEAST_HEADER) {
+        return Err(ApiError::BadRequest(
+            "SQL pages do not carry a causal log position".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub(super) async fn post_page(
     State(state): State<AppState>,
     headers: HeaderMap,
     TimedJson(body): TimedJson<HttpCall<PageFields>>,
 ) -> Result<Response, ApiError> {
+    check_read_headers(&headers)?;
     body.extra
         .validate()
         .map_err(|s| ApiError::BadRequest(s.into()))?;

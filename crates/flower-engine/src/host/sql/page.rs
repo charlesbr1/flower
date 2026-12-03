@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     pagination::{INTERNAL, MARKER, PARTITION_BYTES, SqlPage, SqlPagePosition, SqlPageRequest},
-    storage::rank::{Directions, RankedRead, SeekLength},
+    storage::rank::{Directions, KeySeek, RankedRead, SeekLength},
 };
 use sha2::{Digest, Sha256};
 
@@ -136,7 +136,8 @@ impl Host<'_> {
         // A numbered window observes rank/total across its partition and the
         // projected records in the window. Sequential/export reads conservatively
         // observe the entire collection, including off-screen projected fields.
-        if matches!(request.position, SqlPagePosition::Numbered(_)) {
+        let numbered = matches!(request.position, SqlPagePosition::Numbered(_));
+        if numbered {
             if !empty {
                 self.session.record_dep(encode_range_dep(
                     id,
@@ -174,10 +175,11 @@ impl Host<'_> {
         )?;
         let direct = matches!(request.position, SqlPagePosition::After { .. })
             && order.sort_desc == order.key_desc;
-        let mut after = match &request.position {
-            SqlPagePosition::After { key, .. } => key.clone(),
+        let boundary = match &request.position {
+            SqlPagePosition::After { key, .. } => key.as_deref(),
             _ => None,
         };
+        let mut seek = KeySeek::new(boundary, order.key_desc);
         let mut charged = 0;
         let mut examined = 0;
         let result = (|| -> OpResult<_> {
@@ -230,11 +232,8 @@ impl Host<'_> {
                     } else {
                         SeekLength::Leaf(left)
                     };
-                    let (entries, has_more) = tree
-                        .seek(after.as_deref(), length, order.key_desc)
-                        .map_err(budget)?;
+                    let (entries, has_more) = tree.seek(&mut seek, length).map_err(budget)?;
                     more = has_more;
-                    after = entries.last().map(|(key, _)| key.clone());
                     entries
                 } else {
                     let entries = tree
@@ -249,8 +248,10 @@ impl Host<'_> {
                 for (key, primary) in entries {
                     self.session.spend(0)?;
                     examined += 1;
-                    self.session
-                        .record_dep(encode_record_dep(collection, &primary)?);
+                    if numbered {
+                        self.session
+                            .record_dep(encode_record_dep(collection, &primary)?);
+                    }
                     evaluator.charge_input(key.len() + primary.len() + SQL_ENTRY_OVERHEAD)?;
                     let cap = evaluator
                         .remaining_input_bytes()

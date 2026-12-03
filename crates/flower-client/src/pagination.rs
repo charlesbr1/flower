@@ -9,8 +9,10 @@ use flower_protocol::{
     },
     request::QueryRequest,
 };
+use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, value::RawValue};
+use tokio::time::Instant;
 
 use crate::{
     CancellationToken, Credentials, FlowerClient, FlowerError, RequestOptions,
@@ -445,6 +447,8 @@ impl<T: DeserializeOwned> SqlPages<T> {
             target: number,
             options,
             stream: None,
+            opening: None,
+            last_progress: Instant::now(),
             seen: None,
             delay: Duration::ZERO,
             sync: true,
@@ -472,6 +476,9 @@ pub struct PageWatch<T> {
     target: u64,
     options: WatchOptions,
     stream: Option<DeltaStream>,
+    opening: Option<BoxFuture<'static, Result<DeltaStream, FlowerError>>>,
+    // Last received bytes on a connected stream, or the start of reconnect backoff.
+    last_progress: Instant,
     seen: Option<PageVersion>,
     delay: Duration,
     sync: bool,
@@ -482,6 +489,7 @@ impl<T: DeserializeOwned> PageWatch<T> {
     pub fn go_to(&mut self, number: u64) -> Result<(), FlowerError> {
         self.query.numbered_request(self.size, number)?;
         self.target = number;
+        self.opening = None;
         self.stream = None;
         self.delay = Duration::ZERO;
         self.sync = true;
@@ -495,11 +503,15 @@ impl<T: DeserializeOwned> PageWatch<T> {
     }
 
     pub fn cancel(&mut self) {
+        self.opening = None;
         self.stream = None;
         self.closed = true;
     }
 
-    /// An unavailable authority or a broken stream clears the live state before reconnect.
+    /// Wait for a state change. Losing a `select!` race preserves this connection attempt,
+    /// its backoff and the deadline measured from the last received bytes. Navigation,
+    /// cancellation or dropping the handle releases the request. An unavailable authority
+    /// or a broken stream clears the live state before reconnecting.
     pub async fn next(&mut self) -> PageState<T> {
         if self.closed
             || self
@@ -562,6 +574,7 @@ impl<T: DeserializeOwned> PageWatch<T> {
                     self.closed = true;
                     PageState::Denied(error)
                 } else if !matches!(error, FlowerError::Business { .. }) && error.is_transient() {
+                    self.last_progress = Instant::now();
                     self.delay =
                         (self.delay * 2).clamp(Duration::from_millis(250), Duration::from_secs(10));
                     if let Some(hint) = error.problem().and_then(|p| p.retry_after_ms) {
@@ -580,37 +593,59 @@ impl<T: DeserializeOwned> PageWatch<T> {
         }
     }
 
+    fn start_open(&mut self, gaps: u32) -> Result<(), FlowerError> {
+        let call = self.query.numbered_request(self.size, self.target)?;
+        let route = self.query.call.clone();
+        let client = self.query.client.clone();
+        let options = self.options.clone();
+        self.opening = Some(Box::pin(async move {
+            client
+                .open_delta_stream(
+                    &route.db,
+                    &route.module,
+                    &route.name,
+                    Arc::new(WatchArgs::Page(call)),
+                    &options,
+                    gaps,
+                )
+                .await
+        }));
+        Ok(())
+    }
+
     async fn read_window(&mut self) -> Result<Option<NumberedPage<T>>, FlowerError> {
         if self.stream.is_none() {
-            if !self.delay.is_zero() {
-                tokio::time::sleep(self.delay).await;
-                self.identity.verify()?;
+            if self.opening.is_none() {
+                let left = self.delay.saturating_sub(self.last_progress.elapsed());
+                if !left.is_zero() {
+                    tokio::time::sleep(left).await;
+                    self.identity.verify()?;
+                }
+                self.start_open(0)?;
             }
-            let call = self.query.numbered_request(self.size, self.target)?;
-            let stream = self
-                .query
-                .client
-                .open_delta_stream(
-                    &self.query.call.db,
-                    &self.query.call.module,
-                    &self.query.call.name,
-                    Arc::new(WatchArgs::Page(call)),
-                    &self.options,
-                    0,
-                )
-                .await?;
-            self.stream = Some(stream);
+            // A select! caller can drop next() while waiting for headers. The handle
+            // owns this request until completion, navigation, cancellation or drop.
+            let result = self.opening.as_mut().expect("prepared above").await;
+            self.opening = None;
+            self.stream = Some(result?);
+            self.last_progress = Instant::now();
         }
         let stream = self.stream.as_mut().expect("connected above");
         loop {
-            let frame = tokio::time::timeout(Duration::from_secs(45), stream.next_frame())
+            let left = Duration::from_secs(45).saturating_sub(self.last_progress.elapsed());
+            let frame = tokio::time::timeout(left, stream.next_frame())
                 .await
                 .map_err(|_| FlowerError::Timeout)?
                 .ok_or_else(|| FlowerError::Transport("page watch disconnected".into()))?;
             let event = match frame {
                 Frame::Event(event) => event,
-                Frame::Resynchronizing => return Ok(None),
+                Frame::Resynchronizing(gaps) => {
+                    self.stream = None;
+                    self.start_open(gaps)?;
+                    return Ok(None);
+                }
                 Frame::Activity => {
+                    self.last_progress = Instant::now();
                     self.identity.verify()?;
                     continue;
                 }

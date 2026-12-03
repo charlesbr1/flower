@@ -1509,6 +1509,7 @@ async fn post_watch_page(
     headers: HeaderMap,
     TimedJson(body): TimedJson<HttpCall<WatchPageFields>>,
 ) -> Result<Response, ApiError> {
+    pagination::check_read_headers(&headers)?;
     let window = pagination::Window::from_fields(&body.extra.page)?;
     let call = HttpCall {
         db: body.db,

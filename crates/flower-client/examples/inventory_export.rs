@@ -7,7 +7,7 @@ use flower_client::{
     pagination::{CursorPage, ExportSink},
 };
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, value::RawValue};
 use sha2::{Digest, Sha256};
 use std::{
     env,
@@ -213,6 +213,19 @@ impl ExportSink<Value> for Files {
     }
 }
 
+// Keep existing checkpoint fingerprints when the old JSON encoding preserves the exact
+// arguments. Otherwise send and fingerprint the original tokens, including integral
+// values whose decimal source would change integer-schema validation after rounding.
+fn export_args(source: String) -> Result<Box<RawValue>, Failure> {
+    let previous = serde_json::to_string(&serde_json::from_str::<Value>(&source)?)?;
+    let exact = if flower_protocol::json::same_arguments(&source, &previous)? {
+        previous
+    } else {
+        source
+    };
+    Ok(RawValue::from_string(exact)?)
+}
+
 // Handle Ctrl-C even while the main future is synchronously flushing its staging file.
 #[tokio::main(flavor = "multi_thread", worker_threads = 1)]
 async fn main() -> Result<(), Failure> {
@@ -223,8 +236,8 @@ async fn main() -> Result<(), Failure> {
     let db = env::var("FLOWER_DB").unwrap_or_else(|_| "dispatch".into());
     let module = env::var("FLOWER_MODULE").unwrap_or_else(|_| "parcels".into());
     let query = env::var("FLOWER_QUERY").unwrap_or_else(|_| "route".into());
-    let args: Value = serde_json::from_str(
-        &env::var("FLOWER_ARGS").unwrap_or_else(|_| r#"{"org":"north","driver":"Alice"}"#.into()),
+    let args = export_args(
+        env::var("FLOWER_ARGS").unwrap_or_else(|_| r#"{"org":"north","driver":"Alice"}"#.into()),
     )?;
     let credentials: Value = serde_json::from_str(&env::var("FLOWER_CREDENTIALS")?)?;
     let size: u32 = env::var("FLOWER_PAGE_SIZE")
@@ -280,6 +293,24 @@ mod tests {
             },
         }
     }
+    #[test]
+    fn inventory_arguments_preserve_integer_rejections_and_compatible_checkpoints() {
+        let source = r#"{"org":"north", "driver":"Alice"}"#;
+        let old_json = |raw: &str| {
+            serde_json::to_string(&serde_json::from_str::<Value>(raw).unwrap()).unwrap()
+        };
+        assert_eq!(export_args(source.into()).unwrap().get(), old_json(source));
+
+        for number in ["1.9999999999999999999", "1267650600228229401496703205376"] {
+            let raw = format!(r#"{{"arg":[{number}]}}"#);
+            let rounded = old_json(&raw);
+            assert!(!flower_protocol::json::same_arguments(&raw, &rounded).unwrap());
+            let exact = export_args(raw.clone()).unwrap();
+            assert_eq!(exact.get(), raw);
+            assert_ne!(serde_json::to_vec(&exact).unwrap(), rounded.as_bytes());
+        }
+    }
+
     #[test]
     fn crash_after_publication_preserves_a_moved_inventory_on_path_reuse() {
         let dir = tempfile::tempdir().unwrap();

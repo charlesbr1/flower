@@ -81,7 +81,9 @@ authorized result after its global SQL limit. An empty window has `rows: []`,
 `total: 0`, `page_count: 0`, `page: 1` and both navigation flags false.
 `history` identifies the serving group and database incarnation. Revisions and
 watch frame IDs are unsigned 64-bit JSON integers. The incarnation is a
-decimal string.
+decimal string. A page response carries no causal log position. Both endpoints
+reject an explicit `x-flower-at-least` header with HTTP 400 `bad_request`,
+origin `protocol` and `retryable: false`.
 
 **Numbered watches.** The SDKs request `watch_envelope: 2` and `deltas: true`.
 Apply a patch atomically to the window whose frame `id` matches its `base`.
@@ -100,8 +102,15 @@ Every delivery uses a fresh access decision for its subscriber. A revoked
 session, a principal change or a failed authority fence can end an idle stream.
 The hub checks authority about once a second while page streams are open.
 A terminal refusal takes precedence over frames still queued in the process,
-including a pending initial or clamped snapshot. Bytes handed to the transport
-were authorized on the view that produced them.
+including a pending initial or clamped snapshot. At transport handoff, a queued
+page whose access validity elapsed before renewal yields `page_resync`. A
+clock-polled grant uses the server's reauthorization interval as its renewal
+period. A change of database history
+also retires that queue and requires a fresh snapshot. A live page whose
+decision or query read a managed key needs a settled key catalog spanning its
+read. A concurrent key publication that invalidates this proof yields
+`page_resync` before the host releases rows or guest error details. Bytes
+handed to the transport were authorized on the view that produced them.
 
 **Exports.** Each page, including the final one, rechecks the opening revision,
 history, deployed plan and current authorization. An unrelated database commit
@@ -121,7 +130,7 @@ starts, an SSE `error` carries the status in `problem.status`. Use the explicit
 | 422, `host` | `page_budget` or `page_unsupported` | Reduce the work or projection for a budget refusal. Select an admissible plan or mode when the requested guarantee cannot be proved. The error carries no partial page. |
 | 409 or 410, `host` | `cursor_restart` (409) or `cursor_expired` (410) | Discard the provisional export and restart within the retry budget. |
 | 401 or 403, `authorization` | Access refused, including `cursor_scope` (403) for another principal | Clear the screen and discard the attempt. |
-| 503, `host` | `page_resync` | Reopen for a fresh snapshot. The opening access proof may already have expired or a pending clamped window may have changed before delivery. |
+| 503, `host` | `page_resync` | Repeat the read or reopen the watch. The relevant key catalog, history, opening access decision or pending clamped window changed during delivery. |
 | 503, `host` | `watch_scope_changed` | Clear the old screen. Open a new subscription with the current principal and deployed page plan. |
 | 503, `host` | `page_group_unavailable`, `page_history_unavailable` or a failed read fence | Show a synchronizing or offline state. Connect a watch to a member hosting the serving group. The bounded peer RPC supports unary page requests. |
 | 422, `application` | Guest business failure, including a code such as `overloaded` or `cursor_restart` | Return the decided business error and its bounded details. |

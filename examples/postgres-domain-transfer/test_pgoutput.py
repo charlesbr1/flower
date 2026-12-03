@@ -2,8 +2,11 @@
 
 import struct
 import unittest
+from unittest.mock import Mock, patch
 
 from pgoutput import MAX_CHANGES, RebuildRequired, SchemaMismatch, Transactions
+from psycopg import pq
+from replication import ReplicationStream
 
 OID = 5169
 
@@ -67,3 +70,32 @@ class PgoutputTest(unittest.TestCase):
             decoder.feed(b"D" + struct.pack("!I", OID + 1) + b"K" + row("key", None, None))
         with self.assertRaisesRegex(SchemaMismatch, "commit position"):
             transaction().feed(b"C" + struct.pack("!BQQq", 0, 10, 16, 0))
+
+class FeedbackTest(unittest.TestCase):
+    def stream(self):
+        pg = Mock(socket=42)
+        pg.exec_.return_value.status = pq.ExecStatus.COPY_BOTH
+        return ReplicationStream(pg, "slot", 12, "pub")
+
+    def test_feedback_drains_readable_input_while_waiting_for_writable(self):
+        stream = self.stream()
+        stream.pg.put_copy_data.side_effect = [0, 1]
+        stream.pg.flush.side_effect = [1, 1, 0]
+        with patch("replication.select.select", side_effect=[([42], [], []), ([], [42], [])]) as wait:
+            stream.feedback(15)
+        self.assertTrue(all(call.args[:2] == ([42], [42]) for call in wait.call_args_list))
+        stream.pg.consume_input.assert_called_once_with()
+        attempts = [call.args[0] for call in stream.pg.put_copy_data.call_args_list]
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(attempts[0], attempts[1])
+        self.assertEqual(struct.unpack("!cQQQqB", attempts[0])[:4], (b"r", 15, 15, 15))
+
+    def test_feedback_deadline_applies_to_a_constantly_ready_socket(self):
+        stream = self.stream()
+        stream.pg.put_copy_data.return_value = stream.pg.flush.return_value = 1
+        with (patch("replication.time.monotonic", side_effect=[0, 1, 9, 10]),
+              patch("replication.select.select", return_value=([42], [42], [])),
+              self.assertRaisesRegex(TimeoutError, "sending durable replication feedback")):
+            stream.feedback()
+        self.assertEqual(stream.pg.consume_input.call_count, 2)
+        stream.pg.put_copy_data.assert_called_once()

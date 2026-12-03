@@ -55,11 +55,64 @@ class Transport(unittest.TestCase):
             self.assertTrue(payload["idempotency_key"])
             self.assertEqual(payload["args"], args)
 
+    def test_delivery_transport_replays_the_business_identity(self):
+        with responses(None, (200, {}, b'{"ok":true,"value":"recorded"}')) as (client, calls):
+            self.assertEqual(client.mark("résumé", "original"), "recorded")
+            first, replay = calls
+            self.assertEqual(first, replay)
+            path, raw = first
+            self.assertEqual(path, "/gateway/v1/mutate")
+            payload = json.loads(raw)
+            self.assertNotIn("idempotency_key", payload)
+            self.assertEqual(payload["name"], "mark")
+            self.assertEqual(payload["args"], {"id": "résumé", "command_id": "original"})
+
     def test_lost_poll_does_not_claim_a_second_batch(self):
         with responses(None) as (client, calls):
             with self.assertRaisesRegex(FlowerError, "Connection interrupted"):
                 client.poll("delivery_events", "recipient", 2, 30000)
             self.assertEqual(len(calls), 1)
+
+    def test_lost_chained_settlement_does_not_claim_again(self):
+        with responses(None) as (client, calls):
+            next_claim = {"owner": "recipient", "limit": 12, "lease_ms": 500}
+            with self.assertRaisesRegex(FlowerError, "Connection interrupted"):
+                client.complete("delivery_events", "job", "token", next_claim=next_claim)
+            self.assertEqual(len(calls), 1)
+            path, raw = calls[0]
+            self.assertEqual(path, "/gateway/v1/queue/complete")
+            self.assertEqual(json.loads(raw)["next"], next_claim)
+
+    def test_batch_capability_comes_from_the_current_poll(self):
+        old = (200, {}, b'{"ok":true,"items":[]}')
+        new = (200, {}, b'{"ok":true,"items":[],"batch_complete":true}')
+        with responses(new, old) as (client, calls):
+            client.poll("delivery_events", "recipient", 2, 30000)
+            self.assertTrue(client.batch_complete)
+            client.poll("delivery_events", "recipient", 2, 30000)
+            self.assertFalse(client.batch_complete)
+            self.assertEqual(len(calls), 2)
+
+    def test_old_forwarder_cannot_reenable_its_missing_batch_route(self):
+        advertised = (200, {}, b'{"ok":true,"items":[],"batch_complete":true}')
+        with responses(advertised, (404, {}, b""), advertised) as (client, calls):
+            client.poll("jobs", "recipient", 2, 30000)
+            self.assertTrue(client.batch_complete)
+            with self.assertRaisesRegex(FlowerError, "endpoint disappeared"):
+                client.complete_batch("jobs", [{"id": "job", "token": "token"}])
+            client.close()
+            client.poll("jobs", "recipient", 2, 30000)
+            self.assertFalse(client.batch_complete)
+            self.assertEqual(len(calls), 3)
+
+    def test_ambiguous_batch_outcome_never_replays_the_report(self):
+        token_error = b'{"ok":false,"code":"INVALID_VALUE","message":"claim token mismatch"}'
+        for reply in (None, (404, {}, b""), (503, {}, token_error), (200, {}, token_error)):
+            with self.subTest(reply=reply), responses(reply) as (client, calls):
+                with self.assertRaises(FlowerError) as failed:
+                    client.complete_batch("jobs", [{"id": "job", "token": "token"}])
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(failed.exception.business_refusal, reply is not None and reply[0] == 200)
 
     def test_gateway_outage_is_retryable_without_repeating_a_poll(self):
         for status, body, code in ((503, b"<p>Upstream offline</p>", "unavailable"),

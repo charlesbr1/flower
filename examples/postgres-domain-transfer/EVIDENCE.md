@@ -1,5 +1,11 @@
 # Delivery transfer rehearsal results
 
+The final optimized build’s December 3, 2026 rehearsal fenced delivery at `0/D568F10` and reconciled eight outstanding receipts. The standalone reader rebuilt 517 plans and 413 receipts. A separate SQL cross-check reproduced both digests across all 930 records. The old writer and late worker were fenced, and a PostgreSQL client accepted version 4 after Flower stopped. Reconciliation took 82.9 ms and command probes bounded interruption at 136.1–187.7 ms. [Optimized rehearsal report](evidence/pg17-optimized.json) · [Latency comparison](LATENCY.md)
+
+The final build copied 512 plans in 16 batches over 171.4 ms (2,987/s). The reader-outage backlog began 74,688 WAL bytes behind, with 419,384 bytes retained. It recovered 128 changes in 94.0 ms (1,362/s). The largest copy batch carried 9,046 bytes. The connector reached 46,039,040 bytes of peak RSS and the Flower process reached 154,058,752 sampled bytes. At exit the export occupied 81,439 bytes and PostgreSQL staging occupied 409,600 bytes. [Measurements and environment](evidence/pg17-optimized.json)
+
+## Original release rehearsal
+
 On December 3, 2026 a single Flower node built from upstream main (`5d36f1d`) with this feature handed delivery authority back to PostgreSQL 17.12 at LSN `0/D56AB38`. The independent reader verified all 517 plan rows, and the recipient matched all 411 accepted commands and their latest business effects. A separate SQL client accepted the next command with Flower offline. [Machine-readable evidence](evidence/pg17-release.json)
 
 ## Reproduce
@@ -42,6 +48,8 @@ The plan hash at the fence was `5e87e0e2041bb014984903e4ab0b89dfb810c9b63dab7c08
 * The portable reader holds a repeatable-read transaction across complete, identical and interrupted replacement imports. A reader that saw a ready generation retains that full view. A partial replacement never becomes ready. Export and import can be retried after increasing a small storage budget.
 
 ## Operational measurements
+
+The table below records the original release rehearsal. A subsequent paired comparison traces durable commit time and measures the continuous connector and batched worker on the same workload. [Latency attribution and results](LATENCY.md)
 
 Apple M4, 10 logical CPUs, 16 GiB RAM, macOS 27.0.1 arm64, local APFS. PostgreSQL 17.12, 64 MB slot retention, Rust 1.99.1 release host and Wasm guest, CPython 3.13.15, psycopg2-binary 2.9.11, libpq 17.6. See the JSON report for executable hashes. One PostgreSQL primary, one Flower member and one application writer. The operator login inherits repeatable read and asynchronous commit. The worker and application logins also inherit asynchronous commit. The transfer explicitly enforces its required snapshots and durability. The source includes nullable text, an 8 KiB external text value, key movement, deletion and exact signed bigint values.
 
@@ -96,7 +104,7 @@ WHEN NOT MATCHED BY SOURCE THEN DELETE;
 
 ## Repository checks
 
-All 32 Python regressions passed with resource warnings enabled. Workspace Rust formatting, Clippy, release selection, six release-script tests and dry runs of all 14 production packages passed. The guest is a non-publishable example. The dedicated GitHub workflow builds the checksummed PostgreSQL 17.12 release, runs the process rehearsal and regression suite, and preserves their evidence.
+The original release passed 32 Python regressions with resource warnings enabled. The optimized connector passed 42. Workspace Rust formatting, Clippy, release selection, six release-script tests and dry runs of all 14 production packages passed. The guest is a non-publishable example. The dedicated GitHub workflow builds the checksummed PostgreSQL 17.12 release, runs the process rehearsal and regression suite, and preserves their evidence.
 
 ```sh
 export RUSTUP_TOOLCHAIN=1.99.1 CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0

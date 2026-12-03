@@ -1,11 +1,15 @@
 """Private PostgreSQL/Flower regression for source history and snapshot acquisition."""
 
+import json
 import os
+import subprocess
+import sys
 import tempfile
 import time
 import unittest
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
+from threading import Event, Timer
 from unittest.mock import patch
 
 import inbound
@@ -120,6 +124,130 @@ class SourceBoundaryTest(unittest.TestCase):
                 self.assertEqual(routes.fetchall(), [(3,)])
                 self.assertEqual(outbound.pg_deliver(db.client, "new", "B")["version"], 1)
 
+    def test_follow_keepalive_restart_and_schema_change(self):
+        target = Path(os.environ.get("CARGO_TARGET_DIR", Path(__file__).resolve().parents[2] / "target"))
+        node = target / "release/cargo-flower"
+        wasm = target / "wasm32-unknown-unknown/release/delivery_transfer.wasm"
+
+        @contextmanager
+        def follower(dsn, archive):
+            env = dict(os.environ, PG_DSN=dsn, DELIVERY_ARCHIVE_DIR=str(archive))
+            with subprocess.Popen([sys.executable, Path(inbound.__file__), "follow"], env=env,
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as proc:
+                try:
+                    yield proc
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                    proc.wait(10)
+
+        def until(proc, read, condition):
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    self.fail(f"Follower exited early: {proc.stdout.read()}")
+                observed = read()
+                if condition(observed):
+                    return observed
+                time.sleep(.025)
+            self.fail(f"Follower did not reach expected state, last observation {observed!r}")
+
+        with tempfile.TemporaryDirectory() as name:
+            logs = Path(name)
+            with (postgres(logs) as dsn, flower_node(node, wasm, logs), Flower() as flower,
+                  closing(inbound._session(dsn)) as conn, conn.cursor() as cur):
+                db = provision(dsn)
+                cur.execute("ALTER SYSTEM SET wal_sender_timeout='2s'")
+                cur.execute("SELECT pg_reload_conf()")
+                cur.execute("CREATE TABLE unrelated(n integer)")
+                initial = inbound.bootstrap(db.operator, flower)["position"]
+                def slot():
+                    cur.execute("""SELECT slot.active_pid, slot.confirmed_flush_lsn::text, stat.reply_time
+                        FROM pg_replication_slots slot LEFT JOIN pg_stat_replication stat ON stat.pid=slot.active_pid
+                        WHERE slot.slot_name LIKE 'flower_delivery_v1_%'""")
+                    return cur.fetchone()
+                archive = logs / "archive"
+                archive.mkdir()
+                with follower(db.operator, archive) as proc:
+                    until(proc, slot, lambda s: s[0] is not None)
+                    cur.execute("INSERT INTO unrelated VALUES (1)")
+                    cur.execute("SELECT pg_current_wal_insert_lsn()::text")
+                    self.assertGreater(inbound.lsn_value(cur.fetchone()[0]), inbound.lsn_value(initial))
+                    reply = until(proc, slot, lambda s: s[2] is not None)[2]
+                    pid, confirmed, _ = until(proc, slot, lambda s: s[2] is not None and s[2] > reply)
+                    self.assertEqual(confirmed, initial)
+                    self.assertEqual(flower.query("status")["position"], initial)
+                    self.assertEqual(inbound.status(db.operator, flower)["transfer_state"], "busy")
+                    proc.kill()
+                    proc.wait(10)
+                # The sender received a keepalive at a later WAL end. With no
+                # explicit target commit, a fresh reader must still be able to resume.
+                inbound.resume(db.operator, flower)
+                with follower(db.operator, archive) as proc:
+                    new_pid = until(proc, slot, lambda s: s[0] is not None)[0]
+                    self.assertNotEqual(pid, new_pid)
+                    cur.execute("INSERT INTO public.route_plan VALUES ('A','north',1),('B',NULL,2)")
+                    cur.execute("SELECT pg_logical_emit_message(false,'unrelated',repeat('x',100000))::text")
+                    noise = inbound.lsn_value(cur.fetchone()[0])
+                    end = until(proc, slot, lambda s: inbound.lsn_value(s[1]) >= noise)
+                    self.assertEqual(end[0], new_pid)
+                    proc.terminate()
+                    report = json.loads(proc.communicate(timeout=10)[0])
+                    self.assertEqual(proc.returncode, 0)
+                    self.assertEqual(report["changes"], 2)
+                    self.assertGreaterEqual(inbound.lsn_value(report["position"]), noise)
+                state = flower.query("status")
+                self.assertEqual(state["position"], report["position"])
+                records = [json.loads(line) for path in archive.glob("*.jsonl") for line in path.read_text().splitlines()]
+                self.assertEqual([r["change"]["id"] for r in records if "change" in r], ["A", "B"])
+                with follower(db.operator, archive) as proc:
+                    until(proc, slot, lambda s: s[0] is not None)
+                    cur.execute("ALTER TABLE public.route_plan ALTER stops TYPE bigint USING stops+1")
+                    diagnostic = json.loads(proc.communicate(timeout=10)[0])
+                    self.assertEqual(proc.returncode, 1)
+                    self.assertEqual(diagnostic["error"], "SchemaMismatch")
+                self.assertEqual(flower.query("status")["phase"], "invalid")
+                self.assertEqual(inbound.rebuild(db.operator, flower)["copy_rows"], 2)
+                self.check_stop_before_commit(db.operator, flower, cur, slot)
+
+    def check_stop_before_commit(self, dsn, flower, cur, slot):
+        before = flower.query("status")
+        stop = Event()
+        feed = inbound.Transactions.feed
+        interrupted = []
+
+        def consume(decoder, payload):
+            transaction = feed(decoder, payload)
+            if payload[:1] == b"I":
+                interrupted.append(decoder.changes[0]["id"])
+                stop.set()
+            return transaction
+
+        def write_plans():
+            cur.execute("INSERT INTO public.route_plan VALUES ('C','east',3),('D','west',4)")
+
+        timeout = Timer(10, stop.set)
+        timeout.start()
+        try:
+            with patch.object(inbound.Transactions, "feed", consume):
+                report = inbound.follow(dsn, flower, stop=stop, ready=write_plans)
+        finally:
+            timeout.cancel()
+            timeout.join()
+        self.assertEqual(interrupted, ["C"])
+        self.assertEqual(report["changes"], 0)
+        self.assertEqual(report["position"], before["position"])
+        self.assertEqual(flower.query("status"), before)
+        self.assertLessEqual(inbound.lsn_value(slot()[1]), inbound.lsn_value(before["position"]))
+        bound = {key: before[key] for key in ("generation", "position", "serial")}
+        self.assertEqual([r["id"] for r in flower.query("rows", dict(bound, after=None, limit=8))["items"]],
+                         ["A", "B"])
+        resumed = inbound.resume(dsn, flower)
+        self.assertEqual(resumed["changes"], 2)
+        bound["position"] = resumed["position"]
+        self.assertEqual([r["id"] for r in flower.query("rows", dict(bound, after=None, limit=8))["items"]],
+                         ["A", "B", "C", "D"])
+
     def test_copy_catchup_and_history_boundaries(self):
         target = Path(os.environ.get("CARGO_TARGET_DIR", Path(__file__).resolve().parents[2] / "target"))
         node = target / "release/cargo-flower"
@@ -201,7 +329,7 @@ class SourceBoundaryTest(unittest.TestCase):
             with self.assertRaises(inbound.DifferentSource):
                 inbound.resume(other, flower)
             with (closing(inbound._session(dsn)) as conn, conn.cursor() as cur,
-                  closing(inbound._replication(other)) as repl, repl.cursor() as sender,
+                  inbound._replication(other) as repl, repl.cursor() as sender,
                   self.assertRaises(inbound.DifferentSource)):
                 inbound._check_sender(sender, inbound._schema(cur))
         self.assertEqual(flower.query("status"), before)

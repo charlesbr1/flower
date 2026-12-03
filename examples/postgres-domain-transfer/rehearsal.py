@@ -68,7 +68,7 @@ def rejected(action, error, expected):
 
 
 def mark(client, key, command):
-    return client.mutate("mark", {"id": key, "command_id": command})
+    return client.mark(key, command)
 
 
 def drain(dsn, flower):
@@ -145,33 +145,51 @@ def redelivery(pg, app, node, worker_trace):
 
 
 @contextmanager
-def activity(body, *args, transport=None):
-    """Propagate background errors to the rehearsal and always join the writer."""
-    closing_event = threading.Event()
+def background(run, transport=None):
+    """Wait for a live background session and propagate its failures to the caller."""
+    stop = threading.Event()
     started = threading.Event()
     failure = []
-    def run():
+
+    def target():
         try:
-            while not closing_event.is_set():
-                body(*args)
-                started.set()
+            run(stop, started.set)
         except BaseException as exc:  # noqa: BLE001 - Propagated to the controlling thread below.
             failure.append(exc)
             started.set()
         finally:
             if transport is not None:
                 transport.close()
-    thread = threading.Thread(target=run, daemon=True)
+
+    thread = threading.Thread(target=target, daemon=True)
     thread.start()
     try:
         assert started.wait(30), "Background activity did not start"
+        if failure:
+            raise failure[0]
         yield
     finally:
-        closing_event.set()
+        stop.set()
         thread.join(35)
         assert not thread.is_alive(), "Background activity did not stop"
         if failure:
             raise failure[0]
+
+
+def activity(body, *args, transport=None):
+    def repeat(stop, ready):
+        while not stop.is_set():
+            body(*args)
+            ready()
+
+    return background(repeat, transport)
+
+
+def following(dsn, flower):
+    def consume(stop, ready):
+        inbound.follow(dsn, flower, stop=stop, ready=ready)
+
+    return background(consume, flower)
 
 
 def benchmark(pg, operator, app, worker, count):
@@ -185,12 +203,10 @@ def benchmark(pg, operator, app, worker, count):
         time.sleep(.025)
 
     def pump(conn):
-        outbound.worker_once(pg.worker, worker, "recipient", connection=conn)
-        time.sleep(.005)
-
-    def catch_up():
-        inbound.resume(pg.operator, operator)
-        time.sleep(.025)
+        window = outbound.DEFAULT_COALESCE_MS
+        result = outbound.worker_once(pg.worker, worker, "recipient", connection=conn, chain=window == 0)
+        time.sleep(outbound.worker_delay(result["claimed"], coalesce_ms=window if worker.batch_complete else 0,
+                                         idle_ms=5))
 
     for run, mode in enumerate(("disabled", "enabled", "enabled", "disabled")):
         source_updates.append(0)
@@ -199,7 +215,7 @@ def benchmark(pg, operator, app, worker, count):
             if mode == "enabled":
                 conn = jobs.enter_context(logical.session(pg.worker))
                 jobs.enter_context(activity(pump, conn, transport=worker))
-                jobs.enter_context(activity(catch_up, transport=operator))
+                jobs.enter_context(following(pg.operator, operator))
             for n in range(count):
                 start = time.perf_counter_ns()
                 receipt = mark(app, "parcel-load", f"bench-{run}-{n}")
@@ -489,7 +505,10 @@ def main():
     report["environment"] = {"platform": platform.platform(), "architecture": platform.machine(),
                              "logical_cpus": os.cpu_count(), "python": platform.python_version(),
                              "psycopg2": psycopg2.__version__, "libpq": psycopg2.extensions.libpq_version(),
-                             "postgres": "17.12", "rows": args.rows,
+                             "replication_psycopg": inbound.psycopg.__version__, "replication_libpq": inbound.psycopg.pq.version(),
+                             "flower_fsync": "on", "flower_apply_flush_ms": 1000,
+                             "writer_successor_wait_us": int(os.getenv("FLOWER_WRITER_SUCCESSOR_WAIT_US", "0")),
+                             "worker_coalesce_ms": outbound.DEFAULT_COALESCE_MS, "postgres": "17.12", "rows": args.rows,
                              "coordinator_peak_rss_bytes": rss if sys.platform == "darwin" else rss * 1024}
     for name, binary in (("node_sha256", args.node), ("guest_sha256", args.wasm)):
         with binary.open("rb") as stream:

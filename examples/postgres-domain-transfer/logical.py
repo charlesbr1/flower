@@ -67,12 +67,22 @@ def record(data):
 
 
 def exact(obj, names):
-    if not isinstance(obj, dict) or set(obj) != set(names):
-        raise ValueError(f"Expected exactly the members {sorted(names)}")
+    # Callers supply the distinct field names of a format record.
+    if isinstance(obj, dict) and len(obj) == len(names):
+        for name in names:
+            if name not in obj:
+                break
+        else:
+            return
+    raise ValueError(f"Expected exactly the members {sorted(names)}")
+
+
+def utf8_size(value):
+    return len(value) if value.isascii() else len(value.encode("utf-8"))
 
 
 def string(value, maximum, minimum=1):
-    if not isinstance(value, str) or "\0" in value or not minimum <= len(value.encode()) <= maximum:
+    if not isinstance(value, str) or "\0" in value or not minimum <= utf8_size(value) <= maximum:
         raise ValueError("Text outside delivery/v1 limits")
     return value
 

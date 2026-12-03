@@ -2,6 +2,8 @@
 
 PostgreSQL continues to accept route planning changes. Flower imports the plans and takes over one command. A dispatcher supplies a stable command ID when confirming a delivery. The response identifies the delivery, the command and its resulting version. The command ledger also covers deliveries whose plans have since been deleted.
 
+The write-latency study includes a runnable profiler, before/after request timings and the PostgreSQL receipt-lag tradeoff. [Latency measurements](LATENCY.md)
+
 ## Rehearse on a workstation
 
 Use Linux or macOS with Rustup, a C/C++ toolchain, Python 3, uv and the **PostgreSQL 17.12 server binaries**. Run as an ordinary user able to start a local postmaster. The script starts a private UTF-8 PostgreSQL cluster on a Unix socket and a single-member Flower node on loopback. It creates fresh temporary data directories and stops both processes on exit. Set `PG_BINDIR` if `pg_config` points elsewhere. For systems whose package manager has moved on, the [PostgreSQL 17.12 source distribution](https://ftp.postgresql.org/pub/source/v17.12/) includes the pinned source tarball. The SHA-256 of `postgresql-17.12.tar.bz2` is `9cf136a703d8ee2f83465c43be4e9e8e7930c82b0bfba13be7e2537be769ac55`.
@@ -11,7 +13,7 @@ rustup toolchain install 1.99.1 --profile minimal --target wasm32-unknown-unknow
 ./examples/postgres-domain-transfer/rehearse.sh --output-dir /tmp/flower-rehearsal-1
 ```
 
-Choose a new output directory on each run. It holds the server logs, preflight and frozen logical files, and `evidence.json`. The rehearsal uses a released PostgreSQL patch, locked Rust dependencies, CPython 3.13 and psycopg2-binary 2.9.11. The script checks the PostgreSQL executable version. See [measurements and fault evidence](EVIDENCE.md), [portable format and support matrix](FORMAT.md), [source replication](INBOUND.md) and [authority and implementation decisions](ARCHITECTURE.md).
+Choose a new output directory on each run. It holds the server logs, preflight and frozen logical files, and `evidence.json`. The rehearsal uses a released PostgreSQL patch, locked Rust dependencies, CPython 3.13, psycopg2-binary 2.9.11 for SQL and psycopg with its binary extra 3.3.9 for replication. The script checks the PostgreSQL executable version. See [measurements and fault evidence](EVIDENCE.md), [portable format and support matrix](FORMAT.md), [source replication](INBOUND.md) and [authority and implementation decisions](ARCHITECTURE.md).
 
 ## Connect an application
 
@@ -72,14 +74,16 @@ The two submissions of `first-arrival` return the same version. The second disti
 Use separate database logins with membership in the installed NOLOGIN roles for `PLANNER_DSN`, `CLIENT_DSN` and `WORKER_DSN`. `delivery_planner` can write the published plan. `delivery_client` can execute `delivery_bridge.mark` and read the exit projection. `delivery_worker` can execute `delivery_bridge.apply_event`. Reserve the control, receipt, effect and exit tables for the installed SQL and transfer operator. Keep their column types, bytewise identity keys and unique constraints, with WAL logging enabled. Keep application triggers, rewrite rules and row-level security policies off these private tables. Provision a separate Flower worker token via `FLOWER_WORKER_TOKEN` on the server. The worker process can use it in `FLOWER_TOKEN` instead of the gateway credential.
 
 ```sh
-# Operator process. Each resume consumes through its own ordered marker.
-while python inbound.py resume; do sleep 1; done
+# Operator process. Stream planning changes on one replication connection.
+python inbound.py follow
 
 # Separate recipient process, with worker-only credentials.
 PG_DSN="$WORKER_DSN" python outbound.py worker
 ```
 
 The PostgreSQL group roles are cluster-wide. Scope their logins and database access to the intended deployment.
+
+On a host that advertises batch completion, the recipient can acknowledge multiple committed deliveries in one Flower write. `outbound.py worker --coalesce-ms N` controls how long a continuous worker waits after settling a partial batch before polling again (0–1000 ms, see `worker --help` for the default). This wait gives newly arriving events time to form a batch and can add that interval to their receipt lag. A full batch immediately polls again. Zero and `--once` request the next available claims as part of the final settlement. Older hosts use individual settlements. The recipient always commits its PostgreSQL transaction first. If a batch reply is lost, the worker waits for redelivery at lease expiry.
 
 An empty poll sleeps. A recipient batch commits effects and receipts before settling claims. The continuous worker reconnects after a transient failure. When a claim may already have committed, it waits at least its lease duration before polling again. After five consecutive reconnect attempts it exits with the error. Restore connectivity and restart the same worker command. Inspect pressure with `python inbound.py status` (source confirmation, target checkpoint, lag, retained WAL), `python outbound.py status` (authority and frozen proof), and the queue counts below. The CLI reads `FLOWER_WORKER_TOKEN` from the worker environment.
 
@@ -96,7 +100,7 @@ A version gap releases the job for a later poll and preserves its attempt budget
 
 ## Reconcile, recover and return authority
 
-Pause the periodic inbound command before acquiring the operator lock for reconcile or cutover. Route planning and delivery traffic can continue. Live preflight pins a planning marker and checks a particular decision serial. A concurrent decision can force an export restart, reported as `BOUNDARY_CHANGED`. Repeat preflight or proceed to the fenced cutover.
+Stop the inbound follower with SIGINT or SIGTERM and wait for it to exit before acquiring the operator lock for reconcile or cutover. The cutover consumes any remaining planning transactions through its own marker. Route planning and delivery traffic can continue. Live preflight pins a planning marker and checks a particular decision serial. A concurrent decision can force an export restart, reported as `BOUNDARY_CHANGED`. Repeat preflight or proceed to the fenced cutover.
 
 ```sh
 python outbound.py reconcile preflight.jsonl
@@ -135,7 +139,7 @@ ORDER BY p.id;
 
 These steps upgrade the connector on the same Flower engine line. Build the guest with the SDK matching that engine. The standalone upstream host uses `flower.host_call` and store format `state12-snapshot1-value4`. The numeric-key integration host uses `flower.host_call_v2` and `state22293-snapshot1-value7`. To switch engine lines, finish verified handback on the original engine, retain the v1 export, and use a fresh deployment for any later adoption. The independent PostgreSQL reader accepts logical files produced on either engine.
 
-Read `python outbound.py status` and `python inbound.py status` with the installed revision and the original endpoints. Pause the periodic inbound job and finish any running operator command.
+Read `python outbound.py status` and `python inbound.py status` with the installed revision and the original endpoints. Stop the inbound follower or periodic job and finish any running operator command.
 
 - **Through `e6146bc`**, queued events contain bare receipts. If adoption has started, finish it and run `python outbound.py cutover handback.jsonl` with that revision, its worker and its original guest. Confirm PostgreSQL shows `postgres_exit` and `slot_released=true` before updating. An installation still in `postgres` before adoption can upgrade directly. Its version 1 logical files remain readable.
 - **From `184f6ff`** on the numeric-key integration engine, keep the existing host and guest. Apply the updated PostgreSQL setup, grants and Python code. A current planning generation with the ALWAYS DDL guards keeps its epoch. Check status and resume catch-up. For an exit already under way, finish it on the original endpoints first.

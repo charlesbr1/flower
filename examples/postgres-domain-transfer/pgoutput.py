@@ -30,12 +30,12 @@ class Reader:
         return struct.unpack("!" + fmt, self.take(struct.calcsize("!" + fmt)))[0]
 
     def string(self):
-        end = self.data.find(b"\0", self.offset)
-        if end < 0:
-            raise SchemaMismatch("unterminated pgoutput string")
-        result = self.take(end - self.offset).decode("utf-8")
-        self.take(1)
-        return result
+        start = self.offset
+        while self.offset < len(self.data):
+            self.offset += 1
+            if self.data[self.offset - 1] == 0:
+                return str(self.data[start:self.offset - 1], "utf-8")
+        raise SchemaMismatch("unterminated pgoutput string")
 
     def done(self):
         if self.offset != len(self.data):
@@ -57,7 +57,7 @@ def tuple_data(reader):
     for name in COLUMNS:
         kind = reader.one()
         if kind == b"t":
-            result[name] = reader.take(reader.number("I")).decode("utf-8")
+            result[name] = str(reader.take(reader.number("I")), "utf-8")
         elif kind == b"n":
             result[name] = None
         elif kind != b"u":
@@ -69,7 +69,7 @@ def tuple_data(reader):
 class Transactions:
     def __init__(self, relation_oid, marker):
         self.oid = relation_oid
-        self.marker = marker.encode("ascii")
+        self.marker = marker.encode("ascii") if marker else None
         self.changes = None
         self.saw_relation = False
 
@@ -92,10 +92,12 @@ class Transactions:
             if r.offset + size != len(data):
                 raise SchemaMismatch("invalid logical message size")
             # Skip unrelated logical messages without making a second payload copy.
+            payload_start = r.offset
             r.offset += size
             if prefix == "flower.domain.ddl.v1" and flags == 1:
                 raise SchemaMismatch("planning DDL committed; verify the profile and run rebuild")
-            if prefix == PREFIX and flags == 1 and size == len(self.marker) and data.endswith(self.marker):
+            if (self.marker is not None and flags == 1 and prefix == PREFIX
+                    and size == len(self.marker) and data[payload_start:] == self.marker):
                 if self.changes is None:
                     raise SchemaMismatch("transactional marker outside a transaction")
                 self.at_marker = True

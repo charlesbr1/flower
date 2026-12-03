@@ -5,7 +5,7 @@ import tempfile
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, redirect_stderr
+from contextlib import closing, redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -101,8 +101,10 @@ class Recipient(unittest.TestCase):
                         outbound.adopt(dsn, original)
                     gate = outbound.control(dsn)
                     self.assertEqual(gate["phase"], "adopting")
-                    accepted = app.mutate("mark", {"command_id": "original", "id": "X"})
+                    accepted = app.mark("X", "original")
                     self.assertEqual(accepted["version"], 2)
+                    with self.assertRaisesRegex(FlowerError, "COMMAND_CONFLICT"):
+                        app.mark("another-delivery", "original")
                     def slot():
                         with outbound.transaction(dsn) as cur:
                             cur.execute("SELECT slot_name,restart_lsn,confirmed_flush_lsn FROM pg_replication_slots")
@@ -118,8 +120,7 @@ class Recipient(unittest.TestCase):
                     self.assertEqual(outbound.control(dsn), gate)
                     self.assertEqual(outbound.adopt(dsn, original)["phase"], "flower")
                     for receipt in (prior, accepted):
-                        self.assertEqual(app.mutate("mark", {"id": "X", "command_id": receipt["command_id"]}),
-                                         receipt)
+                        self.assertEqual(app.mark("X", receipt["command_id"]), receipt)
 
     def test_completed_exit_reads_the_locked_database_with_flower_stopped(self):
         with tempfile.TemporaryDirectory() as name, postgres(Path(name)) as completed:
@@ -390,6 +391,33 @@ class Recipient(unittest.TestCase):
                     outbound.run_worker(dsn, client, once=False, lease_ms=1000)
                 self.assertEqual(polls.call_count, 6)
 
+    def test_worker_coalesces_only_after_settling_a_partial_live_batch(self):
+        events = []
+        client = Mock(batch_complete=True)
+        for value in (-1, 1001):
+            with self.assertRaisesRegex(ValueError, "coalescing"):
+                outbound.run_worker("", client, once=False, lease_ms=1000, coalesce_ms=value)
+        claims = [{"id": str(n), "token": str(n)} for n in range(outbound.PAGE)]
+        client.poll.side_effect = [claims[:2], claims, FlowerError("unauthorized", "stop")]
+        def finish(queue, reports, *, next_claim):
+            events.append(("settled", len(reports), next_claim))
+            return []
+        client.complete_batch.side_effect = finish
+        def committed(dsn, items, connection):
+            return [(item, "applied") for item in items]
+        with (patch.object(outbound.logical, "session"), patch.object(outbound, "commit_claims", committed),
+              patch.object(outbound.time, "sleep", side_effect=lambda delay: events.append(("sleep", delay))),
+              redirect_stdout(StringIO())):
+            with self.assertRaisesRegex(FlowerError, "stop"):
+                outbound.run_worker("", client, once=False, lease_ms=1000, coalesce_ms=20)
+            self.assertEqual(events, [("settled", 2, None), ("sleep", .020), ("settled", outbound.PAGE, None)])
+            events.clear()
+            client.poll.side_effect = [claims[:2]]
+            outbound.run_worker("", client, once=True, lease_ms=1000, coalesce_ms=20)
+            self.assertEqual(len(events), 1)
+            self.assertEqual(events[0][:2], ("settled", 2))
+            self.assertEqual(events[0][2]["limit"], outbound.PAGE - 2)
+
     def test_planner_update_keeps_concurrent_delivery_visible(self):
         with tempfile.TemporaryDirectory() as tmp, postgres(Path(tmp)) as dsn:
             outbound.setup(dsn)
@@ -428,6 +456,8 @@ class Recipient(unittest.TestCase):
 
     def test_lease_settlement_and_unknown_history(self):
         class Claims:
+            batch_complete = True
+
             def __init__(self):
                 self.settled = []
                 self.message = "claim token mismatch"
@@ -437,10 +467,14 @@ class Recipient(unittest.TestCase):
                     "adoption": "original", "receipt": {"id": "route", "command_id": str(n), "version": n}}}
                         for n in (1, 2)]
 
-            def complete(self, queue, job, token):
+            def complete_batch(self, queue, jobs, *, next_claim=None):
+                raise FlowerError("INVALID_VALUE", self.message, business_refusal=True)
+
+            def complete(self, queue, job, token, *, next_claim=None):
                 if job == "1":
                     raise FlowerError("INVALID_VALUE", self.message)
                 self.settled.append(job)
+                return []
 
         with tempfile.TemporaryDirectory() as tmp, postgres(Path(tmp)) as dsn:
             outbound.setup(dsn)
@@ -459,6 +493,39 @@ class Recipient(unittest.TestCase):
             claims.message = "the claim was taken in another history"
             with self.assertRaisesRegex(FlowerError, "another history"):
                 outbound.worker_once(dsn, claims)
+
+    def test_worker_commits_chained_claims_within_one_page(self):
+        requests = []
+        def claim(n):
+            return {"id": str(n), "token": str(n), "payload": {
+                "adoption": "original", "receipt": {"id": "route", "command_id": str(n), "version": n}}}
+
+        class Claims:
+            batch_complete = False  # Older hosts never advertise batch completion.
+
+            def poll(self, queue, owner, limit, lease_ms):
+                requests.append(("poll", owner, limit, lease_ms))
+                return [claim(1)]
+
+            def complete(self, queue, job, token, *, next_claim=None):
+                requests.append(("complete", job, next_claim))
+                if next_claim is not None:
+                    return [claim(3), claim(2)]
+                return []
+
+        with tempfile.TemporaryDirectory() as tmp, postgres(Path(tmp)) as dsn:
+            outbound.setup(dsn)
+            with outbound.transaction(dsn) as cur:
+                cur.execute("UPDATE delivery_bridge.control SET phase='flower',adoption='original'")
+            with patch.object(outbound, "PAGE", 3):
+                summary = outbound.worker_once(dsn, Claims(), "recipient", 10000)
+            self.assertEqual(summary, {"claimed": 3, "applied": 3, "duplicates": 0, "deferred": 0})
+            self.assertEqual(requests, [("poll", "recipient", 3, 10000),
+                                        ("complete", "1", {"owner": "recipient", "limit": 2, "lease_ms": 10000}),
+                                        ("complete", "2", None), ("complete", "3", None)])
+            with outbound.transaction(dsn) as cur:
+                cur.execute("SELECT command_id,version FROM delivery_bridge.effects WHERE id='route'")
+                self.assertEqual(cur.fetchall(), [("3", 3)])
 
 
 if __name__ == "__main__":

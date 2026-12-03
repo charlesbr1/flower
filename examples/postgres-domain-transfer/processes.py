@@ -63,6 +63,7 @@ class PrivateNode:
         fd = self.listener.fileno()
         self.process = subprocess.Popen(
             [self.binary, "serve", "--dir", self.data, "--bootstrap", "1", "--id", "1",
+             "--fsync", "on", "--apply-flush-ms", "1000",
              "--http", address, "--listen-fd", str(fd), "--raft", "127.0.0.1:0"],
             pass_fds=(fd,), stdout=self.log, stderr=self.log)
         deadline = time.monotonic() + 40

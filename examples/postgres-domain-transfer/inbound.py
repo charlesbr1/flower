@@ -3,23 +3,28 @@
 import argparse
 import json
 import os
-import select
+import signal
 import sys
 import time
 import uuid
 from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path
+from threading import Event
 from typing import NamedTuple
 
+import psycopg
 import psycopg2
 from flower import FlowerError
+from logical import utf8_size
 from pgoutput import COLUMNS, PREFIX, RebuildRequired, SchemaMismatch, Transactions
-from psycopg2.extras import LogicalReplicationConnection
+from replication import ReplicationStream
 
 PUBLICATION = "flower_delivery_plan"
 SLOT_PREFIX = "flower_delivery_v1_"
 BATCH_ROWS = 32
 BATCH_BYTES = 96 * 1024
+FOLLOW_CHECK_SECONDS = 1
+FOLLOW_MARKER_BYTES = 64 * 1024
 
 
 class HistoryLost(RebuildRequired):
@@ -72,9 +77,14 @@ def emit_marker(cur):
     return token
 
 
+@contextmanager
 def _replication(dsn):
-    return psycopg2.connect(dsn, connection_factory=LogicalReplicationConnection,
-                            application_name="flower-domain-slot", client_encoding="UTF8")
+    try:
+        with closing(psycopg.connect(dsn, autocommit=True, replication="database", client_encoding="UTF8",
+                                     application_name="flower-domain-slot")) as repl:
+            yield repl
+    except psycopg.Error as error:
+        raise ConnectionError(f"replication connection interrupted: {error}") from error
 
 
 class Catalog(NamedTuple):
@@ -289,7 +299,7 @@ def status(dsn, flower):
             result = dict(state, current=False)
             if not locked:
                 return dict(result, transfer_state="busy", source_observation=_busy_observation(cur, state),
-                            recovery="wait for the active operator")
+                            recovery="monitor source_observation; stop a continuous follower before another operator command")
             if state["authority"] == "retired":
                 return dict(result, transfer_state="retired", recovery="finish cutover and slot cleanup")
             if state["authority"] == "fenced":
@@ -338,7 +348,7 @@ def _copy_batches(cursor):
     while fetched := cursor.fetchmany(BATCH_ROWS):
         batch, size = [], 0
         for item in fetched:
-            row_size = sum(len(v.encode("utf-8")) for v in item if v is not None)
+            row_size = sum(utf8_size(v) for v in item if v is not None)
             if batch and size + row_size > BATCH_BYTES:
                 yield batch, size
                 batch, size = [], 0
@@ -349,7 +359,7 @@ def _copy_batches(cursor):
 
 def bootstrap(dsn, flower, *, hook=None, rebuild=False):
     """Create one new generation from the slot's own exported snapshot."""
-    with exclusive(dsn) as owner, owner.cursor() as ctl, closing(_replication(dsn)) as repl, \
+    with exclusive(dsn) as owner, owner.cursor() as ctl, _replication(dsn) as repl, \
             repl.cursor() as rep, closing(psycopg2.connect(dsn, client_encoding="UTF8")) as copy:
         old = flower.query("status")
         if old["phase"] != "empty" and not rebuild:
@@ -429,7 +439,13 @@ def resume(dsn, flower, *, marker=None, owner=None, hook=None):
         return _catch_up(dsn, flower, conn, marker, hook)
 
 
-def _catch_up(dsn, flower, owner, marker, hook):
+def follow(dsn, flower, *, stop=None, ready=None):
+    """Stream committed planning changes until stopped. Resume can consume any unread tail."""
+    with exclusive(dsn) as owner:
+        return _catch_up(dsn, flower, owner, None, None, stop=stop if stop is not None else Event(), ready=ready)
+
+
+def _catch_up(dsn, flower, owner, marker, hook, *, stop=None, ready=None):
     state = flower.query("status")
     if state["phase"] not in ("catchup", "current"):
         raise RuntimeError(f"generation is {state['phase']}; run rebuild before resuming")
@@ -439,30 +455,40 @@ def _catch_up(dsn, flower, owner, marker, hook):
     previous = state["position"]
     txs = changes_count = replays = peak_tx_bytes = 0
     start = time.monotonic()
+    observed_marker = None
     try:
-        with owner.cursor() as cur, closing(_replication(dsn)) as repl, repl.cursor() as rep:
+        with owner.cursor() as cur, _replication(dsn) as repl, repl.cursor() as rep:
             catalog, slot = _verify(cur, state)
             _check_sender(rep, catalog)
-            marker = marker or emit_marker(cur)
+            if marker is None and (stop is None or state["phase"] == "catchup"):
+                marker = emit_marker(cur)
             decoder = Transactions(catalog.relation_oid, marker)
-            rep.start_replication(slot_name=slot["slot"], start_lsn=slot["confirmed"],
-                                  options={"proto_version": "1", "publication_names": PUBLICATION,
-                                           "messages": "true"}, status_interval=1)
+            stream = ReplicationStream(repl.pgconn, slot["slot"], lsn_value(slot["confirmed"]), PUBLICATION)
             # PG starts at max(requested, confirmed_flush_lsn). A former reader
             # may have advanced/replaced the slot since preflight. Recheck while
             # this sender owns the slot, before applying or confirming anything.
             slot = _recoverable_slot(cur, catalog, previous)
             lag_before = lsn_value(slot["source_head"]) - lsn_value(previous)
             deadline = time.monotonic() + 60
-            while True:
-                message = rep.read_message()
-                if message is None:
-                    if time.monotonic() >= deadline:
+            next_check = time.monotonic() + FOLLOW_CHECK_SECONDS
+            if ready is not None:
+                ready()
+            while stop is None or not stop.is_set():
+                now = time.monotonic()
+                if stop is not None and now >= next_check:
+                    _, current = _verify(cur, dict(state, position=previous))
+                    if marker is None and lsn_value(current["source_head"]) - lsn_value(previous) >= FOLLOW_MARKER_BYTES:
+                        marker = emit_marker(cur)
+                        decoder.marker = marker.encode("ascii")
+                        deadline = now + 60
+                    next_check = now + FOLLOW_CHECK_SECONDS
+                payload = stream.read()
+                if payload is None:
+                    if marker is not None and time.monotonic() >= deadline:
                         raise TimeoutError("marker not observed; retry resume with a fresh marker")
-                    select.select([rep], [], [], 0.1)
                     continue
                 deadline = time.monotonic() + 60
-                transaction = decoder.feed(message.payload)
+                transaction = decoder.feed(payload)
                 if transaction is None:
                     continue
                 end, changes, at_marker, tx_bytes = transaction
@@ -495,14 +521,19 @@ def _catch_up(dsn, flower, owner, marker, hook):
                     replays += 1
                 # A crash before this point replays at most the unconfirmed prefix;
                 # Flower effects and its position already share one durable commit.
-                rep.send_feedback(write_lsn=end, flush_lsn=end, apply_lsn=end, force=True)
+                stream.feedback(end)
                 if at_marker:
-                    seconds = time.monotonic() - start
-                    return {"generation": generation, "position": previous, "marker": marker,
-                                "changes": changes_count, "transactions": txs, "replayed_transactions": replays,
-                                "seconds": seconds, "changes_per_second": changes_count / seconds,
-                                "lag_before_bytes": lag_before, "peak_transaction_payload_bytes": peak_tx_bytes,
-                                "retained_wal_bytes_at_start": slot["retained_wal_bytes"]}
+                    observed_marker = marker
+                    if stop is None:
+                        break
+                    state["phase"] = "current"
+                    marker = decoder.marker = None
+            seconds = time.monotonic() - start
+            return {"generation": generation, "position": previous, "marker": observed_marker,
+                    "changes": changes_count, "transactions": txs, "replayed_transactions": replays,
+                    "seconds": seconds, "changes_per_second": changes_count / seconds,
+                    "lag_before_bytes": lag_before, "peak_transaction_payload_bytes": peak_tx_bytes,
+                    "retained_wal_bytes_at_start": slot["retained_wal_bytes"]}
     except DifferentSource:
         raise
     except RebuildRequired as e:
@@ -550,16 +581,22 @@ def cleanup(dsn, flower, owner=None):
 if __name__ == "__main__":
     from flower import Flower
 
-    commands = {"bootstrap": bootstrap, "resume": resume, "status": status,
+    commands = {"bootstrap": bootstrap, "resume": resume, "follow": follow, "status": status,
                 "rebuild": rebuild, "cleanup": cleanup}
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=commands)
     args = parser.parse_args()
     if not os.getenv("PG_DSN"):
         parser.error("set PG_DSN to the PostgreSQL source connection string")
+    options = {}
+    if args.command == "follow":
+        stop = Event()
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            signal.signal(sig, lambda *_: stop.set())
+        options["stop"] = stop
     try:
         with Flower() as flower:
-            result = commands[args.command](os.environ["PG_DSN"], flower)
+            result = commands[args.command](os.environ["PG_DSN"], flower, **options)
     except (OSError, RuntimeError, ValueError, psycopg2.Error) as error:
         action = (_recovery(error) if isinstance(error, RebuildRequired) else
                   "inspect status for the current phase and recovery command")

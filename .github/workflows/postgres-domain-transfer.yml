@@ -58,6 +58,18 @@ jobs:
           PYTHONWARNINGS: error
         working-directory: examples/postgres-domain-transfer
         run: uv run --python 3.13 --with-requirements requirements.txt python -m unittest discover -v
+      - name: Measure durable write latency and recipient progress
+        working-directory: examples/postgres-domain-transfer
+        env:
+          PYTHONWARNINGS: error
+        run: |
+          target=$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
+          uv run --python 3.13 --with-requirements requirements.txt python latency.py \
+            --node "$target/release/cargo-flower" --wasm "$target/wasm32-unknown-unknown/release/delivery_transfer.wasm" \
+            --samples 500 --modes off,mixed --output-dir "$RUNNER_TEMP/delivery-evidence/latency"
+          FLOWER_WRITER_SUCCESSOR_WAIT_US=500 uv run --python 3.13 --with-requirements requirements.txt python latency.py \
+            --node "$target/release/cargo-flower" --wasm "$target/wasm32-unknown-unknown/release/delivery_transfer.wasm" \
+            --samples 500 --modes off,mixed --output-dir "$RUNNER_TEMP/delivery-evidence/latency-shared-commit"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         if: always()
         with:

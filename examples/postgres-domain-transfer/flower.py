@@ -13,11 +13,12 @@ from urllib.parse import urlsplit
 
 
 class FlowerError(RuntimeError):
-    def __init__(self, code, message, retry_after_ms=0):
+    def __init__(self, code, message, retry_after_ms=0, *, business_refusal=False):
         super().__init__(f"{code}: {message}")
         self.code = code
         self.message = message
         self.retry_after_ms = retry_after_ms
+        self.business_refusal = business_refusal
 
 
 def retry_hint_ms(header):
@@ -103,7 +104,8 @@ class Flower:
             delay = delay if type(delay) is int and delay > 0 else 0
             raise FlowerError(code or fallback.get(reply.status, f"HTTP_{reply.status}"),
                               result.get("message") or f"HTTP {reply.status} at {path}",
-                              max(delay, retry_hint_ms(reply.getheader("Retry-After"))))
+                              max(delay, retry_hint_ms(reply.getheader("Retry-After"))),
+                              business_refusal=reply.status == 200 and result.get("ok") is False)
         return result
 
     def _call(self, path, name, args, **extra):
@@ -126,12 +128,47 @@ class Flower:
         return self._call("/v1/mutate", name, args,
                           idempotency_key=str(uuid.uuid4()))
 
-    def poll(self, queue, owner, limit, lease_ms):
-        return self._post("/v1/queue/poll", {"db": self.db, "queue": queue, "owner": owner,
-                                            "limit": limit, "lease_ms": lease_ms})["items"]
+    def mark(self, id, command_id):
+        # The guest checks its permanent command ledger before the authority
+        # fence. An interrupted HTTP call can replay this same business identity.
+        return self._call("/v1/mutate", "mark", {"id": id, "command_id": command_id})
 
-    def complete(self, queue, id, token):
-        self._post("/v1/queue/complete", {"db": self.db, "queue": queue, "id": id, "token": token})
+    def poll(self, queue, owner, limit, lease_ms):
+        response = self._post("/v1/queue/poll", {"db": self.db, "queue": queue, "owner": owner,
+                                                 "limit": limit, "lease_ms": lease_ms})
+        return self._claims(response)
+
+    def _claims(self, response):
+        self.local.batch_complete = response.get("batch_complete") is True
+        return response["items"]
+
+    @property
+    def batch_complete(self):
+        return getattr(self.local, "batch_complete", False) and not getattr(self.local, "batch_route_missing", False)
+
+    def complete(self, queue, id, token, *, next_claim=None):
+        body = {"db": self.db, "queue": queue, "id": id, "token": token}
+        if next_claim is not None:
+            body["next"] = next_claim
+        response = self._post("/v1/queue/complete", body)
+        if next_claim is not None:
+            return self._claims(response)
+
+    def complete_batch(self, queue, claims, *, next_claim=None):
+        body = {"db": self.db, "queue": queue, "claims": claims}
+        if next_claim is not None:
+            body["next"] = next_claim
+        try:
+            response = self._post("/v1/queue/complete-batch", body)
+        except FlowerError as error:
+            if error.code == "HTTP_404":
+                # An older forwarding member can pass on a leader's capability
+                # but lack its route. Future polls use singles, even on reconnect.
+                # This batch has an unknown outcome and must await redelivery.
+                self.local.batch_route_missing = True
+                raise FlowerError("unavailable", "Queue batch endpoint disappeared after poll") from error
+            raise
+        return self._claims(response)
 
     def release(self, queue, id, token, delay_ms=0):
         self._post("/v1/queue/release", {"db": self.db, "queue": queue, "id": id, "token": token,
@@ -146,6 +183,6 @@ if __name__ == "__main__":
     args = parser.parse_args()
     try:
         with Flower("delivery") as client:
-            print(json.dumps(client.mutate("mark", vars(args))))
+            print(json.dumps(client.mark(args.id, args.command_id)))
     except (FlowerError, ValueError) as exc:
         raise SystemExit(str(exc)) from exc

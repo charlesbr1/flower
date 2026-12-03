@@ -6,6 +6,7 @@ export interface Queries {
   "delivery_proof": { args: { "intent": string; }; result: ({ "parcel": string; "intent": string; "driver": string; } | null); errors: Json };
   "driver_count": { args: { "driver": string; }; result: number; errors: Json };
   "my_route": { args: {  }; result: Array<string>; errors: Json };
+  "watch_rows": { args: { "parcel": string; }; result: Array<{ "id": number; "label": string; "delivered": boolean; }>; errors: Json };
 }
 export interface Mutations {
   "assign": { args: { "parcel": string; "driver": string; }; result: null; errors: Json };

@@ -14,6 +14,7 @@ export async function harness(
     "/b": process.env.FLOWER_SECONDARY_ENDPOINT,
   },
   extraRoute,
+  observeWatch,
 ) {
   const entry = new URL(process.env.FLOWER_TEST_ENTRY);
   const calls = new Set();
@@ -177,7 +178,10 @@ export async function harness(
       { method: req.method, headers },
       (reply) => {
         res.writeHead(reply.statusCode, reply.headers);
-        if (watch && reply.statusCode === 200) streams.add(res);
+        if (watch && reply.statusCode === 200) {
+          streams.add(res);
+          observeWatch?.(req.url, reply);
+        }
         reply.on("error", () => res.destroy());
         reply.pipe(res);
       },

@@ -79,6 +79,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
+use crate::api::pagination::{Window, bounded_options, window_bytes};
 use axum::body::Bytes;
 use flower_cluster::admission::{Class, input_bytes};
 use flower_cluster::exec::now_ms;
@@ -263,7 +264,7 @@ impl HubMessage {
 }
 
 /// Canonical bytes of a principal, empty when anonymous.
-fn principal_bytes(principal: Option<&Principal>) -> Result<Vec<u8>, NodeError> {
+pub(crate) fn principal_bytes(principal: Option<&Principal>) -> Result<Vec<u8>, NodeError> {
     let Some(principal) = principal else {
         return Ok(Vec::new());
     };
@@ -286,6 +287,9 @@ fn principal_bytes(principal: Option<&Principal>) -> Result<Vec<u8>, NodeError> 
 /// principal the call runs as (subject, tenant and claims) included.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct QueryKey {
+    window: Option<Window>,
+    page_numeric_source: Option<Arc<str>>,
+    page_binding: Option<[u8; 32]>,
     /// Database name.
     db: Vec<u8>,
     /// Module name.
@@ -311,6 +315,9 @@ impl QueryKey {
         principal: Option<&Principal>,
     ) -> Result<Self, NodeError> {
         Ok(QueryKey {
+            window: None,
+            page_numeric_source: None,
+            page_binding: None,
             db: db.to_vec(),
             module: module.to_string(),
             name: name.to_string(),
@@ -432,7 +439,24 @@ struct Subscriber {
     /// write-woken deliveries of a sampled one are its children.
     trace: Option<SpanContext>,
     /// Its share of the hub's bound, given back when it goes.
-    _charge: Charge,
+    _charge: Arc<Charge>,
+}
+
+/// Keep the output budget charged until the HTTP body releases its queued pages.
+/// The hub can drop a slow sender or send a terminal error before that happens.
+pub(crate) struct DeliveryStream {
+    receiver: mpsc::Receiver<HubMessage>,
+    _charge: Option<Arc<Charge>>,
+}
+
+impl futures_util::Stream for DeliveryStream {
+    type Item = HubMessage;
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        self.receiver.poll_recv(cx)
+    }
 }
 
 /// Bytes a subscriber holds against [`Hub::with_max_retained_bytes`],
@@ -729,6 +753,7 @@ enum Verdict {
 
 /// A round's new evaluation.
 struct Evaluation {
+    clamped: bool,
     value: Vec<u8>,
     /// The clock it read.
     evaluated_ms: u64,
@@ -863,11 +888,20 @@ impl Round {
                     timestamp_ms: Some(timestamp),
                     ..options.clone()
                 };
-                let (value, certificate) = view
-                    .query_certified(db, &authorized, args, &options)
-                    .map_err(NodeError::application)?;
-                let value = render(&value).map_err(engine_error)?;
+                let Rendered {
+                    value,
+                    certificate,
+                    clamped,
+                    binding,
+                } = evaluate(&view, db, &authorized, args, &options, self.key.window)?;
+                if binding != self.key.page_binding {
+                    return Err(NodeError::Failure {
+                        code: SCOPE_CHANGED.into(),
+                        message: "the declared page plan changed; reopen the page".into(),
+                    });
+                }
                 Ok(Evaluation {
+                    clamped,
                     delta: self
                         .previous
                         .as_deref()
@@ -1027,7 +1061,49 @@ fn presentation_key(options: &CallOptions) -> Result<Vec<u8>, NodeError> {
 }
 
 /// A first subscription's decision and evaluation, on one view.
+pub(crate) struct Rendered {
+    pub value: Vec<u8>,
+    pub certificate: Arc<Certificate>,
+    pub clamped: bool,
+    pub binding: Option<[u8; 32]>,
+}
+
+/// Evaluate only under the access decision made on this snapshot.
+fn evaluate(
+    view: &ReadView,
+    db: &[u8],
+    authorized: &Authorized,
+    args: &Value,
+    options: &CallOptions,
+    window: Option<Window>,
+) -> Result<Rendered, NodeError> {
+    if let Some(window) = window {
+        if view.incarnation(db).map_err(failed)? == 0 {
+            return Err(NodeError::Failure {
+                code: "page_history_unavailable".into(),
+                message: "database history is initializing".into(),
+            });
+        }
+        let bounded = CallOptions {
+            timestamp_ms: options.timestamp_ms,
+            ..bounded_options(options)
+        };
+        return window_bytes(view, db, authorized, args, &bounded, window);
+    }
+    let (value, certificate) = view
+        .query_certified(db, authorized, args, options)
+        .map_err(NodeError::application)?;
+    Ok(Rendered {
+        value: render(&value).map_err(engine_error)?,
+        certificate,
+        clamped: false,
+        binding: None,
+    })
+}
+
 struct First {
+    binding: Option<[u8; 32]>,
+    clamped: bool,
     args: Arc<Value>,
     incarnation: u64,
     authorized: Authorized,
@@ -1163,6 +1239,12 @@ impl Hub {
         self.evaluations.load(Ordering::Relaxed)
     }
 
+    /// Admission bytes reserved by connected subscribers, including their page
+    /// queue allowances. Actual allocations depend on the serialized windows.
+    pub fn reserved_bytes(&self) -> usize {
+        self.retained.load(Ordering::Relaxed)
+    }
+
     /// A fresh identity for a published value.
     fn event_id(&self) -> u64 {
         self.next_event.fetch_add(1, Ordering::Relaxed) + 1
@@ -1231,6 +1313,7 @@ impl Hub {
     /// under a query admission permit. With `declared` (a replica-local
     /// read, unproved), `None` when the view's catalog no longer
     /// declares it so, for the caller to prove a fresh read instead.
+    #[allow(clippy::too_many_arguments)]
     async fn first(
         &self,
         db: &[u8],
@@ -1239,6 +1322,7 @@ impl Hub {
         args: &Value,
         options: &CallOptions,
         declared: Option<ReadConsistency>,
+        window: Option<Window>,
     ) -> Result<Option<First>, NodeError> {
         let bytes = input_bytes(args) + options.numeric_input_bytes(db) + module.len() + name.len();
         let permit = self
@@ -1269,17 +1353,22 @@ impl Hub {
                 let (authorized, access) = view
                     .authorize_certified(&db, &module, &name, &args, &options)
                     .map_err(failed)?;
-                let (value, certificate) = view
-                    .query_certified(&db, &authorized, &args, &options)
-                    .map_err(NodeError::application)?;
+                let Rendered {
+                    value,
+                    certificate,
+                    clamped,
+                    binding,
+                } = evaluate(&view, &db, &authorized, &args, &options, window)?;
                 Ok(Some(First {
+                    binding,
+                    clamped,
                     args: Arc::new(args),
                     incarnation: view.incarnation(&db).map_err(failed)?,
                     access: Observed::on(&view, &db, Arc::new(access), timestamp)?,
                     observed: Observed::on(&view, &db, certificate, timestamp)?,
                     authorized,
                     revision: view.revision(&db).map_err(failed)?,
-                    value: render(&value).map_err(engine_error)?,
+                    value,
                     evaluated_ms: timestamp,
                 }))
             })
@@ -1317,6 +1406,22 @@ impl Hub {
         options: &CallOptions,
         deltas: bool,
     ) -> Result<(HubEvent, mpsc::Receiver<HubMessage>), NodeError> {
+        self.subscribe_view(db, module, name, args, options, deltas, None)
+            .await
+            .map(|(initial, stream)| (initial, stream.receiver))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn subscribe_view(
+        &self,
+        db: &[u8],
+        module: &str,
+        name: &str,
+        args: &Value,
+        options: &CallOptions,
+        deltas: bool,
+        window: Option<Window>,
+    ) -> Result<(HubEvent, DeliveryStream), NodeError> {
         // Later rounds run on the member's clock without the request's
         // deadline; the first snapshot keeps the deadline, never a
         // pinned clock.
@@ -1325,34 +1430,44 @@ impl Hub {
             deadline: options.deadline,
             ..(*standing).clone()
         };
-        let charge = self.charge(
-            render(args).map_err(engine_error)?.len()
+        // Each live page reserves space for the retained model, frame queue and patch.
+        let page_bytes = window.map_or(0, |_| 5 * flower_protocol::pagination::MAX_PAGE_BYTES);
+        let charge = Arc::new(self.charge(
+            page_bytes
+                + render(args).map_err(engine_error)?.len()
                 + presentation_key(&standing)?.len()
                 + standing.numeric_input_bytes(db),
-        )?;
-        let plan = self
-            .node
-            .plan_read(db, module, name, options, &ReadOptions::default())
-            .await?;
-        let declared = match plan {
-            ReadPlan::Local { declared, .. } => Some(declared),
-            ReadPlan::Proved(_) => None,
+        )?);
+        let declared = if window.is_some() {
+            self.node.read_barrier().await?;
+            None
+        } else {
+            match self
+                .node
+                .plan_read(db, module, name, options, &ReadOptions::default())
+                .await?
+            {
+                ReadPlan::Local { declared, .. } => Some(declared),
+                ReadPlan::Proved(_) => None,
+            }
         };
         let gaps = self.notice_gaps.load(Ordering::Acquire);
         let first = match self
-            .first(db, module, name, args, options, declared)
+            .first(db, module, name, args, options, declared, window)
             .await?
         {
             Some(first) => first,
             // A deployment changed how it reads meanwhile: read fresh.
             None => {
                 self.node.read_barrier().await?;
-                self.first(db, module, name, args, options, None)
+                self.first(db, module, name, args, options, None, window)
                     .await?
                     .ok_or_else(|| NodeError::Fatal("a fresh read declined".to_string()))?
             }
         };
         let First {
+            binding,
+            clamped,
             args: shared_args,
             incarnation,
             authorized,
@@ -1362,7 +1477,7 @@ impl Hub {
             mut observed,
             evaluated_ms,
         } = first;
-        let key = QueryKey::new(
+        let mut key = QueryKey::new(
             db,
             module,
             name,
@@ -1370,6 +1485,9 @@ impl Hub {
             options.external,
             authorized.principal(),
         )?;
+        key.window = window;
+        key.page_binding = binding;
+        key.page_numeric_source = window.and_then(|_| options.numeric_inputs.get(db).cloned());
         let event = Arc::new(HubEvent {
             incarnation,
             revision,
@@ -1377,7 +1495,19 @@ impl Hub {
             id: self.event_id(),
             evaluated_ms,
         });
-        let (tx, rx) = mpsc::channel(SUBSCRIBER_BUFFER);
+        let (tx, rx) = mpsc::channel(if window.is_some() {
+            3
+        } else {
+            SUBSCRIBER_BUFFER
+        });
+        let rx = DeliveryStream {
+            receiver: rx,
+            _charge: window.map(|_| charge.clone()),
+        };
+        if clamped {
+            // The replacement requests its effective page as a new query key.
+            return Ok(((*event).clone(), rx));
+        }
         let behind = {
             let mut entries = self.entries.lock().await;
             if self.stopped.load(Ordering::Relaxed) {
@@ -1397,6 +1527,12 @@ impl Hub {
                     name: name.to_string(),
                     args: shared_args,
                     options: CallOptions {
+                        numeric_inputs: key
+                            .page_numeric_source
+                            .as_ref()
+                            .map(|v| (db.to_vec(), v.clone()))
+                            .into_iter()
+                            .collect(),
                         external: standing.external,
                         ..CallOptions::default()
                     },
@@ -1473,6 +1609,11 @@ impl Hub {
                     match notice {
                         Ok(notice) if notice.keys => self.keys_changed(&notice.db).await,
                         Ok(notice) => {
+                            if notice.db == flower_engine::catalog::CATALOG_DB {
+                                // An unplaced database on root can acquire another owner.
+                                self.notice_gaps.fetch_add(1, Ordering::Release);
+                                self.refresh_where(|key, _| key.window.map(|_| Mode::Evaluate)).await;
+                            }
                             self.commit(&notice.db, notice.revision, notice.batch).await
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
@@ -1560,8 +1701,13 @@ impl Hub {
     /// its stream). No revision moved, and other databases resolve keys in
     /// catalogs of their own, so nothing else changed.
     async fn keys_changed(&self, db: &[u8]) {
+        // This notice may also be a partition transition or snapshot install,
+        // neither of which has to advance the business revision.
+        self.notice_gaps.fetch_add(1, Ordering::Release);
         self.refresh_where(|key, entry| {
-            if db.is_empty() || key.db == db {
+            if key.window.is_some() && (db.is_empty() || key.db == db) {
+                Some(Mode::Evaluate)
+            } else if db.is_empty() || key.db == db {
                 entry.keyed()
             } else {
                 None
@@ -1615,6 +1761,9 @@ impl Hub {
             entries
                 .iter()
                 .filter(|(key, entry)| {
+                    if key.window.is_some() {
+                        return staleness.is_none_or(|age| age > BOUND_CHECK_INTERVAL);
+                    }
                     match reader.call_consistency(
                         &key.db,
                         &key.module,
@@ -1680,7 +1829,10 @@ impl Hub {
         if rounds.is_empty() {
             return;
         }
-        let barrier = if rounds.iter().any(|round| round.mode == Mode::Evaluate) {
+        let barrier = if rounds
+            .iter()
+            .any(|round| round.mode == Mode::Evaluate || round.key.window.is_some())
+        {
             self.node.read_barrier().await
         } else {
             Ok(())
@@ -1775,6 +1927,7 @@ impl Hub {
                     if let Some(evaluation) = refreshed.evaluation {
                         self.evaluations.fetch_add(1, Ordering::Relaxed);
                         let Evaluation {
+                            clamped,
                             value,
                             evaluated_ms,
                             delta,
@@ -1810,6 +1963,13 @@ impl Hub {
                                 &mut |_, _, _| {},
                             ),
                         };
+                        if clamped {
+                            // Drop captured senders after their final clamped frame. Later joins
+                            // made their own authority check and may already see another total.
+                            entry
+                                .subscribers
+                                .retain(|subscriber| subscriber.id >= next_subscriber);
+                        }
                         if held {
                             behind.insert(key.clone());
                         }
@@ -1993,10 +2153,10 @@ mod tests {
             last,
             deltas: false,
             trace: None,
-            _charge: Charge {
+            _charge: Arc::new(Charge {
                 retained: Arc::new(AtomicUsize::new(0)),
                 bytes: 0,
-            },
+            }),
         };
         (subscriber, rx)
     }

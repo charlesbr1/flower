@@ -138,6 +138,8 @@ fn transient(error: &FlowerError) -> bool {
 pub(crate) enum WatchArgs {
     Json(serde_json::Value),
     Typed(Box<serde_json::value::RawValue>),
+    /// A page watch uses the same event, patch and gap recovery machinery.
+    Page(serde_json::Value),
 }
 impl From<Box<serde_json::value::RawValue>> for WatchArgs {
     fn from(raw: Box<serde_json::value::RawValue>) -> Self {
@@ -664,12 +666,14 @@ fn apply_patch(
 }
 
 /// One step of a watch connection.
-enum Frame {
+pub(crate) enum Frame {
     /// A dispatched event, or a decode or transport failure.
     Event(Result<WatchEvent, FlowerError>),
     /// Bytes arrived without completing an event: heartbeats,
     /// comments or part of an event. Proof the connection lives.
     Activity,
+    /// The patch baseline is missing. A fresh registration is needed.
+    Resynchronizing,
 }
 
 /// What reopening a watch connection needs.
@@ -735,7 +739,7 @@ impl DeltaStream {
         }
     }
 
-    fn history(&self) -> Option<&flower_protocol::WatchHistory> {
+    pub(crate) fn history(&self) -> Option<&flower_protocol::WatchHistory> {
         self.current.as_ref()?.history.as_ref()
     }
 
@@ -775,7 +779,7 @@ impl DeltaStream {
     /// Cancel-safe while reading: a dropped poll loses no bytes. A
     /// dropped gap reopen resumes on the next poll with the old body and
     /// queued frames already discarded.
-    async fn next_frame(&mut self) -> Option<Frame> {
+    pub(crate) async fn next_frame(&mut self) -> Option<Frame> {
         if let Some(wire) = self.parser.pop() {
             return match self.absorb(wire) {
                 Ok(event) => Some(Frame::Event(Ok(event))),
@@ -795,7 +799,7 @@ impl DeltaStream {
                     self.gaps += 1;
                     self.deltas = self.gaps < MAX_GAPS;
                     self.resynced = true;
-                    Some(Frame::Activity)
+                    Some(Frame::Resynchronizing)
                 }
             };
         }
@@ -1079,7 +1083,7 @@ impl<T: DeserializeOwned> Subscription<T> {
                 }
             };
             let event = match frame {
-                Some(Frame::Activity) => continue,
+                Some(Frame::Activity | Frame::Resynchronizing) => continue,
                 None => {
                     // Clean EOF (a lagged drop or server close):
                     // reconnect immediately for a fresh snapshot.
@@ -1219,7 +1223,7 @@ impl FlowerClient {
         .await
     }
 
-    async fn open_delta_stream(
+    pub(crate) async fn open_delta_stream(
         &self,
         db: &str,
         module: &str,
@@ -1256,13 +1260,23 @@ impl FlowerClient {
         options: &WatchOptions,
         deltas: bool,
     ) -> Result<ByteStream, FlowerError> {
-        let body = watch_body(db, module, name, args, deltas)?;
+        let (path, body) = if let WatchArgs::Page(request) = args {
+            let mut request = request.clone();
+            request["deltas"] = deltas.into();
+            request["watch_envelope"] = 2.into();
+            (
+                "/v1/watch-page",
+                serde_json::to_vec(&request).map_err(|e| FlowerError::Decode(e.to_string()))?,
+            )
+        } else {
+            ("/v1/watch", watch_body(db, module, name, args, deltas)?)
+        };
         let timeout = options.timeout.unwrap_or(self.timeout);
         let credentials = options.credentials.as_ref().or(self.credentials.as_ref());
         let start = tokio::time::Instant::now();
         let request = tokio::time::timeout(
             timeout,
-            self.transport.post_stream("/v1/watch", &body, credentials),
+            self.transport.post_stream(path, &body, credentials),
         );
         let response = if let Some(cancel) = &options.cancel {
             tokio::select! { biased; () = cancel.cancelled() => return Err(FlowerError::Cancelled), response = request => response }

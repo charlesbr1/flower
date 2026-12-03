@@ -1740,6 +1740,10 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
                         for item in items {
                             if let BatchItem::Placement { db, .. } = item {
                                 keys.publish(db, Self::key_catalog(engine, db).map_err(fail_read)?);
+                                // Placement and managed keys can change without a database
+                                // revision. Watches must recheck the committed authority.
+                                let _ =
+                                    commits.send(CommitNotice::keys(db.clone(), response.position));
                             }
                         }
                     }
@@ -1758,6 +1762,9 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
                 for mut notice in notices {
                     changed += notice.puts + notice.deletes;
                     notice.batch = batch.clone();
+                    // Join a local apply to SDK/renderer observations by revision.
+                    tracing::trace!(target: "flower::commit_notice", revision = notice.revision,
+                        position = notice.position, "applied");
                     let _ = commits.send(notice);
                 }
                 Ok((response, changed))

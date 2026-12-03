@@ -41,7 +41,7 @@ requests retain their strict frame checks, including on earlier delta peers.
 The native watch reader decodes application values from their original JSON
 tokens, including both signs of zero and the 309-digit rendering of the largest
 finite binary64 value. Frame IDs and revisions retain their full unsigned
-64-bit range. The node reports `value_format: 7` for the numeric key format.
+64-bit range. The node reports `value_format: 8` for counted SQL indexes and typed numeric keys.
 
 The same files are served from the documentation site's `assets/protocol/`:
 
@@ -58,3 +58,42 @@ Custom native transports can enable `flower-client/conformance` and run the
 reusable loopback `ProbeServer` suite. It verifies headers and credentials at the
 receiver, response metadata and retry advice, streaming before EOF, and release
 of the server response after the body is dropped. It supports HTTP/1.1 and h2c.
+
+## SQL pages
+
+Discovery advertises `sql_pagination`. `POST /v1/page` accepts a
+`SqlPageRequest` and returns a `SqlPageReply`. The usual query alias,
+arguments and caller credentials reach the authorization hook. Modes
+`moving` and `export` take a `page_size` from 1 through 256 and an optional
+opaque `cursor`. Retry a lost response by sending the same request and cursor.
+Only an export response with `done: true` validates the complete attempt.
+
+Mode `numbered` additionally requires a one-based `page`. Row data,
+navigation metadata, database revision and history come from a single
+authority-fenced read. An empty result has page 1, zero pages and both buttons
+disabled. `POST /v1/watch-page` accepts a `SqlPageWatchRequest`. Its standard
+Flower snapshot and patch envelopes carry `SqlWindow` as the value. The
+envelope supplies the identity of the last visible change. Opening and
+reconnecting always return a full window and the revision at which it was read.
+If the requested number contracts, the stream delivers the effective page and
+closes. Reopen using that number to retain it through subsequent growth.
+
+The response budget is 256 KiB. An oversized exact page or exhausted work
+budget returns `page_budget` (422). An unsupported plan returns
+`page_unsupported` (422). Missing proof or an incompatible continuation
+returns `cursor_restart` (409), expiry returns `cursor_expired` (410), and a
+different principal returns `cursor_scope` (403). The module's normal
+authorization errors also apply. Initializing history, failed read fences and
+network loss require synchronization. A watch connects directly to a member
+hosting the serving group. The bounded peer RPC carries unary page calls. A
+non-hosting member answers a watch with `page_group_unavailable` (503). A sealed continuation expires ten
+minutes after opening. By default it is specific to the serving process.
+Configure the same dedicated 32-byte random key on compatible members with
+`--sql-cursor-key-file FILE` or `FLOWER_SQL_CURSOR_KEY_FILE` for retries across
+members and restarts. Replacing it retires all continuations sealed under it.
+
+For execution measurements an admin-authenticated request to `/v1/page` can
+send `x-flower-page-explain: 1`. Its `diagnostics` reports `plan`,
+`exact_numbered`, `candidates_examined`, `nodes_read` and `node_bytes_read`.
+Ordinary responses and watch frames contain only authorized application data
+and the navigation model.

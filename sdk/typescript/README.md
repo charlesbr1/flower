@@ -307,3 +307,41 @@ FLOWER_MATRIX_TARGETS=chrome,firefox,safari,safari-ios,chrome-android-emulated,f
 ```
 
 The portable targets are `chrome`, `firefox`, `webkit`, `chrome-android-emulated`, `firefox-android-emulated` and `webkit-ios-emulated`. The emulated profiles exercise phone dimensions and touch input on desktop engines. The Safari iOS target terminates and relaunches Mobile Safari on a disposable iPhone simulator. On macOS, Safari WebDriver closes all application tabs and opens fresh ones in the same isolated session so IndexedDB survives. Chrome and Firefox restart with the same temporary profile. Set `CHROME_BIN` or `FIREFOX_BIN` to select an installed executable. The test output reports the browser identity and the independent server counters for each target.
+
+## SQL pagination
+
+Use a deployed query that declares an eligible SQL page plan. The generated query contract determines the argument and row types. A page request that exceeds its supported plan or budget fails explicitly.
+
+```ts
+const args = { org: "north", driver: "Alice" };
+const first = await client.cursorPage("route", args, { mode: "moving", pageSize: 25 });
+if (first.ok && first.value.cursor) {
+  const next = await client.cursorPage("route", args, {
+    mode: "moving", pageSize: 25, cursor: first.value.cursor,
+  });
+}
+const view = client.watchPage("route", args, { page: 1, pageSize: 25 }, state => {
+  if (state.status === "live") renderPage(state.value);
+  else clearPage(state.status);
+});
+view.goTo(9);
+```
+
+A moving continuation seeks past the last ordered key. A parcel moved ahead of that key can disappear from the traversal. An already returned parcel moved behind it can appear again. Reopening at the first page starts a new traversal.
+
+`numberedPage` reads one exact window. `watchPage` delivers whole page models, including rows, authorized total, navigation flags, history and exact revision. For Next, pass the displayed `page + 1` to `goTo`. A later gesture supersedes the earlier one. When the result shrinks the view follows the clamped page until the next gesture. `resize` starts at page one. The empty view has effective page one, page count zero and two disabled navigation buttons.
+
+A watch reports `synchronizing` during navigation, `offline` while recovering a lost stream, `denied` on loss of scope, `error` on terminal failures and `closed` on cancellation. Only `live` carries rows or counts. Call `cancel()` when removing the view or changing its query, arguments, sort or filters. On account changes call `invalidateIdentity()`, clear rendered data and create a fresh view. These page watches keep their active connection state in memory.
+
+Use `exportSql` with a destination that stages each attempt privately. A browser app might append a page to a new IndexedDB object, then publish its key in a single transaction. Its `discard` method removes the failed attempt. Each asynchronous destination method receives an abort signal. `begin` must create an isolated attempt, and `publish` must switch readers to its content atomically.
+
+```ts
+const receipt = await client.exportSql("route", args, {
+  pageSize: 25,
+  maxAttempts: 4,
+  signal: controller.signal,
+  begin: signal => staging.createPrivateAttempt(signal),
+});
+```
+
+The final page certifies success. `exportSql` replays transiently failed page reads and bounds whole-attempt restarts. Persistent writes can exhaust the attempt budget. To manage durable checkpoints explicitly, use `cursorPage` with `mode: "export"`. Store a page's bytes and its returned continuation together before fetching again. Reuse the previous continuation after losing a response. An expiry, a restart refusal, or a terminal loss of access invalidates the provisional output. The [native inventory exporter](../../crates/flower-client/examples/inventory_export.rs) demonstrates recovery.

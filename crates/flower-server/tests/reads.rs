@@ -2,7 +2,10 @@
 //! queries the way they declare and forwards what only the leader can
 //! serve; replies name the leader's API and replica-local staleness.
 
+extern crate alloc;
 mod fixtures;
+#[path = "fixtures/page_follower.rs"]
+mod page_follower;
 
 use fixtures::{hc, read_dispatch, s};
 
@@ -97,6 +100,10 @@ struct Cluster {
 
 impl Cluster {
     async fn start() -> Self {
+        Self::start_with(Arc::new(App)).await
+    }
+
+    async fn start_with(factory: Arc<dyn RuntimeFactory>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let registry = Registry::new();
         let mut nodes = Vec::new();
@@ -107,7 +114,7 @@ impl Cluster {
                 &dir.path().join(format!("n{id}")),
                 Arc::new(openraft::Config::default()),
                 InProcessFactory::new(registry.clone()).with_source(id),
-                Arc::new(App),
+                factory.clone(),
             )
             .await
             .unwrap();
@@ -116,6 +123,7 @@ impl Cluster {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let base = format!("http://{}", listener.local_addr().unwrap());
             let state = AppState::new(node.clone())
+                .with_sql_cursor_key([43; 32])
                 .with_admin_token("secret".to_string())
                 .with_api_url(base.clone());
             tokio::spawn(serve(listener, state));

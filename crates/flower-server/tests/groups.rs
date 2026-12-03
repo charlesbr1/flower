@@ -732,6 +732,19 @@ async fn every_process_routes_a_partition_to_its_group() {
         serde_json::json!({"operation": "create", "partition": "acme", "group": "east"}),
     )
     .await;
+    let unavailable = post(
+        &http,
+        format!("{one}/v1/watch-page"),
+        serde_json::json!({"db":"acme","module":"app","name":"get","args":{"key":"a"},
+            "mode":"numbered","page":1,"page_size":25}),
+    )
+    .await;
+    assert_eq!(unavailable.status(), 503);
+    assert_eq!(unavailable.headers()[GROUP_HEADER], "east");
+    assert_eq!(
+        unavailable.json::<serde_json::Value>().await.unwrap()["code"],
+        "page_group_unavailable"
+    );
     // Deploying and calling through node 1: forwarded to east's leader.
     post_ok(
         &http,

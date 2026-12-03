@@ -1,0 +1,19 @@
+{
+  "variant": "base",
+  "durationSeconds": 4,
+  "intervalMs": 1,
+  "calls": 644,
+  "sqlSymbolLines": 438,
+  "rankedSymbolLines": 0,
+  "workload": "four bounded SQL queries per projected-field update; zero watches",
+  "representativeSqlFrames": [
+    "+             :             | +           !           :   | +     !           : 53 _RNvMs_NtNtCshfgeeJlwUEC_13flower_engine4host3sqlNtB6_4Host6op_sql",
+    "+             :             | +           !           :   | +     !           :   50 _RNvMs_NtNtCshfgeeJlwUEC_13flower_engine4host3sqlNtB6_4Host11execute_sql",
+    "+             :             | +           !           :   | +     !           :   | 28 _RNCNvMs_NtNtCshfgeeJlwUEC_13flower_engine4host3sqlNtB8_4Host11execute_sql0Ba_",
+    "+             :             | +           !           :   | +     !           :   | + 8 _RNvMs0_Csdm0joM7JndU_10flower_sqlNtB5_9Evaluator4push",
+    "+             :             | +           !           :   | +     !           :   | + 4 _RNvMs0_Csdm0joM7JndU_10flower_sqlNtB5_9Evaluator4push",
+    "+             :             | +           !           :   | +     !           :   | + ! 4 _RINvNtCs3bJEMBXHbwl_4core3ptr9drop_glueNtNtCseSidYIvks7O_10flower_sdk5value5ValueECsdm0joM7JndU_10flower_sql",
+    "+             :             | +           !           :   | +     !           :   | + !   3 _RNvXsy_NtNtNtCs8Hh7wWMBHrQ_5alloc11collections5btree3mapINtB5_8IntoIterNtNtBb_6string6StringNtNtCseSidYIvks7O_10flower_sdk5value5ValueENtNtNtCs3bJEMBXHbwl_4core3ops4drop4Drop4dropCsdm0joM7JndU_10flower_sql",
+    "+             :             | +           !           :   | +     !           :   | + !   : 2 _RINvNtCs3bJEMBXHbwl_4core3ptr9drop_glueNtNtCseSidYIvks7O_10flower_sdk5value5ValueECsdm0joM7JndU_10flower_sql"
+  ]
+}

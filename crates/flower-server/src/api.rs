@@ -49,6 +49,8 @@
 //! `x-flower-timeout-ms` deadline. A hook sees an
 //! asserted principal as its request's `principal`, and decides.
 
+pub(crate) mod pagination;
+
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::Arc;
@@ -119,6 +121,7 @@ pub(crate) enum Role {
 /// Shared handler state.
 #[derive(Clone)]
 pub struct AppState {
+    pub(crate) cursor_key: Arc<pagination::CursorKey>,
     /// The cluster node serving calls.
     pub node: Arc<Node>,
     /// Watch hub sharing query evaluation across subscribers.
@@ -155,6 +158,7 @@ impl AppState {
     /// Share a node with no backup driver and no credentials.
     pub fn new(node: Arc<Node>) -> Self {
         AppState {
+            cursor_key: Arc::default(),
             hub: Arc::new(crate::watch::Hub::new(node.clone())),
             node,
             backup: None,
@@ -170,6 +174,13 @@ impl AppState {
             admin_ui: true,
             host: None,
         }
+    }
+
+    /// Accept SQL page continuations sealed under this deployment's dedicated
+    /// secret. Replacing the key invalidates outstanding continuations.
+    pub fn with_sql_cursor_key(mut self, secret: [u8; 32]) -> Self {
+        self.cursor_key = Arc::new(pagination::CursorKey::from_secret(secret));
+        self
     }
 
     /// Serve as one group of `host`.
@@ -397,6 +408,8 @@ pub fn router(state: AppState) -> Router {
     };
     Router::new()
         .route("/v1/query", post(post_query))
+        .route("/v1/page", post(pagination::post_page))
+        .route("/v1/watch-page", post(post_watch_page))
         .route("/v1/mutate", post(post_mutate))
         .route("/v1/transaction", post(post_transaction))
         .route("/v1/watch", post(post_watch))
@@ -694,6 +707,16 @@ pub(crate) fn own_failure(code: &str) -> bool {
 /// unknown: another attempt, or another member, can serve the request. A
 /// call's own failure is 422. Other host failures are 500.
 fn failure_status(code: &str) -> StatusCode {
+    match code {
+        "cursor_restart" => return StatusCode::CONFLICT,
+        "cursor_expired" => return StatusCode::GONE,
+        "cursor_scope" => return StatusCode::FORBIDDEN,
+        "page_group_unavailable" | "page_history_unavailable" | crate::watch::SCOPE_CHANGED => {
+            return StatusCode::SERVICE_UNAVAILABLE;
+        }
+        "page_budget" | "page_unsupported" => return StatusCode::UNPROCESSABLE_ENTITY,
+        _ => {}
+    }
     if code == "invalid_read_token" {
         return StatusCode::BAD_REQUEST;
     }
@@ -1467,17 +1490,54 @@ async fn post_watch(
     headers: HeaderMap,
     TimedJson(body): TimedJson<WatchRequest>,
 ) -> Result<Response, ApiError> {
+    watch_response(state, headers, body, None).await
+}
+
+#[derive(serde::Deserialize)]
+struct WatchPageFields {
+    #[serde(flatten)]
+    watch: WatchFields,
+    #[serde(flatten)]
+    page: flower_protocol::pagination::PageFields,
+}
+
+async fn post_watch_page(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    TimedJson(body): TimedJson<HttpCall<WatchPageFields>>,
+) -> Result<Response, ApiError> {
+    let window = pagination::Window::from_fields(&body.extra.page)?;
+    let call = HttpCall {
+        db: body.db,
+        module: body.module,
+        name: body.name,
+        args: body.args,
+        principal: body.principal,
+        credentials: body.credentials,
+        timestamp_ms: body.timestamp_ms,
+        extra: body.extra.watch,
+    };
+    watch_response(state, headers, call, Some(window)).await
+}
+
+async fn watch_response(
+    state: AppState,
+    headers: HeaderMap,
+    body: WatchRequest,
+    page: Option<pagination::Window>,
+) -> Result<Response, ApiError> {
     let mut options = body.options(&state.trust(&headers))?;
     let args = body.args.for_call(&body.db, &mut options);
     let opened = state
         .hub
-        .subscribe_with(
+        .subscribe_view(
             body.db.as_bytes(),
             &body.module,
             &body.name,
             &args,
             &options,
             body.extra.deltas,
+            page,
         )
         .await;
     let (initial, rx) = match opened {
@@ -1516,7 +1576,7 @@ async fn post_watch(
     let watched = state
         .activity
         .watch(&body.db, &body.module, &body.name, initial.revision);
-    let rest = tokio_stream::wrappers::ReceiverStream::new(rx).map(move |message| {
+    let rest = rx.map(move |message| {
         match &message {
             HubMessage::Snapshot(event) => watched.update(event.revision),
             HubMessage::Delta(delta) => watched.update(delta.revision),
@@ -1531,6 +1591,12 @@ async fn post_watch(
                 .text("watching"),
         )
         .into_response();
+    if page.is_some() {
+        response.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("no-store"),
+        );
+    }
     if body.extra.watch_envelope == Some(2) {
         response.headers_mut().insert(
             axum::http::header::CONTENT_TYPE,
@@ -1967,6 +2033,7 @@ fn queries_json(state: &AppState) -> serde_json::Value {
             "budget_bytes": flights.budget,
         },
         "watch_evaluations": state.hub.evaluations(),
+        "watch_reserved_bytes": state.hub.reserved_bytes(),
     })
 }
 

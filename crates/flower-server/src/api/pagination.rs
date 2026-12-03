@@ -1,0 +1,579 @@
+//! Stateless SQL reads on the authoritative group. The node only holds an
+//! encryption key. Unless operators supply a shared key, a restart or a
+//! different serving member requires a new traversal. No cursor can outlive
+//! its original deadline.
+use super::{ApiError, AppState, HttpCall, TimedJson};
+use axum::{
+    extract::State,
+    http::HeaderMap,
+    response::{IntoResponse, Response},
+};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use flower_cluster::{
+    admission::{Class, input_bytes},
+    exec::now_ms,
+    node::{Node, NodeError},
+};
+use flower_crypto::{
+    aead,
+    hash::{Hasher, sha256},
+};
+use flower_engine::{
+    auth::Authorized,
+    certificate::Validity,
+    engine::{CallOptions, ReadView},
+    json::render,
+    pagination::{SqlPage, SqlPagePosition, SqlPageRequest},
+};
+use flower_protocol::{
+    Incarnation, WatchHistory,
+    pagination::{MAX_CURSOR_BYTES, MAX_PAGE_BYTES, MAX_PAGE_NUMBER, PageFields, PageMode},
+};
+use flower_sdk::Value;
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use zeroize::Zeroizing;
+
+const LIFETIME_MS: u64 = 10 * 60 * 1000;
+const TOKEN_VERSION: u32 = 1;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(crate) struct Window {
+    pub number: u64,
+    pub size: u32,
+}
+
+impl Window {
+    pub(super) fn from_fields(fields: &PageFields) -> Result<Self, ApiError> {
+        fields
+            .validate()
+            .map_err(|s| ApiError::BadRequest(s.into()))?;
+        if fields.mode != PageMode::Numbered {
+            return Err(ApiError::BadRequest(
+                "page watches require numbered mode".into(),
+            ));
+        }
+        Ok(Self {
+            number: fields.page.expect("validated page"),
+            size: fields.page_size,
+        })
+    }
+}
+
+/// Dedicated token encryption key. Shared keys allow replay at another member.
+pub(crate) struct CursorKey(Zeroizing<[u8; 32]>);
+
+impl Default for CursorKey {
+    fn default() -> Self {
+        Self(Zeroizing::new(rand::random()))
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Cursor {
+    issued: u64,
+    scope: [u8; 32],
+    request: [u8; 32],
+    incarnation: u64,
+    binding: [u8; 32],
+    revision: u64,
+    after: Vec<u8>,
+    remaining: Option<u64>,
+}
+
+fn error(code: &'static str, message: &'static str) -> NodeError {
+    NodeError::Failure {
+        code: code.into(),
+        message: message.into(),
+    }
+}
+
+fn restart() -> NodeError {
+    error("cursor_restart", "start a new traversal")
+}
+
+fn budget() -> NodeError {
+    error("page_budget", "the query exceeded the page resource budget")
+}
+
+fn unsupported() -> NodeError {
+    error(
+        "page_unsupported",
+        "this query cannot prove the requested pagination guarantee",
+    )
+}
+
+impl CursorKey {
+    pub(super) fn from_secret(secret: [u8; 32]) -> Self {
+        Self(Zeroizing::new(fingerprint(&[
+            b"flower-sql-pagination-aead-v1",
+            &secret,
+        ])))
+    }
+
+    fn seal(&self, cursor: &Cursor) -> Result<String, NodeError> {
+        // The serialized token is checked before encryption and base64 expansion.
+        if cursor.after.len() > MAX_CURSOR_BYTES {
+            return Err(budget());
+        }
+        let plain = serde_json::to_vec(cursor).map_err(|_| budget())?;
+        let encoded_size = (plain.len() + aead::HEADER_LEN + aead::TAG_LEN) * 4;
+        if encoded_size.div_ceil(3) > MAX_CURSOR_BYTES {
+            return Err(budget());
+        }
+        let sealed = aead::seal(&self.0, TOKEN_VERSION, &aead::random_nonce(), &plain)
+            .map_err(|_| budget())?;
+        Ok(URL_SAFE_NO_PAD.encode(sealed))
+    }
+
+    fn open(&self, token: &str, now: u64) -> Result<Cursor, NodeError> {
+        if token.len() > MAX_CURSOR_BYTES {
+            return Err(restart());
+        }
+        let sealed = URL_SAFE_NO_PAD.decode(token).map_err(|_| restart())?;
+        let (version, plain) = aead::open(&self.0, &sealed).map_err(|_| restart())?;
+        if version != TOKEN_VERSION {
+            return Err(restart());
+        }
+        let cursor: Cursor = serde_json::from_slice(&plain).map_err(|_| restart())?;
+        if now < cursor.issued || now - cursor.issued >= LIFETIME_MS {
+            return Err(error("cursor_expired", "the traversal expired"));
+        }
+        Ok(cursor)
+    }
+}
+
+fn fingerprint(parts: &[&[u8]]) -> [u8; 32] {
+    let mut hash = Hasher::default();
+    for part in parts {
+        hash.update(&(part.len() as u64).to_be_bytes());
+        hash.update(part);
+    }
+    hash.finish()
+}
+
+pub(crate) fn bounded_options(options: &CallOptions) -> CallOptions {
+    let cap = Instant::now() + Duration::from_secs(2);
+    CallOptions {
+        timestamp_ms: Some(now_ms()),
+        deadline: Some(options.deadline.map_or(cap, |d| d.min(cap))),
+        ..options.clone()
+    }
+}
+
+fn page_failure(failure: flower_sdk::Failure) -> NodeError {
+    match failure.code.as_str() {
+        "SQL_PAGE_UNSUPPORTED" => unsupported(),
+        "cursor_restart" => restart(),
+        flower_sdk::error::codes::SQL_BUDGET | "page_budget" => budget(),
+        _ => NodeError::application(failure),
+    }
+}
+
+type Rows = Box<serde_json::value::RawValue>;
+
+fn render_rows(rows: Vec<Value>) -> Result<Rows, NodeError> {
+    let mut json = String::new();
+    Value::Array(rows)
+        .write_canonical_json(&mut |part| {
+            if part.len() > MAX_PAGE_BYTES - json.len() {
+                return Err(flower_sdk::fail(
+                    "page_budget",
+                    "projected rows exceed the page budget",
+                ));
+            }
+            json.push_str(part);
+            Ok(())
+        })
+        .map_err(page_failure)?;
+    serde_json::value::RawValue::from_string(json).map_err(|_| unsupported())
+}
+
+#[derive(Serialize)]
+struct Numbered {
+    rows: Rows,
+    total: u64,
+    page_count: u64,
+    page: u64,
+    page_size: u32,
+    has_previous: bool,
+    has_next: bool,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Model {
+    Numbered(Numbered),
+    Sequence {
+        rows: Rows,
+        done: bool,
+        cursor: Option<String>,
+    },
+}
+
+#[derive(Serialize)]
+struct Reply {
+    #[serde(flatten)]
+    model: Model,
+    history: WatchHistory,
+    revision: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    diagnostics: Option<serde_json::Value>,
+}
+
+/// Keep the visible model independent of its envelope's revision so foreign
+/// commits cannot produce notifications solely by moving the clock.
+fn numbered(page: SqlPage, window: Window) -> Result<(Numbered, bool), NodeError> {
+    let total = page
+        .total
+        .filter(|&t| t <= MAX_PAGE_NUMBER)
+        .ok_or_else(unsupported)?;
+    let number = page.effective_page.ok_or_else(unsupported)?;
+    let page_count = total.div_ceil(window.size.into());
+    Ok((
+        Numbered {
+            rows: render_rows(page.rows)?,
+            total,
+            page_count,
+            page: number,
+            page_size: window.size,
+            has_previous: number > 1,
+            has_next: number < page_count,
+        },
+        number != window.number,
+    ))
+}
+
+pub(crate) fn window_bytes(
+    view: &ReadView,
+    db: &[u8],
+    authorized: &Authorized,
+    args: &Value,
+    options: &CallOptions,
+    window: Window,
+) -> Result<crate::watch::Rendered, NodeError> {
+    let (page, cert) = view
+        .sql_page(
+            db,
+            authorized,
+            args,
+            options,
+            SqlPageRequest {
+                expected_binding: None,
+                size: window.size,
+                position: SqlPagePosition::Numbered(window.number),
+            },
+        )
+        .map_err(page_failure)?;
+    let binding = Some(page.binding);
+    let (model, clamped) = numbered(page, window)?;
+    let bytes = serde_json::to_vec(&model).map_err(|_| budget())?;
+    if bytes.len() > MAX_PAGE_BYTES {
+        return Err(budget());
+    }
+    Ok(crate::watch::Rendered {
+        value: bytes,
+        certificate: cert,
+        clamped,
+        binding,
+    })
+}
+
+struct ReadPage {
+    db: Vec<u8>,
+    module: String,
+    name: String,
+    args: Value,
+    options: CallOptions,
+    fields: PageFields,
+    explain: bool,
+    group: String,
+    key: Arc<CursorKey>,
+}
+
+impl ReadPage {
+    async fn execute(self, node: &Node) -> Result<Vec<u8>, NodeError> {
+        let bytes = input_bytes(&self.args)
+            + self.options.numeric_input_bytes(&self.db)
+            + self.fields.cursor.as_ref().map_or(0, String::len);
+        let permit = node
+            .admission()
+            .acquire(Class::Query, &self.db, bytes)
+            .await?;
+        node.read_barrier().await?;
+        node.with_reader(move |reader| {
+            let _permit = permit;
+            let view = reader.view().map_err(NodeError::failure)?;
+            self.on_view(&view)
+        })
+        .await
+    }
+
+    fn on_view(self, view: &ReadView) -> Result<Vec<u8>, NodeError> {
+        let options = bounded_options(&self.options);
+        let now = options.timestamp_ms.expect("server clock");
+        let (authorized, access) = view
+            .authorize_certified(&self.db, &self.module, &self.name, &self.args, &options)
+            .map_err(|failure| {
+                if self.fields.cursor.is_some()
+                    && failure.code == flower_sdk::error::codes::UNKNOWN_METHOD
+                {
+                    return error("cursor_scope", "access to this traversal was lost");
+                }
+                NodeError::failure(failure)
+            })?;
+        let revision = view.revision(&self.db).map_err(NodeError::failure)?;
+        let incarnation = view.incarnation(&self.db).map_err(NodeError::failure)?;
+        if incarnation == 0 {
+            return Err(error(
+                "page_history_unavailable",
+                "database history is initializing",
+            ));
+        }
+        let scope = sha256(&crate::watch::principal_bytes(authorized.principal())?);
+        let request = fingerprint(&[
+            self.group.as_bytes(),
+            &self.db,
+            self.module.as_bytes(),
+            self.name.as_bytes(),
+            &render(&self.args).map_err(|_| unsupported())?,
+            options
+                .numeric_inputs
+                .get(&self.db)
+                .map_or(&[], |s| s.as_bytes()),
+            &[self.fields.mode as u8],
+            &self.fields.page_size.to_be_bytes(),
+        ]);
+        let prior = self
+            .fields
+            .cursor
+            .as_ref()
+            .map(|s| self.key.open(s, now))
+            .transpose()?;
+        if let Some(c) = &prior {
+            if c.scope != scope {
+                return Err(error("cursor_scope", "access to this traversal was lost"));
+            }
+            if c.request != request
+                || c.incarnation != incarnation
+                || (self.fields.mode == PageMode::Export && c.revision != revision)
+            {
+                return Err(restart());
+            }
+        }
+        let position = match self.fields.page {
+            Some(number) => SqlPagePosition::Numbered(number),
+            None => SqlPagePosition::After {
+                key: prior.as_ref().map(|c| c.after.clone()),
+                remaining: prior.as_ref().and_then(|c| c.remaining),
+            },
+        };
+        let (page, cert) = view
+            .sql_page(
+                &self.db,
+                &authorized,
+                &self.args,
+                &options,
+                SqlPageRequest {
+                    expected_binding: prior.as_ref().map(|c| c.binding),
+                    size: self.fields.page_size,
+                    position,
+                },
+            )
+            .map_err(|failure| {
+                if prior.is_some() && failure.code == "SQL_PAGE_UNSUPPORTED" {
+                    return restart();
+                }
+                page_failure(failure)
+            })?;
+        let diagnostics = self.explain.then(|| {
+            serde_json::json!({
+                "plan":"ranked_index", "candidates_examined":page.examined,
+                "exact_numbered":page.exact_numbered, "nodes_read":page.nodes_read,
+                "node_bytes_read": page.node_bytes_read,
+            })
+        });
+        let binding = page.binding;
+        if prior.as_ref().is_some_and(|c| c.binding != binding) {
+            return Err(restart());
+        }
+        if self.fields.mode == PageMode::Export
+            && (cert.is_broad()
+                || access.is_broad()
+                || cert.reads_keys()
+                || cert.validity() != Validity::Stable
+                || access.reads_keys()
+                || access.validity() == Validity::Polled)
+        {
+            return Err(unsupported());
+        }
+        let model = match self.fields.page {
+            Some(number) => Model::Numbered(
+                numbered(
+                    page,
+                    Window {
+                        size: self.fields.page_size,
+                        number,
+                    },
+                )?
+                .0,
+            ),
+            None => {
+                let cursor = page
+                    .next_key
+                    .map(|after| {
+                        self.key.seal(&Cursor {
+                            issued: prior.as_ref().map_or(now, |c| c.issued),
+                            scope,
+                            request,
+                            incarnation,
+                            revision,
+                            binding,
+                            after,
+                            remaining: page.remaining,
+                        })
+                    })
+                    .transpose()?;
+                Model::Sequence {
+                    rows: render_rows(page.rows)?,
+                    done: cursor.is_none(),
+                    cursor,
+                }
+            }
+        };
+        let reply = Reply {
+            model,
+            diagnostics,
+            revision,
+            history: WatchHistory {
+                group: self.group,
+                incarnation: Incarnation(incarnation),
+            },
+        };
+        let body = serde_json::to_vec(&reply).map_err(|_| budget())?;
+        if body.len() > MAX_PAGE_BYTES {
+            return Err(budget());
+        }
+        Ok(body)
+    }
+}
+
+pub(super) async fn post_page(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    TimedJson(body): TimedJson<HttpCall<PageFields>>,
+) -> Result<Response, ApiError> {
+    body.extra
+        .validate()
+        .map_err(|s| ApiError::BadRequest(s.into()))?;
+    let mut options = body.options(&state.trust(&headers))?;
+    let args = body.args.for_call(&body.db, &mut options);
+    let read = ReadPage {
+        db: body.db.into_bytes(),
+        module: body.module,
+        name: body.name,
+        args,
+        options,
+        fields: body.extra,
+        explain: headers
+            .get("x-flower-page-explain")
+            .is_some_and(|h| h == "1")
+            && state.authorized(&headers, super::Role::Admin),
+        group: state.node.group().to_string(),
+        key: state.cursor_key,
+    };
+    let bytes = read.execute(&state.node).await.map_err(ApiError::node)?;
+    Ok((
+        [
+            (axum::http::header::CONTENT_TYPE, "application/json"),
+            (axum::http::header::CACHE_CONTROL, "no-store"),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn token(issued: u64) -> Cursor {
+        Cursor {
+            issued,
+            scope: [3; 32],
+            request: [7; 32],
+            incarnation: 18,
+            binding: [9; 32],
+            revision: 15,
+            after: b"courier-secret-id".to_vec(),
+            remaining: Some(999),
+        }
+    }
+
+    fn code<T>(result: Result<T, NodeError>) -> String {
+        match result {
+            Err(NodeError::Failure { code, .. }) => code,
+            _ => panic!("expected a host refusal"),
+        }
+    }
+
+    #[test]
+    fn oversized_rows_refuse_the_page_and_wire_rows_retain_negative_zero() {
+        let huge = Value::String("x".repeat(MAX_PAGE_BYTES));
+        assert_eq!(code(render_rows(vec![huge])), "page_budget");
+        let reply = Reply {
+            model: Model::Sequence {
+                rows: render_rows(vec![Value::Number(-0.0)]).unwrap(),
+                done: true,
+                cursor: None,
+            },
+            history: WatchHistory {
+                group: "root".into(),
+                incarnation: Incarnation(4),
+            },
+            revision: 53,
+            diagnostics: None,
+        };
+        let body = serde_json::to_string(&reply).unwrap();
+        assert!(body.contains(r#""rows":[-0"#), "{body}");
+        let wire: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(wire["history"]["incarnation"], "4");
+        assert_eq!(wire["done"], true);
+        assert!(wire.get("diagnostics").is_none());
+    }
+
+    #[test]
+    fn cursor_key_authenticates_all_fields_and_enforces_original_lifetime() {
+        let key = CursorKey::default();
+        let cursor = key.seal(&token(100)).unwrap();
+        assert_ne!(cursor, key.seal(&token(100)).unwrap());
+        let sealed = URL_SAFE_NO_PAD.decode(&cursor).unwrap();
+        assert!(!sealed.windows(17).any(|s| s == b"courier-secret-id"));
+        assert_eq!(
+            key.open(&cursor, 100 + LIFETIME_MS - 1).unwrap().remaining,
+            Some(999)
+        );
+        assert_eq!(code(key.open(&cursor, 100 + LIFETIME_MS)), "cursor_expired");
+        assert_eq!(code(key.open(&cursor, 99)), "cursor_expired");
+        assert_eq!(
+            code(CursorKey::default().open(&cursor, 100)),
+            "cursor_restart"
+        );
+        for i in [0, aead::HEADER_LEN - 1, aead::HEADER_LEN, sealed.len() - 1] {
+            let mut corrupted = sealed.clone();
+            corrupted[i] ^= 0x80;
+            assert_eq!(
+                code(key.open(&URL_SAFE_NO_PAD.encode(corrupted), 100)),
+                "cursor_restart"
+            );
+        }
+        let mut too_large = token(100);
+        too_large.after = vec![255; MAX_CURSOR_BYTES];
+        assert_eq!(code(key.seal(&too_large)), "page_budget");
+        assert_eq!(
+            code(key.open(&"A".repeat(MAX_CURSOR_BYTES + 1), 100)),
+            "cursor_restart"
+        );
+    }
+}

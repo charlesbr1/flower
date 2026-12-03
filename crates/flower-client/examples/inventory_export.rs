@@ -1,0 +1,265 @@
+//! Stream one courier's inventory to NDJSON and recover from a process crash.
+//! The output directory must be private to this local user and support atomic
+//! rename, exclusive file locks and hard links on a single filesystem.
+
+use flower_client::{
+    CancellationToken, FlowerClient,
+    pagination::{CursorPage, ExportSink},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    env,
+    error::Error,
+    ffi::{OsStr, OsString},
+    fs::{self, File, OpenOptions},
+    io::{self, Seek, Write},
+    path::{Path, PathBuf},
+};
+
+type Failure = Box<dyn Error>;
+
+#[derive(Serialize, Deserialize)]
+struct Checkpoint {
+    scope: String,
+    bytes: u64,
+    cursor: String,
+}
+struct Files {
+    destination: PathBuf,
+    staging: PathBuf,
+    scope: String,
+    _lock: File,
+    output: Option<File>,
+}
+
+fn sibling(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = OsString::from(path.file_name().unwrap_or_else(|| OsStr::new("inventory")));
+    name.push(suffix);
+    path.with_file_name(name)
+}
+
+fn sync_directory(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    File::open(if path.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        path
+    })?
+    .sync_all()?;
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+fn private_file(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+impl Files {
+    fn open(destination: PathBuf, scope: String) -> Result<Self, Failure> {
+        let staging = sibling(&destination, ".flower-attempt");
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&staging) {
+            Ok(()) => sync_directory(staging.parent().unwrap_or(Path::new(".")))?,
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err.into()),
+        }
+        let lock = private_file(&staging.join("lock"))?;
+        lock.try_lock()
+            .map_err(|_| "another exporter owns this destination")?;
+        if destination.try_exists()? {
+            return Err("destination already exists".into());
+        }
+        Ok(Self {
+            destination,
+            staging,
+            scope,
+            _lock: lock,
+            output: None,
+        })
+    }
+
+    fn remove(&self, name: &str) -> io::Result<()> {
+        match fs::remove_file(self.staging.join(name)) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            r => r,
+        }
+    }
+}
+
+impl ExportSink<Value> for Files {
+    type Error = Failure;
+
+    fn begin(&mut self) -> Result<Option<String>, Failure> {
+        let checkpoint = match File::open(self.staging.join("checkpoint")) {
+            Ok(file) => {
+                if file.metadata()?.len() > 128 * 1024 {
+                    return Err("oversized checkpoint".into());
+                }
+                Some(serde_json::from_reader::<_, Checkpoint>(file)?)
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+            Err(err) => return Err(err.into()),
+        };
+        if checkpoint.as_ref().is_some_and(|c| c.scope != self.scope) {
+            return Err("checkpoint belongs to a different query or identity".into());
+        }
+        let mut file = private_file(&self.staging.join("rows"))?;
+        let bytes = checkpoint.as_ref().map_or(0, |c| c.bytes);
+        if file.metadata()?.len() < bytes {
+            return Err("staged output is shorter than its checkpoint".into());
+        }
+        file.set_len(bytes)?;
+        file.seek(io::SeekFrom::Start(bytes))?;
+        self.output = Some(file);
+        Ok(checkpoint.map(|c| c.cursor))
+    }
+
+    fn append(&mut self, page: &CursorPage<Value>) -> Result<(), Failure> {
+        let file = self.output.as_mut().expect("begin owns staged output");
+        for row in &page.rows {
+            serde_json::to_writer(&mut *file, row)?;
+            file.write_all(b"\n")?;
+        }
+        file.sync_all()?;
+        if let Some(cursor) = &page.cursor {
+            let checkpoint = Checkpoint {
+                scope: self.scope.clone(),
+                bytes: file.stream_position()?,
+                cursor: cursor.clone(),
+            };
+            let temp = self.staging.join("checkpoint.new");
+            let mut next = private_file(&temp)?;
+            next.set_len(0)?;
+            serde_json::to_writer(&mut next, &checkpoint)?;
+            next.sync_all()?;
+            drop(next);
+            fs::rename(temp, self.staging.join("checkpoint"))?;
+            sync_directory(&self.staging)?;
+        }
+        // Keep the previous checkpoint for a final-page replay after a crash before publish.
+        Ok(())
+    }
+
+    fn publish(&mut self) -> Result<(), Failure> {
+        drop(self.output.take());
+        // Atomic create-if-absent. Staging and destination are on the same filesystem.
+        fs::hard_link(self.staging.join("rows"), &self.destination)?;
+        sync_directory(self.destination.parent().unwrap_or(Path::new(".")))?;
+        self.discard()
+    }
+
+    fn discard(&mut self) -> Result<(), Failure> {
+        drop(self.output.take());
+        // Removing the cursor first makes an interrupted discard restart from byte zero.
+        self.remove("checkpoint")?;
+        sync_directory(&self.staging)?;
+        self.remove("rows")?;
+        self.remove("checkpoint.new")?;
+        sync_directory(&self.staging)?;
+        Ok(())
+    }
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Failure> {
+    let output = env::args_os()
+        .nth(1)
+        .ok_or("usage: inventory_export DESTINATION.ndjson")?;
+    let endpoint = env::var("FLOWER_ENDPOINT")?;
+    let db = env::var("FLOWER_DB").unwrap_or_else(|_| "dispatch".into());
+    let module = env::var("FLOWER_MODULE").unwrap_or_else(|_| "parcels".into());
+    let query = env::var("FLOWER_QUERY").unwrap_or_else(|_| "route".into());
+    let args: Value = serde_json::from_str(
+        &env::var("FLOWER_ARGS").unwrap_or_else(|_| r#"{"org":"north","driver":"Alice"}"#.into()),
+    )?;
+    let credentials: Value = serde_json::from_str(&env::var("FLOWER_CREDENTIALS")?)?;
+    let size: u32 = env::var("FLOWER_PAGE_SIZE")
+        .unwrap_or_else(|_| "25".into())
+        .parse()?;
+    let scope = Sha256::digest(serde_json::to_vec(&json!([
+        endpoint,
+        db,
+        module,
+        query,
+        args,
+        credentials,
+        size
+    ]))?);
+    let mut sink = Files::open(output.into(), format!("{scope:x}"))?;
+    let client = FlowerClient::builder(endpoint).build()?;
+    let pages = client
+        .sql_pages::<Value>(&db, &module, &query, &args)?
+        .with_credentials(credentials);
+    let cancel = CancellationToken::new();
+    let interrupted = cancel.clone();
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            interrupted.cancel();
+        }
+    });
+    let receipt = pages.export(size, 4, &cancel, &mut sink).await?;
+    println!(
+        "Published revision {} in group {} (incarnation {})",
+        receipt.revision, receipt.history.group, receipt.history.incarnation.0
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flower_client::pagination::PageVersion;
+    use flower_protocol::{Incarnation, WatchHistory};
+
+    fn page(id: &str, cursor: Option<&str>) -> CursorPage<Value> {
+        CursorPage {
+            rows: vec![json!({"id":id})],
+            cursor: cursor.map(str::to_owned),
+            done: cursor.is_none(),
+            version: PageVersion {
+                revision: 42,
+                history: WatchHistory {
+                    group: "g".into(),
+                    incarnation: Incarnation(7),
+                },
+            },
+        }
+    }
+    #[test]
+    fn crash_after_last_write_replays_from_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let dst = dir.path().join("inventory.ndjson");
+        let mut sink = Files::open(dst.clone(), "alice".into()).unwrap();
+        assert_eq!(sink.begin().unwrap(), None);
+        sink.append(&page("A", Some("opaque"))).unwrap();
+        sink.append(&page("B", None)).unwrap();
+        assert!(!dst.exists());
+        drop(sink);
+        let mut wrong = Files::open(dst.clone(), "karim".into()).unwrap();
+        assert!(wrong.begin().is_err());
+        drop(wrong);
+        let mut sink = Files::open(dst.clone(), "alice".into()).unwrap();
+        assert_eq!(sink.begin().unwrap().as_deref(), Some("opaque"));
+        sink.append(&page("B", None)).unwrap();
+        sink.publish().unwrap();
+        assert_eq!(
+            fs::read_to_string(dst).unwrap(),
+            "{\"id\":\"A\"}\n{\"id\":\"B\"}\n"
+        );
+    }
+}

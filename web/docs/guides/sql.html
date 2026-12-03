@@ -66,5 +66,10 @@ cargo flower call --db demo --module tasks --name remove_tasks --mutation --args
 
 <p>SQL results on restored data follow the recovered database state. See <a href="backups.html#distributed">multi-group point-in-time recovery</a>.</p>
 
+<h2 id="pages">Page a courier's route</h2>
+<p>A declared SELECT can page a ranked index over organization, courier, priority and the primary-key tie breaker. The authenticated query checks the requested organization and courier. A numbered page returns its rows, exact total and navigation buttons together. Watch the page to keep that model up to date as parcels enter, leave or cross the window.</p>
+<p>The sequential moving mode continues after the previous total key. If a parcel changes priority during traversal, it can be missed or seen again. For an inventory, choose export mode and stage each page. An attempt can publish after its final response validates the opening result. A conflicting commit requires a new attempt and continuous writes can prevent completion.</p>
+<p>The <a href="https://github.com/charlesbr1/flower/tree/feat/sql-cursor-pagination/examples/sql-pagination">dispatch and inventory examples</a> include a deployable module, browser navigation and a native export with a recoverable checkpoint.</p>
+
 <h2 id="compatibility">Compatibility</h2>
-<p>Exact numeric keys use state-machine contract <code>0x5715</code>, Raft wire version 8 and value format 7. The server and workspace builds both require correctly rounded binary64. Integer schemas check the original decimal before accepting an integer. Backups and recovery bases must identify format 7. See the <a href="operations.html#upgrades">upgrade procedure</a>.</p>
+<p>Ranked SQL uses state-machine contract <code>0x5716</code>, Raft wire version 8 and value format 8. Marked local stores from 0x5715 upgrade on open. The server and workspace builds both require correctly rounded binary64. Integer schemas check the original decimal before accepting an integer. Backups and recovery bases must identify their supported format. See the <a href="operations.html#upgrades">upgrade procedure</a>.</p>

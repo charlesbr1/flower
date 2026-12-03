@@ -54,7 +54,7 @@ flower-cluster = { path = "../flower-cluster" }
 flower-backup = { path = "../flower-backup" }
 openraft = { package = "flower-openraft", version = "=0.9.25-flower.1" }
 async-trait = "0.1"
-tokio = { version = "1", features = ["net", "io-util", "rt-multi-thread", "test-util"] }
+tokio = { version = "1", features = ["net", "io-util", "rt-multi-thread", "test-util", "signal"] }
 # A local TLS and HTTP/2 server for the transport tests.
 hyper = { version = "1", features = ["server", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["tokio", "server", "server-auto", "service"] }

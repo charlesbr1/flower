@@ -1576,6 +1576,7 @@ dependencies = [
  "opentelemetry",
  "opentelemetry-otlp",
  "opentelemetry_sdk",
+ "rand 0.9.5",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
@@ -2851,6 +2852,13 @@ dependencies = [
  "primefield",
  "primeorder",
  "sha2 0.11.1",
+]
+
+[[package]]
+name = "pagination-parcels"
+version = "0.1.0"
+dependencies = [
+ "flower-sdk",
 ]
 
 [[package]]

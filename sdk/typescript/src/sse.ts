@@ -166,10 +166,18 @@ export async function* readEvents(body: ReadableStream<Uint8Array>, signal: Abor
   }
 }
 
-export async function readErrorText(body: ReadableStream<Uint8Array> | null, signal: AbortSignal) {
+export async function readErrorText(
+  body: ReadableStream<Uint8Array> | null,
+  signal: AbortSignal,
+  limit = MAX_EVENT_BYTES,
+) {
   if (!body) return "";
   const buffer = new ByteBuffer();
-  for await (const chunk of readChunks(body, signal)) buffer.append(chunk);
+  for await (const chunk of readChunks(body, signal)) {
+    if (chunk.length > limit - buffer.length)
+      throw new InvalidEventStream("Response exceeds its byte limit");
+    buffer.append(chunk);
+  }
   try {
     return new TextDecoder("utf-8", { fatal: true }).decode(buffer.take());
   } catch {

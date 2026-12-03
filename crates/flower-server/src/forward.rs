@@ -51,7 +51,8 @@ pub const STALENESS: &str = "x-flower-staleness-ms";
 pub(crate) const CALL_LIMIT: usize = 2 * 1024 * 1024;
 
 /// The request headers a forwarded request carries.
-const REQUEST_HEADERS: [&str; 5] = [
+const REQUEST_HEADERS: [&str; 6] = [
+    "x-flower-page-explain",
     "authorization",
     "content-type",
     "accept",
@@ -59,7 +60,8 @@ const REQUEST_HEADERS: [&str; 5] = [
     flower_protocol::AT_LEAST_HEADER,
 ];
 /// The response headers relayed from the leader.
-const RESPONSE_HEADERS: [&str; 10] = [
+const RESPONSE_HEADERS: [&str; 11] = [
+    "cache-control",
     flower_protocol::AT_LEAST_HEADER,
     flower_protocol::TOKEN_HEADER,
     flower_protocol::CONSISTENCY_HEADER,
@@ -146,6 +148,7 @@ pub(crate) async fn layer(State(state): State<AppState>, request: Request, next:
         }
     };
     // Kept for a forward: the body is shared, not copied.
+    let page_stream = parts.uri.path() == "/v1/watch-page";
     let method = parts.method.to_string();
     let path = parts
         .uri
@@ -162,7 +165,7 @@ pub(crate) async fn layer(State(state): State<AppState>, request: Request, next:
     let response = next
         .run(Request::from_parts(parts, Body::from(bytes.clone())))
         .await;
-    let forwardable = response.extensions().get::<NotLeader>().is_some();
+    let forwardable = !page_stream && response.extensions().get::<NotLeader>().is_some();
     let response = match std::str::from_utf8(&bytes) {
         Ok(body) if forwardable => {
             let mut headers = headers;

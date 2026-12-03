@@ -1,0 +1,19 @@
+{
+  "variant": "ranked",
+  "durationSeconds": 4,
+  "intervalMs": 1,
+  "calls": 1384,
+  "sqlSymbolLines": 107,
+  "rankedSymbolLines": 137,
+  "workload": "four numbered pages per projected-field update",
+  "representativeSqlFrames": [
+    "+ !           |   + ! :   |       +           ! : | +     !           : 19 _RNvMs_NtNtCshfgeeJlwUEC_13flower_engine4host3sqlNtB6_4Host6op_sql",
+    "+ !           |   + ! :   |       +           ! : | +     !           :   16 _RNvMNtNtNtCshfgeeJlwUEC_13flower_engine4host3sql4pageNtB6_4Host12execute_page",
+    "+ !           |   + ! :   |       +           ! : | +     !           :   | 7 _RNCNvMNtNtNtCshfgeeJlwUEC_13flower_engine4host3sql4pageNtB8_4Host12execute_pages1_0Ba_",
+    "+ !           |   + ! :   |       +           ! : | +     !           :   | 6 _RNCNvMNtNtNtCshfgeeJlwUEC_13flower_engine4host3sql4pageNtB8_4Host12execute_pages1_0Ba_",
+    "+ !           |   + ! :   |       +           ! : | +     !           :   | + 3 _RNvMs0_Csdm0joM7JndU_10flower_sqlNtB5_9Evaluator4push",
+    "+ !           |   + ! :   |       +           ! : | +     !           :   | + 2 _RNvMs0_Csdm0joM7JndU_10flower_sqlNtB5_9Evaluator4push",
+    "+ !           |   + ! :   |       +           ! : | +     !           :   | + ! 2 _RNvXNtNtCs8Hh7wWMBHrQ_5alloc3vec14spec_from_iterINtB4_3VecNtNtCseSidYIvks7O_10flower_sdk5value5ValueEINtB2_12SpecFromIterBU_INtNtNtNtCs3bJEMBXHbwl_4core4iter8adapters3map3MapINtNtNtB27_5slice4iter4IterTNtNtCsdm0joM7JndU_10flower_sql5parse4ExprbEENCNvMs2_B3i_NtB3i_9Evaluator7project0EE9from_iterB3i_",
+    "+ !           |   + ! :   |       +           ! : | +     !           :   | + !   : 1 _RNvCsdm0joM7JndU_10flower_sql4eval"
+  ]
+}

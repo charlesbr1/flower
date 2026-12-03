@@ -1,0 +1,274 @@
+{
+  "count": 2000,
+  "samples": 30,
+  "node": "v26.8.1",
+  "browser": "158.0.8127.89",
+  "results": [
+    {
+      "workload": "foreign",
+      "pages": [
+        1
+      ],
+      "wireBytes": [
+        0
+      ],
+      "serverCpuMs": 60,
+      "writerMs": {
+        "p50": 7.948,
+        "p95": 10.688,
+        "p99": 15.121
+      }
+    },
+    {
+      "workload": "visible",
+      "pages": [
+        1
+      ],
+      "samples": 30,
+      "writerMs": {
+        "p50": 7.931,
+        "p95": 11.211,
+        "p99": 11.827
+      },
+      "commitToAppliedMs": {
+        "p50": 1.605,
+        "p95": 2.202,
+        "p99": 2.722
+      },
+      "commitToAnimationFrameMs": {
+        "p50": 7.218,
+        "p95": 8.552,
+        "p99": 8.591
+      },
+      "textTiming": {
+        "expected": 30,
+        "paintSamples": 30,
+        "presentationSamples": 30,
+        "renderSamples": 30,
+        "commitToPaintMs": {
+          "p50": 7.218,
+          "p95": 8.552,
+          "p99": 8.591
+        },
+        "commitToPresentationMs": {
+          "p50": 9.605,
+          "p95": 13.391,
+          "p99": 13.599
+        },
+        "commitToRenderMs": {
+          "p50": 9.605,
+          "p95": 13.391,
+          "p99": 13.599
+        }
+      },
+      "serverCpuMs": 70,
+      "wireBytes": [
+        3810
+      ]
+    },
+    {
+      "workload": "foreign",
+      "pages": [
+        1,
+        1,
+        1,
+        1
+      ],
+      "wireBytes": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "serverCpuMs": 40,
+      "writerMs": {
+        "p50": 7.118,
+        "p95": 11.982,
+        "p99": 12.041
+      }
+    },
+    {
+      "workload": "visible",
+      "pages": [
+        1,
+        1,
+        1,
+        1
+      ],
+      "samples": 120,
+      "writerMs": {
+        "p50": 8.082,
+        "p95": 18.397,
+        "p99": 22.803
+      },
+      "commitToAppliedMs": {
+        "p50": 2.472,
+        "p95": 3.339,
+        "p99": 3.716
+      },
+      "commitToAnimationFrameMs": {
+        "p50": 5.96,
+        "p95": 19.047,
+        "p99": 19.786
+      },
+      "textTiming": {
+        "expected": 120,
+        "paintSamples": 120,
+        "presentationSamples": 120,
+        "renderSamples": 120,
+        "commitToPaintMs": {
+          "p50": 5.96,
+          "p95": 19.047,
+          "p99": 19.786
+        },
+        "commitToPresentationMs": {
+          "p50": 10.15,
+          "p95": 22.686,
+          "p99": 23.772
+        },
+        "commitToRenderMs": {
+          "p50": 10.15,
+          "p95": 22.686,
+          "p99": 23.772
+        }
+      },
+      "serverCpuMs": 70,
+      "wireBytes": [
+        3830,
+        3830,
+        3830,
+        3830
+      ]
+    },
+    {
+      "workload": "foreign",
+      "pages": [
+        1,
+        2,
+        3,
+        4
+      ],
+      "wireBytes": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "serverCpuMs": 40,
+      "writerMs": {
+        "p50": 6.926,
+        "p95": 8.722,
+        "p99": 8.849
+      }
+    },
+    {
+      "workload": "visible",
+      "pages": [
+        1,
+        2,
+        3,
+        4
+      ],
+      "samples": 120,
+      "writerMs": {
+        "p50": 8.658,
+        "p95": 16.396,
+        "p99": 18.274
+      },
+      "commitToAppliedMs": {
+        "p50": 2.316,
+        "p95": 4.373,
+        "p99": 6.593
+      },
+      "commitToAnimationFrameMs": {
+        "p50": 6.74,
+        "p95": 17.309,
+        "p99": 19.897
+      },
+      "textTiming": {
+        "expected": 120,
+        "paintSamples": 120,
+        "presentationSamples": 120,
+        "renderSamples": 120,
+        "commitToPaintMs": {
+          "p50": 6.818,
+          "p95": 17.309,
+          "p99": 19.897
+        },
+        "commitToPresentationMs": {
+          "p50": 11.009,
+          "p95": 20.859,
+          "p99": 24.511
+        },
+        "commitToRenderMs": {
+          "p50": 11.009,
+          "p95": 20.859,
+          "p99": 24.511
+        }
+      },
+      "serverCpuMs": 130,
+      "wireBytes": [
+        3875,
+        3877,
+        3875,
+        3875
+      ]
+    },
+    {
+      "workload": "export",
+      "situation": "stable",
+      "succeeded": 5,
+      "abandoned": 0,
+      "attempts": 5,
+      "discardedJsonBytes": 0,
+      "peakClientProcessRssBytes": 188170240,
+      "elapsedMs": {
+        "p50": 65.334,
+        "p95": 71.771,
+        "p99": 71.771
+      }
+    },
+    {
+      "workload": "export",
+      "situation": "first_attempt_changes",
+      "succeeded": 5,
+      "abandoned": 0,
+      "attempts": 10,
+      "discardedJsonBytes": 25397,
+      "peakClientProcessRssBytes": 189939712,
+      "elapsedMs": {
+        "p50": 182.931,
+        "p95": 191.539,
+        "p99": 191.539
+      }
+    },
+    {
+      "workload": "export",
+      "situation": "continuous_changes",
+      "succeeded": 0,
+      "abandoned": 5,
+      "attempts": 15,
+      "discardedJsonBytes": 76200,
+      "peakClientProcessRssBytes": 187924480,
+      "elapsedMs": {
+        "p50": 347.368,
+        "p95": 348.71,
+        "p99": 348.71
+      }
+    },
+    {
+      "workload": "export",
+      "situation": "slow_sink",
+      "succeeded": 5,
+      "abandoned": 0,
+      "attempts": 5,
+      "discardedJsonBytes": 0,
+      "peakClientProcessRssBytes": 188907520,
+      "elapsedMs": {
+        "p50": 197.773,
+        "p95": 198.952,
+        "p99": 198.952
+      }
+    }
+  ]
+}

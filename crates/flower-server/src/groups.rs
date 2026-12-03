@@ -353,7 +353,8 @@ async fn read_body(
 pub(crate) struct Prebuffered;
 
 /// The request headers a cross-group forward carries.
-const FORWARD_HEADERS: [&str; 7] = [
+const FORWARD_HEADERS: [&str; 8] = [
+    "x-flower-page-explain",
     flower_protocol::AT_LEAST_HEADER,
     "authorization",
     "content-type",
@@ -519,6 +520,15 @@ async fn serve(api: &HostApi, route: &Route, request: Request, forwarded: bool) 
             Ok(response) => response,
             Err(never) => match never {},
         };
+    }
+    if request.uri().path() == "/v1/watch-page" {
+        // The peer forwarding channel carries one bounded response, never an SSE
+        // stream. Clients can connect to any member hosting this group.
+        return ApiError::Failure {
+            code: "page_group_unavailable".into(),
+            message: format!("open the watch on a member hosting group {}", route.group),
+        }
+        .into_response();
     }
     if forwarded {
         // Never forwarded twice: the sender routed by a stale view.

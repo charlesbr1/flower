@@ -8,6 +8,7 @@ on:
       - "vendor/**"
       - "examples/goblin-pizza/**"
       - "examples/sql-queries/**"
+      - "examples/sql-pagination/**"
       - "examples/typed-modules-*/**"
       - "web/docs/examples/Cargo.*"
       - "web/docs/examples/snippets/**"
@@ -65,3 +66,13 @@ jobs:
           export FLOWER_TEST_ARCHIVE="$RUNNER_TEMP/$archive"
           npm run test:integration
           npm run test:browsers
+      - name: Compare live SQL pages and a native export with SQLite
+        env:
+          CHROME_BIN: /usr/bin/google-chrome
+        run: |
+          cd ../..
+          cargo build --locked -p cargo-flower
+          cargo build --locked -p flower-client --example inventory_export
+          FLOWER_TEST_CLI="$PWD/target/debug/cargo-flower" \
+            FLOWER_EXPORT_BIN="$PWD/target/debug/examples/inventory_export" \
+            node --test sdk/typescript/integration/pagination-node.test.mjs

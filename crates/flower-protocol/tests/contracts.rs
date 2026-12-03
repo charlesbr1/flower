@@ -91,3 +91,37 @@ fn retry_advice_and_execution_certainty_are_independent() {
     assert_eq!(rejected.execution, Execution::NotStarted);
     assert_eq!(rejected.retry_after_ms, Some(1200));
 }
+
+#[test]
+fn sql_page_requests_separate_size_number_and_sequential_position() {
+    use flower_protocol::pagination::{MAX_CURSOR_BYTES, PageFields};
+    let check = |json| {
+        serde_json::from_value::<PageFields>(json)
+            .ok()
+            .is_some_and(|fields| fields.validate().is_ok())
+    };
+    for mode in ["moving", "export"] {
+        assert!(check(
+            serde_json::json!({"mode":mode,"page_size":256,"cursor":"a"})
+        ));
+        assert!(!check(
+            serde_json::json!({"mode":mode,"page":1,"page_size":10})
+        ));
+        assert!(!check(
+            serde_json::json!({"mode":mode,"page_size":1,"cursor":"a".repeat(MAX_CURSOR_BYTES+1)})
+        ));
+    }
+    for number in [1u64, 9, (1u64 << 53) - 1] {
+        assert!(check(
+            serde_json::json!({"mode":"numbered","page_size":25,"page":number})
+        ));
+    }
+    for (size, number) in [(0u32, 1u64), (257, 1), (25, 0), (1, 1u64 << 53)] {
+        assert!(!check(
+            serde_json::json!({"mode":"numbered","page_size":size,"page":number})
+        ));
+    }
+    assert!(!check(
+        serde_json::json!({"mode":"numbered","page_size":25,"page":1,"cursor":"a"})
+    ));
+}

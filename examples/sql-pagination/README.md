@@ -1,0 +1,93 @@
+# A live route and a validated inventory
+
+Run these commands from the workspace root with the repository's Rust toolchain, its
+`wasm32-unknown-unknown` target, Node 24 or later and npm installed.
+
+```sh
+cargo build --locked --release -p cargo-flower
+npm ci --prefix sdk/typescript
+npm run build --prefix sdk/typescript
+node examples/sql-pagination/serve.mjs
+```
+
+Open the printed loopback address in two tabs. Enter Alice's or Karim's name,
+organization `north` and the corresponding short-lived demo database credential.
+Each page request authenticates the courier and checks the requested organization
+and driver against the authenticated account. The terminal holds the dispatcher
+credential. It accepts the following commands while both tabs are open.
+
+| Action | Alice's screen | Karim's screen |
+| --- | --- | --- |
+| Select page 9 | One parcel, P000201, out of 201 | Empty |
+| Type `move` | Page 8 of 8, 25 parcels, Next disabled | P000201 |
+| Type `insert` | Same page and rows, 201 total, Next enabled | Same parcel |
+| Type `reorder` | A parcel moves ahead of page 8 and shifts the visible rows | Same parcel |
+| Type `edit` | P000195 shows its new label at the same rank | Same parcel |
+| Type `revoke` | Access lost, rows and totals cleared | Same parcel |
+
+Select another page directly, use the four navigation buttons, or change page
+size to restart at page one. The browser shows synchronization, disconnection
+and access loss. Type `quit` to stop the demo and release its temporary database.
+
+## Stream an export
+
+```sh
+node examples/sql-pagination/export.mjs inventory.ndjson
+```
+
+This command seeds a fresh Flower member and runs the native exporter. Use a
+new destination in a private directory on a filesystem that supports hard links,
+file locking and atomic rename. The example writes one JSON row per line,
+syncs staged bytes before recording a continuation and publishes only after
+the final response validates the attempt. To resume after a process crash,
+run the native exporter against the **same running member** with the same
+destination, arguments and credential. The dispatch terminal prints a scoped
+credential and endpoint suitable for this purpose.
+
+```sh
+export FLOWER_DB=dispatch FLOWER_MODULE=parcels FLOWER_QUERY=route
+export FLOWER_ARGS='{"org":"north","driver":"Alice"}' FLOWER_PAGE_SIZE=25
+# Set FLOWER_ENDPOINT and FLOWER_CREDENTIALS from the running demo.
+cargo run --locked --release -p flower-client --example inventory_export -- inventory.ndjson
+```
+
+A successful attempt contains exactly the ordered rows visible at its opening.
+Any database revision change can force a new attempt. A busy database can
+exhaust the bounded retry limit. If a response was lost, replay its input
+continuation before advancing the checkpoint. Each staged attempt owns its
+own bytes. Partial data never appears at the destination path. A later commit
+can change the inventory immediately after successful validation.
+
+See the [SQL contract](../../SQL.md), [implementation decision](ARCHITECTURE.md)
+and [release measurements](../../crates/flower-bench/pagination/README.md).
+
+## Issue 22 acceptance
+
+| Criterion | Delivered guarantee | Reproduction |
+| --- | --- | --- |
+| Concurrent edits and exact ordered export | Moving continuation may repeat a parcel moved back or miss one moved ahead. Every occurrence in a completed export equals the ordered opening result. A conflicting attempt restarts and can starve. | The Chrome/SQLite test inserts, deletes, reassigns, changes tied keys and checks complete exports. The Rust test checks ordinary SQL on the deployed Wasm module. |
+| Scope, authorization and lifetime | Each page checks its principal, declared call and history before disclosing rows or metadata. Tokens authenticate the position, remaining global limit and original expiry. A restore invalidates the opening history. | Shared Rust/TypeScript wire fixtures, server token tests, the follower test and the live backup/restore test. |
+| Deep seek, evidence and resource bounds | Counted child intervals support rank, selection and strict key seeks. Diagnostics expose actual examined candidates to a trusted operator. Inactive cursors retain no server entries. Oversized pages fail explicitly. | The depth benchmark, randomized same-view SQL properties, slow-stream and fan-out experiments. |
+| Typed client continuation and recovery | Both client SDKs preserve the ordinary bounded SQL entry point. Cursor APIs expose validated final pages, expiry, retry and access errors. The native exporter survives a killed process with excess staged bytes. | Shared fixtures for ties, expiry and moves, client unit tests and the killed-process export exercise. |
+| Additional numbered subscription | Page N, its exact authorized total, navigation and visible fields change atomically. A contraction sticks to the effective page. Reconnection replaces a lost baseline. An obsolete gesture cannot replace the current screen. | The Alice/Karim scenario in headless Chrome, the native test and a three-voter test that isolates and heals a follower. |
+
+Run these after the builds in this guide. `FLOWER_TEST_CLI` may point to a
+release binary outside the current target directory. CI uses the native export
+binary path explicitly when running debug builds.
+
+```sh
+cargo build --release --locked -p flower-client --example inventory_export
+node --test sdk/typescript/integration/pagination-node.test.mjs
+node examples/sql-pagination/native-test.mjs
+node examples/sql-pagination/export-crash.test.mjs
+node examples/sql-pagination/storage-test.mjs
+cargo test --locked -p flower-server --test reads page_follower
+cargo test --locked -p flower-engine --lib storage::rank
+cargo test --locked -p flower-engine --test sql_pagination
+```
+
+The storage exercise seeds an ordinary index, backfills the ranked version
+while the dispatcher writes, reopens the member, crosses a gap in its volatile
+journal, takes a backup and checks the restored rank and changed history.
+To exercise an existing PR 17 store, set `FLOWER_BASE_CLI` to that version's
+release CLI and `FLOWER_UNRANKED_WASM` to the unranked fixture.

@@ -1629,6 +1629,10 @@ struct ServeArgs {
     /// else their AWS_ names, else AWS's credential chain.
     #[arg(long, env = "FLOWER_BACKUP_URL")]
     backup_url: Option<String>,
+    /// Optional dedicated 32-byte random key for SQL pagination. Configure the
+    /// same secret on members that should accept each other's continuations.
+    #[arg(long, env = "FLOWER_SQL_CURSOR_KEY_FILE")]
+    sql_cursor_key_file: Option<PathBuf>,
     /// Backup keystore file.
     #[arg(long, env = "FLOWER_BACKUP_KEYSTORE")]
     keystore: Option<PathBuf>,
@@ -3681,6 +3685,12 @@ async fn run_serve(args: ServeArgs) -> Result<(), String> {
 
 /// Serve a node until shutdown (see [`run_serve`]).
 async fn serve_node(mut args: ServeArgs) -> Result<(), String> {
+    let cursor_key = args
+        .sql_cursor_key_file
+        .as_deref()
+        .map(|path| read_secret32(path, "SQL cursor").map(zeroize::Zeroizing::new))
+        .transpose()?;
+
     let compaction = args.compaction()?;
     let snapshot_policy = args.snapshot_policy()?;
     let durability = Durability::parse(Some(&args.fsync))?;
@@ -4036,6 +4046,9 @@ async fn serve_node(mut args: ServeArgs) -> Result<(), String> {
                 .with_recovery_capture(multi_group_recovery)
                 .with_admin_ui(admin_ui)
                 .with_host(host.clone());
+            if let Some(key) = &cursor_key {
+                state = state.with_sql_cursor_key(**key);
+            }
             if let Some(token) = &admin_token {
                 state = state.with_admin_token(token.clone());
             }
@@ -4260,9 +4273,19 @@ impl BackupLocation {
 
 /// Read a 32-byte KEK file.
 fn read_kek(path: &Path) -> Result<[u8; 32], String> {
-    let kek = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
-    kek.try_into()
-        .map_err(|_| "KEK file must hold exactly 32 bytes".to_string())
+    read_secret32(path, "KEK")
+}
+
+fn read_secret32(path: &Path, label: &str) -> Result<[u8; 32], String> {
+    use std::io::Read;
+    let mut buffer = zeroize::Zeroizing::new(Vec::with_capacity(33));
+    std::fs::File::open(path)
+        .and_then(|f| f.take(33).read_to_end(&mut buffer))
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    buffer
+        .as_slice()
+        .try_into()
+        .map_err(|_| format!("{label} file must hold exactly 32 bytes"))
 }
 
 /// Restore rebuilds guest runtimes with the serving backend.

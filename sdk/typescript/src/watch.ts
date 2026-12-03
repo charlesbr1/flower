@@ -222,7 +222,7 @@ const MAX_DELAY = 10_000;
 
 /** End the attempt at its deadline even when an injected fetch settles late.
  * A late successful response still owns a body that must be closed. */
-function waitForHeaders(pending: Promise<Response>, request: AbortController) {
+export function waitForHeaders(pending: Promise<Response>, request: AbortController) {
   const { signal } = request;
   return new Promise<Response>((resolve, reject) => {
     const timer = setTimeout(() => {

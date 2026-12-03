@@ -171,19 +171,15 @@ export async function harness(
         return;
       }
     }
-    // Observed watch requests are tiny fixtures. Retain only negotiation fields
+    // Observed watch requests are tiny fixtures. Retain the delta flag
     // for assertions; the frozen request body itself stays in this forwarding call.
     let watchBody;
-    let offer;
+    let deltas;
     if (observeWatch && watch) {
       try {
         watchBody = await text(req);
         const body = JSON.parse(watchBody);
-        offer = Object.fromEntries(
-          ["deltas", "exact_deltas"]
-            .filter((key) => Object.hasOwn(body, key))
-            .map((key) => [key, body[key]]),
-        );
+        deltas = body.deltas;
       } catch {
         res.destroy();
         return;
@@ -198,7 +194,7 @@ export async function harness(
         res.writeHead(reply.statusCode, reply.headers);
         if (watch && reply.statusCode === 200) {
           streams.add(res);
-          observeWatch?.(req.url, reply, offer);
+          observeWatch?.(req.url, reply, deltas);
         }
         reply.on("error", () => res.destroy());
         reply.pipe(res);

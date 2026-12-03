@@ -3,9 +3,9 @@
 // repeatedly copying a growing prefix on the proxy's delivery path.
 export function watchWire(retain = false) {
   const streams = [];
-  function observe(path, response, offer) {
+  function observe(path, response, deltas) {
     const frames = [];
-    streams.push({ path, frames, offer });
+    streams.push({ path, frames, deltas });
     let parts = [];
     let bytes = 0;
     function append(part) {

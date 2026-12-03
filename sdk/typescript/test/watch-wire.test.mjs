@@ -20,7 +20,7 @@ test("the benchmark proxy counts complete server frames across split SSE delimit
   for (const width of [1, 2, 7, 64, Buffer.byteLength(frames[0]) - 1, body.length]) {
     const wire = watchWire(true);
     const response = new EventEmitter();
-    wire.observe("/v1/watch", response, { exact_deltas: true });
+    wire.observe("/v1/watch", response, true);
     for (let i = 0; i < body.length; i += width) response.emit("data", body.subarray(i, i + width));
     assert.deepEqual(wire.streams[0].frames, expected);
   }

@@ -3,7 +3,6 @@
 #[cfg(feature = "count-allocations")]
 mod allocations;
 mod baseline;
-#[cfg(feature = "candidate")]
 mod candidate;
 
 use flower_sdk::Value;
@@ -104,7 +103,6 @@ fn main() {
         measure(case, "baseline_diff", || {
             baseline_delta(black_box(before.as_bytes()), black_box(after.as_bytes()))
         });
-        #[cfg(feature = "candidate")]
         measure(case, "candidate_diff", || {
             candidate::diff_rendered(black_box(before.as_bytes()), black_box(after.as_bytes()))
         });
@@ -136,7 +134,6 @@ fn main() {
                     "{case},baseline_frame,bytes,{}",
                     bytes(baseline_delta(before.as_bytes(), after.as_bytes()))
                 );
-                #[cfg(feature = "candidate")]
                 println!(
                     "{case},candidate_frame,bytes,{}",
                     bytes(candidate::diff_rendered(before.as_bytes(), after.as_bytes()))

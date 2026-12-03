@@ -1,9 +1,9 @@
 """Measure thread CPU and wall time inside the live release server's watch refresh.
 
 The source is HEAD of the specified checkout. The current harness deploys the
-same guest for all runs. Select the historical SDK with --archive and --legacy-sdk.
-A --legacy-offer pass measures the old sender's active delta path on this numeric-
-safe fixture. The shipping browser never substitutes that offer. Use the browser
+same guest for all runs. Use --archive to select the SDK. The current archive
+exercises both senders' active diff path on the same small integer, text and
+boolean fixture. Use the browser
 test prerequisites and a Unix CLOCK_THREAD_CPUTIME_ID. Only the disposable
 source copy and its executable contain the timing probes.
 """
@@ -22,9 +22,6 @@ repo = Path(__file__).resolve().parents[3]
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("checkout", type=Path)
 parser.add_argument("--archive", type=Path)
-parser.add_argument("--legacy-sdk", action="store_true", help="expect the pinned snapshot-only SDK")
-parser.add_argument("--legacy-server", action="store_true", help="server predates exact_deltas")
-parser.add_argument("--legacy-offer", action="store_true", help="send the deployed legacy deltas offer in this sender study")
 parser.add_argument("--output", type=Path, required=True)
 args = parser.parse_args()
 
@@ -89,8 +86,7 @@ with tempfile.TemporaryDirectory(prefix="flower-watch-stage-") as tmp:
     browser_results = temp / "browser.json"
     env.update(FLOWER_STAGE_TRACE=str(trace), FLOWER_TEST_CLI=str(cli),
                FLOWER_BENCH_OUTPUT=str(browser_results), FLOWER_BENCH_FILE="integration/live-delta-benchmark.mjs")
-    env.update(FLOWER_BENCH_TRIALS="1", FLOWER_TEST_LEGACY_SDK=str(int(args.legacy_sdk)),
-               FLOWER_TEST_LEGACY_SERVER=str(int(args.legacy_server)), FLOWER_BENCH_LEGACY_DELTAS=str(int(args.legacy_offer)))
+    env["FLOWER_BENCH_TRIALS"] = "1"
     env.pop("FLOWER_TEST_ARCHIVE", None)
     if args.archive:
         env["FLOWER_TEST_ARCHIVE"] = str(args.archive.resolve())

@@ -11,7 +11,6 @@ here = Path(__file__).resolve().parent
 repo = here.parents[2]
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--base", required=True, help="effective integration commit")
-parser.add_argument("--baseline-only", action="store_true")
 args = parser.parse_args()
 source = "crates/flower-server/src/json_patch.rs"
 packages = tomllib.loads((repo / "Cargo.lock").read_text())["package"]
@@ -25,7 +24,6 @@ version = "0.1.0"
 edition = "2024"
 [features]
 count-allocations = []
-candidate = []
 [dependencies]
 serde = {{ version = "={versions['serde']}", features = ["derive"] }}
 serde_json = {{ version = "={versions['serde_json']}", features = ["raw_value"] }}
@@ -41,9 +39,5 @@ flower-sdk = {{ path = {json.dumps(str(repo / 'crates/flower-sdk'))} }}
     shutil.copyfile(here / "measure.rs", src / "main.rs")
     shutil.copyfile(here / "allocations.rs", src / "allocations.rs")
     shutil.copyfile(repo / "Cargo.lock", root / "Cargo.lock")
-    for count in (False, True):
-        features = ([] if args.baseline_only else ["candidate"]) + (["count-allocations"] if count else [])
-        cmd = ["cargo", "run", "--release", "--offline", "--quiet"]
-        if features:
-            cmd += ["--features", ",".join(features)]
-        subprocess.run(cmd, cwd=root, check=True)
+    for options in ([], ["--features", "count-allocations"]):
+        subprocess.run(["cargo", "run", "--release", "--offline", "--quiet", *options], cwd=root, check=True)

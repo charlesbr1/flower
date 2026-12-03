@@ -10,9 +10,6 @@ const iterations = 20;
 const warmups = 4;
 const trials = Number(process.env.FLOWER_BENCH_TRIALS ?? 3);
 assert.ok(Number.isInteger(trials) && trials > 0);
-const legacyWire = process.env.FLOWER_BENCH_LEGACY_DELTAS === "1";
-const legacySdk = process.env.FLOWER_TEST_LEGACY_SDK === "1";
-const legacyServer = process.env.FLOWER_TEST_LEGACY_SERVER === "1";
 const modes = { snapshots: [false], delta: [true], mixed: [false, true] };
 
 function quantile(values, q) {
@@ -30,7 +27,7 @@ async function evaluations() {
 
 // Browser realm. The transparent stream forwards the original Uint8Array
 // chunks. Timing in onSnapshot precedes assertions and application work.
-async function connect({ parcel, token, options, legacyWire }) {
+async function connect({ parcel, token, options }) {
   const { createClient } = await import("/sdk/index.js");
   const base = { db: "sdk", module: "routes", credentials: () => token };
   const writer = createClient({ ...base, endpoint: location.origin });
@@ -54,16 +51,6 @@ async function connect({ parcel, token, options, legacyWire }) {
       ...base,
       endpoint: `${location.origin}/slot${i}`,
       async fetch(url, init) {
-        // Sender-only comparison for this fixture with numeric IDs and text/boolean edits.
-        // Deployed legacy clients send this offer. Browser application
-        // measurements always preserve the installed SDK's own negotiation.
-        if (legacyWire && deltas) {
-          const body = JSON.parse(init.body);
-          if (body.exact_deltas !== true) throw new Error("Missing browser delta offer");
-          delete body.exact_deltas;
-          body.deltas = true;
-          init = { ...init, body: JSON.stringify(body) };
-        }
         const response = await fetch(url, init);
         if (!response.ok) return response;
         return new Response(
@@ -214,6 +201,62 @@ async function replayCost(page, cdp, frames, deltas) {
   };
 }
 
+// Browser realm. Observe explicit copies during confirmed IndexedDB delivery.
+// The storage engine's internal structured serialization is outside this probe.
+async function offlineCopies({ parcel, token, warmups, iterations }) {
+  const { createClient } = await import("/sdk/index.js");
+  const app = createClient({
+    endpoint: location.origin,
+    db: "sdk",
+    module: "routes",
+    credentials: () => token,
+  });
+  let next = Promise.withResolvers();
+  const sub = app.watchOffline(
+    "watch_rows",
+    { parcel },
+    {
+      scope: { account: "benchmark" },
+      version: "1",
+      deltas: true,
+      onState(view) {
+        if (view.kind === "confirmed") next.resolve(view.snapshot.value);
+      },
+      onError: (error) => next.reject(new Error(error.message)),
+      onStorageError: (error) => next.reject(error),
+    },
+  );
+  const clone = globalThis.structuredClone;
+  const times = [];
+  const updates = [];
+  try {
+    await next.promise;
+    globalThis.structuredClone = (value, ...args) => {
+      if (typeof value?.revision !== "bigint" || value.value?.length !== 1024)
+        return clone(value, ...args);
+      const start = performance.now();
+      const result = clone(value, ...args);
+      times.push(performance.now() - start);
+      return result;
+    };
+    for (let i = 0; i < warmups + iterations; i++) {
+      const sparse = i % 2 === 0;
+      next = Promise.withResolvers();
+      const reply = await app.mutate("assign", { parcel, driver: sparse ? "sparse" : "original" });
+      if (!reply.ok) throw new Error(reply.error.message);
+      const rows = await next.promise;
+      if (rows.length !== 1024 || rows[512].delivered !== sparse)
+        throw new Error("Unexpected offline confirmation");
+      const sample = times.splice(0);
+      if (i >= warmups) updates.push(sample);
+    }
+    return updates;
+  } finally {
+    sub.cancel();
+    globalThis.structuredClone = clone;
+  }
+}
+
 test(
   "release Flower and installed browser SDK live-watch benchmark",
   { timeout: 600_000 },
@@ -243,7 +286,6 @@ test(
           parcel: randomUUID(),
           token: JSON.parse(process.env.FLOWER_ROUTE_TOKENS).dispatcher,
           options,
-          legacyWire,
         });
         const streams = wire.streams.slice(firstStream);
         assert.equal(streams.length, options.length);
@@ -279,14 +321,9 @@ test(
             ]),
           );
           const requested = options[i];
-          const offer =
-            requested && !legacySdk
-              ? legacyWire
-                ? { deltas: true }
-                : { exact_deltas: true }
-              : { deltas: false };
-          assert.deepEqual(stream.offer, offer);
-          const active = requested && !legacySdk && (!legacyServer || legacyWire);
+          const active = stream.deltas;
+          assert.equal(typeof active, "boolean");
+          if (!requested) assert.equal(active, false);
           assert.equal(kinds.patch, active && scenario === "sparse" ? iterations : 0);
           assert.equal(kinds.snapshot + kinds.patch, iterations);
           const samples = events.map((e) => e[i]);
@@ -295,7 +332,6 @@ test(
             trial,
             scenario,
             mode,
-            offer: stream.offer,
             deltaEnabled: active,
             deltas: requested,
             reevaluations,
@@ -330,6 +366,24 @@ test(
       }
     }
     if (process.env.FLOWER_BENCH_OUTPUT) {
+      let copyTimes;
+      if (!process.env.FLOWER_STAGE_TRACE) {
+        const page = await browser.newPage();
+        await page.goto(proxy.url);
+        copyTimes = await page.evaluate(offlineCopies, {
+          parcel: randomUUID(),
+          token: JSON.parse(process.env.FLOWER_ROUTE_TOKENS).dispatcher,
+          warmups,
+          iterations,
+        });
+        const [stream] = wire.streams;
+        const kinds = stream.frames.map((frame) => frame.kind);
+        assert.deepEqual(kinds, [
+          "snapshot",
+          ...Array(warmups + iterations).fill(stream.deltas ? "patch" : "snapshot"),
+        ]);
+        await page.close();
+      }
       await writeFile(
         process.env.FLOWER_BENCH_OUTPUT,
         `${JSON.stringify(
@@ -342,6 +396,7 @@ test(
             iterations,
             warmups,
             rows: 1024,
+            offlineCopyTimesMs: copyTimes,
             results,
           },
           null,

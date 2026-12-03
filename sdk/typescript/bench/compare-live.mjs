@@ -3,11 +3,9 @@
 import assert from "node:assert/strict";
 import { readFile, writeFile } from "node:fs/promises";
 
-const [, , basePath, candidatePath, outputPath, offlineBase, offlineCandidate] = process.argv;
+const [, , basePath, candidatePath, outputPath] = process.argv;
 if (!basePath || !candidatePath || !outputPath) {
-  throw new Error(
-    "Usage: node compare-live.mjs base.json candidate.json output.json [offline-base.json offline-candidate.json]",
-  );
+  throw new Error("Usage: node compare-live.mjs base.json candidate.json output.json");
 }
 const [base, candidate] = await Promise.all(
   [basePath, candidatePath].map(async (path) => JSON.parse(await readFile(path, "utf8"))),
@@ -20,6 +18,9 @@ for (const run of [base, candidate]) {
     assert.match(run[hash], /^[0-9a-f]{64}$/);
   }
   assert.equal(run.results.length, run.trials * 12);
+  // The pinned browser SDK always requested full snapshots.
+  for (const row of run.results) assert.equal(row.deltaEnabled, run === candidate && row.deltas);
+  assert.equal(run.offlineCopyTimesMs.length, run.iterations);
 }
 
 const metrics = [
@@ -42,20 +43,4 @@ for (const scenario of ["sparse", "reorder", "dense"]) {
   );
   console.log([scenario, ...values.map((v) => v.toFixed(3))].join("\t"));
 }
-let offlineCopies;
-if (offlineBase || offlineCandidate) {
-  assert.ok(offlineBase && offlineCandidate, "Supply both offline copy probes");
-  const [before, after] = await Promise.all(
-    [offlineBase, offlineCandidate].map(async (path) => JSON.parse(await readFile(path, "utf8"))),
-  );
-  for (const [probe, run] of [
-    [before, base],
-    [after, candidate],
-  ]) {
-    for (const key of ["archiveSha256", "serverBinarySha256", "guestWasmSha256"])
-      assert.equal(probe[key], run[key]);
-    assert.equal(probe.updates.length, run.iterations);
-  }
-  offlineCopies = { base: before, candidate: after };
-}
-await writeFile(outputPath, `${JSON.stringify({ base, candidate, offlineCopies }, null, 2)}\n`);
+await writeFile(outputPath, `${JSON.stringify({ base, candidate }, null, 2)}\n`);

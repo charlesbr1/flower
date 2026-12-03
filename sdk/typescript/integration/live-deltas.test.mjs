@@ -1,55 +1,9 @@
 import assert from "node:assert/strict";
 import { hash, randomUUID } from "node:crypto";
-import { writeFile } from "node:fs/promises";
 import test from "node:test";
 import { harness } from "./harness.mjs";
 import { watchWire } from "./live-delta-wire.mjs";
 import { launchPlaywright, portableTargets } from "./matrix-playwright.mjs";
-
-// The archive and node are chosen independently by the integration runner.
-const legacySdk = process.env.FLOWER_TEST_LEGACY_SDK === "1";
-const legacyNode = process.env.FLOWER_TEST_LEGACY_SERVER === "1";
-const optedInOffer = legacySdk ? { deltas: false } : { exact_deltas: true };
-const sparseFrame = legacySdk || legacyNode ? "snapshot" : "patch";
-
-// Optional release measurement. Count explicit JS copies of this complete
-// result; IndexedDB's internal structured serialization is outside this probe.
-async function measureOfflineCopies(page, operator, parcel, output) {
-  async function assign(driver) {
-    const reply = await operator.mutate("assign", { parcel, driver });
-    assert.ok(reply.ok, reply.error?.message);
-    await page.waitForFunction((delivered) => {
-      const view = window.subscription.latest;
-      return view?.kind === "confirmed" && view.snapshot.value[512].delivered === delivered;
-    }, driver === "sparse");
-  }
-  await assign("original");
-  await page.evaluate(() => {
-    const clone = globalThis.structuredClone;
-    window.copyTimes = [];
-    globalThis.structuredClone = (value, ...args) => {
-      if (typeof value?.revision !== "bigint" || value.value?.length !== 1024)
-        return clone(value, ...args);
-      const start = performance.now();
-      const result = clone(value, ...args);
-      window.copyTimes.push(performance.now() - start);
-      return result;
-    };
-  });
-  const updates = [];
-  for (let i = 0; i < 24; i++) {
-    await assign(i % 2 ? "original" : "sparse");
-    const times = await page.evaluate(() => window.copyTimes.splice(0));
-    if (i >= 4) updates.push(times);
-  }
-  const run = {
-    archiveSha256: process.env.FLOWER_TEST_ARCHIVE_SHA,
-    serverBinarySha256: process.env.FLOWER_TEST_CLI_SHA,
-    guestWasmSha256: process.env.FLOWER_TEST_GUEST_SHA,
-    updates,
-  };
-  await writeFile(output, `${JSON.stringify(run, null, 2)}\n`);
-}
 
 async function fixture(t, target) {
   const wire = watchWire();
@@ -136,7 +90,7 @@ for (const target of portableTargets()) {
       await verify(3, false);
       assert.deepEqual(
         wire.streams[0].frames.map((f) => f.kind),
-        ["snapshot", sparseFrame, "snapshot"],
+        ["snapshot", "patch", "snapshot"],
       );
       assert.deepEqual(
         await page.evaluate(() => [
@@ -147,7 +101,7 @@ for (const target of portableTargets()) {
         ["application edit", false, false],
       );
 
-      assert.deepEqual(wire.streams[0].offer, optedInOffer);
+      assert.equal(wire.streams[0].deltas, true);
       proxy.disconnect();
       await page.waitForFunction(() => window.errors.some((e) => e.reconnecting));
       await mutate("assign", { parcel, driver: "original" });
@@ -157,10 +111,10 @@ for (const target of portableTargets()) {
       await verify(5, false);
       assert.deepEqual(
         wire.streams[1].frames.map((f) => f.kind),
-        ["snapshot", sparseFrame],
+        ["snapshot", "patch"],
       );
 
-      assert.deepEqual(wire.streams[1].offer, optedInOffer);
+      assert.equal(wire.streams[1].deltas, true);
       await mutate("grant", { digest, driver: null });
       await page.waitForFunction(() => window.errors.some((e) => !e.reconnecting));
       const refusal = await page.evaluate(() => window.errors.at(-1));
@@ -242,14 +196,14 @@ for (const target of portableTargets()) {
         reset: false,
       });
       assert.deepEqual(
-        wire.streams.map((s) => s.offer),
-        [{ deltas: false }, optedInOffer],
+        wire.streams.map((s) => s.deltas),
+        [false, true],
       );
       assert.deepEqual(
         wire.streams.map((s) => s.frames.map((f) => f.kind)),
         [
           ["snapshot", "snapshot"],
-          ["snapshot", sparseFrame],
+          ["snapshot", "patch"],
         ],
       );
     },
@@ -324,11 +278,11 @@ for (const target of portableTargets()) {
       );
       assert.deepEqual(
         wire.streams[0].frames.map((f) => f.kind),
-        ["snapshot", sparseFrame],
+        ["snapshot", "patch"],
       );
 
       proxy.offline(true);
-      if (!legacySdk) assert.deepEqual(await waitFor("cached", true), confirmed);
+      assert.deepEqual(await waitFor("cached", true), confirmed);
       await page.reload();
       await start();
       const cached = await waitFor("cached", true);
@@ -346,13 +300,6 @@ for (const target of portableTargets()) {
         wire.streams[1].frames.map((f) => f.kind),
         ["snapshot"],
       );
-      if (target === "chrome" && process.env.FLOWER_OFFLINE_COPY_OUTPUT) {
-        await measureOfflineCopies(page, operator, parcel, process.env.FLOWER_OFFLINE_COPY_OUTPUT);
-        assert.deepEqual(
-          wire.streams[1].frames.slice(-24).map((f) => f.kind),
-          Array(24).fill(sparseFrame),
-        );
-      }
     },
   );
 }

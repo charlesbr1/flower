@@ -72,6 +72,8 @@
 //! leader hears no commits, and those watches end there instead.
 //! Stopping the hub ends every stream the same way.
 
+pub(crate) mod error;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -187,6 +189,10 @@ pub enum HubMessage {
 impl HubMessage {
     /// The terminal message for a failed refresh.
     fn from_error(error: &NodeError) -> Self {
+        Self::from_error_bounded(error, error::SSE_LIMIT)
+    }
+
+    pub(crate) fn from_error_bounded(error: &NodeError, limit: usize) -> Self {
         let (code, message) = match error {
             NodeError::Forward { leader } => (
                 "forward".to_string(),
@@ -201,8 +207,7 @@ impl HubMessage {
         let details = error
             .call_failure()
             .and_then(|failure| failure.details)
-            .and_then(|details| render(&details).ok())
-            .map(|json| String::from_utf8_lossy(&json).into_owned());
+            .and_then(|details| error::details(&details, limit));
         // A read on a moving or retired partition reports a placement refusal
         // from query evaluation, just as when the watch first opens.
         let status = crate::groups::placement_status(&code)

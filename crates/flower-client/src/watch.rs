@@ -160,7 +160,28 @@ fn connect_error(status: u16, body: &[u8]) -> FlowerError {
             leader: envelope.leader,
         };
     }
-    status_error(status, body)
+    let Ok((frame, deep)) = decode_frame::<WatchErrorFrame>(body) else {
+        return status_error(status, body);
+    };
+    let Ok(problem) = frame.into_problem(deep) else {
+        // The transport still establishes the status (including revocation),
+        // but contradictory envelope fields cannot supply a declared failure.
+        return status_error(status, &[]);
+    };
+    if problem.status != status {
+        return status_error(status, &[]);
+    }
+    if status == 422 {
+        return FlowerError::Business {
+            code: problem.code,
+            message: problem.message,
+            details: problem.details,
+            revision: None,
+            position: None,
+            receipt_recorded: false,
+        };
+    }
+    FlowerError::Http(Box::new(problem))
 }
 
 /// Incremental parser for the WHATWG `text/event-stream` format.
@@ -385,25 +406,47 @@ impl SseParser {
     }
 }
 
+/// Read the authoritative details from the problem once. The top-level copy
+/// in a watch refusal can be skipped without building another value.
+#[derive(Deserialize)]
+struct WatchErrorFrame {
+    ok: bool,
+    code: String,
+    message: String,
+    problem: flower_protocol::Problem,
+}
+
+impl WatchErrorFrame {
+    fn into_problem(self, deep: bool) -> Result<flower_protocol::Problem, FlowerError> {
+        if self.ok || self.code != self.problem.code || self.message != self.problem.message {
+            return Err(FlowerError::Decode(
+                "inconsistent watch error envelope".into(),
+            ));
+        }
+        self.problem.validate().map_err(FlowerError::Decode)?;
+        if deep
+            && self
+                .problem
+                .details
+                .as_ref()
+                .is_some_and(|value| !fits_depth(value, 0))
+        {
+            return Err(FlowerError::Decode(
+                "watch error details exceed Flower's depth limit".into(),
+            ));
+        }
+        Ok(self.problem)
+    }
+}
+
 fn stream_error(data: &[u8]) -> FlowerError {
-    #[derive(Deserialize)]
-    struct WatchError {
-        ok: bool,
-        code: String,
-        message: String,
-        problem: flower_protocol::Problem,
+    let problem = decode_frame::<WatchErrorFrame>(data)
+        .map_err(|error| FlowerError::Decode(format!("watch error: {error}")))
+        .and_then(|(frame, deep)| frame.into_problem(deep));
+    match problem {
+        Ok(problem) => FlowerError::Http(Box::new(problem)),
+        Err(error) => error,
     }
-    let frame = match serde_json::from_slice::<WatchError>(data) {
-        Ok(frame) => frame,
-        Err(error) => return FlowerError::Decode(format!("watch error: {error}")),
-    };
-    if frame.ok || frame.code != frame.problem.code || frame.message != frame.problem.message {
-        return FlowerError::Decode("inconsistent watch error envelope".into());
-    }
-    if let Err(reason) = frame.problem.validate() {
-        return FlowerError::Decode(reason);
-    }
-    FlowerError::Http(Box::new(frame.problem))
 }
 
 // A Flower value can reach serde_json's default depth limit before accounting
@@ -1326,6 +1369,27 @@ mod tests {
             None,
             true,
         )
+    }
+
+    #[test]
+    fn contradictory_refusals_do_not_become_declared_watch_failures() {
+        for status in [403, 422] {
+            let frame = serde_json::json!({
+                "ok": false, "code": "OUTER", "message": "refused",
+                "problem": {
+                    "status": status, "code": "OTHER", "message": "refused",
+                    "origin": "application", "execution": "decided", "retryable": false,
+                    "details": "untrusted",
+                }
+            });
+            let body = serde_json::to_vec(&frame).unwrap();
+            assert!(matches!(stream_error(&body), FlowerError::Decode(_)));
+            let refused = connect_error(status, &body);
+            let problem = refused.problem().expect("retain the HTTP status");
+            assert_eq!(problem.status, status);
+            assert_ne!(problem.code, "OTHER");
+            assert!(problem.details.is_none());
+        }
     }
 
     #[test]

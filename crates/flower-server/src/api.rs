@@ -1420,12 +1420,11 @@ async fn post_watch(
     State(state): State<AppState>,
     headers: HeaderMap,
     TimedJson(body): TimedJson<WatchRequest>,
-) -> Result<Sse<impl futures_util::Stream<Item = Result<Event, std::convert::Infallible>>>, ApiError>
-{
+) -> Result<Response, ApiError> {
     let args = args_from_json(&body.call.args)?.unwrap_or(Value::Null);
     let options = body.call.call_options(&state.trust(&headers))?;
     let call = &body.call;
-    let (initial, rx) = state
+    let opened = state
         .hub
         .subscribe_with(
             call.db.as_bytes(),
@@ -1435,8 +1434,34 @@ async fn post_watch(
             &options,
             body.deltas,
         )
-        .await
-        .map_err(ApiError::node)?;
+        .await;
+    let (initial, rx) = match opened {
+        Ok(stream) => stream,
+        Err(ref error @ NodeError::Call { ref code, .. })
+            if crate::groups::placement_status(code).is_none() =>
+        {
+            use crate::watch::error::{EncodedProblem, HTTP_LIMIT, body};
+            let HubMessage::Error {
+                status,
+                code,
+                message,
+                details,
+            } = HubMessage::from_error_bounded(error, HTTP_LIMIT)
+            else {
+                unreachable!()
+            };
+            let json = body(status, &code, &message, details.as_deref(), HTTP_LIMIT);
+            let mut response = (
+                StatusCode::from_u16(status).expect("valid watch status"),
+                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                json,
+            )
+                .into_response();
+            response.extensions_mut().insert(EncodedProblem);
+            return Ok(response);
+        }
+        Err(error) => return Err(ApiError::node(error)),
+    };
     let group = state.node.group().to_string();
     let first = tokio_stream::once(Ok::<_, std::convert::Infallible>(snapshot_event(
         &initial, &group,
@@ -1454,11 +1479,13 @@ async fn post_watch(
         }
         hub_event(message, &group)
     });
-    Ok(Sse::new(first.chain(rest)).keep_alive(
-        KeepAlive::new()
-            .interval(Duration::from_secs(15))
-            .text("watching"),
-    ))
+    Ok(Sse::new(first.chain(rest))
+        .keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(15))
+                .text("watching"),
+        )
+        .into_response())
 }
 
 /// Write directly into axum's SSE buffer, without an intermediate copy of
@@ -1509,17 +1536,14 @@ pub(super) fn hub_event(
             message,
             details,
         } => {
-            let mut body = serde_json::json!({"ok": false, "code": code, "message": message});
-            if let Some(details) = details.and_then(|json| serde_json::from_str(&json).ok()) {
-                body["details"] = details;
-            }
-            let problem = flower_protocol::Problem::from_body(
+            let json = crate::watch::error::body(
                 status,
-                &serde_json::to_vec(&body).expect("error serializes"),
-                None,
+                &code,
+                &message,
+                details.as_deref(),
+                crate::watch::error::SSE_LIMIT,
             );
-            body["problem"] = serde_json::to_value(problem).expect("problem serializes");
-            Event::default().event("error").data(body.to_string())
+            Event::default().event("error").data(json)
         }
     })
 }

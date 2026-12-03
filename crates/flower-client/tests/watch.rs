@@ -82,10 +82,12 @@ impl RuntimeFactory for Factory {
                             })
                             .collect();
                         if titles.contains(&s("refused")) {
+                            let details = (0..flower_sdk::value::MAX_VALUE_DEPTH)
+                                .fold(Value::Number(-0.0), |value, _| Value::Array(vec![value]));
                             return Err(Failure::with_details(
                                 "LIST_REFUSED",
                                 "a task is refused",
-                                s("refused"),
+                                details,
                             ));
                         }
                         Ok(Value::Array(titles))
@@ -277,7 +279,7 @@ async fn watches_apply_the_patches_a_live_server_sends() {
 }
 
 #[tokio::test]
-async fn a_watch_ending_on_a_failure_returns_its_details() {
+async fn a_watch_returns_full_depth_failure_details_before_and_after_open() {
     let dir = tempfile::tempdir().unwrap();
     let base = serve_node(dir.path()).await;
     let client = FlowerClient::builder(&base).build().unwrap();
@@ -320,7 +322,7 @@ async fn a_watch_ending_on_a_failure_returns_its_details() {
     match ended {
         Err(FlowerError::Http(problem)) => {
             assert_eq!(problem.code, "LIST_REFUSED");
-            assert_eq!(problem.details, Some(serde_json::json!("refused")));
+            assert_full_depth_details(problem.details);
             assert_eq!(problem.status, 422);
             assert_eq!(problem.origin, flower_client::Origin::Application);
             assert_eq!(problem.execution, flower_client::Execution::Decided);
@@ -328,6 +330,41 @@ async fn a_watch_ending_on_a_failure_returns_its_details() {
         }
         other => panic!("expected the query's failure, got {other:?}"),
     }
+
+    let opened = client
+        .watch::<serde_json::Value>(
+            "db",
+            "app",
+            "list",
+            &serde_json::Value::Null,
+            &WatchOptions::default(),
+        )
+        .await;
+    match opened {
+        Err(FlowerError::Business {
+            code,
+            message,
+            details,
+            ..
+        }) => {
+            assert_eq!(code, "LIST_REFUSED");
+            assert_eq!(message, "a task is refused");
+            assert_full_depth_details(details);
+        }
+        Ok(_) => panic!("a refused watch unexpectedly opened"),
+        Err(other) => panic!("expected the query's failure before open, got {other:?}"),
+    }
+}
+
+fn assert_full_depth_details(details: Option<serde_json::Value>) {
+    let details = details.expect("the application details were omitted");
+    let mut value = &details;
+    for _ in 0..flower_sdk::value::MAX_VALUE_DEPTH {
+        let items = value.as_array().expect("expected an array");
+        assert_eq!(items.len(), 1);
+        value = &items[0];
+    }
+    assert_eq!(value.as_f64().unwrap().to_bits(), (-0.0_f64).to_bits());
 }
 
 /// A transport serving scripted watch streams and recording the paths

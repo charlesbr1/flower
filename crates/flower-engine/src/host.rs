@@ -16,7 +16,6 @@
 //! component), and range bounds compare in that same order, so a bounded
 //! range is one contiguous key range the storage scan reads directly.
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
@@ -38,7 +37,6 @@ use crate::storage::keys::{
     encode_range_dep, encode_record_dep, encode_record_key, push_sized,
 };
 use crate::storage::{IndexEntry, ReadTxn, RowWrite, ScanRange};
-use flower_sdk::schema::Schema;
 
 /// Reserved collection holding raw string namespaces.
 pub const RAW_COLLECTION: &[u8] = b"$raw";
@@ -197,6 +195,61 @@ impl From<Error> for OpError {
 }
 
 pub(crate) type OpResult<T> = Result<T, OpError>;
+
+// Keep the allocation within the same ceiling as the encoded bytes.
+fn append_json_fragment(out: &mut Vec<u8>, part: &str, limit: usize) {
+    let end = out.len() + part.len();
+    debug_assert!(end <= limit);
+    if end > out.capacity() {
+        let capacity = out.capacity().saturating_mul(2).max(8).max(end).min(limit);
+        out.reserve_exact(capacity - out.len());
+    }
+    out.extend_from_slice(part.as_bytes());
+}
+
+/// Stream canonical key JSON, including any SQL zero-sign choices. Keep
+/// both the output length and its allocation within the caller's ceiling.
+fn render_key_with_limit(
+    value: &Value,
+    bits: Option<&mut usize>,
+    limit: usize,
+    exhausted: impl Fn() -> Failure,
+) -> flower_sdk::Result<Vec<u8>> {
+    if matches!(value, Value::Number(_)) && bits.is_none() {
+        // A scalar number's renderer already owns its bounded decimal spelling.
+        let bytes = value.canonical_json()?.into_bytes();
+        return if bytes.len() <= limit {
+            Ok(bytes)
+        } else {
+            Err(exhausted())
+        };
+    }
+    let mut out = Vec::new();
+    value.write_key_json(bits, &mut |part| {
+        if part.len() > limit - out.len() {
+            return Err(exhausted());
+        }
+        append_json_fragment(&mut out, part, limit);
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+/// A compact guest operand can expand when encoded as a storage key. Range
+/// prefixes and all present bounds share the same allowance, including each
+/// component's four-byte length. This is separate from the ABI message itself.
+fn guest_key_part(value: &Value, remaining: &mut usize) -> OpResult<Vec<u8>> {
+    let exhausted = || {
+        fail(
+            codes::INVALID_VALUE,
+            "canonical key exceeds host message limit",
+        )
+    };
+    let limit = remaining.checked_sub(4).ok_or_else(exhausted)?;
+    let bytes = render_key_with_limit(value, None, limit, exhausted)?;
+    *remaining = limit - bytes.len();
+    Ok(bytes)
+}
 
 /// Envelope payload: a plain value wraps in `ok`, a prebuilt envelope
 /// (savepoint calls) passes through.
@@ -641,32 +694,9 @@ impl<'a> Host<'a> {
         Ok(self.read.get_record(&self.session.db, collection, key)?)
     }
 
-    /// New guests pass typed keys directly. In the original ABI a string
-    /// contains JSON text, including the quotes of a string-valued key.
-    fn key_value(arg: &Value, schema: Schema) -> OpResult<Cow<'_, Value>> {
-        match arg {
-            Value::String(json) => flower_protocol::json::parse_typed(json.as_bytes(), schema)
-                .map(Cow::Owned)
-                .map_err(|why| fail(codes::INVALID_VALUE, format!("invalid key: {why}")).into()),
-            value => Ok(Cow::Borrowed(value)),
-        }
-    }
-
-    fn lookup_value(arg: &Value, schema: Schema) -> OpResult<Cow<'_, Value>> {
-        let Value::String(text) = arg else {
-            return Ok(Cow::Borrowed(arg));
-        };
-        let (key, needs_schema) = flower_protocol::json::parse_args(text.as_bytes())
-            .map_err(|why| fail(codes::INVALID_VALUE, format!("invalid key: {why}")))?;
-        if needs_schema {
-            flower_protocol::json::check_integer_args(text.as_bytes(), schema, "record key")
-                .map_err(|why| fail(codes::INVALID_VALUE, why.message))?;
-        }
-        Ok(Cow::Owned(key))
-    }
-
     fn key_bytes(key: &Value) -> OpResult<Vec<u8>> {
-        render(key).map_err(|_| fail(codes::INVALID_VALUE, "record key is not storable").into())
+        let mut remaining = crate::runtime::wasm::MAX_HOST_MESSAGE;
+        guest_key_part(key, &mut remaining)
     }
 
     fn op_get(&mut self, args: Value, raw: bool) -> OpResult<Value> {
@@ -674,14 +704,12 @@ impl<'a> Host<'a> {
         let module = self.normalize(expect_str(&args[0], "get module")?)?;
         let name = expect_str(&args[1], "get collection")?;
         self.check_read(&module, name, raw)?;
-        let (collection, parsed, bytes) = if raw {
-            let (id, bytes) = self.raw_address(&module, name, &args[2])?;
-            (id, Cow::Borrowed(&args[2]), bytes)
+        let key = &args[2];
+        let (collection, bytes) = if raw {
+            self.raw_address(&module, name, key)?
         } else {
-            let schema = self.collection_def(&module, name)?.key_schema;
-            let parsed = Self::lookup_value(&args[2], schema)?;
-            let bytes = Self::key_bytes(&parsed)?;
-            (self.collection_id(&module, name)?, parsed, bytes)
+            self.collection_def(&module, name)?;
+            (self.collection_id(&module, name)?, Self::key_bytes(key)?)
         };
         self.session
             .record_dep(encode_record_dep(collection, &bytes)?);
@@ -692,7 +720,7 @@ impl<'a> Host<'a> {
         let row = self.decode_row(&row, raw)?;
         if !raw && let Some(policy) = self.guard(&module, name) {
             return Ok(self
-                .shown(&module, &policy, &parsed, row, &[])?
+                .shown(&module, &policy, key, row, &[])?
                 .unwrap_or(Value::Null));
         }
         Ok(row)
@@ -1086,34 +1114,10 @@ impl<'a> Host<'a> {
         let (index, arity) = self.index_id(&module, &name, &index_name)?;
         let bounds = as_object(&args[3], "range bounds")?;
         let prefix = as_array(get_member(bounds, "prefix")?, "range prefix")?;
-        let def = self.collection_def(&module, &name)?;
-        let index_def = def
-            .indexes
-            .iter()
-            .find(|i| i.name == index_name)
-            .expect("index_id resolved this descriptor");
-        let encode_component = |i: usize, arg: &Value| {
-            let schema = match def.value_schema {
-                Schema::Object { fields } => index_def
-                    .fields
-                    .get(i)
-                    .and_then(|name| fields.iter().find(|f| f.name == name))
-                    .map_or(Schema::Json, |f| f.schema),
-                _ => Schema::Json,
-            };
-            Self::key_bytes(Self::lookup_value(arg, schema)?.as_ref())
-        };
-        let canon_prefix = prefix
-            .iter()
-            .enumerate()
-            .map(|(i, part)| encode_component(i, part))
-            .collect::<OpResult<Vec<_>>>()?;
-        let bound = |key: &str| -> OpResult<Option<Vec<u8>>> {
-            match get_member(bounds, key)? {
-                Value::Null => Ok(None),
-                arg => encode_component(prefix.len(), arg).map(Some),
-            }
-        };
+        let mut remaining = crate::runtime::wasm::MAX_HOST_MESSAGE;
+        let mut part = |value: &Value| guest_key_part(value, &mut remaining);
+        let canon_prefix = prefix.iter().map(&mut part).collect::<OpResult<Vec<_>>>()?;
+        let mut bound = |key: &str| bounds.get(key).map(&mut part).transpose();
         let range = RangeDep {
             prefix: canon_prefix,
             gt: bound("gt")?,
@@ -1446,9 +1450,9 @@ impl<'a> Host<'a> {
             return Ok(());
         }
         let def = self.collection_def(&module, name)?;
-        let parsed_key = Self::key_value(&args[2], def.key_schema)?;
-        Self::validate_record_key(def, &parsed_key)?;
-        let key = Self::key_bytes(&parsed_key)?;
+        let typed_key = &args[2];
+        Self::validate_record_key(def, typed_key)?;
+        let key = Self::key_bytes(typed_key)?;
         let collection = self.collection_id(&module, name)?;
         let policy = self.guard(&module, name);
         let previous = if policy.is_some() || !def.indexes.is_empty() {
@@ -1467,7 +1471,7 @@ impl<'a> Host<'a> {
                 &module,
                 name,
                 &policy,
-                &parsed_key,
+                typed_key,
                 previous.as_ref(),
                 value,
                 &clear,
@@ -1657,8 +1661,8 @@ impl<'a> Host<'a> {
             return Ok(());
         }
         let def = self.collection_def(&module, name)?;
-        let parsed_key = Self::lookup_value(&args[2], def.key_schema)?;
-        let key = Self::key_bytes(&parsed_key)?;
+        let typed_key = &args[2];
+        let key = Self::key_bytes(typed_key)?;
         let collection = self.collection_id(&module, name)?;
         let stored = self.read_record(collection, &key)?;
         let policy = self.guard(&module, name);
@@ -1668,7 +1672,7 @@ impl<'a> Host<'a> {
             None
         };
         if let Some(policy) = policy
-            && !self.admit_delete(&module, name, &policy, &parsed_key, previous.as_ref())?
+            && !self.admit_delete(&module, name, &policy, typed_key, previous.as_ref())?
         {
             return Ok(());
         }
@@ -1707,8 +1711,8 @@ impl<'a> Host<'a> {
             return Ok(Value::Bool(matched));
         }
         let def = self.collection_def(&module, name)?;
-        let parsed_key = Self::lookup_value(&args[2], def.key_schema)?;
-        let key = Self::key_bytes(&parsed_key)?;
+        let typed_key = &args[2];
+        let key = Self::key_bytes(typed_key)?;
         let expected = render(expected).map_err(|_| {
             OpError::from(fail(codes::INVALID_VALUE, "expected value is not storable"))
         })?;
@@ -1724,11 +1728,11 @@ impl<'a> Host<'a> {
             None => stored.as_deref() == Some(expected.as_slice()),
             Some(policy) => match &previous {
                 None => false,
-                Some(row) => match self.shown(&module, &policy, &parsed_key, row.clone(), &[])? {
+                Some(row) => match self.shown(&module, &policy, typed_key, row.clone(), &[])? {
                     None => false,
                     Some(seen) => {
                         render(&seen)? == expected
-                            && self.admit_delete(&module, name, &policy, &parsed_key, Some(row))?
+                            && self.admit_delete(&module, name, &policy, typed_key, Some(row))?
                     }
                 },
             },
@@ -2409,9 +2413,9 @@ impl<'a> Host<'a> {
         let module = self.normalize(expect_str(&args[0], "history module")?)?;
         let name = expect_str(&args[1], "history collection")?;
         self.check_read(&module, name, false)?;
-        let schema = self.collection_def(&module, name)?.key_schema;
-        let parsed_key = Self::lookup_value(&args[2], schema)?;
-        let key = Self::key_bytes(&parsed_key)?;
+        self.collection_def(&module, name)?;
+        let typed_key = &args[2];
+        let key = Self::key_bytes(typed_key)?;
         let limit = scan_limit(&args[3])?;
         let collection = self.collection_id(&module, name)?;
         // Retained versions also age out of the log tail without any
@@ -2432,7 +2436,7 @@ impl<'a> Host<'a> {
             shown.push(match &version.value {
                 None => Some(None),
                 Some(bytes) => {
-                    match self.shown(&module, &policy, &parsed_key, parse_value(bytes)?, &[])? {
+                    match self.shown(&module, &policy, typed_key, parse_value(bytes)?, &[])? {
                         None => None,
                         Some(row) => Some(Some(render(&row)?)),
                     }
@@ -2742,6 +2746,33 @@ mod tests {
         );
         assert!(split_qualified(b"tasks").is_err());
         assert!(split_qualified(b"\xff\xfe").is_err());
+    }
+
+    #[test]
+    fn guest_key_parts_share_a_bounded_canonical_byte_allowance() {
+        let compact = Value::Array(vec![Value::Number(f64::from_bits(1)), Value::from("\\\"")]);
+        let canonical = render(&compact).unwrap();
+        assert!(canonical.len() > compact.encode_binary().unwrap().len());
+        let exact = 4 + canonical.len();
+        let mut remaining = exact + 5;
+        assert_eq!(
+            guest_key_part(&Value::Number(1.0), &mut remaining).unwrap(),
+            b"1"
+        );
+        assert_eq!(remaining, exact);
+        assert_eq!(guest_key_part(&compact, &mut remaining).unwrap(), canonical);
+        assert_eq!(remaining, 0);
+        for mut short in [0, 3, 4, exact - 1] {
+            let before = short;
+            assert_eq!(
+                guest_key_part(&compact, &mut short)
+                    .unwrap_err()
+                    .failure
+                    .code,
+                codes::INVALID_VALUE
+            );
+            assert_eq!(short, before);
+        }
     }
 
     #[test]

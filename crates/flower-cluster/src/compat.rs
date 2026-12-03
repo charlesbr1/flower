@@ -72,9 +72,10 @@ impl Compatibility {
     /// apply, how snapshots and values encode. The peer protocol and the
     /// guest runtime are not stored.
     pub fn stored(&self) -> String {
-        format!(
-            "state{}-snapshot{}-value{}",
-            self.state_machine, self.snapshot_format, self.value_format
+        flower_engine::storage::storage_contract(
+            self.state_machine,
+            self.snapshot_format,
+            self.value_format,
         )
     }
 }
@@ -83,11 +84,7 @@ impl Compatibility {
 /// contract (see [`check_store`]).
 pub const INCOMPATIBLE_STORE: &str = "incompatible_store";
 
-/// This build's storage contract ([`Compatibility::stored`]).
-pub fn storage_contract() -> &'static str {
-    static STORED: OnceLock<String> = OnceLock::new();
-    STORED.get_or_init(|| compatibility().stored())
-}
+pub use flower_engine::storage::current_storage_contract as storage_contract;
 
 /// What claiming the file at `path` for this build's storage contract
 /// found, as an error naming both contracts when it was another's (see
@@ -97,13 +94,13 @@ pub fn check_store<T>(path: &Path, claimed: Result<T, Option<String>>) -> Result
         Ok(store) => Ok(store),
         Err(Some(other)) => Err(format!(
             "{} was written under storage contract {other}, and this build's is {}: files \
-             do not carry over a contract change (restore a backup into a fresh directory)",
+             do not carry over a contract change (restore a compatible backup into a fresh directory)",
             path.display(),
             storage_contract()
         )),
         Err(None) => Err(format!(
             "{} was written by a build that recorded no storage contract, and this build's \
-             is {}: files do not carry over a contract change (restore a backup into a fresh \
+             is {}: files do not carry over a contract change (restore a compatible backup into a fresh \
              directory)",
             path.display(),
             storage_contract()
@@ -212,7 +209,8 @@ pub fn compatibility() -> &'static Compatibility {
         // Replicas must agree on indexed write selection, execution limits,
         // statement rollback, foreign-key actions and INNER/LEFT JOIN semantics.
         // 0x5714: exact decimal admission and typed descriptor key operands.
-        state_machine: 0x5714,
+        // 0x5715: modules use only the typed host-call ABI.
+        state_machine: flower_engine::storage::STATE_MACHINE_VERSION,
         snapshot_format: SYNC_SNAPSHOT_VERSION,
         // 2: `$queue` rows split into ready (scope, priority, turn,
         // due), waiting, claimed, dead and completed classes under a
@@ -226,6 +224,7 @@ pub fn compatibility() -> &'static Compatibility {
         // decoder refuses format 3's flag as corrupt.
         // 6: all admitted numeric keys round trip exactly from the typed
         // value. Legacy stores may contain unreachable keys or stale indexes.
+        // 7: persisted modules import that typed-only ABI.
         value_format: u32::from(flower_engine::storage::VALUE_FORMAT),
         // flower-engine pins wasmtime exactly: bump with it.
         guest_runtime: "wasmtime-49.0.0".to_string(),
@@ -293,8 +292,11 @@ mod tests {
     #[test]
     fn join_manifests_require_homogeneous_members_and_a_fresh_store() {
         let current = compatibility();
-        assert_eq!(current.state_machine, 0x5714);
-        for older in [12, 13, 14, 15, 16, 17, 0x5706, 0x5711, 0x5712, 0x5713] {
+        assert_eq!(current.stored(), storage_contract());
+        assert_eq!(current.state_machine, 0x5715);
+        for older in [
+            12, 13, 14, 15, 16, 17, 0x5706, 0x5711, 0x5712, 0x5713, 0x5714,
+        ] {
             let previous = Compatibility {
                 state_machine: older,
                 ..current.clone()
@@ -303,17 +305,17 @@ mod tests {
             assert_ne!(current.stored(), previous.stored());
         }
         assert_eq!(current.raft_wire, 8);
-        assert_eq!(current.value_format, 6);
+        assert_eq!(current.value_format, 7);
     }
 
     #[test]
-    fn numeric_key_contract_rejects_both_legacy_formats() {
+    fn numeric_key_contract_rejects_incompatible_formats() {
         let current = compatibility();
         assert_eq!(
             flower_engine::json::canonicalize(b"1.9999999999999998").unwrap(),
             b"1.9999999999999998"
         );
-        for value_format in [4, 5] {
+        for value_format in [4, 5, 6] {
             let previous = Compatibility {
                 value_format,
                 ..current.clone()
@@ -342,7 +344,7 @@ mod tests {
         layout.push(0x02);
         layout.extend_from_slice(&5u64.to_be_bytes());
         layout.extend_from_slice(b"v");
-        assert_eq!(compatibility().value_format, 6);
+        assert_eq!(compatibility().value_format, 7);
         assert_eq!(encode_outcome(&outcome), layout);
     }
 

@@ -559,7 +559,7 @@ async fn the_root_stream_carries_every_group_partition_and_transaction() {
             db: "acme".into(),
             module: "app".into(),
             method: "incr".into(),
-            args: serde_json::json!({"key": "\"k\""}).to_string(),
+            args: serde_json::json!({"key": "k"}).to_string(),
         }],
         options: CallWire::default(),
     })
@@ -591,7 +591,7 @@ async fn the_root_stream_carries_every_group_partition_and_transaction() {
             .unwrap();
         assert_ne!(leader.establish_incarnation().await.unwrap(), 0);
     }
-    let key = serde_json::json!({"key": "\"causal\""});
+    let key = serde_json::json!({"key": "causal"});
     let (_, receipt) = post_ok(
         &http,
         format!("{one}/v1/mutate"),
@@ -749,7 +749,7 @@ async fn every_process_routes_a_partition_to_its_group() {
         let (headers, body) = post_ok(
             &http,
             format!("{base}/v1/mutate"),
-            serde_json::json!({"db": "acme", "module": "app", "name": "incr", "args": {"key": "\"a\""}}),
+            serde_json::json!({"db": "acme", "module": "app", "name": "incr", "args": {"key": "a"}}),
         )
         .await;
         assert_eq!(body["value"].as_f64(), Some(round as f64 + 1.0), "{body}");
@@ -772,7 +772,7 @@ async fn every_process_routes_a_partition_to_its_group() {
     let (_, read) = post_ok(
         &http,
         format!("{one}/v1/query"),
-        serde_json::json!({"db": "acme", "module": "app", "name": "get", "args": {"key": "\"a\""}}),
+        serde_json::json!({"db": "acme", "module": "app", "name": "get", "args": {"key": "a"}}),
     )
     .await;
     assert_eq!(read["value"].as_f64(), Some(3.0));
@@ -792,7 +792,7 @@ async fn every_process_routes_a_partition_to_its_group() {
     let (headers, _) = post_ok(
         &http,
         format!("{}/v1/mutate", cluster.bases[2]),
-        serde_json::json!({"db": "plain", "module": "app", "name": "incr", "args": {"key": "\"a\""}}),
+        serde_json::json!({"db": "plain", "module": "app", "name": "incr", "args": {"key": "a"}}),
     )
     .await;
     assert_eq!(headers[GROUP_HEADER], "root");
@@ -802,8 +802,8 @@ async fn every_process_routes_a_partition_to_its_group() {
         &http,
         format!("{one}/v1/transaction"),
         serde_json::json!({"steps": [
-            {"db": "acme", "module": "app", "method": "incr", "args": {"key": "\"a\""}},
-            {"db": "plain", "module": "app", "method": "incr", "args": {"key": "\"a\""}},
+            {"db": "acme", "module": "app", "method": "incr", "args": {"key": "a"}},
+            {"db": "plain", "module": "app", "method": "incr", "args": {"key": "a"}},
         ]}),
     )
     .await;
@@ -940,7 +940,7 @@ async fn a_partition_removes_and_purges_its_modules_in_its_own_group() {
             post_ok(
                 &http,
                 format!("{one}/v1/mutate"),
-                serde_json::json!({"db": db, "module": "app", "name": "incr", "args": {"key": format!("\"{key}\"")}}),
+                serde_json::json!({"db": db, "module": "app", "name": "incr", "args": {"key": key}}),
             )
             .await;
         }
@@ -968,7 +968,7 @@ async fn a_partition_removes_and_purges_its_modules_in_its_own_group() {
     let refused = post(
         &http,
         format!("{one}/v1/mutate"),
-        serde_json::json!({"db": "acme", "module": "app", "name": "incr", "args": {"key": "\"a\""}}),
+        serde_json::json!({"db": "acme", "module": "app", "name": "incr", "args": {"key": "a"}}),
     )
     .await;
     assert!(!refused.status().is_success());
@@ -1012,7 +1012,7 @@ async fn a_partition_removes_and_purges_its_modules_in_its_own_group() {
     let (headers, counted) = post_ok(
         &http,
         format!("{}/v1/mutate", cluster.bases[2]),
-        serde_json::json!({"db": "plain", "module": "app", "name": "incr", "args": {"key": "\"a\""}}),
+        serde_json::json!({"db": "plain", "module": "app", "name": "incr", "args": {"key": "a"}}),
     )
     .await;
     assert_eq!(headers[GROUP_HEADER], "root");
@@ -1033,7 +1033,7 @@ async fn a_partition_removes_and_purges_its_modules_in_its_own_group() {
     let (_, read) = post_ok(
         &http,
         format!("{one}/v1/query"),
-        serde_json::json!({"db": "acme", "module": "app", "name": "get", "args": {"key": "\"a\""}}),
+        serde_json::json!({"db": "acme", "module": "app", "name": "get", "args": {"key": "a"}}),
     )
     .await;
     assert_eq!(read["value"].as_f64(), Some(0.0));

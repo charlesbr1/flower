@@ -424,8 +424,11 @@ pub(crate) async fn answer(
             let step = step.step(&mut call)?;
             node.with_reader(move |reader| {
                 let view = reader.view().map_err(NodeError::failure)?;
-                view.authorize_transaction_step(&step, &call)
-                    .map_err(NodeError::failure)?;
+                if let Err(failure) = view.authorize_transaction_step(&step, &call) {
+                    // A control refusal preserves the argument's structured path
+                    // across groups. Transport errors only carry a code and message.
+                    return applied(Err(failure));
+                }
                 if let Some(key) = check_native {
                     let key = flower_engine::hex::decode(&key).ok_or_else(|| {
                         NodeError::coded("transaction_history_conflict", "invalid caller key")
@@ -441,10 +444,9 @@ pub(crate) async fn answer(
                         ));
                     }
                 }
-                Ok(())
+                Ok(ControlAnswer::Applied("null".into()))
             })
-            .await?;
-            Ok(ControlAnswer::Applied("null".into()))
+            .await
         }
         TxnRequest::Prepare(request) => applied(node.prepare_txn(*request).await?),
         TxnRequest::Finish { id, decision } => applied(node.finish_txn(&id, decision).await?),
@@ -716,7 +718,11 @@ impl Host {
                 "transaction key belongs to different databases",
             ));
         }
-        self.authorize_retry_steps(steps.iter().enumerate(), options, record.key.as_deref())
+        let native_key = record
+            .key
+            .as_deref()
+            .filter(|_| self.check_native_transaction_receipts);
+        self.authorize_retry_steps(steps.iter().enumerate(), options, native_key)
             .await
     }
 
@@ -733,7 +739,11 @@ impl Host {
                 .ok_or_else(|| NodeError::coded("partition", "missing owner during retry"))?
                 .group;
             let step = StepWire::from_step(index, db.into_owned(), step, &options.call)?;
-            if let ControlAnswer::Refused { code, message, .. } = self
+            if let ControlAnswer::Refused {
+                code,
+                message,
+                details,
+            } = self
                 .txn_request(
                     &owner,
                     TxnRequest::AuthorizeRestored {
@@ -744,7 +754,9 @@ impl Host {
                 )
                 .await?
             {
-                return Err(NodeError::coded(&code, message));
+                let mut failure = Failure::new(code, message);
+                failure.details = details.as_deref().map(parse).transpose()?;
+                return Err(NodeError::failure(failure));
             }
         }
         Ok(())
@@ -867,20 +879,10 @@ impl Host {
                 }
             }
             if let Some(record) = record {
-                if self.check_native_transaction_receipts {
-                    // The native coordinator keys by caller bytes. It can hold
-                    // a transaction of another database that now routes here.
-                    self.authorize_coordinator_retry(&record, steps, options)
-                        .await?;
-                } else if !options.call.numeric_inputs.is_empty() {
-                    // A stored outcome does not prove that the retry's source
-                    // numbers satisfy each participant's current schema.
-                    let pending = steps
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, step)| options.call.numeric_inputs.contains_key(&step.db));
-                    self.authorize_retry_steps(pending, options, None).await?;
-                }
+                // Access and integer precision both depend on the participants'
+                // current schemas. Apply the same checks to every caller retry.
+                self.authorize_coordinator_retry(&record, steps, options)
+                    .await?;
                 let mut response = self.finish_coordination(&coordinator_group, record).await?;
                 response.duplicate = true;
                 return Ok(response);

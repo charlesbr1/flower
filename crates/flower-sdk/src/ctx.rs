@@ -101,15 +101,32 @@ impl RangeBounds {
             reverse: false,
         }
     }
-}
 
-/// ABI strings contain JSON text for existing guests. Null in a range bound
-/// means "no bound", so a literal null is also carried as JSON text.
-fn encode_component(value: &mut Value) -> Result<()> {
-    if matches!(value, Value::String(_) | Value::Null) {
-        *value = Value::String(value.canonical_json()?);
+    fn into_value(self) -> Value {
+        let mut spec = alloc::collections::BTreeMap::new();
+        spec.insert(String::from("prefix"), Value::Array(self.prefix));
+        // A missing member means unbounded. A present null is a value.
+        for (name, bound) in [
+            ("gt", self.gt),
+            ("gte", self.gte),
+            ("lt", self.lt),
+            ("lte", self.lte),
+        ] {
+            if let Some(value) = bound {
+                spec.insert(String::from(name), value);
+            }
+        }
+        spec.insert(String::from("limit"), Value::Number(self.limit as f64));
+        spec.insert(
+            String::from("after"),
+            match self.after {
+                Some(cursor) => Value::String(cursor),
+                None => Value::Null,
+            },
+        );
+        spec.insert(String::from("reverse"), Value::Bool(self.reverse));
+        Value::Object(spec)
     }
-    Ok(())
 }
 
 /// One retained row version, newest first as retained.
@@ -153,8 +170,7 @@ mod seal {
 /// Read capability: collections, indexes, derived values and time.
 #[allow(private_bounds)]
 pub trait ReadCtx: seal::Sealed {
-    /// Read one row by key, a value (a `$raw/` namespace takes its key
-    /// text verbatim).
+    /// Read one row from a declared collection using its typed key.
     fn get(&mut self, collection: CollectionRef<'_>, key: &Value) -> Result<Option<Value>>;
     /// Read one row from unkeyed raw string storage.
     fn raw_get(&mut self, collection: CollectionRef<'_>, key: &str) -> Result<Option<Value>>;
@@ -366,37 +382,11 @@ impl<'c, 'r> Ctx<'c, 'r> {
         bounds: RangeBounds,
     ) -> Result<RawPage> {
         check_limit(bounds.limit)?;
-        let mut spec = alloc::collections::BTreeMap::new();
-        let mut prefix = bounds.prefix;
-        for value in &mut prefix {
-            encode_component(value)?;
-        }
-        spec.insert(String::from("prefix"), Value::Array(prefix));
-        for (name, mut bound) in [
-            ("gt", bounds.gt),
-            ("gte", bounds.gte),
-            ("lt", bounds.lt),
-            ("lte", bounds.lte),
-        ] {
-            if let Some(value) = &mut bound {
-                encode_component(value)?;
-            }
-            spec.insert(String::from(name), bound.unwrap_or(Value::Null));
-        }
-        spec.insert(String::from("limit"), Value::Number(bounds.limit as f64));
-        spec.insert(
-            String::from("after"),
-            match bounds.after {
-                Some(cursor) => Value::String(cursor),
-                None => Value::Null,
-            },
-        );
-        spec.insert(String::from("reverse"), Value::Bool(bounds.reverse));
         let args = Value::Array(alloc::vec![
             Value::String(String::from(collection.module)),
             Value::String(String::from(collection.name)),
             Value::String(String::from(index)),
-            Value::Object(spec),
+            bounds.into_value(),
         ]);
         decode_page(self.call(HostOp::Range, args)?)
     }
@@ -928,24 +918,40 @@ mod tests {
             args.pop().unwrap()
         };
         let adjacent = f64::from_bits(2.0_f64.to_bits() - 1);
-        for mut key in [
+        for key in [
+            Value::Null,
             Value::Number(adjacent),
             Value::Array(alloc::vec![Value::from("zone"), Value::Number(-0.0)]),
+            Value::from("null"),
+            Value::from("[1,2]"),
+            Value::from("2\n\"é"),
         ] {
             let expected = key.encode_binary().unwrap();
             assert_eq!(wire_key("rows", &key).encode_binary().unwrap(), expected);
-            encode_component(&mut key).unwrap();
-            assert_eq!(key.encode_binary().unwrap(), expected);
         }
         let text = Value::from("2\n\"é");
-        assert_eq!(
-            wire_key("rows", &text),
-            Value::from(text.canonical_json().unwrap())
-        );
         assert_eq!(wire_key("$raw/data", &text), text);
-        let mut null = Value::Null;
-        encode_component(&mut null).unwrap();
-        assert_eq!(null, Value::from("null"));
+        assert!(crate::value::encode_key_call("", "$raw/data", &Value::Null, &[]).is_err());
+    }
+
+    #[test]
+    fn range_operands_keep_types_and_distinguish_null_from_an_absent_bound() {
+        let bounds = RangeBounds {
+            prefix: alloc::vec![Value::from("null"), Value::Null],
+            gt: Some(Value::Null),
+            lte: Some(Value::from("0")),
+            ..RangeBounds::limited(10)
+        };
+        let value = bounds.into_value();
+        let fields = value.as_object().unwrap();
+        assert_eq!(fields.get("gt"), Some(&Value::Null));
+        assert_eq!(fields.get("lte"), Some(&Value::from("0")));
+        assert!(!fields.contains_key("gte"));
+        assert!(!fields.contains_key("lt"));
+        assert_eq!(
+            fields["prefix"],
+            Value::Array(alloc::vec![Value::from("null"), Value::Null])
+        );
     }
 
     #[test]

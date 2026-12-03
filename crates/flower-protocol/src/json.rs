@@ -37,26 +37,7 @@ pub fn to_json(value: &Value) -> Result<serde_json::Value, String> {
         Ok(match value {
             Value::Null => serde_json::Value::Null,
             Value::Bool(flag) => (*flag).into(),
-            // Preserve integer-shaped DTOs while keeping the sign of -0.
-            Value::Number(n)
-                if n.to_bits() != (-0.0f64).to_bits()
-                    && n.abs() <= flower_sdk::typed::MAX_SAFE_INTEGER as f64
-                    && n % 1.0 == 0.0 =>
-            {
-                (*n as i64).into()
-            }
-            // In this band the public shortest integer spelling can differ
-            // from the exact binary integer. Preserve the existing DTO token.
-            Value::Number(n)
-                if n.abs() > flower_sdk::typed::MAX_SAFE_INTEGER as f64
-                    && *n >= i64::MIN as f64
-                    && *n < u64::MAX as f64 =>
-            {
-                serde_json::from_str(&n.to_string()).map_err(|e| e.to_string())?
-            }
-            Value::Number(n) => serde_json::Number::from_f64(*n)
-                .ok_or("nonfinite JSON number")?
-                .into(),
+            Value::Number(n) => json_number(*n)?,
             Value::String(s) => s.clone().into(),
             Value::Array(values) => serde_json::Value::Array(
                 values
@@ -75,9 +56,133 @@ pub fn to_json(value: &Value) -> Result<serde_json::Value, String> {
     convert(value, 0)
 }
 
+// These half-open bounds make float-to-integer casts exact. Keep negative
+// zero in the floating variant and full-width integer metadata out of this path.
+fn json_number(n: f64) -> Result<serde_json::Value, String> {
+    if n < 0.0 && n >= i64::MIN as f64 && n.fract() == 0.0 {
+        Ok((n as i64).into())
+    } else if n.is_sign_positive() && n < u64::MAX as f64 && n.fract() == 0.0 {
+        Ok((n as u64).into())
+    } else {
+        serde_json::Number::from_f64(n)
+            .map(Into::into)
+            .ok_or_else(|| "nonfinite JSON number".into())
+    }
+}
+
+/// Read a rendered Flower application value into a JSON DOM. Number tokens
+/// use finite binary64, including a literal `-0`, independently of serde_json
+/// features. Protocol metadata such as revisions has its own integer types.
+pub fn application_json(text: &[u8]) -> Result<serde_json::Value, String> {
+    fn into_json(value: Value) -> Result<serde_json::Value, String> {
+        Ok(match value {
+            Value::Null => serde_json::Value::Null,
+            Value::Bool(flag) => flag.into(),
+            Value::String(s) => s.into(),
+            Value::Number(n) => json_number(n)?,
+            Value::Array(values) => serde_json::Value::Array(
+                values
+                    .into_iter()
+                    .map(into_json)
+                    .collect::<Result<_, _>>()?,
+            ),
+            Value::Object(fields) => serde_json::Value::Object(
+                fields
+                    .into_iter()
+                    .map(|(key, v)| Ok((key, into_json(v)?)))
+                    .collect::<Result<_, String>>()?,
+            ),
+        })
+    }
+    into_json(parse_canonical(text)?)
+}
+
+/// Serialize typed arguments without passing exact integer tokens through a JSON DOM.
+/// When a device only has a validated binary intent, its schema is unavailable:
+/// integer-valued binary64 operands then retain their full mathematical value.
+pub fn argument(value: &Value, schema: Option<Schema>) -> impl serde::Serialize + '_ {
+    use serde::ser::{Error as _, Serialize, SerializeMap, SerializeSeq, Serializer};
+
+    struct Argument<'a>(&'a Value, Option<Schema>, usize);
+    impl Serialize for Argument<'_> {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let Argument(value, mut schema, depth) = *self;
+            if depth > MAX_VALUE_DEPTH {
+                return Err(S::Error::custom("JSON exceeds depth bound"));
+            }
+            while let Some(Schema::Nullable { inner }) = schema {
+                schema = Some(*inner);
+            }
+            match value {
+                Value::Number(n)
+                    if n.is_finite()
+                        && (*n < i64::MIN as f64 || *n >= u64::MAX as f64)
+                        && matches!(schema, None | Some(Schema::Int { .. })) =>
+                {
+                    // At this magnitude every finite f64 is integral. Its
+                    // shortest spelling can denote a different integer.
+                    RawValue::from_string(format!("{n:.0}"))
+                        .map_err(S::Error::custom)?
+                        .serialize(serializer)
+                }
+                Value::Array(values) => {
+                    let mut seq = serializer.serialize_seq(Some(values.len()))?;
+                    for (index, item) in values.iter().enumerate() {
+                        seq.serialize_element(&Argument(
+                            item,
+                            schema.map(|s| element_schema(s, index)),
+                            depth + 1,
+                        ))?;
+                    }
+                    seq.end()
+                }
+                Value::Object(fields) => {
+                    let mut map = serializer.serialize_map(Some(fields.len()))?;
+                    for (key, item) in fields {
+                        map.serialize_entry(
+                            key,
+                            &Argument(item, schema.map(|s| field_schema(s, key)), depth + 1),
+                        )?;
+                    }
+                    map.end()
+                }
+                Value::String(s) => serializer.serialize_str(s),
+                Value::Bool(b) => serializer.serialize_bool(*b),
+                Value::Null => serializer.serialize_unit(),
+                Value::Number(n) => json_number(*n)
+                    .map_err(S::Error::custom)?
+                    .serialize(serializer),
+            }
+        }
+    }
+    Argument(value, schema, 0)
+}
+
+/// Retain typed argument bytes for persistence or a later reconnect.
+pub fn argument_json(value: &Value, schema: Option<Schema>) -> Result<Box<RawValue>, String> {
+    serde_json::value::to_raw_value(&argument(value, schema)).map_err(|why| why.to_string())
+}
+
+fn element_schema(schema: Schema, index: usize) -> Schema {
+    match schema {
+        Schema::Tuple { elements } => elements.get(index).copied().unwrap_or(Schema::Json),
+        Schema::Array { element } => *element,
+        _ => Schema::Json,
+    }
+}
+
+fn field_schema(schema: Schema, key: &str) -> Schema {
+    match schema {
+        Schema::Object { fields } => fields
+            .iter()
+            .find(|f| f.name == key)
+            .map_or(Schema::Json, |f| f.schema),
+        _ => Schema::Json,
+    }
+}
+
 /// Decode text against the numeric types of the supplied schema. Other schema
-/// checks (including bounds) remain the caller's responsibility. In particular
-/// a lookup after redeployment can still address an older key shape.
+/// checks (including bounds) remain the caller's responsibility.
 /// `Schema::Json` requests the ordinary finite binary64 value model.
 pub fn parse_typed(text: &[u8], schema: Schema) -> Result<Value, String> {
     decode(text, schema, Mode::Typed)
@@ -135,6 +240,21 @@ pub fn parse_args(text: &[u8]) -> Result<(Value, bool), String> {
     decode(text, Schema::Json, Mode::Detect).map_err(|error| error.message)
 }
 
+/// Compare two argument lists' binary values and the integer exactness of each
+/// numeric token. This ignores field order and whitespace, preserves both
+/// zero signs, and distinguishes 2 from a non-integral source rounded to 2.
+pub fn same_arguments(a: &str, b: &str) -> Result<bool, String> {
+    if a == b {
+        return Ok(true);
+    }
+    let identity = |raw: &str| {
+        let (value, _) =
+            decode(raw.as_bytes(), Schema::Json, Mode::Identity).map_err(|why| why.message)?;
+        value.encode_binary().map_err(|why| why.message)
+    };
+    Ok(identity(a)? == identity(b)?)
+}
+
 use flower_sdk::schema::Schema;
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -166,6 +286,7 @@ enum Mode {
     Typed,
     Detect,
     Check,
+    Identity,
 }
 
 // A later occurrence of an object member supersedes even its integer error.
@@ -267,6 +388,16 @@ impl<'a> Reader<'a> {
         })
     }
 
+    fn number(&self, n: f64, rounded_integer: bool) -> Value {
+        if self.mode == Mode::Identity {
+            // All source numbers are wrapped. An array in the original document
+            // cannot collide with this pair, whose first slot is a bare number.
+            Value::Array(vec![Value::Number(n), Value::Bool(rounded_integer)])
+        } else {
+            Value::Number(n)
+        }
+    }
+
     fn value(&mut self, mut schema: Schema, depth: usize) -> Result<Checked, DecodeError> {
         while let Schema::Nullable { inner } = schema {
             schema = *inner;
@@ -292,7 +423,7 @@ impl<'a> Reader<'a> {
             Some(b't' | b'f') => Value::Bool(self.scalar()?),
             Some(b'-' | b'0'..=b'9') => {
                 if let Some(number) = self.small_integer() {
-                    return Ok(Ok(Value::Number(number)));
+                    return Ok(Ok(self.number(number, false)));
                 }
                 let raw = self.scalar::<&RawValue>()?.get();
                 let n = raw
@@ -302,15 +433,15 @@ impl<'a> Reader<'a> {
                     return Err(DecodeError::syntax("nonfinite JSON number"));
                 }
                 let integer = matches!(schema, Schema::Int { .. });
-                if (integer || (self.mode == Mode::Detect && !self.rounded && n % 1.0 == 0.0))
-                    && !flower_sdk::typed::exact_integer_token(raw, n)
-                {
-                    if integer {
-                        return Ok(Err(Vec::new()));
-                    }
-                    self.rounded = true;
+                let detect =
+                    (self.mode == Mode::Detect && !self.rounded) || self.mode == Mode::Identity;
+                let rounded = (integer || (detect && n % 1.0 == 0.0))
+                    && !flower_sdk::typed::exact_integer_token(raw, n);
+                if integer && rounded {
+                    return Ok(Err(Vec::new()));
                 }
-                Value::Number(n)
+                self.rounded |= rounded;
+                self.number(n, rounded)
             }
             _ => return Err(DecodeError::syntax("expected a JSON value")),
         }))
@@ -322,13 +453,7 @@ impl<'a> Reader<'a> {
         let mut error = None;
         if !self.take(b']') {
             for index in 0.. {
-                let item_schema = match schema {
-                    Schema::Tuple { elements } => {
-                        elements.get(index).copied().unwrap_or(Schema::Json)
-                    }
-                    Schema::Array { element } => *element,
-                    _ => Schema::Json,
-                };
+                let item_schema = element_schema(schema, index);
                 match self.value(item_schema, depth + 1)? {
                     Err(mut path) if error.is_none() => {
                         path.push(Value::Number(index as f64));
@@ -354,13 +479,7 @@ impl<'a> Reader<'a> {
             loop {
                 let key: String = self.scalar()?;
                 self.expect(b':')?;
-                let item_schema = match schema {
-                    Schema::Object { fields } => fields
-                        .iter()
-                        .find(|f| f.name == key)
-                        .map_or(Schema::Json, |f| f.schema),
-                    _ => Schema::Json,
-                };
+                let item_schema = field_schema(schema, &key);
                 match self.value(item_schema, depth + 1)? {
                     Err(path) => {
                         errors.insert(key, path);
@@ -575,6 +694,77 @@ mod tests {
             r#"["0","18446744073709551616"]"#,
         ] {
             assert!(!shape.is(&parse_typed(text.as_bytes(), shape).unwrap()));
+        }
+    }
+
+    #[test]
+    fn public_integer_numbers_use_the_exact_signed_and_unsigned_wire_ranges() {
+        for n in [
+            i64::MIN as f64,
+            (i64::MIN as f64).next_up(),
+            1_000_000_000_000_000_128.0,
+            -1_000_000_000_000_000_128.0,
+            (u64::MAX as f64).next_down(),
+        ] {
+            let wire = to_json(&Value::Number(n)).unwrap();
+            assert_eq!(wire.to_string(), format!("{n:.0}"));
+        }
+        for n in [(i64::MIN as f64).next_down(), u64::MAX as f64, -0.0, 0.5] {
+            let wire = to_json(&Value::Number(n)).unwrap();
+            assert_eq!(
+                from_json(&wire).unwrap().as_f64().unwrap().to_bits(),
+                n.to_bits()
+            );
+        }
+    }
+
+    #[test]
+    fn intent_comparison_checks_precision_per_argument_and_ignores_member_order() {
+        let first = r#"{"x":[2.000000000000000001,-0],"y":2}"#;
+        assert!(same_arguments(first, r#"{"y":2e0,"x":[1.9999999999999999999,-0.0]}"#).unwrap());
+        assert!(!same_arguments(first, r#"{"y":2.000000000000000001,"x":[2,-0]}"#).unwrap());
+        assert!(!same_arguments(first, r#"{"y":2,"x":[2.000000000000000001,0]}"#).unwrap());
+    }
+
+    #[test]
+    fn typed_integer_arguments_emit_the_exact_decimal_at_every_magnitude() {
+        use flower_sdk::schema::v;
+        const SHAPE: Schema = v::object(&[v::field(
+            "$serde_json::private::Number",
+            v::nullable(&v::array(&v::tuple(&[
+                v::int().build(),
+                v::number().build(),
+            ]))),
+        )]);
+        for n in [
+            1_000_000_000_000_000_128.0,
+            -1_000_000_000_000_000_128.0,
+            (1u128 << 100) as f64,
+            f64::MAX,
+            -0.0,
+        ] {
+            let item = Value::Array(vec![Value::Number(n), Value::Number(n)]);
+            let value = Value::Object(
+                [(
+                    "$serde_json::private::Number".into(),
+                    Value::Array(vec![item]),
+                )]
+                .into(),
+            );
+            let raw = argument_json(&value, Some(SHAPE)).unwrap();
+            let float = to_json(&Value::Number(n)).unwrap().to_string();
+            let integer = if n == 0.0 {
+                float.clone()
+            } else {
+                format!("{n:.0}")
+            };
+            assert_eq!(
+                raw.get(),
+                format!(r#"{{"$serde_json::private::Number":[[{integer},{float}]]}}"#)
+            );
+            assert_eq!(parse_typed(raw.get().as_bytes(), SHAPE).unwrap(), value);
+            let offline = argument_json(&value, None).unwrap();
+            assert_eq!(parse_typed(offline.get().as_bytes(), SHAPE).unwrap(), value);
         }
     }
 

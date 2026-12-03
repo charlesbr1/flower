@@ -41,26 +41,7 @@ fn scan_failure() -> OpError {
     .into()
 }
 
-// Keep the allocation within the same ceiling as the encoded bytes.
-fn append_json_fragment(out: &mut Vec<u8>, part: &str, limit: usize) {
-    let end = out.len() + part.len();
-    debug_assert!(end <= limit);
-    if end > out.capacity() {
-        let capacity = out.capacity().saturating_mul(2).max(8).max(end).min(limit);
-        out.reserve_exact(capacity - out.len());
-    }
-    out.extend_from_slice(part.as_bytes());
-}
-
 fn render_selector(value: &Value, bits: Option<&mut usize>, limit: usize) -> OpResult<Vec<u8>> {
-    if matches!(value, Value::Number(_)) && bits.is_none() {
-        let bytes = render(value)?;
-        return if bytes.len() <= limit {
-            Ok(bytes)
-        } else {
-            Err(scan_failure())
-        };
-    }
     // Reject oversized raw strings (also inside tuples) before the escaping
     // loop visits them. The sink enforces the final size for each zero sign.
     if matches!(value, Value::String(_) | Value::Array(_) | Value::Object(_))
@@ -68,23 +49,13 @@ fn render_selector(value: &Value, bits: Option<&mut usize>, limit: usize) -> OpR
     {
         return Err(scan_failure());
     }
-    let mut out = Vec::new();
-    value
-        .write_key_json(bits, &mut |part| {
-            if part.len() > limit - out.len() {
-                return Err(scan_failure().failure);
-            }
-            append_json_fragment(&mut out, part, limit);
-            Ok(())
-        })
-        .map_err(|error| {
-            if error.code == flower_sql::SQL_BUDGET {
-                OpError::from(error)
-            } else {
-                Error::corrupt(format!("cannot render canonical JSON: {}", error.message)).into()
-            }
-        })?;
-    Ok(out)
+    render_key_with_limit(value, bits, limit, || scan_failure().failure).map_err(|error| {
+        if error.code == flower_sql::SQL_BUDGET {
+            OpError::from(error)
+        } else {
+            Error::corrupt(format!("cannot render canonical JSON: {}", error.message)).into()
+        }
+    })
 }
 
 /// An index component has a four-byte length prefix. Stop formatting at the

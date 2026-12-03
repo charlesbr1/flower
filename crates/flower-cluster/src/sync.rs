@@ -29,8 +29,7 @@ use openraft::{BasicNode, EntryPayload, LogId, StorageIOError, StoredMembership}
 use crate::logstore::LogStore;
 use crate::types::{ClusterWrite, NodeId};
 
-/// Sync snapshot wire version, bumped on format changes.
-pub const SYNC_SNAPSHOT_VERSION: u32 = 1;
+pub use flower_protocol::SYNC_SNAPSHOT_VERSION;
 
 /// Fencing metadata for one database snapshot.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]

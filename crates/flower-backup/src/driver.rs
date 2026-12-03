@@ -2389,11 +2389,6 @@ impl Driver {
             .map_err(io_error)?;
         let ready = staging.path().join("group.redb");
         let store = GroupStore::create(&ready).map_err(BackupError::engine)?;
-        // The member that opens it checks what it was written under.
-        store
-            .claim_contract(flower_cluster::compat::storage_contract())
-            .map_err(BackupError::engine)?
-            .map_err(|_| BackupError::Refused("a new group file holds rows".to_string()))?;
         let dbs = Self::apply_views(&store, views, expiry_clock, head, replay)?;
         let mut engine = Engine::new(store);
         for db in &dbs {

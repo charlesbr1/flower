@@ -395,7 +395,7 @@ after redaction, and sorting/limiting stays in logical value order.
    keep the scan path because distinct strings such as `"07"` and `"7"` compare
    equal numerically. Each physical key yields at most one candidate. A staged
    replacement or deletion takes precedence over its committed row.
-2. A legacy secondary index qualifies only when **every** component has a
+2. A secondary index qualifies only when **every** component has a
    required equality, with string/enum, boolean or numeric logical types.
    Decimal and JSON components are excluded. NULL equality parameters yield an
    empty result. This coverage proof works for optional/nullable fields too:
@@ -406,16 +406,21 @@ after redaction, and sorting/limiting stays in logical value order.
    SQL considers indexes with at most 64 components. Otherwise it selects the
    explicit bounded scan, or rejects deployment for `require_index()`.
 
-An exact integer input must be mathematically integral, exactly representable
-in its numeric wire type and within its declared bounds. Validation uses the
-original JSON number in a typed method argument or key, including JSON supplied to `cargo flower call` and `cargo flower transaction`, and the original SQL
-literal in an integer equality or assignment. For example,
+An integer argument, assignment or projected result must be mathematically
+integral, exactly representable in its numeric wire type and within its own
+declared bounds. Validation uses the original JSON number in a typed method
+argument or key, including JSON supplied to `cargo flower call` and
+`cargo flower transaction`. SQL also checks the exact source token for an
+integer equality or assignment. A comparison can select an exactly represented
+integer outside the column's current bounds, which lets it find rows written
+before a schema narrowing. For example,
 `1.9999999999999999999` fails an integer contract even though binary64 rounds
 it to 2. `DecimalI64` and `DecimalU64` carry the complete 64-bit ranges as
 decimal strings. Numeric inputs to a `Number` or untyped JSON argument round
 once to finite binary64. A dynamic parameter supplied as a guest `Value` has
 already crossed that boundary. A JavaScript number likewise carries only its
-binary64 value.
+binary64 value. The browser SDK emits the exact integer held by that value
+when its magnitude exceeds the safe integer range.
 
 A typed number's canonical key round-trips to the same bits at every magnitude.
 SQL point lookup on a nonzero scalar uses one physical probe. The text
@@ -458,7 +463,12 @@ after a schema redeployment. The row value encoding stays unchanged.
 
 The table gives mean record bytes including database and collection framing,
 and median microseconds per point read or replacement on in-memory redb
-with median absolute deviation. The release benchmark ran on Apple M4 with
+with median absolute deviation. The measurements compare the integrated base
+with the initial exactness fix
+(`c6893d533c0f`), before all string and null operands switched to direct binary
+transport. The final ABI also removes two JSON quote bytes from an unescaped
+string key such as the text and DecimalU64 cases below.
+The release benchmark ran on Apple M4 with
 Rust 1.99.1, with 64 keys per corpus, six alternating pairs of processes
 and nine timed samples per process. Each write commits 64 replacements.
 Both revisions read back the expected values on these corpora.
@@ -509,7 +519,7 @@ logical comparisons, including for `_key` and deterministic ties:
   logical ascending order, independent of storage scan order.
   When distinct stored keys compare equal, their canonical JSON bytes break
   the remaining tie. Examples include numeric `-0` and `0`, tuples containing
-  them, and legacy decimal strings `"07"` and `"7"`.
+  them, and decimal strings `"07"` and `"7"` admitted by an earlier schema.
 - JSON objects and arrays permit equality where their contracts match, but have
   no SQL order. Ordered tuple keys must have ordered element types.
 
@@ -614,10 +624,10 @@ rebinds named plans at deployment.
 ## Compatibility and deployment
 
 Read plans use host operation 35, scoped endpoints use operation 36 and bounded
-writes use operation `0x57`. All members require state machine `0x5714`, Raft
-wire 8 and value format 6. The engine requires correctly rounded binary64
+writes use operation `0x57`. All members require state machine `0x5715`, Raft
+wire 8 and value format 7. The engine requires correctly rounded binary64
 decoding in both standalone and workspace builds. Backups and recovery bases
-must identify format 6. Old stores and unmarked backups require their original
+must identify format 7. Old stores and unmarked backups require their original
 build. Start a fresh store for this contract.
 
 Schema redeployment within this format keeps existing keys and rows. Physical
@@ -627,7 +637,7 @@ satisfy the active key and value schemas.
 ## Next increments and acceptance conditions
 
 1. **Value-ordered indexes and native typed bounds.** Add opt-in index order;
-   preserve every existing legacy definition and ID. Define escaped variable
+   preserve existing index definitions and IDs. Define escaped variable
    components, exact decimal codecs, nullable coverage, tuple/key behavior,
    dependency comparisons and staged maintenance together. Require a new index
    name and bounded backfill. Specify member compatibility, snapshot transfer,

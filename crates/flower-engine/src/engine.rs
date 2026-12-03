@@ -3599,6 +3599,59 @@ impl Engine {
         expected_revision: Option<u64>,
         bound: usize,
     ) -> HostResult<u64> {
+        self.enqueue_input(
+            db,
+            alias,
+            args,
+            None,
+            identity,
+            fingerprint,
+            expected_revision,
+            bound,
+        )
+    }
+
+    /// Enqueue a prepared HTTP command, keeping the same admission inputs for
+    /// its offline preview, a retry, and the cloud's executing schema.
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_prepared_intent(
+        &mut self,
+        db: &[u8],
+        module: &str,
+        name: &str,
+        raw: &str,
+        identity: &[u8],
+        expected_revision: Option<u64>,
+        bound: usize,
+    ) -> HostResult<u64> {
+        let (args, ambiguous) = flower_protocol::json::parse_args(raw.as_bytes())
+            .map_err(|why| fail(codes::INVALID_ARGUMENT, why))?;
+        let fingerprint =
+            crate::retention::request_fingerprint(module, name, &args, expected_revision)?;
+        self.enqueue_input(
+            db,
+            &format!("{module}/{name}"),
+            &args,
+            ambiguous.then_some(raw),
+            identity,
+            &fingerprint,
+            expected_revision,
+            bound,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_input(
+        &mut self,
+        db: &[u8],
+        alias: &str,
+        args: &Value,
+        numeric_source: Option<&str>,
+        identity: &[u8],
+        fingerprint: &[u8; HASH_LEN],
+        expected_revision: Option<u64>,
+        bound: usize,
+    ) -> HostResult<u64> {
         let mut parts = alias.splitn(2, '/');
         match (parts.next(), parts.next()) {
             (Some(module), Some(name)) if !module.is_empty() && !name.is_empty() => {}
@@ -3621,7 +3674,18 @@ impl Engine {
                 || intent.db != db
                 || intent.alias != alias
                 || intent.expected_revision != expected_revision
-                || intent.args != *args
+                || intent.args.encode_binary()? != args.encode_binary()?
+                || match (intent.numeric_source.as_deref(), numeric_source) {
+                    (None, None) => false,
+                    (Some(a), Some(b)) => !flower_protocol::json::same_arguments(a, b)
+                        .map_err(|why| fail(codes::INVALID_VALUE, why))?,
+                    (Some(raw), None) | (None, Some(raw)) => {
+                        let typed = flower_protocol::json::argument_json(args, None)
+                            .map_err(|why| fail(codes::INVALID_VALUE, why))?;
+                        !flower_protocol::json::same_arguments(raw, typed.get())
+                            .map_err(|why| fail(codes::INVALID_VALUE, why))?
+                    }
+                }
             {
                 return Err(fail(
                     "identity_conflict",
@@ -3650,6 +3714,7 @@ impl Engine {
             db: db.to_vec(),
             alias: alias.to_string(),
             args: args.clone(),
+            numeric_source: numeric_source.map(str::to_owned),
             identity: identity.to_vec(),
             fingerprint: *fingerprint,
             expected_revision,

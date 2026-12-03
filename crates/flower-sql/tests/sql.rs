@@ -203,6 +203,35 @@ fn decimal_and_tuple_order_never_rounds_through_f64() {
 }
 
 #[test]
+fn a_redeployed_tuple_comparison_does_not_ignore_undeclared_components() {
+    // Before narrowing, both columns had an additional tuple component. The
+    // current decimal comparator cannot establish equality by ignoring it.
+    const TUPLE: flower_sdk::schema::Schema = flower_sdk::schema::v::tuple(&[DecimalI64::SCHEMA]);
+    const VALUE: flower_sdk::schema::Schema = flower_sdk::schema::v::object(&[
+        flower_sdk::schema::v::field("lhs", TUPLE),
+        flower_sdk::schema::v::field("rhs", TUPLE),
+    ]);
+    let p = Plan::bind_dynamic(
+        "SELECT _key AS id FROM items WHERE lhs = rhs LIMIT 1",
+        String::SCHEMA,
+        VALUE,
+        &Value::Null,
+        budget(),
+        false,
+    )
+    .unwrap();
+    let mut evaluator = p.evaluator(&Value::Null, 0).unwrap();
+    let tuple = |tail| Value::Array(vec![Value::from("12"), Value::Number(tail)]);
+    evaluator
+        .push(
+            Value::from("old"),
+            Value::Object([("lhs".into(), tuple(1.0)), ("rhs".into(), tuple(2.0))].into()),
+        )
+        .unwrap();
+    assert!(evaluator.finish().unwrap().is_empty());
+}
+
+#[test]
 fn equal_logical_decimal_keys_have_a_deterministic_final_tie() {
     #[derive(FlowerType)]
     struct KeyRow {
@@ -512,4 +541,18 @@ fn integer_literal_keeps_its_decimal_precision_until_binding() {
         assert!(bind(&sql).is_ok(), "{sql}");
     }
     assert!(bind("SELECT _key AS id FROM items LIMIT 1.00000000000000000001").is_err());
+
+    // Equality literals keep access to older rows after a column is narrowed.
+    let p = bind("SELECT _key AS id FROM items WHERE score = 2147483648 LIMIT 1").unwrap();
+    let mut historical = record("old", 0, 0);
+    let Value::Object(ref mut fields) = historical else {
+        unreachable!()
+    };
+    fields.insert("score".into(), Value::Number(2147483648.0));
+    let mut eval = p.evaluator(&Value::Null, 0).unwrap();
+    eval.push(Value::from("old"), historical).unwrap();
+    assert_eq!(
+        eval.finish().unwrap(),
+        vec![Value::Object([("id".into(), Value::from("old"))].into())]
+    );
 }

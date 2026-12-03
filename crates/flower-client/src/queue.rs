@@ -86,25 +86,16 @@ impl IntentQueue {
         command: &crate::PreparedCommand<T, E>,
     ) -> Result<IntentHandle, FlowerError> {
         command.validate()?;
-        let args = crate::typed::json_value(&command.args)?;
-        let fingerprint = flower_engine::retention::request_fingerprint(
-            &command.module,
-            &command.method,
-            &args,
-            command.expected_revision,
-        )
-        .map_err(engine_err)?;
-        let alias = format!("{}/{}", command.module, command.method);
         let sequence = self
             .engine
             .lock()
             .await
-            .enqueue_intent(
+            .enqueue_prepared_intent(
                 command.database.as_bytes(),
-                &alias,
-                &args,
+                &command.module,
+                &command.method,
+                command.args.get(),
                 command.request_id.as_bytes(),
-                &fingerprint,
                 command.expected_revision,
                 INTENT_BOUND,
             )
@@ -306,16 +297,24 @@ impl IntentQueue {
             };
             let db = String::from_utf8(intent.db.clone())
                 .map_err(|_| FlowerError::Decode("intent database is not UTF-8".to_string()))?;
-            let rendered = render(&intent.args).map_err(engine_err)?;
-            let args: serde_json::Value = serde_json::from_slice(&rendered)
-                .map_err(|error| FlowerError::Decode(error.to_string()))?;
+            // Retain original decimal tokens if a different schema on the
+            // cloud could change admission. Other intents need only their value.
+            let encoded;
+            let args = if let Some(raw) = intent.numeric_source.as_deref() {
+                serde_json::from_str::<&serde_json::value::RawValue>(raw)
+                    .map_err(|why| FlowerError::Decode(why.to_string()))?
+            } else {
+                encoded = flower_protocol::json::argument_json(&intent.args, None)
+                    .map_err(FlowerError::Decode)?;
+                &encoded
+            };
             let mut options = MutationOptions::new().request_id(request_id(&intent.identity));
             if let Some(revision) = intent.expected_revision {
                 options = options.expected_revision(revision);
             }
             match self
                 .client
-                .mutate_value(&db, module, name, &args, &options)
+                .mutate_with_args(&db, module, name, args, &options)
                 .await
             {
                 Ok(_) => {

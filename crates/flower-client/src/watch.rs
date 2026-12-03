@@ -18,10 +18,12 @@
 
 use std::collections::VecDeque;
 use std::marker::PhantomData;
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use serde::de::DeserializeOwned;
+use serde::{Deserialize, Deserializer, de::DeserializeOwned};
+use serde_json::value::RawValue;
 
 use crate::client::{Envelope, FlowerClient, QueryResult, status_error};
 use crate::error::FlowerError;
@@ -130,17 +132,29 @@ fn transient(error: &FlowerError) -> bool {
     error.is_transient()
 }
 
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+pub(crate) enum WatchArgs {
+    Json(serde_json::Value),
+    Typed(Box<serde_json::value::RawValue>),
+}
+impl From<Box<serde_json::value::RawValue>> for WatchArgs {
+    fn from(raw: Box<serde_json::value::RawValue>) -> Self {
+        Self::Typed(raw)
+    }
+}
+
 /// The watch request: the query's call fields, asking for deltas when
 /// `deltas`.
 fn watch_body(
     db: &str,
     module: &str,
     name: &str,
-    args: &serde_json::Value,
+    args: &impl serde::Serialize,
     deltas: bool,
 ) -> Result<Vec<u8>, FlowerError> {
     serde_json::to_vec(&flower_protocol::request::WatchRequest {
-        call: flower_protocol::request::QueryRequest::new(db, module, name, args.clone()),
+        call: flower_protocol::request::QueryRequest::with_args(db, module, name, args),
         deltas,
     })
     .map_err(|error| FlowerError::Decode(error.to_string()))
@@ -212,7 +226,7 @@ enum Wire {
         id: u64,
         base: u64,
         /// RFC 6902 operations.
-        operations: Vec<serde_json::Value>,
+        operations: Result<Vec<PatchOperation>, String>,
     },
 }
 
@@ -335,32 +349,9 @@ impl SseParser {
             return;
         }
         data.pop();
-        if matches!(kind.as_slice(), b"snapshot" | b"reset") {
-            let history = serde_json::from_slice::<serde_json::Value>(&data)
-                .ok()
-                .and_then(|v| v.get("history").cloned())
-                .filter(|v| !v.is_null());
-            if let Some(history) = history {
-                match serde_json::from_value::<flower_protocol::WatchHistory>(history) {
-                    Ok(history) => {
-                        if let Err(error) = history.validate() {
-                            self.ready.push_back(Err(FlowerError::Decode(error)));
-                            return;
-                        }
-                        self.history = Some(history);
-                    }
-                    Err(error) => {
-                        self.ready
-                            .push_back(Err(FlowerError::Decode(error.to_string())));
-                        return;
-                    }
-                }
-            }
-        }
         let event = match kind.as_slice() {
             b"error" => Err(stream_error(&data)),
-            b"snapshot" => decode_value(&data, false),
-            b"reset" => decode_value(&data, true),
+            b"snapshot" | b"reset" => decode_value(&data, kind == b"reset", &mut self.history),
             b"patch" => decode_patch(&data),
             // Unknown events are forward-compatible noise.
             _ => return,
@@ -388,57 +379,78 @@ fn stream_error(data: &[u8]) -> FlowerError {
     )))
 }
 
-/// Parse an event's JSON payload object.
-fn payload(data: &[u8]) -> Result<serde_json::Map<String, serde_json::Value>, FlowerError> {
-    match serde_json::from_slice(data) {
-        Ok(serde_json::Value::Object(fields)) => Ok(fields),
-        Ok(_) => Err(FlowerError::Decode(
-            "watch event is not an object".to_string(),
-        )),
-        Err(error) => Err(FlowerError::Decode(format!("watch event: {error}"))),
+/// Decode application numbers from their raw tokens, separately from the
+/// event's full-width unsigned metadata.
+fn application_value<'de, D: Deserializer<'de>>(input: D) -> Result<serde_json::Value, D::Error> {
+    let raw = <&RawValue>::deserialize(input)?;
+    flower_protocol::json::application_json(raw.get().as_bytes()).map_err(serde::de::Error::custom)
+}
+
+fn watch_decode(error: serde_json::Error) -> FlowerError {
+    FlowerError::Decode(format!("watch event: {error}"))
+}
+
+fn decode_value(
+    data: &[u8],
+    reset: bool,
+    history: &mut Option<flower_protocol::WatchHistory>,
+) -> Result<Wire, FlowerError> {
+    #[derive(Deserialize)]
+    struct Snapshot<'a> {
+        revision: u64,
+        #[serde(borrow)]
+        id: Option<&'a RawValue>,
+        history: Option<flower_protocol::WatchHistory>,
+        #[serde(deserialize_with = "application_value")]
+        value: serde_json::Value,
     }
-}
-
-/// A required unsigned field of an event payload.
-fn number(
-    fields: &serde_json::Map<String, serde_json::Value>,
-    name: &str,
-) -> Result<u64, FlowerError> {
-    fields
-        .get(name)
-        .and_then(serde_json::Value::as_u64)
-        .ok_or_else(|| FlowerError::Decode(format!("watch event has no {name}")))
-}
-
-/// Decode a `snapshot` or `reset` event's JSON data.
-fn decode_value(data: &[u8], reset: bool) -> Result<Wire, FlowerError> {
-    let mut fields = payload(data)?;
+    let snapshot: Snapshot = serde_json::from_slice(data).map_err(watch_decode)?;
+    if let Some(new_history) = snapshot.history {
+        new_history.validate().map_err(FlowerError::Decode)?;
+        *history = Some(new_history);
+    }
     Ok(Wire::Value {
         reset,
-        revision: number(&fields, "revision")?,
-        id: fields.get("id").and_then(serde_json::Value::as_u64),
-        value: fields
-            .remove("value")
-            .ok_or_else(|| FlowerError::Decode("watch event has no value".to_string()))?,
+        revision: snapshot.revision,
+        id: snapshot.id.and_then(|raw| raw.get().parse().ok()),
+        value: snapshot.value,
     })
 }
 
-/// Decode a `patch` event's JSON data.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+struct PatchOperation {
+    op: String,
+    path: String,
+    #[serde(default, deserialize_with = "present_value")]
+    value: Option<serde_json::Value>,
+}
+
+fn present_value<'de, D: Deserializer<'de>>(
+    input: D,
+) -> Result<Option<serde_json::Value>, D::Error> {
+    // A replacement may be JSON null. Only an absent member means no value.
+    application_value(input).map(Some)
+}
+
 fn decode_patch(data: &[u8]) -> Result<Wire, FlowerError> {
-    let mut fields = payload(data)?;
-    let operations = match fields.remove("patch") {
-        Some(serde_json::Value::Array(operations)) => operations,
-        _ => {
-            return Err(FlowerError::Decode(
-                "watch patch has no operations".to_string(),
-            ));
-        }
-    };
+    #[derive(Deserialize)]
+    struct Patch<'a> {
+        revision: u64,
+        id: u64,
+        base: u64,
+        #[serde(borrow)]
+        patch: &'a RawValue,
+    }
+    let patch: Patch = serde_json::from_slice(data).map_err(watch_decode)?;
+    if !patch.patch.get().starts_with('[') {
+        return Err(FlowerError::Decode("watch patch has no operations".into()));
+    }
     Ok(Wire::Patch {
-        revision: number(&fields, "revision")?,
-        id: number(&fields, "id")?,
-        base: number(&fields, "base")?,
-        operations,
+        revision: patch.revision,
+        id: patch.id,
+        base: patch.base,
+        // A malformed operation, like a missing target, requests a fresh base.
+        operations: serde_json::from_str(patch.patch.get()).map_err(|why| why.to_string()),
     })
 }
 
@@ -446,18 +458,12 @@ fn decode_patch(data: &[u8]) -> Result<Wire, FlowerError> {
 /// A failure leaves `value` partly patched; callers resync.
 fn apply_patch(
     value: &mut serde_json::Value,
-    operations: &[serde_json::Value],
+    operations: Vec<PatchOperation>,
 ) -> Result<(), String> {
     for operation in operations {
-        let op = operation
-            .get("op")
-            .and_then(serde_json::Value::as_str)
-            .ok_or("operation has no op")?;
-        let path = operation
-            .get("path")
-            .and_then(serde_json::Value::as_str)
-            .ok_or("operation has no path")?;
-        let replacement = operation.get("value");
+        let op = operation.op.as_str();
+        let path = operation.path.as_str();
+        let replacement = operation.value;
         if !matches!(op, "add" | "remove" | "replace") {
             return Err(format!("unsupported operation `{op}`"));
         }
@@ -466,7 +472,7 @@ fn apply_patch(
         }
         if path.is_empty() {
             match (op, replacement) {
-                (_, Some(replacement)) => *value = replacement.clone(),
+                (_, Some(replacement)) => *value = replacement,
                 _ => return Err("cannot remove the whole value".to_string()),
             }
             continue;
@@ -481,10 +487,10 @@ fn apply_patch(
         match target {
             serde_json::Value::Object(fields) => match (op, replacement) {
                 ("add", Some(replacement)) => {
-                    fields.insert(key, replacement.clone());
+                    fields.insert(key, replacement);
                 }
                 ("replace", Some(replacement)) => match fields.get_mut(&key) {
-                    Some(slot) => *slot = replacement.clone(),
+                    Some(slot) => *slot = replacement,
                     None => return Err(format!("nothing to replace at `{path}`")),
                 },
                 _ => {
@@ -502,10 +508,10 @@ fn apply_patch(
                 };
                 match (op, replacement) {
                     ("add", Some(replacement)) if index <= items.len() => {
-                        items.insert(index, replacement.clone());
+                        items.insert(index, replacement);
                     }
                     ("replace", Some(replacement)) if index < items.len() => {
-                        items[index] = replacement.clone();
+                        items[index] = replacement;
                     }
                     ("remove", _) if index < items.len() => {
                         items.remove(index);
@@ -534,7 +540,7 @@ struct Reopen {
     db: String,
     module: String,
     name: String,
-    args: serde_json::Value,
+    args: Arc<WatchArgs>,
     options: WatchOptions,
 }
 
@@ -690,7 +696,7 @@ impl DeltaStream {
                     self.current = None;
                     return Err(Gap::Resync(reason));
                 }
-                if let Err(error) = apply_patch(value, &operations) {
+                if let Err(error) = operations.and_then(|ops| apply_patch(value, ops)) {
                     self.current = None;
                     return Err(Gap::Resync(format!(
                         "watch patch {id} does not apply: {error}"
@@ -753,10 +759,17 @@ pub struct ValueWatch<T> {
 impl<T: DeserializeOwned> ValueWatch<T> {
     /// Poll the next decoded value: `None` is a clean EOF.
     pub async fn next(&mut self) -> Option<Result<QueryResult<T>, FlowerError>> {
+        self.next_with(serde_json::from_value).await
+    }
+
+    pub(crate) async fn next_with<R>(
+        &mut self,
+        decode: fn(serde_json::Value) -> Result<R, serde_json::Error>,
+    ) -> Option<Result<QueryResult<R>, FlowerError>> {
         match self.deltas.next_event().await? {
             Ok(WatchEvent::Snapshot { value, revision })
             | Ok(WatchEvent::Reset { value, revision }) => Some(
-                serde_json::from_value(value)
+                decode(value)
                     .map(|value| QueryResult {
                         value,
                         staleness: Some(crate::Staleness::Unknown),
@@ -780,7 +793,7 @@ pub struct Subscription<T> {
     db: String,
     module: String,
     name: String,
-    args: serde_json::Value,
+    args: Arc<WatchArgs>,
     options: SubscribeOptions,
     deltas: Option<DeltaStream>,
     max_revision: Option<u64>,
@@ -801,6 +814,13 @@ impl<T: DeserializeOwned> Subscription<T> {
     /// Poll the next update: `None` ends the subscription after its
     /// reconnect budget or a deterministic failure.
     pub async fn next(&mut self) -> Option<Result<Update<T>, FlowerError>> {
+        self.next_with(serde_json::from_value).await
+    }
+
+    pub(crate) async fn next_with<R>(
+        &mut self,
+        decode: fn(serde_json::Value) -> Result<R, serde_json::Error>,
+    ) -> Option<Result<Update<R>, FlowerError>> {
         loop {
             if self.done {
                 return None;
@@ -929,7 +949,7 @@ impl<T: DeserializeOwned> Subscription<T> {
             }
             self.max_revision = Some(self.max_revision.map_or(revision, |max| max.max(revision)));
             return Some(
-                serde_json::from_value(value)
+                decode(value)
                     .map(|value| Update {
                         revision,
                         value,
@@ -947,11 +967,11 @@ impl<T: DeserializeOwned> Subscription<T> {
     /// Open one watch connection.
     async fn connect(&self) -> Result<DeltaStream, FlowerError> {
         self.client
-            .watch_deltas(
+            .watch_deltas_args(
                 &self.db,
                 &self.module,
                 &self.name,
-                &self.args,
+                self.args.clone(),
                 &self.options.watch,
             )
             .await
@@ -1001,15 +1021,33 @@ impl FlowerClient {
         args: &serde_json::Value,
         options: &WatchOptions,
     ) -> Result<DeltaStream, FlowerError> {
+        self.watch_deltas_args(
+            db,
+            module,
+            name,
+            Arc::new(WatchArgs::Json(args.clone())),
+            options,
+        )
+        .await
+    }
+
+    async fn watch_deltas_args(
+        &self,
+        db: &str,
+        module: &str,
+        name: &str,
+        args: Arc<WatchArgs>,
+        options: &WatchOptions,
+    ) -> Result<DeltaStream, FlowerError> {
         let stream = self
-            .open_watch(db, module, name, args, options, true)
+            .open_watch(db, module, name, &args, options, true)
             .await?;
         let reopen = Reopen {
             client: self.clone(),
             db: db.to_string(),
             module: module.to_string(),
             name: name.to_string(),
-            args: args.clone(),
+            args,
             options: options.clone(),
         };
         Ok(DeltaStream::new(stream, Some(reopen), true))
@@ -1022,7 +1060,7 @@ impl FlowerClient {
         db: &str,
         module: &str,
         name: &str,
-        args: &serde_json::Value,
+        args: &WatchArgs,
         options: &WatchOptions,
         deltas: bool,
     ) -> Result<ByteStream, FlowerError> {
@@ -1067,8 +1105,22 @@ impl FlowerClient {
         args: &serde_json::Value,
         options: &WatchOptions,
     ) -> Result<ValueWatch<T>, FlowerError> {
+        self.watch_args(db, module, name, WatchArgs::Json(args.clone()), options)
+            .await
+    }
+
+    pub(crate) async fn watch_args<T: DeserializeOwned>(
+        &self,
+        db: &str,
+        module: &str,
+        name: &str,
+        args: WatchArgs,
+        options: &WatchOptions,
+    ) -> Result<ValueWatch<T>, FlowerError> {
         Ok(ValueWatch {
-            deltas: self.watch_deltas(db, module, name, args, options).await?,
+            deltas: self
+                .watch_deltas_args(db, module, name, Arc::new(args), options)
+                .await?,
             marker: PhantomData,
         })
     }
@@ -1083,12 +1135,23 @@ impl FlowerClient {
         args: &serde_json::Value,
         options: &SubscribeOptions,
     ) -> Subscription<T> {
+        self.subscribe_args(db, module, name, WatchArgs::Json(args.clone()), options)
+    }
+
+    pub(crate) fn subscribe_args<T: DeserializeOwned>(
+        &self,
+        db: &str,
+        module: &str,
+        name: &str,
+        args: WatchArgs,
+        options: &SubscribeOptions,
+    ) -> Subscription<T> {
         Subscription {
             client: self.clone(),
             db: db.to_string(),
             module: module.to_string(),
             name: name.to_string(),
-            args: args.clone(),
+            args: Arc::new(args),
             options: options.clone(),
             deltas: None,
             max_revision: None,
@@ -1205,6 +1268,15 @@ mod tests {
 
     #[test]
     fn patches_apply_rfc_6902_operations() {
+        fn apply(
+            value: &mut serde_json::Value,
+            operations: &[serde_json::Value],
+        ) -> Result<(), String> {
+            let text = serde_json::to_vec(operations).unwrap();
+            let ops: Vec<PatchOperation> =
+                serde_json::from_slice(&text).map_err(|why| why.to_string())?;
+            apply_patch(value, ops)
+        }
         let mut value = serde_json::json!({"a/b": {"~": 1}, "list": [1, 2, 3], "gone": true});
         let operations = serde_json::json!([
             {"op": "replace", "path": "/a~1b/~0", "value": 2},
@@ -1214,13 +1286,13 @@ mod tests {
             {"op": "remove", "path": "/gone"},
             {"op": "add", "path": "/new", "value": null}
         ]);
-        apply_patch(&mut value, operations.as_array().unwrap()).unwrap();
+        apply(&mut value, operations.as_array().unwrap()).unwrap();
         assert_eq!(
             value,
             serde_json::json!({"a/b": {"~": 2}, "list": [2, 3, 4, 5], "new": null})
         );
         let mut whole = serde_json::json!(1);
-        apply_patch(
+        apply(
             &mut whole,
             &[serde_json::json!({"op": "replace", "path": "", "value": [true]})],
         )
@@ -1236,7 +1308,7 @@ mod tests {
         ] {
             let mut value = serde_json::json!({"list": []});
             assert!(
-                apply_patch(&mut value, std::slice::from_ref(&bad)).is_err(),
+                apply(&mut value, std::slice::from_ref(&bad)).is_err(),
                 "{bad}"
             );
         }

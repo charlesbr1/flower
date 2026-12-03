@@ -8,8 +8,6 @@ mod hosts;
 use std::time::{Duration, Instant};
 
 use counters::{key, obj, s, value};
-use flower_cluster::group::GroupId;
-use flower_cluster::node::NodeError;
 use flower_cluster::txn::{CallWire, PrepareRequest, StepWire};
 use flower_engine::engine::{CallOptions, MultiStep, MutationOptions};
 use flower_engine::txn::{
@@ -192,9 +190,14 @@ async fn a_coordinator_receipt_checks_numeric_tokens_at_the_participant() {
         .distributed_transaction(&steps, &ambiguous)
         .await
         .unwrap_err();
-    assert!(
-        matches!(refused, NodeError::Failure { ref code, .. } | NodeError::Call { ref code, .. } if code == "INVALID_ARGUMENT"),
-        "{refused:?}"
+    let failure = refused
+        .call_failure()
+        .expect("participant must return argument details");
+    assert_eq!(failure.code, "INVALID_ARGUMENT");
+    let details = failure.details.unwrap();
+    assert_eq!(
+        details.as_object().unwrap()["path"],
+        Value::Array(vec![s("amount")])
     );
     assert!(
         host.distributed_transaction(&steps, &keyed)
@@ -220,7 +223,9 @@ async fn a_coordinator_receipt_checks_numeric_tokens_at_the_participant() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_participant_authenticates_the_caller_itself() {
     let hosts = two_groups().await;
-    let authorized = counters::manifest_authorized();
+    let mut authorized = flower_protocol::json::to_json(&counters::manifest_authorized()).unwrap();
+    authorized["http"] = serde_json::json!([{"alias": "change", "definition": "incr"}]);
+    let authorized = flower_protocol::json::from_json(&authorized).unwrap();
     for db in ["a", "b"] {
         hosts.deploy_with(db, [8; 32], &authorized).await;
     }
@@ -243,6 +248,7 @@ async fn every_participant_authenticates_the_caller_itself() {
     }
     let presenting = |token: &str, asserted: Option<&str>| MutationOptions {
         call: CallOptions {
+            external: true,
             credentials: Some(obj(vec![("token", s(token))])),
             principal: asserted.map(|subject| Principal::new(subject.into(), None, None).unwrap()),
             ..CallOptions::default()
@@ -250,7 +256,8 @@ async fn every_participant_authenticates_the_caller_itself() {
         ..MutationOptions::default()
     };
     let host = hosts.host(1);
-    let steps = [step("a", "incr"), step("b", "incr")];
+    let mut steps = [step("a", "change"), step("b", "change")];
+    steps[0].args = obj(vec![("key", s("k")), ("amount", Value::Number(2.0))]);
     for asserted in [None, Some("alice")] {
         let response = host
             .distributed_transaction(&steps, &presenting("mallory", asserted))
@@ -264,13 +271,38 @@ async fn every_participant_authenticates_the_caller_itself() {
     }
     assert_eq!(read(&hosts.owner("a").await, "a").await, 0.0);
     assert_eq!(read(&hosts.owner("b").await, "b").await, 0.0);
+    let mut allowed = presenting("alice", None);
+    allowed.idempotency_key = Some(b"retained".to_vec());
     let response = host
-        .distributed_transaction(&steps, &presenting("alice", None))
+        .distributed_transaction(&steps, &allowed)
         .await
         .unwrap();
     assert_eq!(
         value(&response.outcome),
         Value::Array(vec![Value::Number(1.0), Value::Number(1.0)])
+    );
+    let mut denied = presenting("mallory", None);
+    denied.idempotency_key = allowed.idempotency_key.clone();
+    for raw in [None, Some(r#"{"key":"k","amount":1.9999999999999999999}"#)] {
+        if let Some(raw) = raw {
+            denied.call.numeric_inputs.insert(b"a".to_vec(), raw.into());
+        }
+        let refusal = host
+            .distributed_transaction(&steps, &denied)
+            .await
+            .unwrap_err();
+        assert!(
+            refusal
+                .to_string()
+                .contains(flower_engine::auth::UNAUTHORIZED),
+            "{refusal}"
+        );
+    }
+    assert!(
+        host.distributed_transaction(&steps, &allowed)
+            .await
+            .unwrap()
+            .duplicate
     );
     drop(host);
     hosts.stop().await;
@@ -625,8 +657,6 @@ async fn a_prepare_at_a_stale_epoch_is_refused() {
     assert_eq!(refused.code, flower_engine::txn::TXN_PLACEMENT);
     // And nothing was locked.
     assert_eq!(incr(&east, "b").await.unwrap(), 1.0);
-    let _ = GroupId::root();
-    let _: Option<NodeError> = None;
     hosts.stop().await;
 }
 

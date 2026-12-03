@@ -40,10 +40,6 @@ fn err<E: Into<Failure>>(e: E) -> String {
 impl Group {
     fn open(uid: u64, file: &Path) -> Result<Self, String> {
         let store = GroupStore::open(file).map_err(err)?;
-        let claimed = store
-            .claim_contract(flower_cluster::compat::storage_contract())
-            .map_err(err)?;
-        flower_cluster::compat::check_store(file, claimed)?;
         let engine = Engine::new(store);
         let read = engine.store().begin_read().map_err(err)?;
         let mut next_position = 1;

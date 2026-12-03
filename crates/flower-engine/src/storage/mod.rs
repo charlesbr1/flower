@@ -286,6 +286,26 @@ impl SnapshotTable {
 /// The value decoder required by data in group files and standalone replicas.
 pub use flower_protocol::VALUE_FORMAT;
 
+/// Replicated execution semantics shared by cluster members and standalone replicas.
+pub const STATE_MACHINE_VERSION: u32 = 0x5715;
+
+/// File marker recognized by every reader of group data, including recovery tools.
+pub fn storage_contract(state_machine: u32, snapshot: u32, value: u32) -> String {
+    format!("state{state_machine}-snapshot{snapshot}-value{value}")
+}
+
+/// This build's marker for standalone, restored and replicated files.
+pub fn current_storage_contract() -> &'static str {
+    static CONTRACT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    CONTRACT.get_or_init(|| {
+        storage_contract(
+            STATE_MACHINE_VERSION,
+            flower_protocol::SYNC_SNAPSHOT_VERSION,
+            u32::from(VALUE_FORMAT),
+        )
+    })
+}
+
 /// One group's durable store: a single redb file.
 pub struct GroupStore {
     db: Arc<redb::Database>,
@@ -312,21 +332,19 @@ impl GroupStore {
     /// backend, creating any missing tables. `path` names its file, for
     /// online compaction; without one the store never compacts.
     pub fn from_database(db: redb::Database, path: Option<&Path>) -> Result<Self> {
-        let local = format!("value{VALUE_FORMAT}");
-        Self::from_database_with_contract(db, path, &local)?.map_err(|other| {
+        Self::from_database_checked(db, path)?.map_err(|other| {
             Error::Storage(format!(
-                "incompatible store: found {}, expected {local}",
-                other.as_deref().unwrap_or("an unmarked populated store")
+                "incompatible store: found {}, expected {}",
+                other.as_deref().unwrap_or("an unmarked populated store"),
+                current_storage_contract()
             ))
         })
     }
 
-    /// Open with a cluster's full storage contract. Cluster members also compare
-    /// the state machine and snapshot versions and report mismatches by file name.
-    pub fn from_database_with_contract(
+    /// Open under this build's contract, returning the original marker on mismatch.
+    pub fn from_database_checked(
         db: redb::Database,
         path: Option<&Path>,
-        contract: &str,
     ) -> Result<std::result::Result<Self, Option<String>>> {
         let db = Arc::new(db);
         let hook = Arc::new(DurableHook::default());
@@ -335,7 +353,7 @@ impl GroupStore {
             db,
             hook,
         };
-        let claimed = store.claim_contract(contract)?;
+        let claimed = store.claim_contract(current_storage_contract())?;
         Ok(claimed.map(|()| store))
     }
 
@@ -384,17 +402,10 @@ impl GroupStore {
             let stored = ReadableTable::get(&table, STORE_CONTRACT)
                 .map_err(storage)?
                 .map(|row| String::from_utf8_lossy(row.value()).into_owned());
-            let local = format!("value{VALUE_FORMAT}");
             match stored {
                 Some(stored) if stored == contract => Ok(()),
-                // Standalone engines only use the value part of a member's contract.
-                Some(stored) if contract == local && stored.rsplit('-').next() == Some(&local) => {
-                    Ok(())
-                }
-                Some(stored) if stored != local => Err(Some(stored)),
-                // An untouched standalone store may acquire a member's full
-                // contract. Never adopt populated data of unproven provenance.
-                _ => {
+                Some(stored) => Err(Some(stored)),
+                None => {
                     let mut empty = true;
                     for name in SnapshotTable::ALL {
                         let data = txn.open_table(name.def()).map_err(storage)?;
@@ -409,7 +420,7 @@ impl GroupStore {
                             .map_err(storage)?;
                         Ok(())
                     } else {
-                        Err(stored)
+                        Err(None)
                     }
                 }
             }
@@ -2283,17 +2294,28 @@ mod tests {
             assert!(error.contains("unmarked populated store"), "{error}");
         }
 
-        let clean = dir.path().join("old.redb");
-        GroupStore::create(&clean)
-            .unwrap()
-            .claim_contract("state1-snapshot1-value4")
-            .unwrap()
-            .unwrap();
-        let error = GroupStore::open(&clean).err().unwrap().to_string();
-        assert!(
-            error.contains("state1-snapshot1-value4") && error.contains("value6"),
-            "{error}"
-        );
+        for old in [
+            "value6",
+            "state22292-snapshot1-value6",
+            "state1-snapshot1-value7",
+            "state22293-snapshot2-value7",
+        ] {
+            let path = dir.path().join(old);
+            let db = redb::Database::create(&path).unwrap();
+            let write = db.begin_write().unwrap();
+            write
+                .open_table(STORE)
+                .unwrap()
+                .insert(STORE_CONTRACT, old.as_bytes())
+                .unwrap();
+            write.commit().unwrap();
+            drop(db);
+            let error = GroupStore::open(&path).err().unwrap().to_string();
+            assert!(
+                error.contains(old) && error.contains("expected state22293-snapshot1-value7"),
+                "{error}"
+            );
+        }
     }
 
     #[test]

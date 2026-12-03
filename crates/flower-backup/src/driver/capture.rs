@@ -1035,10 +1035,6 @@ impl Driver {
         }
         times.download_ns += lap();
         let store = GroupStore::create(&staged).map_err(BackupError::engine)?;
-        let claimed = store
-            .claim_contract(flower_cluster::compat::storage_contract())
-            .map_err(BackupError::engine)?;
-        flower_cluster::compat::check_store(&staged, claimed).map_err(BackupError::Refused)?;
         let dbs = Self::apply_views(
             &store,
             views,

@@ -1,8 +1,8 @@
 //! Numeric primary-key equality through the guest ABI, compared with a collection scan.
-use super::{Fixture, NativeRuntime, Value, app, dynamic_args, empty, ids};
+use super::{Fixture, MutationOptions, NativeRuntime, Value, app, dynamic_args, empty, ids};
 use flower_engine::{engine::Engine, storage::GroupStore};
 use flower_sdk::{
-    CollectionRef, HostOp, ReadCtx, SqlBudget, SqlEndpoint, SqlQuery,
+    CollectionRef, ReadCtx, SqlBudget, SqlEndpoint, SqlQuery,
     access::{Operand, Policy, Rule},
     prelude::*,
     typed::{DecimalI64, DecimalU64},
@@ -66,26 +66,33 @@ pub fn edit(ctx: &mut MutationCtx<'_, '_>, key: f64, row: Option<Reading>) -> Re
     POINT.run(ctx, &Selector { key })
 }
 
-// Older guests sent the JSON text as an ABI string. The engine still sees the complete token.
 #[mutation]
-pub fn put_text(
+pub fn put_key(
     ctx: &mut MutationCtx<'_, '_>,
     table: String,
-    text: String,
+    key: Value,
     label: String,
-) -> Result<Value> {
-    ctx.host_op(
-        HostOp::Set,
-        Value::Array(vec![
-            Value::from(""),
-            Value::from(table),
-            Value::from(text),
-            Reading {
-                label,
-                visible: true,
-            }
-            .encode()?,
-        ]),
+) -> Result<()> {
+    ctx.set(
+        CollectionRef::local(&table),
+        &key,
+        Reading {
+            label,
+            visible: true,
+        }
+        .encode()?,
+    )
+}
+
+#[mutation]
+pub fn put_integer(ctx: &mut MutationCtx<'_, '_>, key: i64, label: String) -> Result<()> {
+    Integers::set(
+        ctx,
+        &key,
+        &Reading {
+            label,
+            visible: true,
+        },
     )
 }
 
@@ -105,7 +112,8 @@ static APP: App = App::new(&[
     &EXECUTE,
     &EXPLAIN,
     &EDIT,
-    &PUT_TEXT,
+    &PUT_KEY,
+    &PUT_INTEGER,
     &GET_KEY,
     &app::RAW,
 ]);
@@ -131,14 +139,35 @@ fn edit_row(f: &mut Fixture, key: f64, row: Option<(&str, bool)>) -> Value {
 }
 
 fn store_text(f: &mut Fixture, table: &str, text: &str, label: &str) -> Result<Value> {
-    f.mutate(
-        "put_text",
-        PutTextArgs {
-            table: table.into(),
-            text: text.into(),
-            label: label.into(),
-        }
-        .encode()?,
+    // Keep the source token until admission knows the mutation's argument schema,
+    // just as an HTTP call does. The guest then uses the typed SDK key operand.
+    let label = serde_json::to_string(label).unwrap();
+    let (method, raw) = if table == "integers" {
+        (
+            "put_integer",
+            format!(r#"{{"key":{text},"label":{label}}}"#),
+        )
+    } else {
+        let table = serde_json::to_string(table).unwrap();
+        (
+            "put_key",
+            format!(r#"{{"table":{table},"key":{text},"label":{label}}}"#),
+        )
+    };
+    let (args, ambiguous) = flower_protocol::json::parse_args(raw.as_bytes()).unwrap();
+    let mut call = Fixture::who();
+    if ambiguous {
+        call.numeric_inputs.insert(b"db".to_vec(), raw.into());
+    }
+    f.engine.invoke_mutation(
+        b"db",
+        "sql",
+        method,
+        &args,
+        &MutationOptions {
+            call,
+            ..Default::default()
+        },
     )
 }
 
@@ -295,32 +324,48 @@ fn staged_and_reopened_numeric_points_respect_visibility_and_deletion() {
 }
 
 #[test]
+fn offline_integer_preview_admits_the_same_source_tokens_as_a_direct_call() {
+    let mut f = fixture("numeric-preview");
+    let good = r#"{"key":2,"label":"exact"}"#;
+    let bad = r#"{"key":1.99999999999999999,"label":"rounded"}"#;
+    let reordered = r#"{"label":"rounded","key":1.99999999999999999}"#;
+    let mut enqueue = |raw: &str, id: &[u8]| {
+        f.engine
+            .enqueue_prepared_intent(b"db", "sql", "put_integer", raw, id, None, 8)
+    };
+    assert_eq!(enqueue(good, b"good").unwrap(), 1);
+    assert_eq!(enqueue(bad, b"bad").unwrap(), 2);
+    assert_eq!(enqueue(reordered, b"bad").unwrap(), 2);
+    assert_eq!(
+        enqueue(r#"{"label":"rounded","key":2}"#, b"bad")
+            .unwrap_err()
+            .code,
+        "identity_conflict"
+    );
+    let stored = f.engine.get_intent(b"bad").unwrap().unwrap();
+    assert_eq!(stored.numeric_source.as_deref(), Some(bad));
+    let preview = f
+        .engine
+        .preview(b"db", &flower_engine::preview::default_preview_options())
+        .unwrap();
+    assert_eq!(preview.previewed, [b"good".to_vec()]);
+}
+
+#[test]
 fn integer_key_text_is_validated_before_rounding_and_decimal_strings_cover_full_ranges() {
     let mut f = fixture("numeric-integer");
     store_text(&mut f, "integers", "2.00e0", "exact").unwrap();
-    for (invalid, code) in [
-        (
-            "1.99999999999999999999",
-            flower_sdk::error::codes::INVALID_VALUE,
-        ),
-        (
-            "1.9999999999999996170",
-            flower_sdk::error::codes::INVALID_VALUE,
-        ),
-        (
-            "9007199254740992",
-            flower_sdk::error::codes::SCHEMA_MISMATCH,
-        ),
-        (
-            "-9007199254740992",
-            flower_sdk::error::codes::SCHEMA_MISMATCH,
-        ),
+    for invalid in [
+        "1.99999999999999999999",
+        "1.9999999999999996170",
+        "9007199254740992",
+        "-9007199254740992",
     ] {
         assert_eq!(
             store_text(&mut f, "integers", invalid, "invalid")
                 .unwrap_err()
                 .code,
-            code,
+            flower_sdk::error::codes::INVALID_ARGUMENT,
             "{invalid}"
         );
     }

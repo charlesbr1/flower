@@ -881,6 +881,13 @@ fn value_order(
                     return Ok(order);
                 }
             }
+            // A redeployment may have removed tuple components. They have no
+            // current comparison schema. Two distinct historical tails cannot
+            // be declared equal merely because all known components matched.
+            let common = a.len().min(b.len());
+            if common > elements.len() && a[elements.len()..common] != b[elements.len()..common] {
+                return Err("tuple components have no current comparison schema");
+            }
             Ok(a.len().cmp(&b.len()))
         }
         _ if a == b => Ok(Ordering::Equal),

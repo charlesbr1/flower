@@ -22,16 +22,7 @@ fn hc(host: &mut dyn HostCall, op: HostOp, args: Vec<Value>) -> Result<Value, Fa
     decode_envelope(Value::decode_binary(&bytes).unwrap())
 }
 fn set(host: &mut dyn HostCall, key: &str, value: Value) -> Result<Value, Failure> {
-    hc(
-        host,
-        HostOp::Set,
-        vec![
-            s(""),
-            s("rows"),
-            s(&serde_json::to_string(key).unwrap()),
-            value,
-        ],
-    )
+    hc(host, HostOp::Set, vec![s(""), s("rows"), s(key), value])
 }
 fn app(
     kind: CallKind,
@@ -52,11 +43,9 @@ fn app(
     match (kind, name) {
         (CallKind::Mutation, "put") => set(host, key, Value::Number(7.0)),
         (CallKind::Mutation, "fail") => Err(fail("EXPECTED", "record this failure")),
-        (CallKind::Query, "get") | (CallKind::Derived, "source") => hc(
-            host,
-            HostOp::Get,
-            vec![s(""), s("rows"), s(&serde_json::to_string(key).unwrap())],
-        ),
+        (CallKind::Query, "get") | (CallKind::Derived, "source") => {
+            hc(host, HostOp::Get, vec![s(""), s("rows"), s(key)])
+        }
         (CallKind::Derived, "nested") => hc(
             host,
             HostOp::GetDerived,
@@ -123,12 +112,7 @@ fn app(
             let result = hc(
                 host,
                 HostOp::History,
-                vec![
-                    s(""),
-                    s("rows"),
-                    s(&serde_json::to_string(key).unwrap()),
-                    Value::Number(10.0),
-                ],
+                vec![s(""), s("rows"), s(key), Value::Number(10.0)],
             )?;
             set(host, "output", result)
         }

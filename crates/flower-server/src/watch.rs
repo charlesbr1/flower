@@ -314,8 +314,7 @@ struct Spec {
     /// Shared by every round, never copied.
     args: Arc<Value>,
     /// The evaluation's options: standing (no request deadline, the
-    /// member's clock) and without credentials, which each subscriber
-    /// presents itself.
+    /// member's clock). Each subscriber owns its authorization inputs.
     options: CallOptions,
 }
 
@@ -434,11 +433,18 @@ impl Drop for Charge {
 
 /// The options a subscription keeps for its later rounds: the member's
 /// clock and no request deadline.
-fn standing(options: &CallOptions) -> CallOptions {
+fn standing(options: &CallOptions, db: &[u8]) -> CallOptions {
     CallOptions {
-        deadline: None,
-        timestamp_ms: None,
-        ..options.clone()
+        external: options.external,
+        credentials: options.credentials.clone(),
+        principal: options.principal.clone(),
+        numeric_inputs: options
+            .numeric_inputs
+            .get_key_value(db)
+            .map(|(key, raw)| (key.clone(), raw.clone()))
+            .into_iter()
+            .collect(),
+        ..CallOptions::default()
     }
 }
 
@@ -685,8 +691,8 @@ fn delta(previous: &HubEvent, next: &[u8]) -> Option<Delta> {
     if previous.value == next {
         return None;
     }
-    let before: serde_json::Value = serde_json::from_slice(&previous.value).ok()?;
-    let after: serde_json::Value = serde_json::from_slice(next).ok()?;
+    let before = flower_protocol::json::application_json(&previous.value).ok()?;
+    let after = flower_protocol::json::application_json(next).ok()?;
     let operations = crate::json_patch::diff(&before, &after)?;
     let patch = serde_json::to_string(&operations).ok()?;
     (patch.len() < next.len()).then(|| Delta {
@@ -712,11 +718,14 @@ impl Round {
         let timestamp = options.timestamp_ms.unwrap_or_else(now_ms);
         let view = reader.view().map_err(failed)?;
         let revision = view.revision(db).map_err(failed)?;
-        let mut decided: HashMap<Vec<u8>, Result<(Authorized, Observed), Failure>> = HashMap::new();
+        let mut decided: HashMap<_, Result<(Authorized, Observed), Failure>> = HashMap::new();
         let mut authorized = None;
         let mut verdicts = Vec::with_capacity(self.presented.len());
         for (id, presented) in &self.presented {
-            let memo = presentation_key(presented, db)?;
+            let memo = (
+                presentation_key(presented)?,
+                presented.numeric_inputs.get(db).map(AsRef::as_ref),
+            );
             let decision = match decided.get(&memo) {
                 Some(decision) => decision.clone(),
                 None => {
@@ -894,15 +903,11 @@ impl Deliveries {
 
 /// What a subscriber presents to the hook, as bytes: credentials and the
 /// asserted principal.
-fn presentation_key(options: &CallOptions, db: &[u8]) -> Result<Vec<u8>, NodeError> {
+fn presentation_key(options: &CallOptions) -> Result<Vec<u8>, NodeError> {
     let mut key =
         render(options.credentials.as_ref().unwrap_or(&Value::Null)).map_err(engine_error)?;
     key.push(0);
     key.extend(principal_bytes(options.principal.as_ref())?);
-    if let Some(raw) = options.numeric_inputs.get(db) {
-        key.push(0);
-        key.extend_from_slice(raw.as_bytes());
-    }
     Ok(key)
 }
 
@@ -1184,13 +1189,15 @@ impl Hub {
         // Later rounds run on the member's clock without the request's
         // deadline; the first snapshot keeps the deadline, never a
         // pinned clock.
-        let standing = Arc::new(standing(options));
+        let standing = Arc::new(standing(options, db));
         let options = &CallOptions {
-            timestamp_ms: None,
-            ..options.clone()
+            deadline: options.deadline,
+            ..(*standing).clone()
         };
         let charge = self.charge(
-            render(args).map_err(engine_error)?.len() + presentation_key(&standing, db)?.len(),
+            render(args).map_err(engine_error)?.len()
+                + presentation_key(&standing)?.len()
+                + standing.numeric_input_bytes(db),
         )?;
         let plan = self
             .node
@@ -1242,8 +1249,8 @@ impl Hub {
                     name: name.to_string(),
                     args: Arc::new(args.clone()),
                     options: CallOptions {
-                        credentials: None,
-                        ..(*standing).clone()
+                        external: standing.external,
+                        ..CallOptions::default()
                     },
                 },
                 principal: authorized.principal().cloned(),
@@ -1941,6 +1948,41 @@ mod tests {
                 patch: "[1]".into(),
             })
         );
+    }
+
+    #[test]
+    fn deltas_preserve_both_zero_signs_when_other_members_change() {
+        #[derive(serde::Deserialize)]
+        struct Replacement<'a> {
+            op: &'a str,
+            path: &'a str,
+            value: f64,
+        }
+
+        let padding = "p".repeat(300);
+        let document =
+            |zero, field| format!(r#"{{"items":[{zero}],"pad":"{padding}","x":{field}}}"#);
+        for (old, new, field) in [
+            ("-0", "0", r#"{"$serde_json::private::Number":"2"}"#),
+            ("0", "-0", r#"{"$serde_json::private::RawValue":"2"}"#),
+        ] {
+            let previous = event_with(1, &document(old, field), 7);
+            let next = document(new, "2");
+            let patch = delta(&previous, next.as_bytes()).expect("small patch");
+            let ops: Vec<Replacement> = serde_json::from_str(&patch.patch).unwrap();
+            let replacements: std::collections::BTreeMap<_, _> = ops
+                .iter()
+                .map(|op| {
+                    assert_eq!(op.op, "replace");
+                    (op.path, op.value.to_bits())
+                })
+                .collect();
+            assert_eq!(
+                replacements.get("/items/0"),
+                Some(&new.parse::<f64>().unwrap().to_bits())
+            );
+            assert_eq!(replacements.get("/x"), Some(&2f64.to_bits()));
+        }
     }
 
     #[test]

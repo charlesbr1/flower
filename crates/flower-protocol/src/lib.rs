@@ -8,8 +8,10 @@ use serde_json::Value;
 
 pub const VERSION: u32 = 1;
 /// Stored value contract carried by sync batches and engine snapshots.
-/// Versions 4 and 5 used different JSON number decoders.
-pub const VALUE_FORMAT: u8 = 6;
+/// Version 7 stores guests using typed host-call operands.
+pub const VALUE_FORMAT: u8 = 7;
+/// Framing of the group's sync snapshot, which contains per-database snapshots.
+pub const SYNC_SNAPSHOT_VERSION: u32 = 1;
 pub const TOKEN_HEADER: &str = "x-flower-read-token";
 pub const AT_LEAST_HEADER: &str = "x-flower-at-least";
 pub const CONSISTENCY_HEADER: &str = "x-flower-consistency";

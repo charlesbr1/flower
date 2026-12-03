@@ -1,7 +1,7 @@
 //! Guest ABI: invocation dispatch, envelopes, manifests and exports.
 //!
 //! Guests export `flower_alloc`, `flower_invoke`, `flower_manifest` and
-//! `flower_init` (see [`export!`]), and import `flower.host_call` plus
+//! `flower_init` (see [`export!`]), and import `flower.host_call_v2` plus
 //! `flower.crypto_call`. All buffers cross as packed `u64` (`ptr << 32 |
 //! len`); a zero return means the guest failed to respond (out of memory or
 //! an unencodable envelope), which the host treats as fatal for the
@@ -192,7 +192,7 @@ impl InvocationKind {
 #[cfg(target_arch = "wasm32")]
 #[link(wasm_import_module = "flower")]
 unsafe extern "C" {
-    #[link_name = "host_call"]
+    #[link_name = "host_call_v2"]
     fn host_call_import(op: u32, in_ptr: *const u8, in_len: u32) -> u64;
     #[link_name = "crypto_call"]
     fn crypto_call_import(op: u32, in_ptr: *const u8, in_len: u32) -> u64;
@@ -254,7 +254,7 @@ pub mod native {
     /// Which guest import a bridged call stands for.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Import {
-        /// `flower.host_call`.
+        /// `flower.host_call_v2`.
         Host,
         /// `flower.crypto_call`.
         Crypto,

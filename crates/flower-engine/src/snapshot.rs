@@ -227,18 +227,22 @@ struct DecodedSnapshot {
     tables: Vec<(SnapshotTable, Vec<Row>)>,
 }
 
+/// Check a database view's first byte before journaling a multi-view install.
+pub fn check_snapshot_format(tag: Option<u8>) -> Result<()> {
+    let found = tag.ok_or_else(|| Error::corrupt("missing snapshot value format"))?;
+    if found != SNAPSHOT_TAG {
+        return Err(Error::corrupt(format!(
+            "unsupported snapshot value format {found}, expected {SNAPSHOT_TAG}"
+        )));
+    }
+    Ok(())
+}
+
 /// Decode a payload, verifying its header values against its `meta`
 /// rows so a truncated payload cannot install under a valid header.
 fn decode_snapshot_payload(payload: &[u8]) -> Result<DecodedSnapshot> {
     let mut reader = Reader::new(payload);
-    match reader.byte()? {
-        SNAPSHOT_TAG => {}
-        found => {
-            return Err(Error::corrupt(format!(
-                "unsupported snapshot value format {found}, expected {SNAPSHOT_TAG}"
-            )));
-        }
-    }
+    check_snapshot_format(Some(reader.byte()?))?;
     let db = reader.sized()?;
     let revision = reader.u64()?;
     let applied_log = reader.u64()?;
@@ -362,7 +366,7 @@ mod tests {
         let store = GroupStore::create(dir.path().join("db")).unwrap();
         let (meta, mut old) = encode_snapshot(&store, b"db").unwrap();
         assert_eq!(old[0], crate::storage::VALUE_FORMAT);
-        old[0] = 1;
+        old[0] = 6;
         let local = store.begin_write().unwrap();
         local.set_meta_u64(b"db", b"sentinel", 42).unwrap();
         local.commit().unwrap();
@@ -370,7 +374,7 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("unsupported snapshot value format 1")
+                .contains("unsupported snapshot value format 6, expected 7")
         );
         assert_eq!(
             store

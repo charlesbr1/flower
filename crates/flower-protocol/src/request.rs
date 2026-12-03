@@ -60,9 +60,9 @@ pub struct MutationRequest<A = Value> {
     pub expected_revision: Option<u64>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct WatchRequest {
+pub struct WatchRequest<A = Value> {
     #[serde(flatten)]
-    pub call: QueryRequest,
+    pub call: QueryRequest<A>,
     #[serde(default)]
     pub deltas: bool,
 }

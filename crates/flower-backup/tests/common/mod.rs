@@ -31,10 +31,6 @@ pub fn arr(items: Vec<Value>) -> Value {
     Value::Array(items)
 }
 
-pub fn k(name: &str) -> String {
-    format!("\"{name}\"")
-}
-
 pub fn str_schema() -> Value {
     obj(vec![("type", s("string"))])
 }
@@ -144,7 +140,7 @@ pub fn fixture(dir: &std::path::Path) -> Engine {
                 b"db",
                 "app",
                 "put",
-                &obj(vec![("key", s(&k(key))), ("title", s(title))]),
+                &obj(vec![("key", s(key)), ("title", s(title))]),
                 &MutationOptions::default(),
             )
             .unwrap();

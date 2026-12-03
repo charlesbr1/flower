@@ -1529,6 +1529,18 @@ fn fk_needle(parts: &[&Value]) -> OpResult<Vec<u8>> {
     Ok(key)
 }
 
+/// A staged row only needs its presence bit. A committed read keeps the
+/// store's validation of the compressed record and its point dependency.
+fn record_present(host: &Host, collection: u32, key: &[u8]) -> OpResult<bool> {
+    if let Some(row) = host.session.staged.staged_record_view(collection, key) {
+        return Ok(row.is_some());
+    }
+    Ok(host
+        .read
+        .get_record(&host.session.db, collection, key)?
+        .is_some())
+}
+
 /// Whether a target collection holds one key, staged-or-committed.
 fn target_has(host: &Host, module: &str, target: &str, key: &[u8]) -> OpResult<bool> {
     let qualified = crate::host::qualify_collection(module, target);
@@ -1537,7 +1549,7 @@ fn target_has(host: &Host, module: &str, target: &str, key: &[u8]) -> OpResult<b
         .intern_id(&host.session.db, qualified.as_bytes())?;
     match id {
         None => Ok(false),
-        Some(id) => Ok(host.read_record(id, key)?.is_some()),
+        Some(id) => record_present(host, id, key),
     }
 }
 
@@ -1599,50 +1611,74 @@ fn prefixed_keys(
     deleted: &[u8],
     work: Option<&mut bounded_fk::Work>,
 ) -> OpResult<Vec<Vec<u8>>> {
-    let prefix = child_prefix(deleted);
     let live = if let Some(work) = work {
-        bounded_fk::key_prefix(host, work, source, &prefix, deleted)?
+        bounded_fk::key_prefix(host, work, source, deleted)?
     } else {
+        let children = ChildKeys::new(deleted);
         let db = host.session.db.as_slice();
-        let mut live: BTreeMap<Vec<u8>, bool> = BTreeMap::new();
-        for (key, _) in
-            host.read
-                .scan_records_with_key_prefix(db, source, &prefix, None, usize::MAX)?
-        {
+        let mut live = BTreeMap::new();
+        for (key, _) in host.read.scan_records_with_key_prefix(
+            db,
+            source,
+            &children.prefix,
+            None,
+            usize::MAX,
+        )? {
             live.insert(key, true);
         }
-        if host.read.get_record(db, source, deleted)?.is_some() {
-            live.insert(deleted.to_vec(), true);
+        for (key, present) in host
+            .session
+            .staged
+            .record_keys_with_prefix(source, &children.prefix)
+        {
+            live.insert(key.clone(), present);
         }
-        for (key, value) in host.session.staged.staged_records_for(source) {
-            live.insert(key, value.is_some());
+        for key in children.exact() {
+            if record_present(host, source, key)? {
+                live.insert(key.to_vec(), true);
+            }
         }
         live
     };
     Ok(live
         .into_iter()
-        .filter_map(|(key, present)| {
-            (present && (key == deleted || is_child_key(&key, &prefix))).then_some(key)
-        })
+        .filter_map(|(key, present)| present.then_some(key))
         .collect())
 }
 
-/// A canonical tuple's leading elements, including the opening bracket.
-/// The next byte must be a delimiter, so a scalar 1 cannot match [10].
-fn child_prefix(parent: &[u8]) -> std::borrow::Cow<'_, [u8]> {
-    if parent.starts_with(b"[") {
-        std::borrow::Cow::Borrowed(&parent[..parent.len() - 1])
-    } else {
-        let mut prefix = Vec::with_capacity(parent.len() + 1);
-        prefix.push(b'[');
-        prefix.extend_from_slice(parent);
-        std::borrow::Cow::Owned(prefix)
-    }
+/// Addresses whose forward key-prefix check would visit this parent.
+/// A scalar also matches a singleton tuple. Longer tuples start at a comma
+/// boundary, so unrelated numeric neighbours never enter the candidate budget.
+struct ChildKeys<'a> {
+    parent: &'a [u8],
+    singleton: Option<Vec<u8>>,
+    prefix: Vec<u8>,
 }
 
-fn is_child_key(key: &[u8], prefix: &[u8]) -> bool {
-    key.starts_with(prefix)
-        && (prefix == b"[" || matches!(key.get(prefix.len()), Some(b',' | b']')))
+impl<'a> ChildKeys<'a> {
+    fn new(parent: &'a [u8]) -> Self {
+        let singleton =
+            (!parent.starts_with(b"[")).then(|| [b"[".as_slice(), parent, b"]"].concat());
+        let tuple = singleton.as_deref().unwrap_or(parent);
+        let mut prefix = tuple.to_vec();
+        prefix.pop();
+        if tuple != b"[]" {
+            prefix.push(b',');
+        }
+        Self {
+            parent,
+            singleton,
+            prefix,
+        }
+    }
+
+    fn exact(&self) -> impl Iterator<Item = &[u8]> {
+        // The empty tuple's prefix already includes the parent itself.
+        Some(self.parent)
+            .filter(|key| *key != b"[]")
+            .into_iter()
+            .chain(self.singleton.as_deref())
+    }
 }
 
 /// Check one deleted row's incoming references: every referencing row
@@ -2016,7 +2052,8 @@ mod tests {
     #[test]
     fn prefixes_match_structurally() {
         let matches = |parent: &[u8], child: &[u8]| {
-            parent == child || is_child_key(child, &child_prefix(parent))
+            let children = ChildKeys::new(parent);
+            child.starts_with(&children.prefix) || children.exact().any(|key| key == child)
         };
         assert!(matches(br#"["t"]"#, br#"["t",1]"#));
         assert!(!matches(br#"["t",2]"#, br#"["t"]"#));
@@ -2025,7 +2062,11 @@ mod tests {
         assert!(matches(br#""t""#, br#""t""#));
         assert!(!matches(br#""t""#, br#""x""#));
         assert!(matches(b"[]", b"[1]"));
+        assert!(matches(b"1", b"[1]"));
+        assert!(matches(b"1", b"[1,10]"));
         assert!(!matches(b"1", b"[10]"));
+        assert!(!b"[10,2]".starts_with(&ChildKeys::new(b"1").prefix));
+        assert!(!b"[10,2]".starts_with(&ChildKeys::new(b"[1]").prefix));
         assert!(!matches(b"0", b"[-0,1]"));
         assert!(!matches(b"[-0]", b"[0,1]"));
     }

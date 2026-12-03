@@ -105,11 +105,7 @@ impl PartialEq for CodeVersion {
     }
 }
 
-/// A query result as the HTTP API writes values: the compact JSON
-/// `serde_json` prints for the value its canonical rendering reads as,
-/// as every answer of the API prints them (`1e+21`, `1e-7`), so a query
-/// answers a value with the same bytes a mutation does. Shared with the
-/// cache entry that holds it.
+/// A cached query result encoded with the public JSON codec used by mutations.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Encoded(Arc<[u8]>);
 

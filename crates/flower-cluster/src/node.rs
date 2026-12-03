@@ -1137,12 +1137,8 @@ impl Node {
         }
         let group_path = dir.join(GROUP_FILE);
         let group = files(&group_path).map_err(|error| NodeError::coded("io", error))?;
-        let claimed = GroupStore::from_database_with_contract(
-            group,
-            Some(&group_path),
-            compat::storage_contract(),
-        )
-        .map_err(NodeError::engine)?;
+        let claimed = GroupStore::from_database_checked(group, Some(&group_path))
+            .map_err(NodeError::engine)?;
         let store = compat::check_store(&group_path, claimed)
             .map_err(|message| NodeError::coded(compat::INCOMPATIBLE_STORE, message))?;
         Self::check_origin(&store, origin)?;

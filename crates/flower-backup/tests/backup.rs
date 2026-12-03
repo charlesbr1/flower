@@ -130,7 +130,7 @@ async fn restore_requires_a_matching_sealed_value_format() {
         std::fs::write(dir.path().join(&backup.manifest), sealed).unwrap();
     };
     let local = flower_cluster::compat::compatibility().value_format;
-    let other = 4;
+    let other = 6;
     let mut manifest = read(&backup.manifest);
     assert_eq!(manifest["value_format"], local);
     manifest["value_format"] = other.into();
@@ -822,7 +822,7 @@ impl History {
                     b"db",
                     "app",
                     "put",
-                    &obj(vec![("key", s(&k(key))), ("title", s(title))]),
+                    &obj(vec![("key", s(key)), ("title", s(title))]),
                     &flower_engine::engine::MutationOptions::default(),
                 )
                 .await
@@ -1415,7 +1415,7 @@ async fn archive_resumes_in_a_new_history_after_restore() {
         b"db",
         "app",
         "put",
-        &obj(vec![("key", s(&k("f"))), ("title", s("6"))]),
+        &obj(vec![("key", s("f")), ("title", s("6"))]),
         &flower_engine::engine::MutationOptions::default(),
     )
     .await
@@ -1450,7 +1450,7 @@ async fn archive_resumes_in_a_new_history_after_restore() {
         b"db",
         "app",
         "put",
-        &obj(vec![("key", s(&k("g"))), ("title", s("7"))]),
+        &obj(vec![("key", s("g")), ("title", s("7"))]),
         &flower_engine::engine::MutationOptions::default(),
     )
     .await
@@ -1769,7 +1769,7 @@ async fn continuous_backup_holds_the_log_and_only_the_leader_backs_up() {
                 b"db",
                 "app",
                 "put",
-                &obj(vec![("key", s(&k(key))), ("title", s(key))]),
+                &obj(vec![("key", s(key)), ("title", s(key))]),
                 &flower_engine::engine::MutationOptions::default(),
             )
             .await
@@ -1870,7 +1870,7 @@ async fn a_stopping_leader_archives_what_it_applied_since_its_last_tick() {
                 b"db",
                 "app",
                 "put",
-                &obj(vec![("key", s(&k(key))), ("title", s(key))]),
+                &obj(vec![("key", s(key)), ("title", s(key))]),
                 &flower_engine::engine::MutationOptions::default(),
             )
             .await
@@ -2284,7 +2284,7 @@ async fn the_leader_takes_a_base_once_its_archive_outgrows_the_newest() {
                 b"db",
                 "app",
                 "put",
-                &obj(vec![("key", s(&k(key))), ("title", s(&title))]),
+                &obj(vec![("key", s(key)), ("title", s(&title))]),
                 &flower_engine::engine::MutationOptions::default(),
             )
             .await
@@ -2364,7 +2364,7 @@ async fn a_base_is_one_cut_while_writes_land_during_its_upload() {
                 db,
                 "app",
                 "put",
-                &obj(vec![("key", s(&k(key))), ("title", s(key))]),
+                &obj(vec![("key", s(key)), ("title", s(key))]),
                 &MutationOptions::default(),
             )
             .unwrap();
@@ -2437,7 +2437,7 @@ async fn retention_keeps_the_window_however_often_bases_come() {
         b"db",
         "app",
         "put",
-        &obj(vec![("key", s(&k("a"))), ("title", s("a"))]),
+        &obj(vec![("key", s("a")), ("title", s("a"))]),
         &flower_engine::engine::MutationOptions::default(),
     )
     .await
@@ -2730,7 +2730,7 @@ async fn an_upload_dropped_midway_aborts() {
             b"db",
             "app",
             "put",
-            &obj(vec![("key", s(&k("big"))), ("title", s(&noise(20_000, 7)))]),
+            &obj(vec![("key", s("big")), ("title", s(&noise(20_000, 7)))]),
             &MutationOptions::default(),
         )
         .unwrap();
@@ -2774,7 +2774,7 @@ async fn a_stalled_store_never_holds_a_stopping_leader_past_its_bound() {
                 b"db",
                 "app",
                 "put",
-                &obj(vec![("key", s(&k(key))), ("title", s(key))]),
+                &obj(vec![("key", s(key)), ("title", s(key))]),
                 &flower_engine::engine::MutationOptions::default(),
             )
             .await
@@ -3520,7 +3520,7 @@ async fn distributed_bases_require_a_matching_index_value_format() {
         serde_json::from_slice(&key.open_sealed(&sealed).unwrap()).unwrap();
     let local = flower_cluster::compat::compatibility().value_format;
     assert_eq!(image["views"]["value_format"], local);
-    let other = 4;
+    let other = 6;
     let path = history.target("distributed-value-format");
     for marker in [Some(other), None] {
         let views = image["views"].as_object_mut().unwrap();
@@ -3643,7 +3643,7 @@ async fn distributed_base_upload_stall_does_not_suspend_new_writes() {
             b"db",
             "app",
             "put",
-            &obj(vec![("key", s(&k("after-pin"))), ("title", s("arrived"))]),
+            &obj(vec![("key", s("after-pin")), ("title", s("arrived"))]),
             &Default::default(),
         ),
     )

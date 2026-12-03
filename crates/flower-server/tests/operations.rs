@@ -224,7 +224,7 @@ impl Cluster {
 fn call(name: &str, key: &str) -> serde_json::Value {
     serde_json::json!({
         "db": "db", "module": "app", "name": name,
-        "args": {"key": format!("\"{key}\""), "title": key},
+        "args": {"key": key, "title": key},
     })
 }
 
@@ -362,7 +362,7 @@ async fn answers_say_where_their_time_went() {
         .unwrap();
     assert_eq!(unknown.status(), 404);
     assert!(names(&timing(&unknown)).contains(&"total"));
-    let args: serde_json::Value = serde_json::from_slice(b"{\"key\":\"\\\"a\\\"\"}").unwrap();
+    let args: serde_json::Value = serde_json::from_slice(b"{\"key\":\"a\"}").unwrap();
     let watch = http
         .post(format!("{}/v1/watch", cluster.bases[leader]))
         .json(&serde_json::json!({"db": "db", "module": "app", "name": "get", "args": args}))
@@ -800,7 +800,7 @@ async fn operators_watch_writes_and_watches_as_they_happen() {
         .post(format!("{base}/v1/mutate"))
         .json(&serde_json::json!({
             "db": "db", "module": "app", "name": "move",
-            "args": {"key": "\"b\"", "title": "b", "from": "\"a\""},
+            "args": {"key": "b", "title": "b", "from": "a"},
         }))
         .send()
         .await
@@ -820,7 +820,7 @@ async fn operators_watch_writes_and_watches_as_they_happen() {
     assert_eq!(sums(&moving).1, sums(&before).1 + 1);
 
     // A live watch counts until its client leaves.
-    let args: serde_json::Value = serde_json::from_slice(b"{\"key\":\"\\\"a\\\"\"}").unwrap();
+    let args: serde_json::Value = serde_json::from_slice(b"{\"key\":\"a\"}").unwrap();
     let mut watch = http
         .post(format!("{base}/v1/watch"))
         .json(&serde_json::json!({"db": "db", "module": "app", "name": "get", "args": args}))
@@ -918,19 +918,14 @@ async fn metrics_say_what_each_method_cost() {
         .send()
     };
     for key in ["a", "b"] {
-        let put = call(
-            "put",
-            serde_json::json!({"key": format!("\"{key}\""), "title": key}),
-        )
-        .await
-        .unwrap();
+        let put = call("put", serde_json::json!({"key": key, "title": key}))
+            .await
+            .unwrap();
         assert_eq!(put.status(), 200);
     }
     // The same query twice: evaluated once, then answered by the cache.
     for _ in 0..2 {
-        let get = call("get", serde_json::json!({"key": "\"a\""}))
-            .await
-            .unwrap();
+        let get = call("get", serde_json::json!({"key": "a"})).await.unwrap();
         assert_eq!(get.status(), 200);
     }
     // A name no method has takes no row.

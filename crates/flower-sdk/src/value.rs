@@ -10,9 +10,8 @@
 //! Canonical JSON is byte-deterministic: object keys sort byte-lexicographically
 //! ([`BTreeMap`] order), strings use minimal JSON escaping with UTF-8 passed
 //! through, and numbers render with Rust `Display` semantics (shortest
-//! round-trip decimal expansion, no exponent notation). Hosts must treat
-//! guest-rendered key bytes as opaque or replicate `Display` exactly; native
-//! canonicalization with `ryu` differs on extreme magnitudes.
+//! round-trip decimal expansion, no exponent notation). The host uses this
+//! rendering for physical collection keys after decoding typed ABI operands.
 //!
 //! Binary encoding (normative): one tag byte, then the payload. Integers are
 //! little-endian; lengths are `u32` element or byte counts.
@@ -431,39 +430,18 @@ pub(crate) fn encode_key_call(
     extra: &[&Value],
 ) -> Result<Vec<u8>> {
     // Array header, two string headers, names, one scalar key and optional
-    // scalar arguments. Composite payloads and escaped strings grow as needed.
-    let key_size = key.as_str().map_or(9, |text| 7 + text.len());
+    // scalar arguments. Composite payloads grow as needed.
+    if collection.starts_with("$raw/") && !matches!(key, Value::String(_)) {
+        return Err(fail(codes::TYPE_MISMATCH, "raw storage keys are strings"));
+    }
+    let key_size = key.as_str().map_or(9, |text| 5 + text.len());
     let mut out =
         Vec::with_capacity(15 + module.len() + collection.len() + key_size + 9 * extra.len());
     out.push(0x05);
     push_len(&mut out, 3 + extra.len())?;
     encode_string(&mut out, module)?;
     encode_string(&mut out, collection)?;
-    if collection.starts_with("$raw/") {
-        let text = key
-            .as_str()
-            .ok_or_else(|| fail(codes::TYPE_MISMATCH, "raw storage keys are strings"))?;
-        encode_string(&mut out, text)?;
-    } else if matches!(key, Value::String(_) | Value::Null) {
-        // A string at this position is the legacy JSON-text operand. Fill its
-        // ABI length after escaping into the final buffer.
-        out.push(0x04);
-        let at = out.len();
-        out.extend_from_slice(&[0; 4]);
-        render_into(
-            &mut |part| {
-                out.extend_from_slice(part.as_bytes());
-                Ok(())
-            },
-            key,
-            &mut None,
-            0,
-        )?;
-        let size = wire_len(out.len() - at - 4)?;
-        out[at..at + 4].copy_from_slice(&size);
-    } else {
-        encode_into(&mut out, key, 1)?;
-    }
+    encode_into(&mut out, key, 1)?;
     for arg in extra {
         encode_into(&mut out, arg, 1)?;
     }
@@ -513,14 +491,10 @@ fn encode_into(out: &mut Vec<u8>, value: &Value, depth: usize) -> Result<()> {
     Ok(())
 }
 
-fn wire_len(len: usize) -> Result<[u8; 4]> {
-    u32::try_from(len)
-        .map(u32::to_le_bytes)
-        .map_err(|_| fail(codes::INVALID_VALUE, "value too large to encode"))
-}
-
 fn push_len(out: &mut Vec<u8>, len: usize) -> Result<()> {
-    out.extend_from_slice(&wire_len(len)?);
+    let count =
+        u32::try_from(len).map_err(|_| fail(codes::INVALID_VALUE, "value too large to encode"))?;
+    out.extend_from_slice(&count.to_le_bytes());
     Ok(())
 }
 

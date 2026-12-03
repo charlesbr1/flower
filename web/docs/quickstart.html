@@ -169,7 +169,7 @@ data: {"revision":4,"id":3,"value":[{"id":"eggs","title":"Buy eggs"},{"id":"brea
 event: snapshot
 data: {"revision":5,"id":4,"value":[{"id":"eggs","title":"Buy eggs"}]}</code></pre>
 
-<p>Add <code>"deltas":true</code> to the body to receive JSON Patch events instead, whenever a patch is smaller than the value:</p>
+<p>Add <code>"exact_deltas":true</code> to the body to receive JSON Patch events instead, whenever a patch is smaller than the value:</p>
 
 <pre><code class="language-sse">event: patch
 data: {"revision":4,"id":3,"base":2,"patch":[{"op":"add","path":"/0","value":{"id":"eggs","title":"Buy eggs"}}]}</code></pre>

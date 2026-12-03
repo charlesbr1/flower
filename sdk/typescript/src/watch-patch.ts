@@ -1,11 +1,68 @@
 import type { Json } from "./json.js";
-import { counter, parseWireObject } from "./protocol.js";
+import { counter, parseWireObject, watchHistory } from "./protocol.js";
 import type { WatchSnapshot } from "./watch.js";
 
 const MAX_OPERATIONS = 256;
+const MAX_VALUE_DEPTH = 128; // flower_sdk::value::MAX_VALUE_DEPTH.
 const MAX_PATH_BYTES = 16 * 1024;
 const MAX_TOTAL_PATH_BYTES = 64 * 1024;
 const utf8 = new TextEncoder();
+
+// A wire number may use exponent notation and expand to at most 25 bytes
+// in JS decimal notation. A UTF-16 code unit needs at most three UTF-8 bytes.
+// Charge the entire envelope to cheaply overestimate any increase in JSON size.
+export function patchSizeBound(wire: string): number {
+  return 32 * wire.length;
+}
+
+function quotedBytes(text: string): number {
+  let bytes = 2;
+  for (let start = 0; start < text.length; ) {
+    let end = Math.min(start + 4096, text.length);
+    // Keep a surrogate pair in the same chunk to preserve its UTF-8 encoding.
+    if (end < text.length && (text.charCodeAt(end) & 0xfc00) === 0xdc00) end--;
+    bytes += utf8.encode(JSON.stringify(text.slice(start, end))).length - 2;
+    start = end;
+  }
+  return bytes;
+}
+
+// Recount only when accumulated wire charges reach the limit. Use bounded
+// string chunks and the existing tree instead of rendering another full view.
+export function materializedBytes(value: Json, depth = 0): number {
+  if (depth > MAX_VALUE_DEPTH) throw new TypeError("Watch result exceeds Flower's value depth");
+  if (typeof value === "string") return quotedBytes(value);
+  if (value === null || typeof value !== "object") {
+    return Object.is(value, -0) ? 2 : String(value).length;
+  }
+  let bytes = 2;
+  let comma = 0;
+  if (Array.isArray(value)) {
+    for (const member of value) {
+      bytes += comma + materializedBytes(member, depth + 1);
+      comma = 1;
+    }
+  } else {
+    for (const key in value) {
+      if (!Object.hasOwn(value, key)) continue;
+      bytes += comma + quotedBytes(key) + 1 + materializedBytes(value[key] as Json, depth + 1);
+      comma = 1;
+    }
+  }
+  return bytes;
+}
+
+// A replacement can join a valid path and a valid subtree at excessive depth.
+// Inspect only the inserted JSON. Existing branches keep their depth.
+function validateDepth(value: Json, depth: number) {
+  if (depth > MAX_VALUE_DEPTH) throw new TypeError("Watch result exceeds Flower's value depth");
+  if (value !== null && typeof value === "object") {
+    for (const key in value) {
+      if (Object.hasOwn(value, key))
+        validateDepth((value as Record<string, Json>)[key] as Json, depth + 1);
+    }
+  }
+}
 
 function arrayIndex(segment: string, length: number, insert: boolean): number {
   if (insert && segment === "-") return length;
@@ -49,6 +106,15 @@ export function applyWatchPatch<T>(
   const id = counter(frame, "id");
   const revision = counter(frame, "revision");
   if (previous?.id !== base || base === id) throw new TypeError("Watch patch has no matching base");
+  if (Object.hasOwn(frame, "history")) {
+    const history = watchHistory(frame.history);
+    if (
+      history?.group !== previous.history?.group ||
+      history?.incarnation !== previous.history?.incarnation
+    ) {
+      throw new TypeError("Watch patch cannot change its base history");
+    }
+  }
   if (revision < previous.revision) throw new TypeError("Watch patch revision moved backwards");
   if (!Array.isArray(frame.patch) || frame.patch.length > MAX_OPERATIONS) {
     throw new TypeError("Invalid watch patch operation list");
@@ -76,6 +142,7 @@ export function applyWatchPatch<T>(
     }
     if (path === "") {
       if (op === "remove") throw new TypeError("Cannot remove the entire watch result");
+      validateDepth(operation.value, 0);
       value = operation.value;
       continue;
     }
@@ -86,6 +153,9 @@ export function applyWatchPatch<T>(
     }
 
     const segments = path.slice(1).split("/");
+    if (segments.length > MAX_VALUE_DEPTH)
+      throw new TypeError("Watch path exceeds Flower's value depth");
+    if (op !== "remove") validateDepth(operation.value, segments.length);
     let parent = value;
     for (const [i, token] of segments.entries()) {
       if (parent === null || typeof parent !== "object")

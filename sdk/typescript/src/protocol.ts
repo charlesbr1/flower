@@ -192,6 +192,24 @@ export function decimalCounter(value: unknown): string {
   return value;
 }
 
+export function watchHistory(
+  value: unknown,
+): { group: string; incarnation: string } | null | undefined {
+  if (value === null || value === undefined) return value;
+  const h = object(value);
+  if (
+    !Object.hasOwn(h, "group") ||
+    typeof h.group !== "string" ||
+    !h.group ||
+    !Object.hasOwn(h, "incarnation")
+  ) {
+    throw new TypeError("Watch history requires a group and an incarnation");
+  }
+  const incarnation = decimalCounter(h.incarnation);
+  if (incarnation === "0") throw new TypeError("Watch history has zero incarnation");
+  return { group: h.group, incarnation };
+}
+
 export function counter(body: WireObject, key: string): bigint {
   const value = body[key];
   if (typeof value !== "number") throw new TypeError(`Expected numeric ${key}`);

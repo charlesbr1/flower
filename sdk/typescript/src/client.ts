@@ -384,7 +384,10 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
         if (checkCredentials) currentCredentials();
         checkCredentials = true;
         signal.throwIfAborted();
-        return post("watch", `${request.payload.slice(0, -1)},"deltas":${deltas}}`, signal);
+        // Old senders ignore the exact offer and default to snapshots. Never
+        // ask them for patches which may have lost binary64 precision.
+        const offer = deltas ? '"exact_deltas":true' : '"deltas":false';
+        return post("watch", `${request.payload.slice(0, -1)},${offer}}`, signal);
       },
       request.owner,
       options,

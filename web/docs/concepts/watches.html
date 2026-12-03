@@ -19,7 +19,7 @@ data: {"revision":5,"id":4,"value":[{"id":"eggs","title":"Buy eggs"}]}</code></p
 
 <ul>
   <li>The first event is always a <code>snapshot</code> of the current value. Then each change to the result produces one event carrying the <code>revision</code> it was computed at, and an <code>id</code> naming the value.</li>
-  <li>With <code>"deltas":true</code> in the body, a change may arrive as a <code>patch</code>: an RFC 6902 JSON Patch (<code>add</code>, <code>remove</code>, <code>replace</code>) against the value whose <code>id</code> is <code>base</code>, always the last one delivered on this connection. The server chooses a patch only if the complete SSE frame is smaller. For example, an update after frame 1 in a longer list could be:
+  <li>With <code>"exact_deltas":true</code> in the body, a change may arrive as a <code>patch</code>: an RFC 6902 JSON Patch (<code>add</code>, <code>remove</code>, <code>replace</code>) against the value whose <code>id</code> is <code>base</code>, always the last one delivered on this connection. The server chooses a patch only if the complete SSE frame is smaller. For example, an update after frame 1 in a longer list could be:
 <pre><code class="language-sse">event: patch
 data: {"revision":4,"id":3,"base":1,"patch":[{"op":"add","path":"/0","value":{"id":"eggs","title":"Buy eggs"}}]}
 
@@ -44,11 +44,11 @@ data: {"revision":5,"id":4,"base":3,"patch":[{"op":"remove","path":"/1"}]}</code
 
 <h2 id="live-deltas">Live deltas</h2>
 
-<p>The browser SDK accepts <code>deltas: true</code> on <code>watch</code> and <code>watchOffline</code>. The default is full snapshots. Both modes deliver complete typed values to the application. The Rust delta client and the browser consume the same three operations. A server may send full snapshots for the entire connection.</p>
+<p>The browser SDK accepts <code>deltas: true</code> on <code>watch</code> and <code>watchOffline</code>. The default is full snapshots. Each opted-in connection offers the JSON field <code>exact_deltas</code>. Older servers ignore the offer and return full snapshots. Current servers also honor the older <code>deltas</code> request field. Both modes deliver complete typed values to the application. The Rust delta client and the browser consume the same three operations. A server may send full snapshots for the entire connection.</p>
 
-<p>The JSON envelope carries unsigned 64-bit <code>id</code>, <code>base</code> and <code>revision</code> numbers. The ID names a result on this live subscription. It may skip, and distinct results can share a database revision. A patch inherits the preceding snapshot's history. A full snapshot replaces the baseline, including its history. Each reconnect starts with a fresh authorized snapshot, marked as a reset by the browser. The browser also marks an explicit reset or a new initialized history.</p>
+<p>The JSON envelope carries unsigned 64-bit <code>id</code>, <code>base</code> and <code>revision</code> numbers. The ID names a result on this live subscription. It may skip, and distinct results can share a database revision. A patch inherits the preceding snapshot's history. The server reads the result and its database incarnation from the same authorized view. A change of incarnation starts a new baseline with a full snapshot, even at the same value or a lower revision. A full snapshot replaces the baseline, including its history. Each reconnect starts with a fresh authorized snapshot, marked as a reset by the browser. The browser also marks an explicit reset or a new initialized history.</p>
 
-<p>Object paths follow JSON Pointer, with <code>~0</code> for a tilde and <code>~1</code> for a slash. Array paths use positions in the result after preceding operations. Null, a missing member and a removed array element have distinct meanings. On a gap or invalid operation the browser discards the connection's baseline and requests a fresh snapshot. Three gaps without an intervening valid patch switch that subscription to snapshots. Cached offline views remain complete views and cannot seed a connection.</p>
+<p>Object paths follow JSON Pointer, with <code>~0</code> for a tilde and <code>~1</code> for a slash. Array paths use positions in the result after preceding operations. Null, a missing member and a removed array element have distinct meanings. On a gap or invalid operation the browser discards the connection's baseline and requests a fresh snapshot. A malformed SSE block during a negotiated stream also starts recovery. The browser bounds a patch result to 16 MiB of compact UTF-8 JSON and 128 levels. Three gaps without an intervening valid patch switch that subscription to snapshots. Cached offline views remain complete views and cannot seed a connection.</p>
 
 <p>After reauthorization the server evaluates and renders the whole query. Subscribers with equivalent authorized results can share one diff. Current limits are 4 MiB per rendered input, 16 MiB of nested-container scans, 100,000 child entries, 256 operations, 16 KiB per pointer, 64 KiB of emitted pointers and 64 KiB of serialized operations. Traversal also has a 1 MiB pointer budget and a depth limit. Exceeding a limit falls back to the full result.</p>
 
@@ -67,7 +67,7 @@ data: {"revision":5,"id":4,"base":3,"patch":[{"op":"remove","path":"/1"}]}</code
 <h2 id="limits">Limits</h2>
 
 <ul>
-  <li>Each subscriber has a 32-event queue. A subscriber that falls that far behind is dropped and its stream closes without an error event; reconnect.</li>
+  <li>Each subscriber has a 32-slot queue with room for 31 pending values and one terminal error. If the next value would fill the reserved slot, the server closes the slow subscription. Reconnecting obtains a fresh snapshot.</li>
   <li>A query that reads more than 4,096 dependencies gets a broad certificate: any change to its database wakes it. Clock and managed-key dependencies still wake the watch. If a derived dependency cannot be expanded within the limit, the watch also polls the clock and responds to managed-key changes.</li>
   <li>Each watch is an HTTP/2 stream. The Rust client opens another connection per 100 watches.</li>
   <li>A member holds at most 64 MiB of watches' arguments and credentials. Past that, a new watch is refused as an overload (503, retryable) until others end.</li>

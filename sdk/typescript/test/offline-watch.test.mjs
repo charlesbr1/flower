@@ -1133,8 +1133,11 @@ test("rotating a credential reuses the same local view and the exact serialized 
   await settled();
   assert.deepEqual(watched[1].credentials, { bearer });
   assert.deepEqual(
-    watched.map((request) => request.deltas),
-    [true, false],
+    watched.map(({ deltas, exact_deltas }) => [deltas, exact_deltas]),
+    [
+      [undefined, true],
+      [false, undefined],
+    ],
   );
   assert.equal(firstStates.at(-1)?.kind, "empty");
   assert.deepEqual(reopened.at(-1)?.snapshot.value, ["stop"]);
@@ -1162,7 +1165,8 @@ test("an opted-in offline watch persists complete views and never uses a disk ID
     db: "db",
     module: "test",
     fetch: async (_url, init) => {
-      modes.push(JSON.parse(init.body).deltas);
+      const { deltas, exact_deltas } = JSON.parse(init.body);
+      modes.push([deltas, exact_deltas]);
       return new Response(
         new ReadableStream({
           start(controller) {
@@ -1195,7 +1199,7 @@ test("an opted-in offline watch persists complete views and never uses a disk ID
   );
   await settled();
   assert.deepEqual(errors, [["invalid-response", true]]);
-  assert.deepEqual(modes, [true, true]);
+  assert.deepEqual(modes, Array(2).fill([undefined, true]));
   assert.equal(sub.latest.kind, "cached");
   assert.deepEqual(store.entry, cached);
   sources[1](

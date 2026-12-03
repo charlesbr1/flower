@@ -5,6 +5,7 @@ import { setImmediate as settled } from "node:timers/promises";
 import { createClient } from "@flower-local/browser";
 import { readEvents } from "../dist/sse.js";
 import { startWatch } from "../dist/watch.js";
+import { materializedBytes } from "../dist/watch-patch.js";
 
 const encoder = new TextEncoder();
 const headers = { "content-type": "text/event-stream; charset=utf-8" };
@@ -929,7 +930,12 @@ test("isolates live values and metadata and preserves the snapshot consumer's JS
     )}`,
   );
   source.send(patch(first + 8n, first + 3n, '[{"op":"remove","path":"/a~1b/~01/2"}]'));
-  source.send(patch(first + 10n, first + 8n, '[{"op":"replace","path":"","value":null}]'));
+  source.send(
+    patch(first + 10n, first + 8n, '[{"op":"replace","path":"","value":null}]').replace(
+      '"patch"',
+      '"history":{"group":"tasks","incarnation":"1"},"patch"',
+    ),
+  );
   await settled();
   assert.equal(values.length, 4);
   const second = values[1];
@@ -953,6 +959,11 @@ test("an invalid patch never publishes a partial value and reopens for a fresh s
     patch(first + 1n, first - 1n, "[]"),
     patch(first, first, "[]"),
     patch(first + 1n, first, "[]").replace('"revision":7', '"revision":6'),
+    patch(first + 1n, first, "[]").replace(
+      '"patch"',
+      '"history":{"group":"tasks","incarnation":"2"},"patch"',
+    ),
+    patch(first + 1n, first, "[]").replace('"patch"', '"history":null,"patch"'),
     patch(first + 1n, first, "{}"),
     patch(first + 1n, first, '[{"op":"replace","op":"add","path":"/new","value":5}]'),
     patch(first + 1n, first, `[${Array(257).fill(edited).join(",")}]`),
@@ -1017,7 +1028,8 @@ test("negotiates on each public open, resets the gap budget only on a patch and 
     module: "test",
     fetch: async (_url, init) => {
       assert.equal(new Headers(init.headers).has("last-event-id"), false);
-      modes.push(JSON.parse(init.body).deltas);
+      const { deltas, exact_deltas } = JSON.parse(init.body);
+      modes.push([deltas, exact_deltas]);
       return sources[modes.length - 1].response;
     },
   });
@@ -1044,7 +1056,7 @@ test("negotiates on each public open, resets the gap budget only on a patch and 
   sources[4].send(gap);
   sources[5].send(snapshot(1, "legacy") + gap);
   await settled();
-  assert.deepEqual(modes, [true, true, true, true, true, false]);
+  assert.deepEqual(modes, [...Array(5).fill([undefined, true]), [false, undefined]]);
   assert.deepEqual(values, [
     [1, true],
     [2, true],
@@ -1076,4 +1088,88 @@ test("a refusal retires a patched view and ignores buffered frames", async (t) =
   await settled();
   assert.deepEqual(values, [null, "visible"]);
   assert.deepEqual(errors, [["authorization", false, undefined]]);
+});
+
+function collectDeltaFrames(t, sources, select) {
+  let opens = 0;
+  const values = [],
+    errors = [];
+  const watch = startWatch(async () => sources[opens++].response, new AbortController().signal, {
+    deltas: true,
+    onSnapshot: (snapshot) => values.push(select(snapshot)),
+    onError: (error, reconnecting) => errors.push([error.message, reconnecting]),
+  });
+  t.after(() => watch.cancel());
+  return { values, errors };
+}
+
+test("a corrupt delta stream discards buffered events and reopens for an authorized snapshot", async (t) => {
+  const sources = [stream(), stream()];
+  const { values, errors } = collectDeltaFrames(t, sources, ({ value, reset }) => [value, reset]);
+  sources[0].send(identified(10, '"original"'));
+  sources[0].send(Uint8Array.of(...encoder.encode('event: patch\ndata: "'), 0xff, 34, 10, 10));
+  sources[0].send(identified(20, '"buffered"'));
+  sources[1].send(identified(1, '"fresh"'));
+  await settled();
+  assert.deepEqual(errors, [["Watch event contains invalid UTF-8", true]]);
+  assert.deepEqual(values, [
+    ["original", true],
+    ["fresh", true],
+  ]);
+  assert.equal(sources[0].canceled, true);
+});
+
+test("materialization accounting includes compact punctuation, UTF-8, escaping and signed zero", () => {
+  const view = {
+    'quoted"key': [`${"x".repeat(4095)}🌳\u0000\n`, -0, 1e20, 1.9999999999999998, true, null],
+    "🪴": { "": [] },
+  };
+  // JS stringify uses one byte for zero. Flower keeps the extra sign.
+  assert.equal(materializedBytes(view), encoder.encode(JSON.stringify(view)).length + 1);
+});
+
+test("the reconstructed view stays bounded across individually admissible patch frames", async (t) => {
+  const sources = [stream(), stream()];
+  const { values: counts, errors } = collectDeltaFrames(t, sources, ({ value }) => value.length);
+  const piece = "x".repeat(1024 * 1024);
+  const five = JSON.stringify(Array(5).fill(piece));
+  let id = 1;
+  sources[0].send(identified(id, five));
+  for (let i = 0; i < 12; i++) {
+    sources[0].send(patch(id + 1, id, JSON.stringify([{ op: "add", path: "/-", value: piece }])));
+    id++;
+  }
+  sources[1].send(identified(1, "[]"));
+  await settled();
+  assert.deepEqual(counts, [5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0]);
+  assert.deepEqual(errors, [["Patched watch result exceeds 16 MiB", true]]);
+});
+
+test("repeated replacements can exhaust wire charges while the live result remains small", async (t) => {
+  const source = stream();
+  const { values, errors } = collectDeltaFrames(t, [source], ({ id }) => id);
+  source.send(identified(1, '[""]'));
+  const piece = '💮"\u0000'.repeat(4096);
+  for (let i = 1; i <= 32; i++) {
+    source.send(patch(i + 1, i, JSON.stringify([{ op: "replace", path: "/0", value: piece + i }])));
+  }
+  await settled();
+  assert.equal(values.length, 33);
+  assert.deepEqual(errors, []);
+});
+
+test("a patch cannot join a valid pointer and a valid subtree beyond Flower's maximum depth", async (t) => {
+  const sources = [stream(), stream()];
+  const { values, errors } = collectDeltaFrames(t, sources, ({ id }) => id);
+  const baseDepth = 120;
+  const nested = (n) => `${"[".repeat(n)}0${"]".repeat(n)}`;
+  sources[0].send(identified(1, nested(baseDepth)));
+  const path = "/0".repeat(baseDepth);
+  const put = (n) => JSON.stringify([{ op: "replace", path, value: JSON.parse(nested(n)) }]);
+  sources[0].send(patch(2, 1, put(8)));
+  sources[0].send(patch(3, 2, put(9)));
+  sources[1].send(identified(4, "null"));
+  await settled();
+  assert.deepEqual(values, [1n, 2n, 4n]);
+  assert.deepEqual(errors, [["Watch result exceeds Flower's value depth", true]]);
 });

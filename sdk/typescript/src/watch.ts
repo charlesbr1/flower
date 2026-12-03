@@ -1,15 +1,16 @@
+import type { Json } from "./json.js";
 import {
   type CallError,
   counter,
-  decimalCounter,
   decodeCall,
   decodeFailure,
   invalidResponse,
   parseWireObject,
   transportError,
+  watchHistory,
 } from "./protocol.js";
-import { InvalidEventStream, readErrorText, readEvents } from "./sse.js";
-import { applyWatchPatch } from "./watch-patch.js";
+import { InvalidEventStream, MAX_EVENT_BYTES, readErrorText, readEvents } from "./sse.js";
+import { applyWatchPatch, materializedBytes, patchSizeBound } from "./watch-patch.js";
 
 export const credentialsChanged = Symbol("credentialsChanged");
 export const credentialsUnavailable = Symbol("credentialsUnavailable");
@@ -45,23 +46,7 @@ export function isWatchScopeChanged<E>(error: CallError<E>): boolean {
 function snapshot<T>(text: string, reset: boolean): WatchSnapshot<T> {
   const body = parseWireObject(text);
   if (!Object.hasOwn(body, "value")) throw new TypeError("Watch snapshot has no value");
-  let history: WatchSnapshot<T>["history"];
-  if (body.history === null) history = null;
-  else if (body.history !== undefined) {
-    const h = body.history;
-    if (
-      typeof h !== "object" ||
-      !("group" in h) ||
-      typeof h.group !== "string" ||
-      !h.group ||
-      !("incarnation" in h)
-    ) {
-      throw new TypeError("Watch history requires a group and an incarnation");
-    }
-    const incarnation = decimalCounter(h.incarnation);
-    if (incarnation === "0") throw new TypeError("Watch history has zero incarnation");
-    history = { group: h.group, incarnation };
-  }
+  const history = watchHistory(body.history);
   return {
     value: body.value as T,
     revision: counter(body, "revision"),
@@ -135,6 +120,7 @@ async function consume<T, E>(
     }
     let first = true;
     let baseline: WatchSnapshot<T> | undefined;
+    let byteBound = 0;
     let history: WatchSnapshot<T>["history"];
     for await (const frame of readEvents(response.body, signal)) {
       let update: WatchSnapshot<T>;
@@ -146,10 +132,17 @@ async function consume<T, E>(
             if (!deltas)
               return invalidResponse("Unexpected patch on a snapshot-only watch", response);
             update = applyWatchPatch(frame.data, baseline);
+            byteBound += patchSizeBound(frame.data);
+            if (byteBound > MAX_EVENT_BYTES) {
+              byteBound = materializedBytes(update.value as Json);
+              if (byteBound > MAX_EVENT_BYTES)
+                throw new TypeError("Patched watch result exceeds 16 MiB");
+            }
             break;
           case "snapshot":
           case "reset":
             update = snapshot<T>(frame.data, first || frame.type === "reset");
+            if (deltas) byteBound = Math.min(MAX_EVENT_BYTES, patchSizeBound(frame.data));
             break;
           default:
             continue; // Ignore future SSE event types.
@@ -175,7 +168,12 @@ async function consume<T, E>(
     }
     return transportError(new Error("Watch stream ended"), "unknown", response);
   } catch (cause) {
-    if (cause instanceof InvalidEventStream) return invalidResponse(cause.message, response);
+    if (cause instanceof InvalidEventStream) {
+      const error = invalidResponse(cause.message, response);
+      // A broken SSE block can hide a patch before its event type is decoded.
+      // Refusal bodies and snapshot-only streams keep their terminal semantics.
+      return deltas && response.status === 200 ? { gap: { ...error, retryable: true } } : error;
+    }
     return transportError(cause, "unknown", response);
   }
 }

@@ -677,7 +677,7 @@ let page = flower_sdk::typed::decode_page::<String, Task>(
 )?;
 ```
 
-Live pagination can skip/repeat records changed between pages. It is not snapshot pagination. Index and record updates publish atomically; phantom dependencies include insertions into empty windows and rows crossing bounds.
+Live index continuation can skip or repeat records that move between reads. Index and record updates publish atomically. Phantom dependencies include insertions into empty windows and rows crossing bounds. Declared SQL queries also have a numbered live window and an optimistic export. [SQL page contracts](#sql-pages-and-live-windows)
 
 ### Capability contexts
 
@@ -726,8 +726,11 @@ uses primary-key reads, complete secondary-index equality buckets or a bounded
 scan. Numeric equality probes both physical encodings of zero, including zeros
 in tuple keys and compound index selectors. The probes share the statement's
 ceilings. `require_index()` requires a proven indexed path on the driving
-collection. Each execution returns its full, limited result at one snapshot.
-Pagination and value-ordered index ranges remain outside this dialect.
+collection. An ordinary bounded execution returns its full, limited result at
+one snapshot. A declared single-collection SELECT invoked through
+`SqlQuery::page` may also use `LIMIT ALL` and a compatible ranked secondary
+index. The alias's existing access rules apply on every page.
+[SQL page contracts](#sql-pages-and-live-windows)
 
 A named plan can `INNER JOIN` or `LEFT JOIN` two distinct collections in the
 same module on a declared single-field String reference to the right primary
@@ -1703,9 +1706,57 @@ The body of `POST /v1/watch` includes the query fields (`db`, `module`, `name`, 
 
 The hub evaluates each distinct query once per relevant change and shares the evaluation across subscribers on the same database, module, alias, canonical arguments and executing principal. Within a history it publishes changed rendered values. Every subscriber is reauthorized before delivery. A denial ends its stream with the denial's error code. If a refresh fails, the server ends the stream with a structured error. Before the first snapshot, a failing call receives its ordinary HTTP response. Both paths preserve canonical application error details when the complete envelope fits the 2 MiB HTTP or 16 MiB SSE budget. If the details exceed that budget, the error still carries its status and structured problem. A subscriber's queue holds 31 pending values and reserves its 32nd slot for a terminal error. If a further value arrives while 31 are pending, the server closes the slow subscription. An unexposed alias returns HTTP 404 and a denial returns HTTP 403 before streaming. [Dependency certificates and watch wakes](#dependency-certificates-query-reuse-and-watch-wakes), [watch reauthorization](#watch-reauthorization).
 
-Every member serves watches: the first snapshot reads the way the query declares, and each batch of evaluating refreshes takes one fresh-read barrier (the leader's lease or a quorum round, or a follower's read fence) before it reauthorizes and evaluates. Between commits, every second, the hub also refreshes the watches whose query declares a staleness bound this member is past: a follower cut off from its leader hears no commits, so those refreshes are what end its bounded watches (with an error event, for the client to reconnect where the bound holds). A watch takes no caller staleness bound, and watches of unbounded queries keep their last snapshot until a commit that touches what they read arrives or their clock comes due. A watch reads this member's clock, never a gateway's pinned `timestamp_ms` (a pinned clock would never move a clock-reading query nor let a token expire), and the subscribing request's `x-flower-timeout-ms` bounds its first snapshot only: later refreshes and reauthorizations, its own and those of every subscriber sharing its evaluation, run without it. The hub holds each watch's arguments and credentials once, shared by every refresh, and at most 64 MiB of them across its watches (`Hub::with_max_retained_bytes`; each watch counts 512 bytes besides): a watch past that is refused as an overload (503 `overloaded`, retry in a second) until others end.
+For ordinary `/v1/watch`, every member of the serving group can open a watch. The first snapshot reads the way the query declares, and each batch of evaluating refreshes takes one fresh-read barrier (the leader's lease or a quorum round, or a follower's read fence) before it reauthorizes and evaluates. Between commits, every second, the hub also refreshes the watches whose query declares a staleness bound this member is past: a follower cut off from its leader hears no commits, so those refreshes are what end its bounded watches (with an error event, for the client to reconnect where the bound holds). A watch takes no caller staleness bound, and watches of unbounded queries keep their last snapshot until a commit that touches what they read arrives or their clock comes due. A watch reads this member's clock, never a gateway's pinned `timestamp_ms` (a pinned clock would never move a clock-reading query nor let a token expire), and the subscribing request's `x-flower-timeout-ms` bounds its first snapshot only: later refreshes and reauthorizations, its own and those of every subscriber sharing its evaluation, run without it. The hub holds each watch's arguments and credentials once, shared by every refresh, and at most 64 MiB of them across its watches (`Hub::with_max_retained_bytes`; each watch counts 512 bytes besides): a watch past that is refused as an overload (503 `overloaded`, retry in a second) until others end.
 
 Fresh reads require a quorum-backed proof and local apply on whichever member serves them; replica-local reads do not, and report their staleness instead (see [Read consistency, leases and routing](#read-consistency-leases-and-routing)). With five-plus voters, a follower hearing an isolated minority leader can understate its staleness until learning the new term. The authorization and cache contracts must retain these distinctions.
+
+### SQL pages and live windows
+
+Discovery advertises `sql_pagination`. The client sends the declared HTTP
+query alias, its arguments and credentials to the serving Raft group. Every
+page opening, navigation and refresh requires a quorum-backed read fence and
+locally applied state, including for aliases that otherwise permit replica-local
+reads. The authorizing principal, data and counters come from the same read
+view. The member releases that view before sending bytes.
+
+| API | Consistency and navigation |
+| --- | --- |
+| `POST /v1/page`, `moving` | Continue strictly after the complete ordering key, up to the remaining SQL limit, on the newest fenced view. Concurrent moves can repeat or skip a row. |
+| `POST /v1/page`, `export` | Validate the entire opening result on every page by checking the database revision, history, authorization and plan. Stage bytes privately and publish only after the final `done: true` reply. Any database commit can require a new attempt. |
+| `POST /v1/page` or `POST /v1/watch-page`, `numbered` | Resolve a one-based absolute target on the newest fenced view. Return the ordered rows, exact authorized total after the SQL limit, page count, effective number, size and previous/next flags. A zero total gives page one of zero with both flags false. |
+
+Unary success includes `history` and `revision`. A numbered SSE snapshot
+carries the window in `value`. Each patch updates the whole model from a
+verified frame ID. The displayed revision marks the read that opened or last
+visibly changed the window. Changes to an authorized total or rank can update
+it without changing any visible record directly. Reconnects and gaps start
+with a full snapshot. A contraction delivers the last effective page and
+closes the stream when the transport takes that snapshot. The SDKs reopen on
+that number. A new navigation intention retires the previous subscription.
+
+While numbered streams are active the member also checks its read authority
+about once a second, even without commits. Missing proof at registration or
+an obsolete clamped window yields retryable 503 `page_resync`. A known denial
+or failed fence discards unread frames before signaling the terminal error.
+A changed principal or declared page binding ends the stream with 503
+`watch_scope_changed` and clears the old screen. Only a member hosting the serving group can open a
+numbered watch. A nonhosting gateway can forward the unary page RPC.
+
+The complete unary reply and each numbered SSE data frame fit in 256 KiB.
+The window budget includes the largest possible snapshot envelope.
+The serving member and forwarding gateway charge unary reply buffers against
+query admission until the transport releases them. The encoded cursor fits in
+16 KiB and expires ten minutes after opening. Its authenticated scope, request
+and history are checked before reporting expiry. Inactive cursors retain their
+state at the client.
+
+HTTP and terminal SSE failures preserve their structured `problem.origin`.
+The host reports a work or output ceiling as 422 `page_budget` and an
+unprovable plan as 422 `page_unsupported`. A guest error with the same code
+remains 422 `application`, with `execution: decided`. Only the host's 409
+`cursor_restart` and 410 `cursor_expired` mean to discard and restart an
+export. Lost access returns an authorization failure and clears the old
+scope. Continuous changes can prevent a successful export. [Wire fields and recovery](crates/flower-protocol/README.md#sql-pages) · [Plan eligibility and compatibility](SQL.md#page-a-declared-select)
 
 ## Operator and artifact APIs
 
@@ -1976,7 +2027,24 @@ The member probes its directory every second: its file system must have `--stora
 
 ### Raft log, snapshots and startup recovery
 
-A member keeps two redb files, `group.redb` (the engine's ten tables) and `raft.redb` (vote, log entries, purge point, committed index, and the current snapshot's record), plus snapshot images in `snapshots/` beside them. Two files are deliberate: the files compact independently, restore and point-in-time recovery write only the group file (a fresh Raft log beside it starts a new history), and Raft appends never wait behind apply transactions on one redb write lock. Both record the storage contract they were written under when they are created (`flower_cluster::compat::storage_contract`, `state<n>-snapshot<n>-value<n>`: how entries apply and how snapshots and values encode), the group file in an eleventh table of its own (`store`, which no snapshot, move or backup carries), the Raft file in its meta table, and a restore records it in the group file it writes. A member refuses to start over a file another contract wrote, or one that holds rows but records none (a build from before files recorded theirs), naming both contracts (`incompatible_store`): it would otherwise read values, or apply logged entries again, as they were not written. There is no migration: across a bump of either version, a member starts over from a backup restored into a fresh directory. Two files still cost one fsync per write: a follower syncs each append before it answers (Raft's one fsync), the leader replicates before its own flush and defers it while its followers commit, and applies commit deferred, flushed every second (see **Deferred flushes** below). OpenRaft's storage conformance suite (`openraft::testing::Suite`, storage-v2) runs against `LogStore` plus `StateMachine` as a member opens them (`flower-cluster/tests/conformance.rs`).
+A member keeps two redb files, `group.redb` (the engine's ten tables) and `raft.redb` (vote, log entries, purge point, committed index, and the current snapshot's record), plus snapshot images in `snapshots/` beside them. Two files are deliberate: the files compact independently, restore and point-in-time recovery write only the group file (a fresh Raft log beside it starts a new history), and Raft appends never wait behind apply transactions on one redb write lock. Both record the storage contract they were written under when they are created (`flower_cluster::compat::storage_contract`, `state<n>-snapshot<n>-value<n>`: how entries apply and how snapshots and values encode), the group file in an eleventh table of its own (`store`, which no snapshot, move or backup carries), the Raft file in its meta table, and a restore records it in the group file it writes.
+
+The current file marker is `state22295-snapshot1-value8`. Before upgrading,
+stop all members. On open, `GroupStore::claim_contract` and
+`LogStore::claim_contract` allow two earlier markers,
+`state22293-snapshot1-value7` and `state22294-snapshot1-value8`. Each file
+updates its own marker atomically. The record encodings are compatible and
+the state machine can replay the older staging commands at their original
+backfill boundaries. Current peers require the same Raft compatibility
+contract. The file upgrade is one-way.
+
+A populated file with a different marker, or without any marker, returns
+`incompatible_store`. Backups, sync batches and database snapshot payloads
+must carry the supported value format. For a format-7 backup, restore with the
+matching older binary into a fresh directory, stop it, then open the resulting
+marked files with the current binary. [Storage compatibility](SQL.md#compatibility-and-deployment)
+
+Two files still cost one fsync per write: a follower syncs each append before it answers (Raft's one fsync), the leader replicates before its own flush and defers it while its followers commit, and applies commit deferred, flushed every second (see **Deferred flushes** below). OpenRaft's storage conformance suite (`openraft::testing::Suite`, storage-v2) runs against `LogStore` plus `StateMachine` as a member opens them (`flower-cluster/tests/conformance.rs`).
 
 **Deferred flushes: one fsync per write.** Without them a write paid three fsyncs in a row on its way to an answer: the leader's append (registry OpenRaft awaits it in `RaftCore::append_to_log` before replicating), a follower's, then the leader's apply into the group file. Now it pays one, a follower's (`flower-cluster/src/flush.rs`):
 

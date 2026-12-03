@@ -9,11 +9,12 @@ actions (`4d36b85`) and consolidation (`a388170`). Both main branches were
 `5d36f1dde0d599d875c77dbecb558f7f3f9554a7`. Neither the subsequent work on
 the PostgreSQL branch nor unmerged development variants are prerequisites.
 
-SQL's source of order is `flower_sql::compare` and `Evaluator::order`.
-The ordinary native index length-prefixes canonical JSON components. A shorter
-string can therefore precede a lexically smaller string. PR 17 made *equality*
-plans exact across physical encodings including decimal and signed zeros.
-Passing a native index cursor to SQL would silently invert some ORDER BY results.
+The ordinary SQL evaluator uses `flower_sql::compare` and `Evaluator::order`.
+The native index length-prefixes canonical JSON components, so a shorter
+string can precede a lexically smaller one. PR 17's equality planner accounts
+for both physical signs of numeric zero and keeps a scan for decimal keys
+whose distinct strings can compare equal. A native index cursor can therefore
+visit records in a different order from SQL ORDER BY.
 [SQL dialect and planner](../../SQL.md) · [SQL evaluator](../../crates/flower-sql/src/lib.rs)
 
 ## Represent the ordered authorized range
@@ -21,7 +22,7 @@ Passing a native index cursor to SQL would silently invert some ORDER BY results
 The vendored redb tree supports key seeks and ordered ranges. A leaf knows
 its number of entries. Branch separators do not provide the public operation
 “how many matching and visible keys precede this key?”. Walking a range to
-count it and skip its prefix costs work proportional to the range/depth.
+count it costs one visit per entry, and advancing to offset k costs k visits.
 PostgreSQL documents the analogous work required for an exact unfiltered
 COUNT. Visibility predicates can make a raw count incorrect even when it is
 cheap. [redb cursor](../../vendor/redb/src/tree_store/btree_cursor.rs) ·
@@ -41,13 +42,20 @@ paths. [Rank implementation](../../crates/flower-engine/src/storage/rank.rs) ·
 [Order statistics](https://ocw.mit.edu/courses/6-046j-design-and-analysis-of-algorithms-spring-2015/fc870caae0e6812787bb5d50ea4d5e24_MIT6_046JS15_lec09.pdf) ·
 [Ordered key-value modeling](https://apple.github.io/foundationdb/data-modeling.html)
 
-The plan must prove that partition equalities, logical sort and tie breaker
-match the counted range. The example authorizes both equality arguments in
-the guest and uses a collection whose reads require no further filtering.
-Unsupported row-dependent visibility cannot borrow the raw range count.
-Residual predicates can be checked during a bounded keyset traversal when the
-physical order still holds. Exhausting candidates or bytes fails the operation.
-[Plan matching](../../crates/flower-sql/src/pagination.rs) · [Host evaluator](../../crates/flower-engine/src/host/sql/page.rs)
+The planner selects a ready companion that admits the bound arguments and
+requested order. A numbered plan must additionally prove that the SQL predicate
+and the collection's row and partition-field read rules cover every member of
+the range. `rank_visibility` checks the rules after principal values
+are folded in. A sort field that can be hidden prevents the order proof. A
+pure row-dependent mask on another projected field is applied to each record.
+The example guest also checks both equality arguments against the caller's
+scope before running SQL. It authorizes the range independently of the
+contents of the requested page. `ReadView` compares the rendered guest result
+with the captured SQL rows. That comparison detects a change to this window
+and cannot establish what an arbitrary guest check would allow on other pages.
+[Plan matching](../../crates/flower-sql/src/pagination.rs) ·
+[Policy proof](../../crates/flower-engine/src/access.rs) ·
+[Host evaluator](../../crates/flower-engine/src/host/sql/page.rs)
 
 ### Physical order and the SQL comparator
 
@@ -76,14 +84,72 @@ For a group occupying physical ranks [L,U), reflecting physical rank r inside
 the group gives L + U − 1 − r. Lower and upper bounds also locate a deleted
 boundary between remaining keys. Reversing the sequence of groups handles
 descending sort independently of the tie breaker. Numbered selection uses
-the same ordering. A mixed-direction window needs the bounds of at most two
-partially included tie groups. The interior groups occupy one contiguous
-physical range and can be reordered within the page buffer in linear time.
-The number of root descents stays bounded as the number of distinct sort
-values inside a page grows. A declared partition equality with NULL has no matches under
-SQL three-valued logic. The differential tests compare values and occurrences
-with the ordinary SELECT on the same redb snapshot after commits, rollbacks
-and restore. [Properties and reference queries](../../crates/flower-engine/src/storage/rank/tests.rs)
+the same ordering. A mixed-direction window locates up to two edge groups
+and reflects just the portions it needs from them. The complete interior
+groups occupy one contiguous physical interval. Reordering those entries
+takes linear work in the window length and requires a bounded number of root
+descents per window, regardless of how many distinct sort values it contains.
+A declared partition equality with NULL has no matches under SQL three-valued
+logic. The differential tests compare values and occurrences with the ordinary
+SELECT on the same redb snapshot after commits, rollbacks and restore.
+[Properties and reference queries](../../crates/flower-engine/src/storage/rank/tests.rs)
+
+### Count, seek and prove the end of a page
+
+A numbered call obtains the partition's cardinality from one counted root
+read, then caps it by the global SQL LIMIT before clamping the page. It subtracts child counts to reach the first
+rank, then reads the requested window. For a same-direction sequential call,
+`RankedRead::seek` starts at the exclusive key without reading the partition
+total. An exact range can establish that more keys exist from remaining leaf
+entries or sibling subtrees. For a residual predicate the seek consumes
+candidates from the current leaf before descending again. A mixed-direction
+sequential call uses the partition count internally to locate the boundary
+and may need several ordered windows if matches are sparse. Sequential
+responses expose no total.
+
+If another match would fit within the global LIMIT, a full residual page
+requires a lookahead. The evaluator applies row visibility and the complete
+predicate to additional candidates until it finds a match or exhausts the
+physical range. The lookahead does not project the next row. Continuation
+resumes after the last delivered key, so another request can examine some of
+those candidates again. Candidate records, ordered keys, primary keys and
+index-node bytes count against their respective work and byte budgets during
+this proof. If a budget expires before the outcome is known, the call
+returns a failure without delivering the filled page. The 103-parcel fixture
+examines 86 candidates for a one-row residual page. Consuming the leaf
+reduces counted-node reads from 117 to 17 on that input.
+[Operation counts and reproduction](../../crates/flower-bench/pagination/storage.md#residual-continuation-costs)
+
+## Backfill and compatibility
+
+The active write and its counted index changes commit in the same transaction.
+A projection-only update with unchanged components emits no counted index
+patch. During staging, writes also update the structure under construction.
+Build progress is durable. The active plan needs a complete marker and an
+empty incompatible-row marker range for its companion. One historical row
+whose order cannot be encoded disables that companion across all partitions.
+Repair or delete such a row to clear its marker. Active ranked writes reject
+out-of-contract keys atomically. Partitions allow 1,024 bytes of framed
+canonical equality components. The ordered scalar and unique primary key
+together allow 512 encoded bytes.
+[Rank readiness and maintenance](../../crates/flower-engine/src/storage/rank.rs) ·
+[Key encoding](../../crates/flower-engine/src/pagination.rs)
+
+State machine `0x5717` proposes `AdvanceBounded`. Each batch resumes after the
+durable record cursor and visits at most the requested number of records, even
+if the cursor row was deleted. A zero-record advance reads staging status
+without proposing a step. Replaying a historical `Advance` reproduces the old
+inclusive read, including the extra slot it could consume after deletion.
+Admission checks for new deployments reject duplicate index names within a
+collection and NUL in index or collection names. Existing installed manifests
+and recorded commands continue to load under their original contract. All
+members must run the same state machine before resuming replication. Marked
+stores from `0x5715`/value 7 and `0x5716`/value 8 upgrade after the older
+members have stopped. The counted index uses the same value format 8 and
+snapshot format 1 as `0x5716`.
+[Staging and replay](../../crates/flower-engine/src/engine/staged.rs) ·
+[Deployment admission](../../crates/flower-engine/src/descriptors.rs) ·
+[Real-node upgrade and restore](storage-test.mjs)
 
 ## Choose a consistency contract
 
@@ -97,16 +163,21 @@ that database. Identity, access, deployment, external keys and time require
 separate treatment. The bounded mutation journal and read certificates cover
 observations made by an actual execution. A page's read set alone cannot
 validate the unvisited suffix or a changed projected field there. The current
-export uses conservative revision validation across the whole attempt. Foreign
-writes can invalidate it. [Elasticsearch pagination](https://www.elastic.co/docs/reference/elasticsearch/rest-apis/paginate-search-results) ·
+export compares the durable database revision even when that journal is
+available. A successful attempt yields every occurrence in the opening
+authorized SQL result, in order, within its global LIMIT. A foreign write in
+the database can invalidate the attempt. Continuous writes can prevent
+completion. The last validation places no guarantee on commits after its
+read. [Elasticsearch pagination](https://www.elastic.co/docs/reference/elasticsearch/rest-apis/paginate-search-results) ·
 [Kung and Robinson, optimistic concurrency control](https://www.eecs.harvard.edu/~htk/publication/1981-tods-kung-robinson.pdf)
 
 A finer certificate would need the equality partition's occupancy generation
 and changes to **every** matching projected field. An edit that leaves all
 index keys intact can change a future export page. A clock, external key,
 policy lookup, module replacement or change in cursor binding can alter the
-authorized result too. `ChangeJournal` is bounded and process-local; a restarted
-member can still prove equality at the identical durable revision. The backup
+authorized result too. `ChangeJournal` is bounded and process-local. A restarted
+member can still prove equality at the identical durable revision within the
+same database history. The backup
 exercise checks both this success and refusal across an intervening write
 followed by a journal gap. A shared per-partition generation covering payload
 updates would trade additional write contention for fewer false conflicts.
@@ -135,8 +206,15 @@ and uses per-connection frame baselines. Maintaining a complete per-view
 materialization could make some reads cheaper, but would add storage and
 write-time work for each distinct filter. Incremental maintenance here is
 confined to the reusable ordered index. Each relevant refresh reconstructs
-one window after the group read fence. History and revision in the watch
-envelope apply to the entire model, including its count and navigation state.
+one window after the group read fence. The page evaluation records a range
+dependency on the companion's partition for membership, rank and total, plus
+record dependencies for the candidates read. This covers a visible field
+edit with no index movement and an off-screen move that displaces the
+window. Hook and guest reads contribute their own dependencies. Sequential
+reads conservatively observe the whole collection as well as examined
+records. History and revision in the watch envelope apply to the entire
+model, including its count and navigation state. An unchanged model emits no
+revision-only notification.
 [Read barrier](../../crates/flower-cluster/src/node/reads.rs) · [Watch hub](../../crates/flower-server/src/watch.rs) ·
 [Flower watch contract](../../web/docs/concepts/watches.html) · [Differential dataflow](https://www.cidrdb.org/cidr2013/Papers/CIDR13_Paper111.pdf)
 
@@ -151,7 +229,6 @@ priority over an unread initial snapshot and queued page frames. Bytes already
 handed to the transport retain their original read's authorization.
 [Five-voter isolation test](../../crates/flower-server/tests/fixtures/page_follower.rs)
 
-
 On a contraction, the hub keeps the underlying subscription eligible for
 revocation until the HTTP body consumes the clamped model. At installation it
 compares the authorization proof from the opening view with changes already
@@ -161,12 +238,3 @@ enters the back/forward cache. Returning to the document opens the effective
 page again under the current credentials.
 [HTTP and watch tests](../../crates/flower-server/tests/fixtures/page_follower.rs) ·
 [Browser and SQL oracle](../../sdk/typescript/integration/pagination-node.test.mjs)
-
-Backfill commands from state machine 0x5717 resume at the smallest byte key
-strictly greater than their durable record cursor. The bound also works when
-a writer deletes that record. Older `Advance` entries retain their original
-inclusive behavior during replay, including the extra slot they could consume
-after deletion. Group and log files from 0x5715 and 0x5716 can advance their
-format marker once every old member has stopped.
-[Staging and replay](../../crates/flower-engine/src/engine/staged.rs) ·
-[Real-node upgrade and restore](storage-test.mjs)

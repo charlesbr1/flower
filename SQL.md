@@ -649,23 +649,24 @@ WHERE org = :org AND driver = :driver
 ORDER BY priority ASC, _key ASC LIMIT 10000
 ```
 
-The example checks both requested arguments against the authenticated
-courier and organization before reading this partition. For totals and navigation,
-the public method must authorize the entire requested range. A guest check
-such as `rows.iter().all(is_mine)` observes only this window and cannot establish
-access to the other matching rows. Use a check on the authenticated partition
-arguments or a collection policy and SQL predicate the engine can prove. All read fields must
-satisfy the plan's policy proof. Gaps in that proof cannot yield a raw count.
-The indexed suffix supports an ordered scalar followed by a String primary
-key. Each column independently supports ASC or DESC. A mixed-direction window
-uses rank lookups at its two edges and scans the complete interior tie groups
-once. A lone descending sort field still
-breaks ties by ascending primary key, as in ordinary SQL. Unmatched sort
-expressions or additional varying ORDER BY columns cannot use this plan.
-Physical numeric order preserves SQL
-comparisons for finite binary64 values (including tied signed zeros) and signed
-and unsigned decimal integers. NULL/missing sort values sort first in ascending
-order and last in descending order. See the [deployed example](examples/sql-pagination/guest/src/lib.rs).
+The example checks the requested organization and courier against the
+authenticated principal before evaluating SQL. The public method must authorize
+the entire requested result. A guest check such as `rows.iter().all(is_mine)`
+sees only one window and cannot establish access to other matching rows or
+their count. The engine verifies that the guest returns the captured SQL page
+unchanged, including row order and field values. Collection read rules and
+field masks still apply.
+
+Each ranked index has up to seven String or enum equality fields followed by
+one ordered field. The plan needs a required equality on each partition field.
+A NULL equality has no matches. The ordered field can be a string, enum,
+boolean, integer, finite binary64 number, `DecimalI64` or `DecimalU64`.
+Missing and NULL sort values come first in ascending order and last in
+descending order. Signed numeric zeros tie. The decoded String primary key
+breaks each tie. Both columns independently support ASC and DESC. Omitting
+the key from ORDER BY implies an ascending tie breaker, including after a
+descending sort. The supported ORDER BY list contains exactly the indexed
+sort field, optionally followed by `_key`. [Deployed example](examples/sql-pagination/guest/src/lib.rs)
 
 ### Choose the read contract
 
@@ -675,20 +676,42 @@ order and last in descending order. See the [deployed example](examples/sql-pagi
 | Numbered read or watch | Page N of the **current** authorized and globally limited result, with exact count | A live watch retains the active window and connection state |
 | Optimistic export | Every page of a successful attempt belongs to the opening result | Encrypted client continuation and a provisional client sink |
 
-A keyset seek works after the boundary row is deleted. A row already read can
-move behind the boundary and be read again. A later row that moves ahead of it
-can be missed. Open from the first page to refresh. SQL LIMIT bounds the whole
-traversal. The page size bounds each call. Named single-collection plans can use `LIMIT ALL` for
-traversals over 10,000 rows. This syntax requires a paginated invocation. A residual filter or dynamic row
-decision can require additional candidates for a sequential page. A candidate,
-work, time or byte ceiling causes an explicit failure. A partial over-budget
-window cannot be mistaken for an end-of-data marker. Joins have no counted
-page plan.
+The sequential cursor stores an exclusive position in query order and still
+works after that record is deleted. A delivered row that moves after the saved
+key can appear again. A pending row moved to or before the key can be skipped.
+The SQL LIMIT bounds the whole traversal and the page size bounds each call.
+Named single-collection plans can use `LIMIT ALL` for more than 10,000 rows.
+It requires a paginated invocation.
+
+**Numbered pages.** The planner needs proof that the bound WHERE equalities,
+collection policy and visibility of the partition fields account for every
+member of the indexed range. The sort field must preserve its indexed value.
+Conditional masks on projected fields still apply. The number of results is
+the smaller of the partition's transactional count and the SQL LIMIT.
+A rank lookup descends by subtree counts to the first requested row. A
+short last page is complete when fewer than the requested number of rows
+remain. Numbered responses require a total at most 2⁵³ − 1 so clients can
+represent all counts and page numbers exactly. A residual predicate or row
+policy lacking this whole-range proof makes exact numbered pagination
+unavailable.
+
+**Sequential pages.** If the physical order is proven, a residual WHERE or a
+row/key-dependent policy can still be evaluated candidate by candidate. For
+matching directions, the engine seeks by key without requesting a total.
+With mixed directions it uses internal counts to locate the boundary and
+fetch ordered windows. A sparse filter can require several such windows.
+After filling a residual page, the engine checks visibility and the predicate
+until it finds one more match, reaches the physical end, or exhausts a
+budget. It skips this check when the SQL LIMIT has been reached. The check
+does not project the next row or advance the returned cursor past the last
+delivered row. A final sequential page can therefore be full. A refusal to
+prove completion or continuation delivers no partial page. Joins have no
+paginated plan. [Execution costs](crates/flower-bench/pagination/storage.md#residual-continuation-costs)
 
 POST `/v1/page` accepts the ordinary call fields (`db`, `module`, HTTP alias
 `name`, `args` and credentials). Supply `mode` ("moving", "export" or
 "numbered"), `page_size` (1–256) and either an optional opaque `cursor` for a
-sequential call or a positive one-based `page` for a numbered call. Each
+sequential call or a one-based `page` up to 2⁵³ − 1 for a numbered call. Each
 successful page includes `history`, `revision` and `rows`. Sequential replies
 include `done` and `cursor`. Only the final successful export response validates
 publication. An HTTP failure carries no page. A trusted operator can request
@@ -705,7 +728,10 @@ whole baseline, including `total`, `page_count`, `page`, `page_size`,
 `has_previous`, `has_next` and ordered rows. On a missing base or reconnect the
 receiver opens a fresh subscription for a full window. The displayed revision
 identifies the read that last established or visibly changed this model.
-Unrelated commits do not emit revision-only events. Each subscriber presents
+The watch tracks membership and order across the indexed partition and
+observes the records read for the window. An off-screen move or count change
+can replace the window even when none of its earlier rows were edited.
+Unchanged models produce no revision-only events. Each subscriber presents
 its own credentials again before delivery, including when a shared evaluation
 serves several subscribers. Clock and key-catalog changes can end a stream
 between business writes. A known refusal discards the initial snapshot and
@@ -733,9 +759,12 @@ persistent offline page cache in this API.
 
 ### Export validation and resource limits
 
-Each export page reauthorizes the principal, pins a view, checks the opening
-history/revision and proves its plan matches. An unchanged database revision
-covers inserts, deletes, payload edits and key moves anywhere in the result.
+A successful export contains every occurrence of the authorized, ordered SQL
+result at the opening read, through its global LIMIT. Every page, including a
+replay or the final page, uses a short pinned view to reauthorize the caller,
+check the opening history and revision, and verify the bound plan. Equal
+revision covers inserts, deletes, projected field edits, policy data and key
+moves throughout the database, including rows on either side of the cursor.
 The authorization hook runs afresh on the same view. An explicit guest
 `clock()` or `now()` read in the hook, wrapper or projection precludes a
 successful export, even when the guest declares its next change. This also
@@ -748,11 +777,13 @@ dependencies. They re-evaluate derived inputs in the short page read and
 treat every guest clock read as time-dependent. Ordinary queries and
 watches keep their existing declared-transition contract.
 
-An unrelated commit can cause `cursor_restart`. Repeated writes can prevent
-completion indefinitely. Success
-only covers the instant at which the last page validated. Neither request keeps
-a pinned transaction, result copy or dedicated export history between calls.
-Streams release the read before network delivery.
+Any intervening commit advancing the database revision requires a new
+attempt, even if it touched only another partition. Export does not use a
+journal interval to accept changed revisions. Repeated writes can prevent
+completion indefinitely. Success establishes equivalence at the final
+validation instant. Writes after that instant can change the live result.
+Neither sequential mode keeps a read transaction, result copy or dedicated
+export history between calls. The node releases the read before network delivery.
 
 The AEAD continuation binds its original 10-minute lifetime, principal scope,
 history, request, arguments, order/index and deployment generation, remaining
@@ -762,7 +793,11 @@ process. Configure the same 32-byte binary secret with
 After verifying the principal scope, expiry returns `cursor_expired`. A changed history or incompatible plan
 requires a new attempt. Revocation returns an authorization failure and a
 different authorized principal cannot reuse the old scope. Data and totals
-are private to the reauthorized call. The wire caps a complete page at 256 KiB
+are private to the reauthorized call. The engine applies the declared candidate,
+byte and expression-work budgets and the invocation's fuel and deadline.
+Page evaluation caps its byte budget at 8 MiB, including counted index nodes
+and candidate records read even during lookahead. A request exceeding a budget
+fails as a whole. The wire caps a complete page at 256 KiB
 and the encoded cursor at 16 KiB. Live numbered pages reserve room for the
 largest snapshot envelope within the frame limit. Reduce page size after a size refusal.
 A single oversized row needs a smaller projection. The serving member and
@@ -784,13 +819,21 @@ one. Bound attempts and back off with cancellation. [Rust and browser usage](exa
 ## Compatibility and deployment
 
 Read plans use host operation 35, scoped endpoints use operation 36 and bounded
-writes use operation `0x57`. All members require state machine `0x5717`, Raft
-wire 8 and value format 8. The engine requires correctly rounded binary64
-decoding in both standalone and workspace builds. Backups and recovery bases
-for ranked entries identify format 8. Marked local stores from 0x5715/format 7 and 0x5716/format 8 upgrade on open.
-Replicated backfill steps recorded by those versions replay at their original boundaries. Stop old members before upgrading. Restore an older backup with its matching binary
-before opening the resulting store on the new version.
-Opening the upgraded store in an old member is unsupported.
+writes use operation `0x57`. All serving group members require state machine
+`0x5717`, Raft wire 8, snapshot format 1 and value format 8. The engine requires
+correctly rounded binary64 decoding in both standalone and workspace builds.
+Stop every old member before upgrading. Marked local stores from
+`0x5715`/format 7 and `0x5716`/format 8 upgrade on open. Format 8 retains the
+counted index representation introduced in `0x5716`. To recover a format 7
+backup, restore it with its matching binary, then open the resulting store
+with the new version. Opening an upgraded store with an old member is
+unsupported.
+
+New deployments reject duplicate index names within a collection and NUL in
+a collection or index name. Existing durable manifests and log entries keep
+their replay semantics. Newly proposed build steps process at most the
+requested record count, even if the record at the saved cursor was deleted.
+[Staging and replay](examples/sql-pagination/ARCHITECTURE.md#backfill-and-compatibility)
 
 Schema redeployment within this format keeps existing keys and rows. Physical
 identity depends on the typed value across deployments. A new write must

@@ -61,52 +61,92 @@ of the server response after the body is dropped. It supports HTTP/1.1 and h2c.
 
 ## SQL pages
 
-Discovery advertises `sql_pagination`. `POST /v1/page` accepts a
-`SqlPageRequest` and returns a `SqlPageReply`. The usual query alias,
-arguments and caller credentials reach the authorization hook. Modes
-`moving` and `export` take a `page_size` from 1 through 256 and an optional
-opaque `cursor`. Retry a lost response by sending the same request and cursor.
-Only an export response with `done: true` validates the complete attempt.
-Export authorization and the query must prove their time dependencies. Reading
-the guest clock, including through an authorization hook, refuses export even
-when the guest declares its next change for watches. A business failure named
-`cursor_restart` or `cursor_expired` keeps its application origin and HTTP 422.
+Discovery advertises `sql_pagination`. Both page endpoints accept `db`,
+`module`, the HTTP query alias `name`, `args` and the usual credentials.
+The alias opts in by calling `SqlQuery::page`. Each read first proves that the
+member has applied the serving group's read fence, then authorizes and reads
+the page in one short-lived view. An uninitialized database history cannot
+serve a page. The wire schemas are `SqlPageRequest`, `SqlPageWatchRequest`,
+`SqlPageReply` and `SqlWindow`. [Version 1 schema](schema/v1.schema.json)
 
+| Request | Position | Successful response |
+| --- | --- | --- |
+| `POST /v1/page`, `mode: "moving"` | Omit `cursor` to open, then pass the returned token to read strictly after the previous total key. | Ordered `rows`, `history`, `revision`, `done` and `cursor`. Rows that move between reads may repeat or be missed. |
+| `POST /v1/page`, `mode: "export"` | Use a separate cursor for each attempt. | The same fields. Only `done: true` with `cursor: null` validates the complete attempt against its opening result. |
+| `POST /v1/page`, `mode: "numbered"` | Send a one-based `page` from 1 through 9007199254740991. | `rows`, `total`, `page_count`, effective `page`, `page_size`, `has_previous`, `has_next`, `history` and `revision`. |
+| `POST /v1/watch-page`, `mode: "numbered"` | Send the target `page`, `page_size` and the watch options. | An SSE snapshot with the entire numbered window in `value`, followed by authorized changes. |
 
-Mode `numbered` additionally requires a one-based `page`. Row data,
-navigation metadata, database revision and history come from a single
-authority-fenced read. An empty result has page 1, zero pages and both buttons
-disabled. `POST /v1/watch-page` accepts a `SqlPageWatchRequest`. Its standard
-Flower snapshot and patch envelopes carry `SqlWindow` as the value. The
-envelope supplies the identity of the last visible change. Opening and
-reconnecting always return a full window and the revision at which it was read.
-If the requested number contracts, the stream delivers the effective page and
-closes. Reopen using that number to retain it through subsequent growth.
+Every request needs a `page_size` from 1 through 256. The total counts the
+authorized result after its global SQL limit. An empty window has `rows: []`,
+`total: 0`, `page_count: 0`, `page: 1` and both navigation flags false.
+`history` identifies the serving group and database incarnation. Revisions and
+watch frame IDs are unsigned 64-bit JSON integers. The incarnation is a
+decimal string.
 
-The response budget is 256 KiB. An oversized exact page or exhausted work
-budget returns `page_budget` (422). An unsupported plan returns
-`page_unsupported` (422). Missing proof or an incompatible continuation
-returns `cursor_restart` (409), expiry returns `cursor_expired` (410), and a
-different principal returns `cursor_scope` (403). The module's normal
-authorization errors also apply. Initializing history, failed read fences and
-network loss require synchronization. A watch connects directly to a member
-hosting the serving group. The bounded peer RPC carries unary page calls. A
-non-hosting member answers a watch with `page_group_unavailable` (503). Completed unary page bodies remain charged against query admission bytes until
-the HTTP transport releases them, including at a forwarding gateway. Exhausted
-capacity returns a retryable overload. For active numbered watches the host
-checks group authority with a shared read barrier on the one-second sweep.
-When loss of access or authority is known, the stream discards unread frames
-in its application queue and sends the terminal status first. Network bytes
-already sent were authorized on their read view.
+**Numbered watches.** The SDKs request `watch_envelope: 2` and `deltas: true`.
+Apply a patch atomically to the window whose frame `id` matches its `base`.
+A missing base requires a new subscription and a full snapshot. The displayed
+revision identifies the read that opened or visibly changed the window. An
+off-screen change to the authorized total can produce a frame with identical
+rows. Unrelated commits can advance the database revision silently.
 
-A sealed continuation expires ten
-minutes after opening. By default it is specific to the serving process.
-Configure the same dedicated 32-byte random key on compatible members with
-`--sql-cursor-key-file FILE` or `FLOWER_SQL_CURSOR_KEY_FILE` for retries across
-members and restarts. Replacing it retires all continuations sealed under it.
+Keep the displayed number on a reorder. On contraction the server sends the
+last effective page as a full snapshot and closes the stream at handoff.
+Reopen on that effective number to retain it through later growth. A navigation
+gesture sends the absolute target from the displayed window. The SDKs retire
+previous navigation intentions and restart at page one on a size change.
 
-For execution measurements an admin-authenticated request to `/v1/page` can
-send `x-flower-page-explain: 1`. Its `diagnostics` reports `plan`,
-`exact_numbered`, `candidates_examined`, `nodes_read` and `node_bytes_read`.
-Ordinary responses and watch frames contain only authorized application data
-and the navigation model.
+Every delivery uses a fresh access decision for its subscriber. A revoked
+session, a principal change or a failed authority fence can end an idle stream.
+The hub checks authority about once a second while page streams are open.
+A terminal refusal takes precedence over frames still queued in the process,
+including a pending initial or clamped snapshot. Bytes handed to the transport
+were authorized on the view that produced them.
+
+**Exports.** Each page, including the final one, rechecks the opening revision,
+history, deployed plan and current authorization. An unrelated database commit
+can require a new attempt. Guest clock reads, reads of stored derived values
+and dependencies without a stable proof can prevent export. Replay a lost
+response from the same input and staging offset. Publish only after a validated
+end, discard an invalidated attempt before starting again, and bound retries.
+Continuous writes may prevent completion. A successful export describes
+the ordered result at opening and makes no promise beyond final validation.
+
+**Failures.** Before streaming, the status is the HTTP status. After streaming
+starts, an SSE `error` carries the status in `problem.status`. Use the explicit
+`problem.origin`, `code`, `execution` and `retryable` fields to choose recovery.
+
+| Status and origin | Code or condition | Client action |
+| --- | --- | --- |
+| 422, `host` | `page_budget` or `page_unsupported` | Reduce the work or projection for a budget refusal. Select an admissible plan or mode when the requested guarantee cannot be proved. The error carries no partial page. |
+| 409 or 410, `host` | `cursor_restart` (409) or `cursor_expired` (410) | Discard the provisional export and restart within the retry budget. |
+| 401 or 403, `authorization` | Access refused, including `cursor_scope` (403) for another principal | Clear the screen and discard the attempt. |
+| 503, `host` | `page_resync` | Reopen for a fresh snapshot. The opening access proof may already have expired or a pending clamped window may have changed before delivery. |
+| 503, `host` | `watch_scope_changed` | Clear the old screen. Open a new subscription with the current principal and deployed page plan. |
+| 503, `host` | `page_group_unavailable`, `page_history_unavailable` or a failed read fence | Show a synchronizing or offline state. Connect a watch to a member hosting the serving group. The bounded peer RPC supports unary page requests. |
+| 422, `application` | Guest business failure, including a code such as `overloaded` or `cursor_restart` | Return the decided business error and its bounded details. |
+
+**Wire limits.** The complete unary reply and each numbered SSE data frame
+fit in 256 KiB. Live windows reserve space for the largest snapshot envelope.
+A full delivery queue ends the slow subscription and requires a fresh snapshot.
+The serving member and a forwarding gateway retain the unary reply's admission
+charge until the transport releases the buffer. At capacity, admission can
+return retryable 503 `overloaded`.
+
+An authenticated, encrypted cursor fits in 16 KiB and expires ten minutes
+after the attempt opened. A correct token's principal scope, request and
+history are checked before its expiry is reported. The binding includes mode,
+page size, plan and index generation, remaining limit and exclusive position.
+The default key belongs to one serving process. Configure the same dedicated
+32-byte binary key with `--sql-cursor-key-file FILE` or
+`FLOWER_SQL_CURSOR_KEY_FILE` for retries across compatible members and
+restarts. Rotating the key requires new traversals.
+
+Admin-authenticated unary requests may set `x-flower-page-explain: 1`.
+The optional `diagnostics` object reports `plan`, `exact_numbered`,
+`candidates_examined`, `nodes_read` and `node_bytes_read`. Ordinary tenant
+responses omit these counters.
+
+The HTTP capability uses protocol version 1. Ranked indexes require Raft wire
+8, state machine `0x5717` and value format 8. The local store upgrade and backup
+restore sequence is documented in [SQL compatibility](../../SQL.md#compatibility-and-deployment).

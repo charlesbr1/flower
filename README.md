@@ -16,6 +16,12 @@ Mutations can execute a deployment-bound indexed UPDATE or DELETE with a
 See [SQL semantics and limits](SQL.md) and the
 [read example](examples/sql-queries/src/lib.rs) and [task mutations](web/docs/examples/snippets/src/collections.rs).
 
+Declared SQL queries with an indexed total order support moving cursors, live
+numbered pages with exact authorized totals, and streaming exports validated
+against their opening result. The dispatch and inventory examples exercise all
+three APIs on a real node. [Run both examples](examples/sql-pagination/README.md)
+· [Pagination contract](SQL.md#page-a-declared-select)
+
 A deployment with multiple Raft groups can recover from a named point, an
 exact position between full backups, or the latest certified cut after losing
 all source members. Enable `serve --multi-group-recovery` on the source

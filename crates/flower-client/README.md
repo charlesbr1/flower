@@ -284,10 +284,33 @@ Validation includes the default remote-only build and
 
 ## Declared SQL pages
 
-Call `client.sql_pages::<Row>(db, module, name, &args)?` with a serde-deserializable projection. Use `with_credentials(value)` for JSON guest credentials. The normal transport also supports bearer authentication. The query object serializes its arguments once, retaining exact numeric literals. Each operation captures its bearer. The SDK checks its provider again before each retry, after reconnect delays, on watch heartbeats and before delivering a value or refusal.
+`sql_pages::<Row>` binds a declared query, its serialized arguments and its serde row type. With the dispatch example running, these calls use the JSON credential printed for Alice. The normal transport also supports bearer authentication.
 
-- `after(CursorMode::Moving, size, cursor, options)` walks forward from an opaque total key. Concurrent moves can produce skips or repeats.
-- `numbered(size, target, options)` reads rows and exact navigation metadata in one request. `watch(size, target, options)` returns a pull-driven `PageWatch`. Poll `next()` while connected. The complete model is available only in `PageState::Live`. Replace old display contents on the other states, including `Offline` and `Denied`. A gesture calls `go_to` with its screen's absolute target. `resize` reopens page one. Drop or cancel the handle when changing accounts, filters or query definitions.
-- `after(CursorMode::Export, size, cursor, options)` reads one provisional page. `done` on the final successful read certifies the ordered result. `export` coordinates a recoverable `ExportSink`, a cancellation token and bounded restarts. A page read may be replayed after losing its response. A success is valid at its final validation instant. Continuous relevant changes can exhaust all attempts. Inspect `FlowerError::code()` for `cursor_expired`, `cursor_restart` or `cursor_scope`.
+```rust
+use flower_client::{FlowerClient, RequestOptions, pagination::CursorMode};
+use serde_json::{Value, json};
+
+let client = FlowerClient::builder(std::env::var("FLOWER_ENDPOINT")?).build()?;
+let credential = serde_json::from_str(&std::env::var("FLOWER_CREDENTIALS")?)?;
+let args = json!({"org": "north", "driver": "Alice"});
+let route = client.sql_pages::<Value>("dispatch", "parcels", "route", &args)?
+    .with_credentials(credential);
+let options = RequestOptions::default();
+let first = route.after(CursorMode::Moving, 25, None, &options).await?;
+if let Some(cursor) = first.cursor.as_deref() {
+    let next = route.after(CursorMode::Moving, 25, Some(cursor), &options).await?;
+    println!("{} more rows", next.rows.len());
+}
+let current = route.numbered(25, 9, &options).await?;
+println!("Page {} of {}", current.window.page, current.window.page_count);
+```
+
+A moving cursor seeks past the previous total key. A row can move across that key between calls and be skipped or repeated. `numbered` resolves an absolute page from a single current read.
+
+For a live screen, create `let mut screen = route.watch(25, 9, WatchOptions::default())?` using `flower_client::watch::WatchOptions`, then poll `screen.next().await`. Replace the entire model on each `PageState::Live(page)`. `page.window` contains ordered rows, the authorized total and the navigation controls. `page.version` identifies the history and the read that last established or visibly changed that model. A commit outside the visible result can leave the displayed revision unchanged. For Next, call `screen.go_to(page.window.page + 1)?` when the displayed `has_next` is true. A contraction from page 9 to 8 keeps the screen on 8 when the total later grows. `screen.resize(size)?` returns to page 1.
+
+Clear rows, totals and controls on `Synchronizing`, `Offline`, `Denied`, `Failed` or `Closed`. A host `503 page_resync`, at open or in a terminal stream frame, yields `Offline`. Keep polling the same handle so it can back off, reopen and return a complete authorized window. `Denied`, `Failed` and `Closed` end the watch. Drop the handle when changing accounts, filters or ordering. For a dynamic bearer provider, the SDK also checks the captured identity before each retry, after reconnect delays, on heartbeats and before delivering a value or refusal.
+
+`route.export(25, 4, &cancel, &mut sink).await?` streams private attempts to an `ExportSink` and returns the validated `PageVersion`. For manual staging, `after(CursorMode::Export, ...)` returns provisional rows until the final successful `done`. Replaying the same input continuation after a lost response rereads that page. A host `cursor_restart` or `cursor_expired` requires a fresh attempt. Inspect `FlowerError::code()` and `FlowerError::is_auth()` when handling a refusal. A scope denial ends the operation and invalidates its provisional output. Continuous relevant changes can exhaust the attempt limit. [Read contracts and validation rules](../../SQL.md#choose-the-read-contract)
 
 The [inventory example](examples/inventory_export.rs) writes NDJSON into a private sibling directory, syncs the bytes, and then atomically replaces a checkpoint containing the confirmed length, a request/identity fingerprint and the next opaque cursor. Restarting with identical inputs truncates any unconfirmed suffix before replay. A shorter staged file or incompatible fingerprint stops recovery. A process lock serializes writers to a given output. After final validation `ExportSink::prepare_publish` retires the checkpoint. The SDK rechecks ownership and cancellation before `publish` creates a hard link at a new destination. A crash between sealing and linking starts a fresh private attempt. A crash after publication leaves a complete destination. Choose a private local output directory on one filesystem. Unix also syncs directories for rename durability. The sibling directory and lock file can remain after a successful export.

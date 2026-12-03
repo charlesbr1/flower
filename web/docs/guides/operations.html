@@ -131,11 +131,13 @@ cargo flower membership \
 
 <pre><code class="language-console">compatibility=wire8-state22294-snapshot1-value8-wasmtime-49.0.0 build=0.0.20261105</code></pre>
 
-<p>Ranked SQL requires <code>value8</code> on every member. Stop the old members before upgrading. Marked local stores from 0x5715/format 7 and 0x5716/format 8 upgrade when opened. Restore older backups with their matching binary before upgrading the local files.</p>
+<p>Ranked SQL requires state machine <code>0x5717</code>, Raft wire 8 and value format 8 on every member. Stop the old members before upgrading. Marked local group and log files from <code>0x5715</code>/format 7 and <code>0x5716</code>/format 8 upgrade when opened. An interrupted staged index resumes from its durable cursor. Historical Raft backfill entries replay using their original boundaries. Restore older backups with their matching binary before upgrading the local files.</p>
+
+<p>Set <code>--sql-cursor-key-file</code> or <code>FLOWER_SQL_CURSOR_KEY_FILE</code> to the same secret on members that must accept each other’s active continuations. Use exactly 32 raw bytes and restrict access to the file. With the default process-local key, a restart requires a fresh traversal. Restoring a database changes its history even if the key is unchanged.</p>
 
 <ul>
   <li><strong>Same contract, new build</strong> (a bugfix release): roll the cluster one member at a time — move leadership away, stop the member, start the new binary on the same directory, wait for it to be ready. Members of one contract join each other whatever their build.</li>
-  <li><strong>Another contract</strong>: members of different contracts refuse each other's connections, and a member refuses at start to open files another contract wrote (<code>incompatible_store</code>, naming both contracts). There is no in-place upgrade across a contract change: when the backup value format is compatible, take a backup with the old build, stop every member, and <a href="backups.html#restore">restore</a> it with the new build into fresh directories.</li>
+  <li><strong>Other incompatible contracts.</strong> Outside the two supported marker upgrades above, members refuse incompatible files (<code>incompatible_store</code>) and peers refuse mismatched contracts. When the backup value format is compatible, take a backup with the old build, stop every member, and <a href="backups.html#restore">restore</a> it with the new build into fresh directories.</li>
 </ul>
 
 <p>Read the release notes for a contract change before upgrading, and keep the old binary until the new cluster serves. For a multi-group deployment, verify an explicitly coordinated point against the destination software before retiring the source. When the source release lacks coordinated capture, its separate group backups cannot prove a common transaction cut. See <a href="recovery-contract.html">archive compatibility and rollout</a>.</p>

@@ -12,8 +12,9 @@ npm run build --prefix sdk/typescript
 node examples/sql-pagination/serve.mjs
 ```
 
-Open the printed loopback address in two tabs. Enter Alice's or Karim's name,
-organization `north` and the corresponding short-lived demo database credential.
+Open the printed loopback address in two tabs. Submit the route form as `Alice`
+in one tab and `Karim` in the other, using organization `north`, page size `25`
+and the corresponding credential printed by the dispatch terminal.
 Each page request authenticates the courier and checks the requested organization
 and driver against the authenticated account. The terminal holds the dispatcher
 credential. It accepts the following commands while both tabs are open.
@@ -28,8 +29,18 @@ credential. It accepts the following commands while both tabs are open.
 | Type `revoke` | Access lost, rows and totals cleared | Same parcel |
 
 Select another page directly, use the four navigation buttons, or change page
-size to restart at page one. The browser shows synchronization, disconnection
-and access loss. Type `quit` to stop the demo and release its temporary database.
+size to restart at page one. After `insert`, Alice stays on 8 of 9 until she
+navigates again. A live revision dates the rows and controls on screen. Silent
+commits leave that label unchanged. The screen clears its rows and counters
+while reconnecting or after access loss. A retryable `page_resync` opens a
+fresh watch automatically. Type `quit` to release the temporary database.
+
+Navigate away and press Back in a browser that admits the document to its
+back/forward cache. On `pagehide` the example closes the connection and clears
+the screen. On a persisted `pageshow` it reopens the saved page only if the
+organization, driver, credential and size still match the form. It waits for a
+new authorized model, including any reassignment made while away. A full reload
+starts with the route form. [Browser lifecycle handlers](dispatch.ts)
 
 ## Stream an export
 
@@ -37,20 +48,22 @@ and access loss. Type `quit` to stop the demo and release its temporary database
 node examples/sql-pagination/export.mjs inventory.ndjson
 ```
 
-This command seeds a fresh Flower member and runs the native exporter. Use a
-new destination in a private directory on a filesystem that supports hard links,
+This command seeds a fresh Flower member, exports Alice’s 201 rows in
+`(priority, id)` order, and stops the member. Use a new destination in a private directory on a filesystem that supports hard links,
 file locking and atomic rename. The example writes one JSON row per line,
 syncs staged bytes before recording a continuation and publishes only after
-the final response validates the attempt. To resume after a process crash,
-run the native exporter against the **same running member** with the same
-destination, arguments and credential. The dispatch terminal prints a scoped
-credential and endpoint suitable for this purpose.
+the final response validates the attempt.
+
+For a recoverable export, keep the dispatch terminal running. In a second
+shell copy its printed `export FLOWER_ENDPOINT=... FLOWER_CREDENTIALS=...`
+line. The credential environment variable contains a JSON string. Start with
+a fresh destination. After an interruption, repeat the same command against
+the same running member, using the same destination, arguments and credential.
 
 ```sh
 export FLOWER_DB=dispatch FLOWER_MODULE=parcels FLOWER_QUERY=route
 export FLOWER_ARGS='{"org":"north","driver":"Alice"}' FLOWER_PAGE_SIZE=25
-# Set FLOWER_ENDPOINT and FLOWER_CREDENTIALS from the running demo.
-cargo run --locked --release -p flower-client --example inventory_export -- inventory.ndjson
+cargo run --locked --release -p flower-client --example inventory_export -- resumable-inventory.ndjson
 ```
 
 A successful attempt contains exactly the ordered rows visible at its opening.
@@ -75,9 +88,13 @@ and [release measurements](../../crates/flower-bench/pagination/README.md).
 
 Run these after the builds in this guide. `FLOWER_TEST_CLI` may point to a
 release binary outside the current target directory. `FLOWER_TEST_EXPORTER` can point to the native
-export binary when running debug builds.
+export binary when running debug builds. The browser integration needs Chrome
+or Chromium. Set `CHROME_BIN` to an installed executable, or run the pinned
+downloader from the repository root before starting the test.
 
 ```sh
+# Skip this download when CHROME_BIN points to a local browser.
+node sdk/typescript/node_modules/playwright-core/cli.js install chromium
 cargo build --release --locked -p flower-client --example inventory_export
 node --test sdk/typescript/integration/pagination-node.test.mjs
 node examples/sql-pagination/native-test.mjs

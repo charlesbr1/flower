@@ -6,15 +6,17 @@ Every cell runs 80 commits. Each commit changes one projected 8 KiB label on pag
 
 | Connected screens | Paused | Shared refresh evaluations | Writes/s | Writer p50 / p95 / p99, ms | Server CPU, ms | Sampled peak server RSS, KiB | All screens current after resume, ms |
 | --- | ---: | ---: | ---: | --- | ---: | ---: | ---: |
-| None | 0 | 0 | 120.29 | 7.54 / 9.38 / 25.79 | 130 | 134,768 | — |
-| Alice page 1 | 1 | 14 | 126.46 | 7.15 / 9.30 / 20.70 | 140 | 136,608 | 259.50 |
-| Karim page 1 | 1 | 14 | 98.32 | 9.10 / 11.70 / 20.95 | 240 | 145,024 | 256.64 |
-| Four Alice page 1 | 3 | 80 | 116.49 | 7.88 / 9.80 / 20.89 | 290 | 145,392 | 260.45 |
-| Alice and Karim pages 1 and 2 | 2 | 188 | 103.02 | 8.91 / 12.06 / 18.95 | 360 | 147,184 | 257.77 |
+| None | 0 | 0 | 107.01 | 7.90 / 14.79 / 36.03 | 110 | 138,576 | — |
+| Alice page 1 | 1 | 14 | 131.65 | 7.09 / 8.79 / 14.00 | 110 | 137,168 | 257.05 |
+| Karim page 1 | 1 | 14 | 147.31 | 6.11 / 8.19 / 12.68 | 90 | 137,312 | 254.27 |
+| Four Alice page 1 | 3 | 80 | 128.96 | 7.04 / 11.55 / 16.18 | 130 | 137,168 | 255.07 |
+| Alice and Karim pages 1 and 2 | 2 | 188 | 133.93 | 7.04 / 8.73 / 13.06 | 200 | 136,320 | 254.91 |
 
-Every paused screen processed zero updates during the pause. It subsequently received 14 whole SDK models including one full reconnect snapshot, with about 118 kB of SSE payload in total. Fast screens received 80 models and about 665 kB each, without reconnecting. Identical windows shared refresh work while each connection independently applied its own delivery and flow-control limits.
+Every paused screen processed zero updates during the pause. Across the run each received 12 complete SDK models. Paused readers opened 2 HTTP/2 sessions per screen, including their initial connection, and resynchronized from full snapshots after reconnecting. SSE payload ranged from 101,276 to 101,334 bytes per paused reader. Each fast reader applied 80 models on its original connection. Identical windows shared refresh work while each connection independently applied its delivery and flow-control limits.
 
-The page watch channel reserves one of its three slots for terminal delivery. Transport buffers can already contain earlier valid frames when that queue fills. The SDK transport sampled its own Node stream's buffered response bytes and the node's process RSS every eighth commit. The largest observed stream buffer was 74,532 bytes. HTTP framing, kernel buffers and socket memory are outside that measurement. Whole-process RSS includes the database, runtime and allocator. The peak RSS values and throughput represent one local run per cell and include system scheduling noise. This experiment measures the SDK applying data after a network stall. The separate browser benchmark records animation-frame delivery.
+A page watch has a bounded data queue and a separate, priority terminal signal. When a subscriber falls behind, the server signals overload. On the next poll the delivery stream discards queued snapshots and patches and yields the terminal signal first. Revocation and loss of authority take the same priority path. Bytes already accepted by HTTP/2 or the network can still reach the SDK. After overload, the SDK reconnects, reauthorizes and restores the current window from a full snapshot. A terminal access denial clears the view.
+
+The SDK transport sampled its Node stream's buffered response bytes and process RSS every eighth commit. The largest observed stream buffer was 74,532 bytes. Kernel and socket buffers are outside this measurement. Whole-process RSS includes the database, runtime and allocator. Each cell has one node run on a shared host. Resume time includes the SDK's reconnect delay and transport recovery.
 
 Build the CLI in release mode and build the TypeScript SDK, then run from the repository root.
 
@@ -31,4 +33,4 @@ FLOWER_BENCH_OUT=crates/flower-bench/pagination/results/slow-watch.json \
 
 The companion browser benchmark waits for the changed first-row label in each displayed window. The example marks the newly rendered label cell with an `elementtiming` identifier containing its database revision. Chromium reports the visible text's paint and compositor presentation timestamps through a `PerformanceObserver`. The harness checks the intersection rectangle, matches the revision and adds the browser's time origin. Callback entry and the first animation frame have separate metrics. A missing or unsupported timing entry increments the difference between expected and observed sample counts. The presentation timestamp is the browser's report from headless rendering on this host. [Element Timing draft](https://w3c.github.io/element-timing/)
 
-Chromium 158 reported paint and presentation for 270 of 270 expected text replacements. One active screen had commit-to-presentation p50/p95/p99 of 9.605/13.391/13.599 ms. Four identical screens measured 10.150/22.686/23.772 ms. Four distinct pages measured 11.009/20.859/24.511 ms. [Browser measurements](results/live.json)
+Chromium 158.0.8127.89 reported 270 paint and 270 presentation entries for 270 expected text updates. One screen measured commit-to-presentation p50/p95/p99 of 10.211 / 13.292 / 13.375 ms. Four identical screens measured commit-to-presentation p50/p95/p99 of 10.268 / 21.356 / 22.366 ms. Four distinct pages measured commit-to-presentation p50/p95/p99 of 10.758 / 22.274 / 24.077 ms. [Browser measurements](results/live.json)

@@ -1,6 +1,6 @@
 // Run each variant in a fresh directory, with the same keys, payloads and schedule.
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { percentiles, processStats } from "./stats.mjs";
 import { readdir, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
@@ -15,29 +15,10 @@ const sizes = (process.env.FLOWER_BENCH_SIZES || "201,2000")
   .split(",")
   .map(Number);
 const repeats = Number(process.env.FLOWER_BENCH_REPEATS || 30);
+assert.ok(sizes.every((n) => Number.isSafeInteger(n) && n >= 4 && n <= 10000),
+  "four-writer fixtures require 4..10000 rows");
+assert.ok(Number.isSafeInteger(repeats) && repeats > 0, "repeat count must be a positive integer");
 const results = [];
-function percentiles(values) {
-  const x = values.toSorted((a, b) => a - b);
-  return Object.fromEntries(
-    [50, 95, 99].map((q) => [
-      "p" + q,
-      +x[Math.ceil((x.length * q) / 100) - 1].toFixed(3),
-    ]),
-  );
-}
-function sample(pid) {
-  const [rss, time] = execFileSync(
-    "ps",
-    ["-p", String(pid), "-o", "rss=,time="],
-    { encoding: "utf8" },
-  )
-    .trim()
-    .split(/\s+/);
-  return {
-    rssKiB: Number(rss),
-    cpuMs: time.split(":").reduce((a, b) => a * 60 + Number(b), 0) * 1000,
-  };
-}
 async function disk(path) {
   const entries = await readdir(path, { withFileTypes: true });
   const bytes = await Promise.all(
@@ -58,7 +39,7 @@ for (const size of sizes) {
         args: { driver: "Alice", org },
         credentials: n.tokens.Alice,
       });
-      assert.ok(data.ok, JSON.stringify(data).slice(0, 200));
+      if (!data.ok) assert.fail(JSON.stringify(data).slice(0, 200));
       return data.value;
     }
     const before = await disk(n.data);
@@ -68,7 +49,7 @@ for (const size of sizes) {
       ["move", 4],
     ]) {
       const latencies = [];
-      const start = sample(n.pid);
+      const start = processStats(n.pid);
       const begin = performance.now();
       for (let i = 0; i < repeats; i++) {
         await Promise.all(
@@ -84,7 +65,7 @@ for (const size of sizes) {
         );
       }
       const elapsed = performance.now() - begin;
-      const end = sample(n.pid);
+      const end = processStats(n.pid);
       results.push({
         variant,
         size,
@@ -102,6 +83,7 @@ for (const size of sizes) {
     for (const cache of ["hot", "invalidated"]) {
       const values = [];
       let bytes = 0;
+      if (cache === "hot") assert.equal((await read()).length, size);
       for (let i = 0; i < repeats; i++) {
         if (cache === "invalidated") {
           const changed = fixtureParcel(1);

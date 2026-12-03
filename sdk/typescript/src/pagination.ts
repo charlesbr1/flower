@@ -3,6 +3,7 @@ import {
   type CallResult,
   counter,
   decodeFailure,
+  identityChanged,
   invalidResponse,
   parseWireObject,
   transportError,
@@ -83,6 +84,10 @@ function numbered<T>(
 ): NumberedPage<T> {
   if (!raw || typeof raw !== "object") throw new TypeError("Expected a numbered page");
   const p = raw as Record<string, unknown>;
+  for (const key of ["total", "page_count", "page", "page_size"]) {
+    if (counter(p, key) > BigInt(Number.MAX_SAFE_INTEGER))
+      throw new TypeError("Invalid numbered page counters");
+  }
   if (
     typeof p.total !== "number" ||
     !Number.isSafeInteger(p.total) ||
@@ -93,6 +98,9 @@ function numbered<T>(
     !Number.isSafeInteger(p.page) ||
     p.page < 1 ||
     p.page !== Math.min(target, Math.max(1, p.page_count as number)) ||
+    !Object.hasOwn(p, "has_previous") ||
+    !Object.hasOwn(p, "has_next") ||
+    !Object.hasOwn(p, "rows") ||
     p.has_previous !== p.page > 1 ||
     p.has_next !== p.page < (p.page_count as number) ||
     !Array.isArray(p.rows) ||
@@ -112,53 +120,83 @@ function numbered<T>(
   };
 }
 
+const maxCursorBytes = 16 * 1024;
+function validCursor(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.length > 0 &&
+    value.length <= maxCursorBytes &&
+    (value.length <= maxCursorBytes / 3 || new TextEncoder().encode(value).length <= maxCursorBytes)
+  );
+}
+
 function cursorPage<T>(
   p: Record<string, unknown>,
   size: number,
+  previous: string | undefined,
   version: PageVersion,
 ): CursorPage<T> {
   if (
+    !Object.hasOwn(p, "rows") ||
+    !Object.hasOwn(p, "done") ||
+    !Object.hasOwn(p, "cursor") ||
     !Array.isArray(p.rows) ||
     p.rows.length > size ||
     typeof p.done !== "boolean" ||
     (p.done
       ? p.cursor !== null
-      : typeof p.cursor !== "string" || p.cursor.length === 0 || p.rows.length === 0)
+      : !validCursor(p.cursor) || p.cursor === previous || p.rows.length === 0)
   )
     throw new TypeError("Invalid cursor page");
   return { ...version, rows: p.rows, cursor: p.cursor as string | null, done: p.done };
 }
 
-export function fields(options: CursorOptions | NumberedOptions) {
+export interface PageRead<T> {
+  fields: Record<string, unknown>;
+  decode(raw: Record<string, unknown>, version: PageVersion): T;
+}
+
+export function cursorRead<T>(options: CursorOptions): PageRead<CursorPage<T>> {
   const size = pageSize(options.pageSize);
-  if ("page" in options) return { mode: "numbered", page: positive(options.page), page_size: size };
-  if (options.cursor !== undefined && (!options.cursor || options.cursor.length > 16 * 1024))
-    throw new RangeError("Invalid cursor length");
+  const { mode, cursor } = options;
+  if (mode !== "moving" && mode !== "export") throw new RangeError("Invalid cursor mode");
+  if (cursor !== undefined && !validCursor(cursor)) throw new RangeError("Invalid cursor length");
   return {
-    mode: options.mode,
-    page_size: size,
-    ...(options.cursor !== undefined && { cursor: options.cursor }),
+    fields: { mode, page_size: size, ...(cursor !== undefined && { cursor }) },
+    decode: (raw, version) => cursorPage<T>(raw, size, cursor, version),
   };
 }
 
+export function numberedRead<T>(options: NumberedOptions): PageRead<NumberedPage<T>> {
+  const size = pageSize(options.pageSize);
+  const target = positive(options.page);
+  return {
+    fields: { mode: "numbered", page: target, page_size: size },
+    decode: (raw, version) => numbered<T>(raw, size, target, version),
+  };
+}
+
+function pageReadError<E>(cause: unknown, response?: Response): CallError<E> {
+  if (response?.status === 401 || response?.status === 403) {
+    return {
+      kind: "authorization",
+      code: "access_denied",
+      status: response.status,
+      message: "Page access denied",
+      retryable: false,
+      execution: "not_started",
+    };
+  }
+  if (cause instanceof InvalidEventStream) return invalidResponse(cause.message, response);
+  return transportError(cause, "unknown", response);
+}
+
 export async function receivePage<T, E>(
-  send: (signal: AbortSignal) => Promise<Response>,
-  opts: CursorOptions,
+  send: (extra: Record<string, unknown>, signal: AbortSignal) => Promise<Response>,
+  read: PageRead<T>,
   signal: AbortSignal,
   verifyOwner: () => boolean,
-): Promise<CallResult<CursorPage<T>, E>>;
-export async function receivePage<T, E>(
-  send: (signal: AbortSignal) => Promise<Response>,
-  opts: NumberedOptions,
-  signal: AbortSignal,
-  verifyOwner: () => boolean,
-): Promise<CallResult<NumberedPage<T>, E>>;
-export async function receivePage<T, E>(
-  send: (signal: AbortSignal) => Promise<Response>,
-  opts: NumberedOptions | CursorOptions,
-  signal: AbortSignal,
-  verifyOwner: () => boolean,
-): Promise<CallResult<NumberedPage<T> | CursorPage<T>, E>> {
+): Promise<CallResult<T, E>> {
   const clientSignal = signal;
   const request = new AbortController();
   const cancel = () => request.abort(clientSignal.reason);
@@ -170,56 +208,52 @@ export async function receivePage<T, E>(
   );
   let response: Response | undefined;
   try {
+    if (!verifyOwner()) return { ok: false, error: identityChanged("not_started") };
     clientSignal.throwIfAborted();
     signal = request.signal;
-    response = await waitForHeaders(send(signal), request);
+    response = await waitForHeaders(send(read.fields, AbortSignal.any([signal])), request);
     if (signal.aborted) {
       void response.body?.cancel().catch(() => {});
       signal.throwIfAborted();
     }
     const raw = await readErrorText(response.body, signal, 256 * 1024);
-    if (!verifyOwner())
-      return {
-        ok: false,
-        error: {
-          kind: "authorization",
-          code: "client_identity_changed",
-          message: "Page credentials changed",
-          execution: "not_started",
-          retryable: false,
-        },
-      };
+    if (!verifyOwner()) return { ok: false, error: identityChanged("unknown") };
     signal.throwIfAborted();
     try {
       const protocol = response.headers.get("x-flower-protocol-version");
       if (protocol !== null && protocol !== "1")
         throw new TypeError("Unsupported page protocol version");
       const p = parseWireObject(raw);
-      if (response.status !== 200) return { ok: false, error: decodeFailure<E>(p, response) };
-      const history = watchHistory(p.history);
+      if (response.status !== 200) {
+        if (p.ok !== false) throw new TypeError("Refused page has no failure envelope");
+        return { ok: false, error: decodeFailure<E>(p, response) };
+      }
+      if (p.ok != null && p.ok !== true) throw new TypeError("Refusal presented as a page");
+      const history = Object.hasOwn(p, "history") && watchHistory(p.history);
       if (!history) throw new TypeError("Page requires a database history");
       const version = { history, revision: counter(p, "revision") };
-      const value =
-        "page" in opts
-          ? numbered<T>(p, opts.pageSize, opts.page, version)
-          : cursorPage<T>(p, opts.pageSize, version);
+      const value = read.decode(p, version);
       return {
         ok: true,
         value,
-        revision: value.revision,
+        revision: version.revision,
         status: response.status,
         headers: response.headers,
       };
     } catch (cause) {
       return {
         ok: false,
-        error: invalidResponse(cause instanceof Error ? cause.message : "Invalid page", response),
+        error: pageReadError(
+          new InvalidEventStream(cause instanceof Error ? cause.message : "Invalid page"),
+          response,
+        ),
       };
     }
   } catch (cause) {
-    if (cause instanceof InvalidEventStream)
-      return { ok: false, error: invalidResponse(cause.message, response) };
-    return { ok: false, error: transportError(cause, "unknown", response) };
+    if (!verifyOwner()) return { ok: false, error: identityChanged("unknown") };
+    if (clientSignal.aborted)
+      return { ok: false, error: { ...transportError(clientSignal.reason), retryable: false } };
+    return { ok: false, error: pageReadError(cause, response) };
   } finally {
     clearTimeout(deadline);
     clientSignal.removeEventListener("abort", cancel);
@@ -232,11 +266,13 @@ export function navigate<T, E>(
   open: (target: number, size: number, deltas: boolean, signal: AbortSignal) => Promise<Response>,
   owner: AbortSignal,
   options: NumberedOptions,
+  verifyOwner: () => boolean,
   observe: (state: PageState<T, E>) => void,
 ): PageNavigation {
   let size = pageSize(options.pageSize);
   let target = positive(options.page);
-  const scope = AbortSignal.any(options.signal ? [owner, options.signal] : [owner]);
+  const source = options.signal;
+  const scope = AbortSignal.any(source ? [owner, source] : [owner]);
   let generation = 0;
   let retry: ReturnType<typeof setTimeout> | undefined;
   let retryDelay = 250;
@@ -255,22 +291,15 @@ export function navigate<T, E>(
   function aborted() {
     if (!end()) return;
     if (owner.aborted) {
-      observe({
-        status: "denied",
-        error: {
-          kind: "authorization",
-          code: "client_identity_changed",
-          message: "Page credentials changed",
-          retryable: false,
-          execution: "not_started",
-        },
-      });
+      observe({ status: "denied", error: identityChanged("unknown") });
     } else observe({ status: "closed" });
   }
   function connect(announce: boolean) {
     if (closed) return;
     clearTimeout(retry);
     const id = ++generation;
+    // Calling a credentials provider may synchronously trigger another navigation.
+    const active = () => id === generation && verifyOwner() && id === generation;
     subscription?.cancel();
     if (announce) observe({ status: "synchronizing" });
     if (id !== generation) return;
@@ -281,7 +310,7 @@ export function navigate<T, E>(
         deltas: true,
         signal: scope,
         onSnapshot(snapshot) {
-          if (id !== generation) return;
+          if (!active()) return;
           let value: NumberedPage<T>;
           try {
             if (!snapshot.history) throw new TypeError("Page watch requires a database history");
@@ -315,7 +344,7 @@ export function navigate<T, E>(
           if (clamped && id === generation) connect(false);
         },
         onError(error, reconnecting) {
-          if (id !== generation) return;
+          if (!active()) return;
           const denied =
             error.kind === "authorization" ||
             error.status === 401 ||
@@ -324,6 +353,12 @@ export function navigate<T, E>(
           if (!reconnecting || denied) end();
           observe({ status: denied ? "denied" : reconnecting ? "offline" : "error", error });
         },
+      },
+      {
+        onAccessRefused() {
+          if (id === generation) observe({ status: "synchronizing" });
+        },
+        onHeartbeat: active,
       },
     );
   }
@@ -385,9 +420,10 @@ export async function exportPages<T, E>(
   const limit = options.maxAttempts ?? 3;
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100)
     throw new RangeError("Invalid export attempt limit");
+  const sinkSignal = AbortSignal.any([signal]);
   for (let attempt = 1; ; ++attempt) {
     signal.throwIfAborted();
-    const sink = await options.begin(signal);
+    const sink = await options.begin(sinkSignal);
     let published = false;
     try {
       let cursor: string | null = null;
@@ -398,13 +434,22 @@ export async function exportPages<T, E>(
         const result = await read(cursor);
         signal.throwIfAborted();
         if (!result.ok) {
-          if (result.error.retryable && retries++ < 2) {
-            await delay(100 * retries, signal);
+          const error = result.error;
+          const hint = error.retryAfterMs ?? 0n;
+          if (
+            error.kind !== "authorization" &&
+            error.retryable &&
+            retries++ < 2 &&
+            hint <= 2_000n
+          ) {
+            await delay(Math.max(100 * retries, Number(hint)), signal);
             continue;
           }
           if (
             attempt < limit &&
-            ["cursor_restart", "cursor_expired"].includes(result.error.code ?? "")
+            error.origin === "host" &&
+            ((error.status === 409 && error.code === "cursor_restart") ||
+              (error.status === 410 && error.code === "cursor_expired"))
           )
             break;
           throw Object.assign(new Error(result.error.message), { cause: result.error });
@@ -419,11 +464,12 @@ export async function exportPages<T, E>(
         )
           throw new Error("Export reference revision changed");
         opened ??= { revision: page.revision, history: page.history };
-        await sink.append(page.rows, signal);
+        if (!verifyOwner()) throw new Error("Export credentials changed");
+        await sink.append(page.rows, sinkSignal);
         if (page.done) {
           signal.throwIfAborted();
           if (!verifyOwner()) throw new Error("Export credentials changed");
-          await sink.publish(signal);
+          await sink.publish(sinkSignal);
           published = true;
           return { revision: page.revision, history: page.history };
         }

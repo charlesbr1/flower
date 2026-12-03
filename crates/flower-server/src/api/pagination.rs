@@ -4,13 +4,14 @@
 //! its original deadline.
 use super::{ApiError, AppState, HttpCall, TimedJson};
 use axum::{
+    body::Bytes,
     extract::State,
-    http::HeaderMap,
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use flower_cluster::{
-    admission::{Class, input_bytes},
+    admission::{Admission, Class, Lease, REQUEST_OVERHEAD, input_bytes},
     exec::now_ms,
     node::{Node, NodeError},
 };
@@ -23,7 +24,7 @@ use flower_engine::{
     certificate::Validity,
     engine::{CallOptions, ReadView},
     json::render,
-    pagination::{SqlPage, SqlPagePosition, SqlPageRequest},
+    pagination::{SqlPage, SqlPageError, SqlPagePosition, SqlPageRequest},
 };
 use flower_protocol::{
     Incarnation, WatchHistory,
@@ -171,6 +172,16 @@ fn page_failure(failure: flower_sdk::Failure) -> NodeError {
     }
 }
 
+fn read_failure(error: SqlPageError, resuming: bool) -> NodeError {
+    match error {
+        SqlPageError::Host(failure) if resuming && failure.code == "SQL_PAGE_UNSUPPORTED" => {
+            restart()
+        }
+        SqlPageError::Host(failure) => page_failure(failure),
+        SqlPageError::Application(failure) => NodeError::application(failure),
+    }
+}
+
 type Rows = Box<serde_json::value::RawValue>;
 
 fn render_rows(rows: Vec<Value>) -> Result<Rows, NodeError> {
@@ -254,7 +265,7 @@ pub(crate) fn window_bytes(
     window: Window,
 ) -> Result<crate::watch::Rendered, NodeError> {
     let (page, cert) = view
-        .sql_page(
+        .sql_page_checked(
             db,
             authorized,
             args,
@@ -265,7 +276,7 @@ pub(crate) fn window_bytes(
                 position: SqlPagePosition::Numbered(window.number),
             },
         )
-        .map_err(page_failure)?;
+        .map_err(|error| read_failure(error, false))?;
     let binding = Some(page.binding);
     let (model, clamped) = numbered(page, window)?;
     let bytes = serde_json::to_vec(&model).map_err(|_| budget())?;
@@ -278,6 +289,53 @@ pub(crate) fn window_bytes(
         clamped,
         binding,
     })
+}
+
+/// Keep the application's allocation charged through slices and clones handed to
+/// the HTTP transport. Readers and their evaluation slots finish independently.
+struct PageOutput {
+    bytes: Vec<u8>,
+    _lease: Lease,
+}
+
+impl AsRef<[u8]> for PageOutput {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+pub(crate) fn page_output(
+    admission: &Admission,
+    status: StatusCode,
+    bytes: Vec<u8>,
+) -> Result<Bytes, NodeError> {
+    // Preserve a decided access refusal even when its full diagnostics do not
+    // fit. Outstanding clients share these two fixed responses.
+    let denied = || {
+        let index = match status {
+            StatusCode::UNAUTHORIZED => 0,
+            StatusCode::FORBIDDEN => 1,
+            _ => return None,
+        };
+        static DENIED: std::sync::LazyLock<[Bytes; 2]> = std::sync::LazyLock::new(|| {
+            [401, 403].map(|status| {
+                crate::watch::error::body(status, "unauthorized", "access denied", None, 1024)
+                    .into()
+            })
+        });
+        Some(DENIED[index].clone())
+    };
+    if bytes.len() > MAX_PAGE_BYTES {
+        return denied().ok_or_else(budget);
+    }
+    let lease = match admission.lease(Class::Query, REQUEST_OVERHEAD + bytes.capacity()) {
+        Ok(lease) => lease,
+        Err(error) => return denied().ok_or_else(|| error.into()),
+    };
+    Ok(Bytes::from_owner(PageOutput {
+        bytes,
+        _lease: lease,
+    }))
 }
 
 struct ReadPage {
@@ -293,7 +351,7 @@ struct ReadPage {
 }
 
 impl ReadPage {
-    async fn execute(self, node: &Node) -> Result<Vec<u8>, NodeError> {
+    async fn execute(self, node: &Arc<Node>) -> Result<Bytes, NodeError> {
         let bytes = input_bytes(&self.args)
             + self.options.numeric_input_bytes(&self.db)
             + self.fields.cursor.as_ref().map_or(0, String::len);
@@ -302,27 +360,41 @@ impl ReadPage {
             .acquire(Class::Query, &self.db, bytes)
             .await?;
         node.read_barrier().await?;
+        let serving = node.clone();
         node.with_reader(move |reader| {
             let _permit = permit;
             let view = reader.view().map_err(NodeError::failure)?;
-            self.on_view(&view)
+            page_output(serving.admission(), StatusCode::OK, self.on_view(&view)?)
         })
         .await
     }
 
     fn on_view(self, view: &ReadView) -> Result<Vec<u8>, NodeError> {
+        view.serving(&self.db).map_err(NodeError::failure)?;
         let options = bounded_options(&self.options);
         let now = options.timestamp_ms.expect("server clock");
-        let (authorized, access) = view
-            .authorize_certified(&self.db, &self.module, &self.name, &self.args, &options)
-            .map_err(|failure| {
-                if self.fields.cursor.is_some()
-                    && failure.code == flower_sdk::error::codes::UNKNOWN_METHOD
-                {
-                    return error("cursor_scope", "access to this traversal was lost");
-                }
-                NodeError::failure(failure)
-            })?;
+        let export = self.fields.mode == PageMode::Export;
+        let authorize = if export {
+            ReadView::authorize_export_certified
+        } else {
+            ReadView::authorize_page_certified
+        };
+        let (authorized, access) = authorize(
+            view,
+            &self.db,
+            &self.module,
+            &self.name,
+            &self.args,
+            &options,
+        )
+        .map_err(|failure| {
+            if self.fields.cursor.is_some()
+                && failure.code == flower_sdk::error::codes::UNKNOWN_METHOD
+            {
+                return error("cursor_scope", "access to this traversal was lost");
+            }
+            NodeError::failure(failure)
+        })?;
         let revision = view.revision(&self.db).map_err(NodeError::failure)?;
         let incarnation = view.incarnation(&self.db).map_err(NodeError::failure)?;
         if incarnation == 0 {
@@ -357,7 +429,7 @@ impl ReadPage {
             }
             if c.request != request
                 || c.incarnation != incarnation
-                || (self.fields.mode == PageMode::Export && c.revision != revision)
+                || (export && c.revision != revision)
             {
                 return Err(restart());
             }
@@ -369,24 +441,24 @@ impl ReadPage {
                 remaining: prior.as_ref().and_then(|c| c.remaining),
             },
         };
-        let (page, cert) = view
-            .sql_page(
-                &self.db,
-                &authorized,
-                &self.args,
-                &options,
-                SqlPageRequest {
-                    expected_binding: prior.as_ref().map(|c| c.binding),
-                    size: self.fields.page_size,
-                    position,
-                },
-            )
-            .map_err(|failure| {
-                if prior.is_some() && failure.code == "SQL_PAGE_UNSUPPORTED" {
-                    return restart();
-                }
-                page_failure(failure)
-            })?;
+        let read = if export {
+            ReadView::sql_export_page
+        } else {
+            ReadView::sql_page_checked
+        };
+        let (page, cert) = read(
+            view,
+            &self.db,
+            &authorized,
+            &self.args,
+            &options,
+            SqlPageRequest {
+                expected_binding: prior.as_ref().map(|c| c.binding),
+                size: self.fields.page_size,
+                position,
+            },
+        )
+        .map_err(|error| read_failure(error, prior.is_some()))?;
         let diagnostics = self.explain.then(|| {
             serde_json::json!({
                 "plan":"ranked_index", "candidates_examined":page.examined,
@@ -398,7 +470,7 @@ impl ReadPage {
         if prior.as_ref().is_some_and(|c| c.binding != binding) {
             return Err(restart());
         }
-        if self.fields.mode == PageMode::Export
+        if export
             && (cert.is_broad()
                 || access.is_broad()
                 || cert.reads_keys()
@@ -459,6 +531,20 @@ impl ReadPage {
     }
 }
 
+/// Keep the routing markers and retry hints of transport refusals. Bound and
+/// charge application diagnostics before releasing any error to a slow client.
+pub(super) fn page_error(node: &Node, error: NodeError) -> Result<Response, ApiError> {
+    match &error {
+        NodeError::Forward { .. } | NodeError::Overloaded { .. } => Err(ApiError::node(error)),
+        NodeError::Failure { code, .. } | NodeError::Call { code, .. }
+            if crate::groups::placement_status(code).is_some() =>
+        {
+            Err(ApiError::node(error))
+        }
+        _ => super::watch_problem(&error, MAX_PAGE_BYTES, Some(node)),
+    }
+}
+
 pub(super) async fn post_page(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -483,7 +569,10 @@ pub(super) async fn post_page(
         group: state.node.group().to_string(),
         key: state.cursor_key,
     };
-    let bytes = read.execute(&state.node).await.map_err(ApiError::node)?;
+    let bytes = match read.execute(&state.node).await {
+        Ok(bytes) => bytes,
+        Err(error) => return page_error(&state.node, error),
+    };
     Ok((
         [
             (axum::http::header::CONTENT_TYPE, "application/json"),
@@ -516,6 +605,26 @@ mod tests {
             Err(NodeError::Failure { code, .. }) => code,
             _ => panic!("expected a host refusal"),
         }
+    }
+
+    #[test]
+    fn denied_outputs_preserve_401_and_403_when_admission_bytes_are_exhausted() {
+        let admission = Admission::new(flower_cluster::admission::AdmissionConfig::default());
+        let limit = admission.metrics().input_budget_bytes;
+        let _held = admission.lease(Class::Query, limit).unwrap();
+        assert!(matches!(
+            page_output(&admission, StatusCode::OK, vec![1]),
+            Err(NodeError::Overloaded { .. })
+        ));
+        for status in [StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN] {
+            let first = page_output(&admission, status, vec![1]).unwrap();
+            let second = page_output(&admission, status, vec![2; MAX_PAGE_BYTES + 1]).unwrap();
+            assert_eq!(first.as_ptr(), second.as_ptr());
+            let body: serde_json::Value = serde_json::from_slice(&first).unwrap();
+            assert_eq!(body["problem"]["status"], status.as_u16());
+            assert_eq!(body["problem"]["origin"], "authorization");
+        }
+        assert_eq!(admission.metrics().ingress_bytes, limit);
     }
 
     #[test]

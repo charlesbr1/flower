@@ -113,7 +113,15 @@ impl Host<'_> {
             })?;
         if matches!(&args[2], Value::String(mode) if mode=="page") {
             if let Some(request) = self.session.page_request.clone() {
-                return self.execute_page(plan, name, &args[1], request);
+                let result = self.execute_page(plan, name, &args[1], request);
+                // Keep a successful page pinned if the wrapper attempts another
+                // page call. A caught refusal must never enable a second success.
+                if let Err(error) = &result
+                    && self.session.page_result.as_ref().is_none_or(Result::is_err)
+                {
+                    self.session.page_result = Some(Err(error.failure.clone()));
+                }
+                return result;
             }
             return self.execute_sql(plan, &args[1]);
         }

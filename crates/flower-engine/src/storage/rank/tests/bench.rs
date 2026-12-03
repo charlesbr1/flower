@@ -196,3 +196,29 @@ fn compare_sql_rank_paths() {
         }
     }
 }
+
+#[test]
+#[ignore = "release benchmark for mixed SQL directions"]
+fn mixed_order_rank_cost() {
+    println!("group_size,depth,rows,median_ns,nodes,node_bytes");
+    for group_size in [1, 21, 4096] {
+        let store = mixed_order_fixture(group_size);
+        let view = store.begin_read().unwrap();
+        let mut counters = (0, 0);
+        let nanos = read_cost(|| {
+            let mut reader =
+                RankedRead::new(&view, DB, INDEX, &[MARKER.to_vec()], usize::MAX).unwrap();
+            let direction = Directions {
+                sort_desc: false,
+                key_desc: true,
+                tag: "number",
+            };
+            black_box(reader.ordered_window(3001, 256, direction, 4096).unwrap());
+            counters = (reader.nodes, reader.bytes);
+        });
+        println!(
+            "{group_size},3001,256,{nanos},{},{}",
+            counters.0, counters.1
+        );
+    }
+}

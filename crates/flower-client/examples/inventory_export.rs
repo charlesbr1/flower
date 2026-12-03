@@ -7,14 +7,14 @@ use flower_client::{
     pagination::{CursorPage, ExportSink},
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     env,
     error::Error,
     ffi::{OsStr, OsString},
     fs::{self, File, OpenOptions},
-    io::{self, Seek, Write},
+    io::{self, BufWriter, Seek, Write},
     path::{Path, PathBuf},
 };
 
@@ -152,9 +152,13 @@ impl ExportSink<Value> for Files {
 
     fn append(&mut self, page: &CursorPage<Value>) -> Result<(), Failure> {
         let file = self.output.as_mut().expect("begin owns staged output");
-        for row in &page.rows {
-            serde_json::to_writer(&mut *file, row)?;
-            file.write_all(b"\n")?;
+        {
+            let mut rows = BufWriter::new(&mut *file);
+            for row in &page.rows {
+                serde_json::to_writer(&mut rows, row)?;
+                rows.write_all(b"\n")?;
+            }
+            rows.flush()?;
         }
         file.sync_all()?;
         if let Some(cursor) = &page.cursor {
@@ -198,7 +202,8 @@ impl ExportSink<Value> for Files {
     }
 }
 
-#[tokio::main(flavor = "current_thread")]
+// Handle Ctrl-C even while the main future is synchronously flushing its staging file.
+#[tokio::main(flavor = "multi_thread", worker_threads = 1)]
 async fn main() -> Result<(), Failure> {
     let output = env::args_os()
         .nth(1)
@@ -214,15 +219,15 @@ async fn main() -> Result<(), Failure> {
     let size: u32 = env::var("FLOWER_PAGE_SIZE")
         .unwrap_or_else(|_| "25".into())
         .parse()?;
-    let scope = Sha256::digest(serde_json::to_vec(&json!([
-        endpoint,
-        db,
-        module,
-        query,
-        args,
-        credentials,
-        size
-    ]))?);
+    let scope = Sha256::digest(serde_json::to_vec(&(
+        &endpoint,
+        &db,
+        &module,
+        &query,
+        &args,
+        &credentials,
+        size,
+    ))?);
     let mut sink = Files::open(output.into(), format!("{scope:x}"))?;
     let client = FlowerClient::builder(endpoint).build()?;
     let pages = client
@@ -248,6 +253,7 @@ mod tests {
     use super::*;
     use flower_client::pagination::PageVersion;
     use flower_protocol::{Incarnation, WatchHistory};
+    use serde_json::json;
 
     fn page(id: &str, cursor: Option<&str>) -> CursorPage<Value> {
         CursorPage {

@@ -652,8 +652,9 @@ access to the other matching rows. Use a check on the authenticated partition
 arguments or a collection policy and SQL predicate the engine can prove. All read fields must
 satisfy the plan's policy proof. Gaps in that proof cannot yield a raw count.
 The indexed suffix supports an ordered scalar followed by a String primary
-key. Each column independently supports ASC or DESC. Mixed directions use the
-lower and upper ranks of each tie group. A lone descending sort field still
+key. Each column independently supports ASC or DESC. A mixed-direction window
+uses rank lookups at its two edges and scans the complete interior tie groups
+once. A lone descending sort field still
 breaks ties by ascending primary key, as in ordinary SQL. Unmatched sort
 expressions or additional varying ORDER BY columns cannot use this plan.
 Physical numeric order preserves SQL
@@ -688,7 +689,10 @@ include `done` and `cursor`. Only the final successful export response validates
 publication. An HTTP failure carries no page. A trusted operator can request
 `x-flower-page-explain: 1` for the plan, rank eligibility and actual examined
 candidate, node and byte counters. Diagnostics are omitted from ordinary
-tenant responses. [Protocol schema](crates/flower-protocol/schema/v1.schema.json)
+tenant responses. The `pagination` flag in the static `sql-explain` report
+refers to the ordinary bounded evaluator. The page endpoint establishes the
+actual capability using the deployed index, its readiness and the caller's
+visibility in the same read as the result. [Protocol schema](crates/flower-protocol/schema/v1.schema.json)
 
 `/v1/watch-page` accepts a numbered request through the watch SSE protocol.
 A full snapshot establishes the baseline. A negotiated patch applies to that
@@ -699,17 +703,19 @@ identifies the read that last established or visibly changed this model.
 Unrelated commits do not emit revision-only events. Each subscriber presents
 its own credentials again before delivery, including when a shared evaluation
 serves several subscribers. Clock and key-catalog changes can end a stream
-between business writes. Network bytes already in flight were authorized at
-their read revision. With zero results the
+between business writes. A known refusal discards the initial snapshot and
+queued frames still awaiting delivery. Network bytes already in flight were
+authorized at their read revision. With zero results the
 effective page is 1, the page count is 0 and both buttons are disabled.
 
 The authority is the Raft group serving the database. A read barrier proves
 the local member has applied the leader's read fence, including writes completed
 before the read. An SSE client connects to a member hosting the serving group.
-A nonhosting member returns a retryable refusal for a page stream. The page and all metadata use one pinned view after that
-barrier. A concurrent commit can linearize on either side of the read. A
-disconnected or isolated member cannot promise a newer state. A watch detects
-loss of authority and reconnects. Commit, delivery and browser paint are
+A nonhosting member returns a retryable refusal for a page stream. The page and
+all metadata use one pinned view after that barrier. A concurrent commit can
+linearize on either side of the read. The serving hub also fences its idle page
+streams against the quorum. Loss of authority ends the stream so the SDK can
+resynchronize. Commit, delivery and browser paint are
 distinct instants. [Authority and execution](examples/sql-pagination/ARCHITECTURE.md)
 
 A navigation gesture captures an absolute target from the delivered screen.
@@ -725,9 +731,20 @@ persistent offline page cache in this API.
 Each export page reauthorizes the principal, pins a view, checks the opening
 history/revision and proves its plan matches. An unchanged database revision
 covers inserts, deletes, payload edits and key moves anywhere in the result.
-Time-varying query results and unprovable external dependencies are refused.
-The authorization hook runs on the same view. An unrelated commit can cause
-`cursor_restart`; repeated writes can prevent completion indefinitely. Success
+The authorization hook runs afresh on the same view. An explicit guest
+`clock()` or `now()` read in the hook, wrapper or projection precludes a
+successful export, even when the guest declares its next change. This also
+applies to a declared derived value read through `get_derived` because stored
+outcomes cannot certify every guest clock read that produced them. Managed
+keys and reads of external state without a certificate also preclude export.
+These refusals precede delivery of rows or totals. A current access denial still
+returns an authorization failure. Numbered and moving pages may use those
+dependencies. They re-evaluate derived inputs in the short page read and
+treat every guest clock read as time-dependent. Ordinary queries and
+watches keep their existing declared-transition contract.
+
+An unrelated commit can cause `cursor_restart`. Repeated writes can prevent
+completion indefinitely. Success
 only covers the instant at which the last page validated. Neither request keeps
 a pinned transaction, result copy or dedicated export history between calls.
 Streams release the read before network delivery.
@@ -742,7 +759,10 @@ requires a new attempt. Revocation returns an authorization failure and a
 different authorized principal cannot reuse the old scope. Data and totals
 are private to the reauthorized call. The wire caps a complete page at 256 KiB
 and the encoded cursor at 16 KiB. Reduce page size after a size refusal.
-A single oversized row needs a smaller projection.
+A single oversized row needs a smaller projection. The serving member and
+any forwarding member charge the unary HTTP response body against their
+query byte budget until the last reference to that buffer is released.
+HTTP framing and socket buffers have separate transport limits.
 
 An application writes each page to private staging, persists a matching byte
 offset and input for the next page, and publishes only after validated completion.

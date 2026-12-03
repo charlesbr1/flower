@@ -10,7 +10,7 @@ use flower_sdk::{Principal, Value};
 
 mod guest {
     use flower_sdk::{
-        SqlBudget, SqlQuery,
+        ReadCtx, SqlBudget, SqlQuery, Value,
         access::{FieldAccess, Operand, Policy, Rule},
         prelude::*,
     };
@@ -50,6 +50,101 @@ mod guest {
         "SELECT _key AS id, label FROM parcels WHERE org='north' AND priority>=1 ORDER BY priority DESC LIMIT ALL",
         BUDGET,
     );
+    static REFERENCE_PLAN: SqlQuery<(), Row> = SqlQuery::new(
+        "reference",
+        "SELECT _key AS id, label FROM parcels WHERE org='north' AND driver='alice' ORDER BY priority DESC, _key ASC LIMIT 1000",
+        BUDGET,
+    );
+    #[query]
+    pub fn explain(ctx: &mut QueryCtx<'_, '_>) -> Result<Value> {
+        Ok(REFERENCE_PLAN.explain_typed(ctx)?.raw)
+    }
+    #[query]
+    pub fn reference(ctx: &mut QueryCtx<'_, '_>) -> Result<Vec<Row>> {
+        REFERENCE_PLAN.run(ctx, &())
+    }
+    #[mutation]
+    pub fn relabel(ctx: &mut MutationCtx<'_, '_>) -> Result<()> {
+        Parcels::set(
+            ctx,
+            &"id-001".into(),
+            &Parcel {
+                org: "north".into(),
+                driver: "alice".into(),
+                priority: 1,
+                label: "changed".into(),
+            },
+        )
+    }
+    #[mutation]
+    pub fn invalid_write(ctx: &mut MutationCtx<'_, '_>) -> Result<()> {
+        let parcel = Parcel {
+            org: "north".into(),
+            driver: "alice".into(),
+            priority: 2,
+            label: "new".into(),
+        };
+        Parcels::set(ctx, &"new-before-invalid".into(), &parcel)?;
+        // Catching the host failure must not publish the preceding index or row edit.
+        let _ = Parcels::set(ctx, &"x".repeat(513), &parcel);
+        Ok(())
+    }
+    #[derived]
+    pub fn guest_clock(ctx: &mut DerivedCtx<'_, '_>) -> Result<f64> {
+        ctx.clock()
+    }
+
+    fn clock_from_derived(ctx: &mut QueryCtx<'_, '_>) -> Result<Value> {
+        ctx.get_derived("routes", "guest_clock", &Value::Object(Default::default()))
+    }
+
+    #[query]
+    pub fn materialize_clock(ctx: &mut QueryCtx<'_, '_>) -> Result<Value> {
+        clock_from_derived(ctx)
+    }
+
+    #[query]
+    pub fn cached_input(ctx: &mut QueryCtx<'_, '_>) -> Result<Vec<Row>> {
+        // Catching an unprovable dependency cannot grant an export certificate.
+        let _ = clock_from_derived(ctx);
+        ROUTE_PLAN.page(ctx, &())
+    }
+
+    #[query]
+    pub fn timed_projection(ctx: &mut QueryCtx<'_, '_>) -> Result<Vec<Row>> {
+        let mut rows = ROUTE_PLAN.page(ctx, &())?;
+        if ctx.clock()? >= 50.0 {
+            for row in &mut rows {
+                row.id.clear();
+            }
+        }
+        Ok(rows)
+    }
+
+    fn authenticate(
+        ctx: &mut QueryCtx<'_, '_>,
+        _: &Value,
+        request: &flower_sdk::auth::AuthRequest,
+    ) -> Result<Option<flower_sdk::Principal>> {
+        if request.method == "guarded_route"
+            && matches!(clock_from_derived(ctx)?, Value::Number(now) if now >= 50.0)
+        {
+            return Ok(None);
+        }
+        Ok(request.principal.clone())
+    }
+
+    static AUTH: flower_sdk::auth::Authorization = flower_sdk::auth::Authorization {
+        authenticate: flower_sdk::auth::Authentication::Callback(authenticate),
+        default: flower_sdk::auth::Access::Authenticated,
+        sessions: flower_sdk::auth::Access::Authenticated,
+        methods: &[],
+    };
+
+    #[query]
+    pub fn guarded_route(ctx: &mut QueryCtx<'_, '_>) -> Result<Vec<Row>> {
+        ROUTE_PLAN.page(ctx, &())
+    }
     #[query]
     pub fn route(ctx: &mut QueryCtx<'_, '_>) -> Result<Vec<Row>> {
         ROUTE_PLAN.page(ctx, &())
@@ -76,16 +171,26 @@ mod guest {
         Ok(())
     }
     pub static APP: App = App::new(&[
+        &AUTH,
+        &GUEST_CLOCK,
+        &MATERIALIZE_CLOCK,
+        &CACHED_INPUT,
+        &TIMED_PROJECTION,
+        &GUARDED_ROUTE,
         &Parcels,
         &ROUTE_PLAN,
         &CANDIDATES_PLAN,
+        &REFERENCE_PLAN,
+        &REFERENCE,
+        &EXPLAIN,
+        &INVALID_WRITE,
+        &RELABEL,
         &ROUTE,
         &CANDIDATES,
         &SEED,
     ]);
 }
-#[test]
-fn prefer_ready_exact_plan_and_recheck_private_cursor_binding() {
+fn seeded_engine() -> (tempfile::TempDir, Engine, Value, CallOptions) {
     let dir = tempfile::tempdir().unwrap();
     let mut engine = Engine::new(GroupStore::create(dir.path().join("routes")).unwrap());
     let guest = NativeRuntime::new(&guest::APP);
@@ -116,6 +221,127 @@ fn prefer_ready_exact_plan_and_recheck_private_cursor_binding() {
             },
         )
         .unwrap();
+    (dir, engine, args, options)
+}
+
+#[test]
+fn typed_explain_keeps_the_ordinary_guest_contract() {
+    let (_dir, engine, args, options) = seeded_engine();
+    let raw = engine
+        .invoke_query(b"db", "routes", "explain", &args, &options)
+        .unwrap();
+    let info = flower_sdk::SqlExplain::try_from(raw).unwrap();
+    assert_eq!(info.version, 2);
+    assert_eq!(info.collection, "parcels");
+    assert_eq!(info.access, "bounded_collection_scan");
+    assert_eq!(info.max_candidates, 1000);
+    assert_eq!(
+        info.raw.as_object().unwrap()["pagination"],
+        Value::Bool(false)
+    );
+}
+
+#[test]
+fn projection_edit_never_rewrites_the_active_counted_index() {
+    use flower_engine::{
+        engine::PrepareOutcome, host::qualify_index, patch::decode_patch, storage::SnapshotTable,
+    };
+    let (_dir, mut engine, args, options) = seeded_engine();
+    let index_rows = |engine: &Engine| {
+        engine
+            .snapshot()
+            .unwrap()
+            .scan_db_raw(SnapshotTable::IndexEntries, b"db")
+            .unwrap()
+    };
+    let before = index_rows(&engine);
+    let PrepareOutcome::Patch(prepared) = engine
+        .prepare_mutation(
+            b"db",
+            "routes",
+            "relabel",
+            &args,
+            &MutationOptions {
+                call: options,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected a mutation patch")
+    };
+    let patch = decode_patch(&prepared.patch).unwrap();
+    let snapshot = engine.snapshot().unwrap();
+    let ordinary = ["broad", "exact"].map(|name| {
+        snapshot
+            .intern_id(b"db", qualify_index("routes", "parcels", name).as_bytes())
+            .unwrap()
+            .unwrap()
+    });
+    assert_eq!(patch.records.len(), 1);
+    assert!(
+        patch
+            .indexes
+            .iter()
+            .all(|edit| ordinary.contains(&edit.index))
+    );
+    engine
+        .apply_patch(&prepared.patch, 101)
+        .unwrap()
+        .result
+        .unwrap();
+    assert_eq!(index_rows(&engine), before);
+}
+
+#[test]
+fn invalid_ranked_write_preserves_rows_and_count_on_a_new_read() {
+    let (_dir, mut engine, args, options) = seeded_engine();
+    let result = |engine: &Engine| {
+        let view = engine.reader().view().unwrap();
+        let auth = view
+            .authorize(b"db", "routes", "route", &args, &options)
+            .unwrap();
+        let page = view
+            .sql_page(
+                b"db",
+                &auth,
+                &args,
+                &options,
+                SqlPageRequest {
+                    size: 256,
+                    expected_binding: None,
+                    position: SqlPagePosition::Numbered(1),
+                },
+            )
+            .unwrap()
+            .0;
+        let oracle = engine
+            .invoke_query(b"db", "routes", "reference", &args, &options)
+            .unwrap();
+        assert_eq!(oracle, Value::Array(page.rows.clone()));
+        assert_eq!(page.total, Some(page.rows.len() as u64));
+        (page.total, page.rows)
+    };
+    let before = result(&engine);
+    let failure = engine
+        .invoke_mutation(
+            b"db",
+            "routes",
+            "invalid_write",
+            &args,
+            &MutationOptions {
+                call: options.clone(),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert_eq!(failure.code, "invalid_manifest");
+    assert_eq!(result(&engine), before);
+}
+
+#[test]
+fn prefer_ready_exact_plan_and_recheck_private_cursor_binding() {
+    let (_dir, engine, args, options) = seeded_engine();
     let view = engine.reader().view().unwrap();
     let page = |name, position, expected_binding| {
         let auth = view.authorize(b"db", "routes", name, &args, &options)?;
@@ -204,4 +430,78 @@ fn prefer_ready_exact_plan_and_recheck_private_cursor_binding() {
             .code,
         "SQL_PAGE_REQUIRED"
     );
+}
+
+#[test]
+fn export_cannot_recall_an_unreported_clock_in_access_or_projection() {
+    use flower_engine::{certificate::Validity, pagination::SqlPageError, storage::SnapshotTable};
+    let (_dir, engine, args, mut options) = seeded_engine();
+    options.timestamp_ms = Some(10);
+    let at_open = engine
+        .invoke_query(b"db", "routes", "materialize_clock", &args, &options)
+        .unwrap();
+    assert_eq!(at_open, Value::Number(10.0));
+    let persisted = || {
+        engine
+            .snapshot()
+            .unwrap()
+            .scan_db_raw(SnapshotTable::Derived, b"db")
+            .unwrap()
+    };
+    let original = persisted();
+    assert_eq!(original.len(), 1);
+    let view = engine.reader().view().unwrap();
+    let auth = |name| view.authorize_export_certified(b"db", "routes", name, &args, &options);
+    let page_request = || SqlPageRequest {
+        size: 2,
+        position: SqlPagePosition::After {
+            key: None,
+            remaining: None,
+        },
+        expected_binding: None,
+    };
+    // Prime the regular authorization memo with an authenticated answer and
+    // a persisted derived value whose ordinary time validity is Stable.
+    let (_, cached) = view
+        .authorize_certified(b"db", "routes", "guarded_route", &args, &options)
+        .unwrap();
+    assert_eq!(cached.validity(), Validity::Stable);
+    assert_eq!(auth("guarded_route").unwrap_err().code, "page_unsupported");
+    let (fresh, access) = view
+        .authorize_page_certified(b"db", "routes", "guarded_route", &args, &options)
+        .unwrap();
+    assert!(fresh.principal().is_some());
+    assert_eq!(access.validity(), Validity::Polled);
+
+    for name in ["timed_projection", "cached_input"] {
+        let (allowed, _) = auth(name).unwrap();
+        let err = view
+            .sql_export_page(b"db", &allowed, &args, &options, page_request())
+            .unwrap_err();
+        assert!(matches!(err, SqlPageError::Host(f) if f.code == "SQL_PAGE_UNSUPPORTED"));
+        let (page, cert) = view
+            .sql_page_checked(b"db", &allowed, &args, &options, page_request())
+            .unwrap();
+        assert_eq!(page.rows.len(), 2);
+        assert_eq!(cert.validity(), Validity::Polled);
+    }
+    let expiry = CallOptions {
+        timestamp_ms: Some(50),
+        ..options
+    };
+    assert_eq!(
+        view.authorize_page_certified(b"db", "routes", "guarded_route", &args, &expiry)
+            .unwrap_err()
+            .code,
+        flower_engine::auth::UNAUTHORIZED
+    );
+    assert_eq!(
+        view.authorize_export_certified(b"db", "routes", "guarded_route", &args, &expiry)
+            .unwrap_err()
+            .code,
+        flower_engine::auth::UNAUTHORIZED
+    );
+    // Page authorization and window reads never replace ordinary derived
+    // outcomes with host-observed, instant-specific results.
+    assert_eq!(persisted(), original);
 }

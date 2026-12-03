@@ -539,16 +539,24 @@ impl HttpTransport {
             })
             .collect();
         let body = if path == "/v1/page" {
-            let mut body = Vec::new();
-            while let Some(chunk) = response.chunk().await.map_err(request_error)? {
-                if chunk.len() > flower_protocol::pagination::MAX_PAGE_BYTES - body.len() {
-                    return Err(FlowerError::Decode(
-                        "page response exceeds its byte limit".into(),
-                    ));
+            let read = async {
+                let mut body = Vec::new();
+                while let Some(chunk) = response.chunk().await.map_err(request_error)? {
+                    if chunk.len() > flower_protocol::pagination::MAX_PAGE_BYTES - body.len() {
+                        return Err(FlowerError::Decode(
+                            "page response exceeds its byte limit".into(),
+                        ));
+                    }
+                    body.extend_from_slice(&chunk);
                 }
-                body.extend_from_slice(&chunk);
+                Ok(body)
+            };
+            // A broken detail body cannot turn an established denial into a retryable read.
+            match read.await {
+                Ok(body) => body,
+                Err(_) if matches!(status, 401 | 403) => Vec::new(),
+                Err(error) => return Err(error),
             }
-            body
         } else {
             response
                 .bytes()

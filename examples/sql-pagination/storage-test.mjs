@@ -5,7 +5,6 @@ import { randomBytes } from "node:crypto";
 import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolve, join } from "node:path";
-import { setTimeout as sleep } from "node:timers/promises";
 import { fixtureParcel, org, provision, root } from "./node.mjs";
 
 const dir = await mkdtemp(join(tmpdir(), "flower-rank-backup-"));
@@ -14,8 +13,7 @@ try {
     kek = join(dir, "kek"),
     cursorKey = join(dir, "cursors");
   await mkdir(backupDir);
-  for (const path of [kek, cursorKey])
-    await writeFile(path, randomBytes(32), { mode: 0o600 });
+  for (const path of [kek, cursorKey]) await writeFile(path, randomBytes(32), { mode: 0o600 });
   const nodeEnv = {
     FLOWER_BACKUP_DIR: backupDir,
     FLOWER_BACKUP_KEYSTORE: join(dir, "keys"),
@@ -33,62 +31,66 @@ try {
     if (process.env.FLOWER_BASE_CLI) {
       await n.restart(
         undefined,
-        process.env.FLOWER_TEST_CLI ||
-          resolve(root, "target/release/cargo-flower"),
+        process.env.FLOWER_TEST_CLI || resolve(root, "target/release/cargo-flower"),
       );
     }
     let ranked = process.env.FLOWER_RANKED_WASM;
     if (!ranked) {
-      await n.operator([
-        "build",
-        "--locked",
-        "-p",
-        "pagination-parcels",
-        "--out-dir",
-        dir,
-      ]);
+      await n.operator(["build", "--locked", "-p", "pagination-parcels", "--out-dir", dir]);
       ranked = join(dir, "pagination-parcels.wasm");
     }
-    const deploy = n.operator([
-      "deploy",
-      "--db",
-      "dispatch",
-      "--module",
-      "parcels",
-      "--wasm",
-      ranked,
-    ]);
-    const changes = Array.from({ length: 80 }, (_, i) =>
-      fixtureParcel(1 + i, "Karim"),
-    );
-    await Promise.all([
-      deploy,
-      (async () => {
-        for (let i = 0; i < changes.length; i += 4)
-          await n.update(changes.slice(i, i + 4));
-      })(),
-    ]);
+    const deployment = async (...args) =>
+      (
+        await n.operator(["deployment", "--db", "dispatch", "--module", "parcels", ...args])
+      ).stdout.trim();
+    const advance = (count) => deployment("advance", "--max-records", String(count));
+    const reassignment = Array.from({ length: 80 }, (_, i) => fixtureParcel(1 + i, "Karim"));
     const body = {
       name: "route",
       credentials: n.tokens.Alice,
       args: { org, driver: "Alice" },
     };
+    const request = { ...body, mode: "numbered", page: 36, page_size: 25 };
+    const inactive = async () => {
+      const { status, data } = await n.call("page", request);
+      assert.equal(status, 422, JSON.stringify(data));
+      assert.equal(data.code, "page_unsupported");
+      assert.equal(data.rows, undefined);
+      assert.equal(data.total, undefined);
+    };
+    await deployment(
+      "stage",
+      "--wasm",
+      ranked,
+      "--manifest",
+      ranked.replace(/\.wasm$/, ".manifest.json"),
+    );
+    assert.match(await advance(17), /scanned=17\b/);
+    await n.update(reassignment.slice(0, 40));
+    await inactive();
+    await assert.rejects(deployment("activate"), (err) => /HTTP 409 deployment/.test(err.stderr));
+    const partial = await deployment("status");
+    process.kill(n.pid, "SIGKILL");
+    await n.restart();
+    assert.equal(await deployment("status"), partial);
+    await inactive();
+    const [resumed] = await Promise.all([advance(61), n.update(reassignment.slice(40))]);
+    let progress = resumed;
+    let scanned = 17;
+    for (;;) {
+      const match = /scanned=(\d+)/.exec(progress);
+      assert.ok(match, progress);
+      scanned += Number(match[1]);
+      assert.ok(scanned <= 1000, "resumed backfill revisited durable work");
+      if (/ready=true/.test(progress)) break;
+      assert.ok(Number(match[1]) > 0, "backfill must make progress");
+      progress = await advance(83);
+    }
+    assert.equal(scanned, 1000);
+    await inactive();
+    await deployment("activate");
     const window = async () => {
-      const request = { ...body, mode: "numbered", page: 36, page_size: 25 };
-      let reply = await n.call("page", request);
-      // The new leader establishes a fresh incarnation after restore. Its
-      // HTTP listener may already be ready while this Raft entry is pending.
-      for (
-        let i = 0;
-        i < 100 && reply.data.code === "page_history_unavailable";
-        i++
-      ) {
-        assert.equal(reply.status, 503);
-        assert.equal(reply.data.rows, undefined);
-        await sleep(100);
-        reply = await n.call("page", request);
-      }
-      const { status, data } = reply;
+      const { status, data } = await n.call("page", request);
       assert.equal(status, 200, JSON.stringify(data));
       const sql = await n.call("query", { ...body, name: "reference" });
       assert.deepEqual(data.rows, sql.data.value.slice(875, 900));
@@ -118,10 +120,7 @@ try {
     await n.operator(["backup"]);
     await n.restart((data) => n.operator(["backup", "restore", "--dir", data]));
     const recovered = await window();
-    assert.notEqual(
-      recovered.history.incarnation,
-      original.history.incarnation,
-    );
+    assert.notEqual(recovered.history.incarnation, original.history.incarnation);
     assert.deepEqual(recovered.rows, original.rows);
     const stale = await n.call("page", {
       ...sequential,
@@ -129,7 +128,7 @@ try {
     });
     assert.equal(stale.data.code, "cursor_restart");
     console.log(
-      "Verified live backfill, member restart, backup restoration and old-history refusal.",
+      "Verified interrupted live backfill, durable resume, activation, backup restoration and old-history refusal.",
     );
   } finally {
     await n.close();

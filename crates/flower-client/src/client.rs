@@ -349,7 +349,7 @@ pub(crate) struct Call<'a> {
 
 /// A successful HTTP exchange or a 422 call envelope.
 pub(crate) struct Reply {
-    status: u16,
+    pub(crate) status: u16,
     /// Response body.
     pub(crate) body: Vec<u8>,
     /// Response headers the transport reported.

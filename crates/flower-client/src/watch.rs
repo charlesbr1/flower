@@ -133,13 +133,11 @@ fn transient(error: &FlowerError) -> bool {
     error.is_transient()
 }
 
-#[derive(serde::Serialize)]
-#[serde(untagged)]
 pub(crate) enum WatchArgs {
     Json(serde_json::Value),
     Typed(Box<serde_json::value::RawValue>),
     /// A page watch uses the same event, patch and gap recovery machinery.
-    Page(serde_json::Value),
+    Page(crate::pagination::PageRequest),
 }
 impl From<Box<serde_json::value::RawValue>> for WatchArgs {
     fn from(raw: Box<serde_json::value::RawValue>) -> Self {
@@ -1260,16 +1258,10 @@ impl FlowerClient {
         options: &WatchOptions,
         deltas: bool,
     ) -> Result<ByteStream, FlowerError> {
-        let (path, body) = if let WatchArgs::Page(request) = args {
-            let mut request = request.clone();
-            request["deltas"] = deltas.into();
-            request["watch_envelope"] = 2.into();
-            (
-                "/v1/watch-page",
-                serde_json::to_vec(&request).map_err(|e| FlowerError::Decode(e.to_string()))?,
-            )
-        } else {
-            ("/v1/watch", watch_body(db, module, name, args, deltas)?)
+        let (path, body) = match args {
+            WatchArgs::Page(page) => ("/v1/watch-page", page.encode(Some(deltas))?),
+            WatchArgs::Json(value) => ("/v1/watch", watch_body(db, module, name, value, deltas)?),
+            WatchArgs::Typed(raw) => ("/v1/watch", watch_body(db, module, name, raw, deltas)?),
         };
         let timeout = options.timeout.unwrap_or(self.timeout);
         let credentials = options.credentials.as_ref().or(self.credentials.as_ref());

@@ -41,7 +41,7 @@ use crate::host::{Env, Host};
 use crate::query_cache::CodeVersion;
 use crate::retry::HASH_LEN;
 use crate::runtime::CallKind;
-use crate::session::{CallerKind, Invocation};
+use crate::session::{CallerKind, Invocation, PageProof};
 use crate::storage::ReadTxn;
 use crate::storage::keys::push_sized;
 
@@ -140,8 +140,19 @@ pub(crate) fn authorize(
     args: &Value,
     presented: &Presented<'_>,
 ) -> HostResult<Authorized> {
-    decide(recall, read, env, db, module, name, args, presented, false)
-        .map(|(authorized, _)| authorized)
+    decide(
+        recall,
+        read,
+        env,
+        db,
+        module,
+        name,
+        args,
+        presented,
+        false,
+        PageProof::Ordinary,
+    )
+    .map(|(authorized, _)| authorized)
 }
 
 /// [`authorize`], also returning the certificate of what the decision
@@ -158,9 +169,11 @@ pub(crate) fn authorize_certified(
     name: &str,
     args: &Value,
     presented: &Presented<'_>,
+    proof: PageProof,
 ) -> HostResult<(Authorized, Certificate)> {
-    let (authorized, certificate) =
-        decide(recall, read, env, db, module, name, args, presented, true)?;
+    let (authorized, certificate) = decide(
+        recall, read, env, db, module, name, args, presented, true, proof,
+    )?;
     Ok((
         authorized,
         certificate.map(Arc::unwrap_or_clone).unwrap_or_default(),
@@ -179,6 +192,7 @@ fn decide(
     args: &Value,
     presented: &Presented<'_>,
     certify: bool,
+    proof: PageProof,
 ) -> HostResult<(Authorized, Option<Arc<Certificate>>)> {
     let defs = env.descriptors.get(module);
     let check_precision = |authorized: &Authorized| -> HostResult<()> {
@@ -241,6 +255,7 @@ fn decide(
             args,
             presented,
             certify || memo.is_some(),
+            proof,
         )?),
         // Unknown modules fail later, as unknown definitions do.
         _ => None,
@@ -298,6 +313,7 @@ fn run_hook(
     args: &Value,
     presented: &Presented<'_>,
     certify: bool,
+    proof: PageProof,
 ) -> HostResult<(Decided, Option<Certificate>)> {
     let mut request = std::collections::BTreeMap::new();
     request.insert(
@@ -323,6 +339,7 @@ fn run_hook(
         crate::engine::DEFAULT_FUEL,
     );
     session.budget.caller = presented.deadline;
+    session.page_proof = proof;
     session.enter_definer();
     // Caches the hook computes never persist: it is not a query of record.
     session.set_ephemeral(true);
@@ -346,6 +363,14 @@ fn run_hook(
             ),
         )
     })?;
+    // A real denial above must still retire a client's visible data. An
+    // otherwise granted decision needs a temporal proof before disclosure.
+    if proof == PageProof::Export && (session.time_polled() || session.read_volatile()) {
+        return Err(fail(
+            "page_unsupported",
+            "authorization has no stable export proof",
+        ));
+    }
     let certificate = if certify {
         // The decision's own expiry bounds it like a declared instant.
         if let Some(until) = decided.until {

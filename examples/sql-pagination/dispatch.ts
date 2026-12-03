@@ -35,6 +35,50 @@ const labels = {
   denied: "Access lost",
   error: "Unavailable",
 };
+const body = el("rows") as HTMLTableSectionElement;
+const visible = new Map<string, HTMLTableRowElement>();
+
+function renderRows(parcels: readonly Parcel[], revision?: bigint) {
+  const ids = new Set(parcels.map((parcel) => parcel.id));
+  for (const [id, row] of visible) {
+    if (!ids.has(id)) {
+      row.remove();
+      visible.delete(id);
+    }
+  }
+  let next = body.firstElementChild;
+  for (const [index, parcel] of parcels.entries()) {
+    let row = visible.get(parcel.id);
+    if (!row) {
+      row = document.createElement("tr");
+      row.insertCell().textContent = parcel.id;
+      row.insertCell();
+      row.insertCell();
+      visible.set(parcel.id, row);
+    }
+    const priority = String(parcel.priority);
+    if (row.cells[1].textContent !== priority) row.cells[1].textContent = priority;
+    const label = row.cells[2];
+    if (
+      index === 0 &&
+      revision !== undefined &&
+      (!label.hasAttribute("elementtiming") || label.textContent !== parcel.label)
+    ) {
+      // Element Timing reports the first paint of an element. Give a changed
+      // leading label a fresh cell while preserving the row and its siblings.
+      const timed = document.createElement("td");
+      timed.setAttribute("elementtiming", "flower-page-" + revision);
+      timed.textContent = parcel.label;
+      label.replaceWith(timed);
+    } else {
+      if (index !== 0 && label.hasAttribute("elementtiming"))
+        label.removeAttribute("elementtiming");
+      if (label.textContent !== parcel.label) label.textContent = parcel.label;
+    }
+    if (row !== next) body.insertBefore(row, next);
+    next = row.nextElementSibling;
+  }
+}
 function render(state: PageState<Parcel, unknown>) {
   const appliedAt = performance.now();
   const version = ++display;
@@ -58,20 +102,7 @@ function render(state: PageState<Parcel, unknown>) {
     };
   }
   button("go").disabled = !page;
-  const fragment = document.createDocumentFragment();
-  for (const parcel of page?.rows ?? []) {
-    const row = document.createElement("tr");
-    for (const field of ["id", "priority", "label"] as const) {
-      const cell = document.createElement("td");
-      cell.textContent = String(parcel[field]);
-      // Chromium can report the presentation timestamp of this visible changed label.
-      if (field === "label" && page && parcel === page.rows[0])
-        cell.setAttribute("elementtiming", "flower-page-" + page.revision.toString());
-      row.append(cell);
-    }
-    fragment.append(row);
-  }
-  el("rows").replaceChildren(fragment);
+  renderRows(page?.rows ?? [], page?.revision);
   if (page)
     window.dispatchEvent(
       new CustomEvent("flower-page-applied", {
@@ -100,6 +131,7 @@ function render(state: PageState<Parcel, unknown>) {
 }
 el("route").onsubmit = (event) => {
   event.preventDefault();
+  if (!input("size").reportValidity()) return;
   view?.cancel();
   client?.invalidateIdentity();
   const credential = input("credential").value;

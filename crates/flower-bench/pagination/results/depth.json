@@ -7,11 +7,11 @@
       "page": 1,
       "samples": 30,
       "latencyMs": {
-        "p50": 2.714,
-        "p95": 5.896,
-        "p99": 10.18
+        "p50": 1.699,
+        "p95": 1.778,
+        "p99": 1.816
       },
-      "jsonBytes": 1543,
+      "jsonBytes": 1542,
       "producedBytes": 1242,
       "details": {
         "candidates_examined": 25,
@@ -26,11 +26,11 @@
       "page": 1,
       "samples": 30,
       "latencyMs": {
-        "p50": 2.991,
-        "p95": 7.544,
-        "p99": 11.125
+        "p50": 1.629,
+        "p95": 1.757,
+        "p99": 1.758
       },
-      "jsonBytes": 2228,
+      "jsonBytes": 2225,
       "producedBytes": 1242,
       "details": {
         "candidates_examined": 25,
@@ -45,9 +45,9 @@
       "page": 1,
       "samples": 30,
       "latencyMs": {
-        "p50": 3.12,
-        "p95": 7.148,
-        "p99": 13.402
+        "p50": 1.803,
+        "p95": 1.974,
+        "p99": 2.363
       },
       "jsonBytes": 106586,
       "producedBytes": 1242
@@ -57,11 +57,11 @@
       "page": 40,
       "samples": 30,
       "latencyMs": {
-        "p50": 2.693,
-        "p95": 4.427,
-        "p99": 4.649
+        "p50": 1.702,
+        "p95": 1.853,
+        "p99": 1.899
       },
-      "jsonBytes": 1628,
+      "jsonBytes": 1627,
       "producedBytes": 1327,
       "details": {
         "candidates_examined": 25,
@@ -76,11 +76,11 @@
       "page": 40,
       "samples": 30,
       "latencyMs": {
-        "p50": 3.03,
-        "p95": 7.095,
-        "p99": 8.378
+        "p50": 1.631,
+        "p95": 1.83,
+        "p99": 1.962
       },
-      "jsonBytes": 2317,
+      "jsonBytes": 2314,
       "producedBytes": 1327,
       "details": {
         "candidates_examined": 25,
@@ -95,9 +95,9 @@
       "page": 40,
       "samples": 30,
       "latencyMs": {
-        "p50": 3.189,
-        "p95": 7.688,
-        "p99": 8.509
+        "p50": 1.818,
+        "p95": 2.101,
+        "p99": 2.239
       },
       "jsonBytes": 106586,
       "producedBytes": 1327
@@ -107,11 +107,11 @@
       "page": 80,
       "samples": 30,
       "latencyMs": {
-        "p50": 2.528,
-        "p95": 3.079,
-        "p99": 3.22
+        "p50": 1.617,
+        "p95": 1.924,
+        "p99": 2.002
       },
-      "jsonBytes": 1653,
+      "jsonBytes": 1652,
       "producedBytes": 1351,
       "details": {
         "candidates_examined": 25,
@@ -126,11 +126,11 @@
       "page": 80,
       "samples": 30,
       "latencyMs": {
-        "p50": 2.851,
-        "p95": 5.049,
-        "p99": 5.281
+        "p50": 1.601,
+        "p95": 1.744,
+        "p99": 1.75
       },
-      "jsonBytes": 1588,
+      "jsonBytes": 1587,
       "producedBytes": 1351,
       "details": {
         "candidates_examined": 25,
@@ -145,9 +145,9 @@
       "page": 80,
       "samples": 30,
       "latencyMs": {
-        "p50": 3.219,
-        "p95": 4.207,
-        "p99": 5.922
+        "p50": 1.806,
+        "p95": 2.179,
+        "p99": 2.211
       },
       "jsonBytes": 106586,
       "producedBytes": 1351

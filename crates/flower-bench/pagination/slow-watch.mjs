@@ -1,7 +1,7 @@
 // The SDK reads through real HTTP/2 streams. Pausing an individual reader
 // with a small receive window exercises flow control without blocking writers.
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { percentiles, processStats } from "./stats.mjs";
 import { writeFile } from "node:fs/promises";
 import http2 from "node:http2";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -15,6 +15,7 @@ import {
 const rows = 2000,
   alice = 200,
   samples = Number(process.env.FLOWER_BENCH_REPEATS ?? 80);
+assert.ok(Number.isSafeInteger(samples) && samples > 0, "sample count must be a positive integer");
 const labelBytes = 8192,
   receiveWindow = 16384;
 const layouts = [
@@ -34,28 +35,6 @@ const layouts = [
     { driver: "Karim", page: 2, slow: false },
   ],
 ];
-function usage(pid) {
-  const [rss, cpu] = execFileSync(
-    "ps",
-    ["-p", String(pid), "-o", "rss=,time="],
-    { encoding: "utf8" },
-  )
-    .trim()
-    .split(/\s+/);
-  return {
-    rssKiB: Number(rss),
-    cpuMs: cpu.split(":").reduce((v, s) => v * 60 + Number(s), 0) * 1000,
-  };
-}
-function quantiles(x) {
-  const sorted = x.toSorted((a, b) => a - b);
-  return Object.fromEntries(
-    [50, 95, 99].map((q) => [
-      "p" + q,
-      +sorted[Math.ceil((q * sorted.length) / 100) - 1].toFixed(3),
-    ]),
-  );
-}
 function deadline(p, label, timeout = 15000) {
   let timer;
   return Promise.race([
@@ -199,7 +178,7 @@ for (const layout of layouts) {
           fixtureParcel(i + j, i + j <= alice ? "Alice" : "Karim"),
         ),
       );
-    const beforeScreens = usage(node.pid);
+    const beforeScreens = processStats(node.pid);
     for (const entry of layout) screens.push(reader(node, entry));
     await Promise.all(screens.map((s) => s.until()));
     for (let i = 0; i < screens.length; i++) {
@@ -210,11 +189,11 @@ for (const layout of layouts) {
       JSON.parse((await node.operator(["metrics"])).stdout).queries
         .watch_evaluations;
     const evaluations = await evals();
-    const before = usage(node.pid);
+    const before = processStats(node.pid);
     let peakRss = before.rssKiB,
       peakClient = process.memoryUsage().rss;
     const writes = [];
-    let revision;
+    let receipt;
     const started = performance.now();
     const prefix = (i) => String(i).padStart(6, "0");
     for (let i = 0; i < samples; i++) {
@@ -228,16 +207,19 @@ for (const layout of layouts) {
         return item;
       });
       const t = performance.now();
-      ({ revision } = await node.update(batch));
+      receipt = await node.update(batch);
       writes.push(performance.now() - t);
       if (i % 8 === 7) {
-        peakRss = Math.max(peakRss, usage(node.pid).rssKiB);
+        peakRss = Math.max(peakRss, processStats(node.pid).rssKiB);
         peakClient = Math.max(peakClient, process.memoryUsage().rss);
         for (const screen of screens) screen.sample();
       }
     }
     const burstMs = performance.now() - started;
+    const { revision } = receipt;
     const beforeResume = screens.map((s) => s.stats());
+    for (const state of beforeResume)
+      if (state.slow) assert.equal(state.deliveredStates, 0, "paused stream applied an update");
     const resumedAt = performance.now();
     for (const s of screens) s.resume();
     const last = await Promise.all(screens.map((s) => s.until(revision)));
@@ -252,12 +234,11 @@ for (const layout of layouts) {
       assert.equal(page.page, layout[i].page);
       assert.ok(page.rows[0].label.startsWith(prefix(samples - 1)));
     }
-    const commit = node.commits.get(String(revision));
-    assert.ok(commit);
-    const end = usage(node.pid);
+    const commit = await node.appliedAt(receipt);
+    const end = processStats(node.pid);
     const cell = {
       screens: layout.length,
-      writerLatencyMs: quantiles(writes),
+      writerLatencyMs: percentiles(writes),
       writesPerSecond: +((1000 * samples) / burstMs).toFixed(2),
       serverCpuMs: Math.round(end.cpuMs - before.cpuMs),
       rssBeforeScreensKiB: beforeScreens.rssKiB,

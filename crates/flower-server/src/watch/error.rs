@@ -65,6 +65,17 @@ fn prefix<'a>(text: &'a str, budget: &mut usize) -> &'a str {
     text
 }
 
+pub(super) fn metadata<'a>(code: &'a str, message: &'a str, limit: usize) -> (&'a str, &'a str) {
+    // All fixed metadata, including the two occurrences of the keys and the
+    // problem's status, origin, execution and retryability, fits in 256 bytes.
+    let mut budget = limit.saturating_sub(256) / 2;
+    if code.len().saturating_add(message.len()) <= budget / 6 {
+        (code, message)
+    } else {
+        (prefix(code, &mut budget), prefix(message, &mut budget))
+    }
+}
+
 pub(crate) fn body(
     status: u16,
     code: &str,
@@ -72,14 +83,7 @@ pub(crate) fn body(
     details: Option<&str>,
     limit: usize,
 ) -> String {
-    // All fixed metadata, including the two occurrences of the keys and the
-    // problem's status, origin, execution and retryability, fits in 256 bytes.
-    let mut budget = limit.saturating_sub(256) / 2;
-    let (code, message) = if code.len().saturating_add(message.len()) <= budget / 6 {
-        (code, message)
-    } else {
-        (prefix(code, &mut budget), prefix(message, &mut budget))
-    };
+    let (code, message) = metadata(code, message, limit);
     let metadata = serde_json::json!({"ok":false, "code":code, "message":message});
     let problem = Problem::from_body(
         status,

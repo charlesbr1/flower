@@ -155,7 +155,8 @@ function captureFields(
           root &&
           (frame === "snapshot"
             ? key === "history"
-            : !frame && ["read_token", "problem", "revisions", "positions"].includes(key)) &&
+            : !frame &&
+              ["read_token", "problem", "revisions", "positions", "history"].includes(key)) &&
           text[valueStart] === "{"
         ) {
           captureFields(text, object(value), valueStart, false);
@@ -223,7 +224,8 @@ export function watchHistory(value: unknown): { group: string; incarnation: stri
 
 export function counter(body: WireObject, key: string): bigint {
   const value = body[key];
-  if (typeof value !== "number") throw new TypeError(`Expected numeric ${key}`);
+  if (!Object.hasOwn(body, key) || typeof value !== "number")
+    throw new TypeError(`Expected numeric ${key}`);
   const raw = numberSources.get(body)?.get(key);
   if (raw !== undefined) return BigInt(decimalCounter(raw));
   if (!Number.isSafeInteger(value) || value < 0 || Object.is(value, -0)) {
@@ -526,6 +528,16 @@ export function decodeFailure<E>(
     };
   }
   return { ...info, kind: "server" };
+}
+
+export function identityChanged(execution: "not_started" | "unknown"): CallError<never> {
+  return {
+    kind: "authorization",
+    code: "client_identity_changed",
+    message: "This request belongs to a previous credential context",
+    execution,
+    retryable: false,
+  };
 }
 
 export function transportError(

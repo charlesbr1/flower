@@ -3,11 +3,11 @@
 //! instantiation, allocation, invocation, host calls and envelopes.
 
 mod fixtures;
+#[path = "fixtures/wasm_guest.rs"]
+mod wasm_guest;
 
 use fixtures::{arr, obj, s};
 
-use std::path::PathBuf;
-use std::process::Command;
 use std::sync::OnceLock;
 
 use flower_engine::engine::{CallOptions, Engine, MutationOptions};
@@ -16,47 +16,9 @@ use flower_engine::runtime::wasm::WasmBackend;
 use flower_engine::storage::GroupStore;
 use flower_sdk::Value;
 
-fn cargo() -> String {
-    option_env!("CARGO")
-        .map(str::to_string)
-        .or_else(|| std::env::var("CARGO").ok())
-        .unwrap_or_else(|| "cargo".to_string())
-}
-
-/// Build the guest crate for `wasm32` in an isolated target dir —
-/// the outer `cargo test` owns the workspace lock — and return the
-/// artifact bytes. Incremental across runs.
 fn guest_wasm() -> &'static [u8] {
     static WASM: OnceLock<Vec<u8>> = OnceLock::new();
-    WASM.get_or_init(|| {
-        let root: PathBuf = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .to_path_buf();
-        let target = root.join("target").join("wasm-guest");
-        let status = Command::new(cargo())
-            .args([
-                "build",
-                "--offline",
-                "--quiet",
-                "--target",
-                "wasm32-unknown-unknown",
-                "-p",
-                "flower-guest-test",
-            ])
-            .current_dir(&root)
-            .env("CARGO_TARGET_DIR", &target)
-            .status()
-            .unwrap();
-        assert!(status.success(), "guest build failed");
-        let wasm = target
-            .join("wasm32-unknown-unknown")
-            .join("debug")
-            .join("flower_guest_test.wasm");
-        std::fs::read(wasm).unwrap()
-    })
+    WASM.get_or_init(|| wasm_guest::build("flower-guest-test"))
 }
 
 fn manifest() -> Value {

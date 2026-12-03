@@ -148,6 +148,7 @@ pub(crate) async fn layer(State(state): State<AppState>, request: Request, next:
         }
     };
     // Kept for a forward: the body is shared, not copied.
+    let page = parts.uri.path() == "/v1/page";
     let page_stream = parts.uri.path() == "/v1/watch-page";
     let method = parts.method.to_string();
     let path = parts
@@ -185,7 +186,7 @@ pub(crate) async fn layer(State(state): State<AppState>, request: Request, next:
             let started = std::time::Instant::now();
             match state.node.forward(request).await {
                 Ok(forwarded) => {
-                    let mut response = relay(forwarded);
+                    let mut response = relay(forwarded, page.then_some(&state.node));
                     response.extensions_mut().insert(Forwarded {
                         elapsed: started.elapsed(),
                     });
@@ -274,9 +275,27 @@ fn name_leader(node: &Node, mut response: Response) -> Response {
 }
 
 /// The leader's answer, as the client gets it.
-pub(crate) fn relay(forwarded: ForwardedResponse) -> Response {
+pub(crate) fn relay(forwarded: ForwardedResponse, page_node: Option<&Node>) -> Response {
     let status = StatusCode::from_u16(forwarded.status).unwrap_or(StatusCode::BAD_GATEWAY);
-    let mut response = (status, forwarded.body).into_response();
+    let mut response = if let Some(node) = page_node {
+        match crate::api::pagination::page_output(
+            node.admission(),
+            status,
+            forwarded.body.into_bytes(),
+        ) {
+            Ok(bytes) => (status, bytes).into_response(),
+            Err(error) => return ApiError::node(error).into_response(),
+        }
+    } else {
+        (status, forwarded.body).into_response()
+    };
+    if page_node.is_some() && (status.is_client_error() || status.is_server_error()) {
+        // The peer router has already decorated the error. A second decode
+        // would replace the response body and release its output reservation.
+        response
+            .extensions_mut()
+            .insert(crate::watch::error::EncodedProblem);
+    }
     for (name, value) in forwarded.headers {
         if let (Ok(name), Ok(value)) = (
             HeaderName::try_from(name.as_str()),

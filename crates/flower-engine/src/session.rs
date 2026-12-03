@@ -848,10 +848,20 @@ impl Timing {
     }
 }
 
+/// Runtime proof required by the SQL page surface. Ordinary queries and
+/// watches continue to use explicitly declared clock transitions.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PageProof {
+    Ordinary,
+    Live,
+    Export,
+}
+
 /// One guest invocation's session.
 pub struct Invocation {
+    pub(crate) page_proof: PageProof,
     pub(crate) page_request: Option<crate::pagination::SqlPageRequest>,
-    pub(crate) page_result: Option<crate::pagination::SqlPage>,
+    pub(crate) page_result: Option<crate::error::HostResult<crate::pagination::SqlPage>>,
     /// Current module identity.
     pub module: String,
     /// Database identifier bytes.
@@ -907,6 +917,7 @@ impl Invocation {
         fuel: u64,
     ) -> Self {
         Invocation {
+            page_proof: PageProof::Ordinary,
             page_request: None,
             page_result: None,
             module,

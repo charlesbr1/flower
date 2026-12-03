@@ -284,7 +284,7 @@ Validation includes the default remote-only build and
 
 ## Declared SQL pages
 
-Call `client.sql_pages::<Row>(db, module, name, &args)?` with a serde-deserializable projection. Use `with_credentials(value)` for JSON guest credentials. The normal transport also supports bearer authentication. The query object freezes its call arguments.
+Call `client.sql_pages::<Row>(db, module, name, &args)?` with a serde-deserializable projection. Use `with_credentials(value)` for JSON guest credentials. The normal transport also supports bearer authentication. The query object serializes its arguments once, retaining exact numeric literals. A dynamic bearer provider is checked before delivery, including on watch heartbeats and refused requests.
 
 - `after(CursorMode::Moving, size, cursor, options)` walks forward from an opaque total key. Concurrent moves can produce skips or repeats.
 - `numbered(size, target, options)` reads rows and exact navigation metadata in one request. `watch(size, target, options)` returns a pull-driven `PageWatch`. Poll `next()` while connected. The complete model is available only in `PageState::Live`. Replace old display contents on the other states, including `Offline` and `Denied`. A gesture calls `go_to` with its screen's absolute target. `resize` reopens page one. Drop or cancel the handle when changing accounts, filters or query definitions.

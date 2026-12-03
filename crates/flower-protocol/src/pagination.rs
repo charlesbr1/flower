@@ -8,11 +8,13 @@ pub const MAX_CURSOR_BYTES: usize = 16 * 1024;
 pub const MAX_PAGE_NUMBER: u64 = (1 << 53) - 1;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+// These numbers are included in authenticated cursor bindings.
+#[repr(u8)]
 #[serde(rename_all = "snake_case")]
 pub enum PageMode {
-    Moving,
-    Export,
-    Numbered,
+    Moving = 0,
+    Export = 1,
+    Numbered = 2,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

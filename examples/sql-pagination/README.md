@@ -71,7 +71,7 @@ and [release measurements](../../crates/flower-bench/pagination/README.md).
 | Scope, authorization and lifetime | Each page checks its principal, declared call and history before disclosing rows or metadata. Tokens authenticate the position, remaining global limit and original expiry. A restore invalidates the opening history. | Shared Rust/TypeScript wire fixtures, server token tests, the follower test and the live backup/restore test. |
 | Deep seek, evidence and resource bounds | Counted child intervals support rank, selection and strict key seeks. Diagnostics expose actual examined candidates to a trusted operator. Inactive cursors retain no server entries. Oversized pages fail explicitly. | The depth benchmark, randomized same-view SQL properties, slow-stream and fan-out experiments. |
 | Typed client continuation and recovery | Both client SDKs preserve the ordinary bounded SQL entry point. Cursor APIs expose validated final pages, expiry, retry and access errors. The native exporter survives a killed process with excess staged bytes. | Shared fixtures for ties, expiry and moves, client unit tests and the killed-process export exercise. |
-| Additional numbered subscription | Page N, its exact authorized total, navigation and visible fields change atomically. A contraction sticks to the effective page. Reconnection replaces a lost baseline. An obsolete gesture cannot replace the current screen. | The Alice/Karim scenario in headless Chrome, the native test and a three-voter test that isolates and heals a follower. |
+| Additional numbered subscription | Page N, its exact authorized total, navigation and visible fields change atomically. A contraction sticks to the effective page. Reconnection replaces a lost baseline. An obsolete gesture cannot replace the current screen. | The Alice/Karim scenario in headless Chrome, the native test, a three-voter isolation and recovery, and a five-voter minority with its previous leader still reachable. |
 
 Run these after the builds in this guide. `FLOWER_TEST_CLI` may point to a
 release binary outside the current target directory. `FLOWER_TEST_EXPORTER` can point to the native
@@ -89,7 +89,9 @@ cargo test --locked -p flower-engine --test sql_pagination
 ```
 
 The storage exercise seeds an ordinary index, backfills the ranked version
-while the dispatcher writes, reopens the member, crosses a gap in its volatile
-journal, takes a backup and checks the restored rank and changed history.
+while the dispatcher writes, kills the member after a partial advance and
+checks that the remaining scan resumes at the durable position. It verifies
+that the plan becomes available only at activation, crosses a gap in the
+volatile journal, takes a backup and checks the restored rank and history.
 To exercise an existing PR 17 store, set `FLOWER_BASE_CLI` to that version's
 release CLI and `FLOWER_UNRANKED_WASM` to the unranked fixture.

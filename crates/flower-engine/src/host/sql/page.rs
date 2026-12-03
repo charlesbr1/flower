@@ -28,7 +28,7 @@ impl Host<'_> {
         params: &Value,
         request: SqlPageRequest,
     ) -> OpResult<Value> {
-        if self.session.page_result.is_some()
+        if self.session.page_result.as_ref().is_some_and(Result::is_ok)
             || !self.session.guarded()
             || self.session.caller.is_some()
             || !self.read.is_committed_snapshot()
@@ -285,7 +285,7 @@ impl Host<'_> {
             None
         };
         let value = Value::Array(rows.clone());
-        self.session.page_result = Some(SqlPage {
+        self.session.page_result = Some(Ok(SqlPage {
             rows,
             total,
             next_key,
@@ -296,7 +296,7 @@ impl Host<'_> {
             exact_numbered: exact,
             nodes_read: u64::from(tree.nodes),
             node_bytes_read: tree.bytes as u64,
-        });
+        }));
         Ok(value)
     }
 }

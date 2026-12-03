@@ -71,6 +71,9 @@ function stream() {
       }),
       { headers: { "content-type": "text/event-stream;flower-envelope=2" } },
     ),
+    heartbeat() {
+      writer.enqueue(new TextEncoder().encode(": heartbeat\n\n"));
+    },
     send(type, body) {
       writer.enqueue(new TextEncoder().encode(`event: ${type}\ndata: ${JSON.stringify(body)}\n\n`));
     },
@@ -236,4 +239,203 @@ test("cancelling a pending page closes even a transport that ignores abort", asy
   );
   await tick();
   assert.ok(disposed);
+});
+
+test("numbered replies use the target and size serialized at dispatch", async () => {
+  const delayed = Promise.withResolvers();
+  let sent;
+  const api = client(async (_url, init) => {
+    sent = JSON.parse(init.body);
+    return delayed.promise;
+  });
+  const options = { page: 2, pageSize: 2 };
+  const read = api.numberedPage("route", args, options);
+  options.page = 1;
+  options.pageSize = 25;
+  delayed.resolve(ok(fixture.page2));
+  assert.deepEqual([sent.page, sent.page_size], [2, 2]);
+  assert.equal((await read).value.page, 2);
+});
+
+test("page option getters cannot change accounts and dispatch under the new owner", async () => {
+  let driver = "Alice";
+  let sent = 0;
+  const api = createClient({
+    endpoint: "https://flower.test",
+    db: "dispatch",
+    module: "parcels",
+    credentials: () => driver,
+    fetch: async () => {
+      ++sent;
+      return ok(fixture.empty);
+    },
+  });
+  const result = await api.numberedPage("route", args, {
+    get pageSize() {
+      driver = "Karim";
+      api.invalidateIdentity();
+      return 2;
+    },
+    page: 1,
+  });
+  assert.equal(sent, 0);
+  assert.equal(result.error.kind, "authorization");
+  assert.equal(result.error.retryable, false);
+});
+
+test("a previous identity's error body or transport error is never delivered", async () => {
+  for (const transport of [false, true]) {
+    const delayed = Promise.withResolvers();
+    let driver = "Alice";
+    const api = createClient({
+      endpoint: "https://flower.test",
+      db: "dispatch",
+      module: "parcels",
+      credentials: () => driver,
+      fetch: () => delayed.promise,
+    });
+    const read = api.numberedPage("route", args, number);
+    driver = "Karim";
+    if (transport) delayed.reject(new Error("Alice-only diagnostic"));
+    else
+      delayed.resolve(
+        refusal({
+          status: 403,
+          body: { ok: false, code: "custom", message: "Alice-only diagnostic" },
+        }),
+      );
+    const { error } = await read;
+    assert.equal(error.kind, "authorization");
+    assert.equal(error.code, "client_identity_changed");
+    assert.ok(!JSON.stringify(error).includes("Alice"));
+  }
+});
+
+test("watch refusal diagnostics are fenced after the provider changes", async () => {
+  const delayed = Promise.withResolvers();
+  let driver = "Alice";
+  const api = createClient({
+    endpoint: "https://flower.test",
+    db: "dispatch",
+    module: "parcels",
+    credentials: () => driver,
+    fetch: () => delayed.promise,
+  });
+  const states = [];
+  api.watchPage("route", args, number, (s) => states.push(s));
+  await tick();
+  driver = "Karim";
+  delayed.resolve(
+    refusal({ status: 403, body: { ok: false, code: "custom", message: "Alice-only diagnostic" } }),
+  );
+  await tick();
+  assert.equal(states.at(-1).status, "denied");
+  assert.equal(states.at(-1).error.code, "client_identity_changed");
+  assert.ok(!JSON.stringify(states).includes("Alice"));
+});
+
+test("strict cursor and exact metadata validation covers both response and request", async () => {
+  const raw = JSON.stringify(fixture.open);
+  const responses = [
+    raw.replace('"group":', '"group":"foreign","group":'),
+    raw.replace('"done":false', '"done":true,"done":false'),
+    JSON.stringify({ ...fixture.open, cursor: "é".repeat(8193) }),
+    JSON.stringify({ ...fixture.open, ok: false }),
+    raw,
+    JSON.stringify(fixture.page2).replace('"total":4', '"total":4.00000000000000001'),
+  ];
+  const api = client(async () => new Response(responses.shift()));
+  for (let i = 0; i < 5; ++i) {
+    const res = await api.cursorPage("route", args, {
+      mode: "moving",
+      pageSize: 2,
+      ...(i === 4 && { cursor: fixture.open.cursor }),
+    });
+    assert.equal(res.error.kind, "invalid-response", `case ${i}`);
+  }
+  assert.equal((await api.numberedPage("route", args, number)).error.kind, "invalid-response");
+  assert.throws(
+    () => api.cursorPage("route", args, { mode: "moving", pageSize: 2, cursor: "é".repeat(8193) }),
+    /cursor length/,
+  );
+  assert.throws(
+    () => api.cursorPage("route", args, { mode: "arbitrary", pageSize: 2 }),
+    /cursor mode/,
+  );
+});
+
+test("a business error named cursor_restart does not authorize an export retry", async () => {
+  let begins = 0;
+  let discards = 0;
+  const api = client(async () =>
+    refusal({
+      status: 422,
+      body: { ok: false, code: "cursor_restart", message: "custom rejection" },
+    }),
+  );
+  await assert.rejects(
+    api.exportSql("route", args, {
+      pageSize: 2,
+      maxAttempts: 2,
+      async begin() {
+        ++begins;
+        return {
+          async append() {
+            assert.fail();
+          },
+          async discard() {
+            ++discards;
+          },
+          async publish() {
+            assert.fail();
+          },
+        };
+      },
+    }),
+    (error) => error.cause.kind === "business",
+  );
+  assert.equal(begins, 1);
+  assert.equal(discards, 1);
+});
+
+test("a heartbeat detects a changed provider while the visible query is quiet", async () => {
+  let driver = "Alice";
+  const lane = stream();
+  const api = createClient({
+    endpoint: "https://flower.test",
+    db: "dispatch",
+    module: "parcels",
+    credentials: () => driver,
+    fetch: async () => lane.response,
+  });
+  const states = [];
+  api.watchPage("route", args, number, (s) => states.push(s));
+  await tick();
+  lane.snapshot(fixture.page2);
+  await tick();
+  assert.equal(states.at(-1).status, "live");
+  driver = "Karim";
+  lane.heartbeat();
+  await tick();
+  assert.equal(states.at(-1).status, "denied");
+  assert.ok(!states.at(-1).value);
+});
+
+test("denied HTTP status survives incomplete and malformed page detail bodies", async () => {
+  const broken = new ReadableStream({
+    start(c) {
+      c.error(new Error("broken body"));
+    },
+  });
+  const responses = [
+    new Response(broken, { status: 403 }),
+    new Response("denied", { status: 401 }),
+  ];
+  const api = client(async () => responses.shift());
+  for (const status of [403, 401]) {
+    const { error } = await api.numberedPage("route", args, number);
+    assert.equal(error.status, status);
+    assert.equal(error.kind, "authorization");
+    assert.equal(error.retryable, false);
+  }
 });

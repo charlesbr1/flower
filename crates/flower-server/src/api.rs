@@ -1542,49 +1542,30 @@ async fn watch_response(
         .await;
     let (initial, rx) = match opened {
         Ok(stream) => stream,
+        Err(error) if page.is_some() => return pagination::page_error(&state.node, error),
         Err(ref error @ NodeError::Call { ref code, .. })
             if crate::groups::placement_status(code).is_none() =>
         {
-            use crate::watch::error::{EncodedProblem, HTTP_LIMIT, body};
-            let HubMessage::Error {
-                status,
-                code,
-                message,
-                details,
-            } = HubMessage::from_error_bounded(error, HTTP_LIMIT)
-            else {
-                unreachable!()
-            };
-            let json = body(status, &code, &message, details.as_deref(), HTTP_LIMIT);
-            let mut response = (
-                StatusCode::from_u16(status).expect("valid watch status"),
-                [(axum::http::header::CONTENT_TYPE, "application/json")],
-                json,
-            )
-                .into_response();
-            response.extensions_mut().insert(EncodedProblem);
-            return Ok(response);
+            return watch_problem(error, crate::watch::error::HTTP_LIMIT, None);
         }
         Err(error) => return Err(ApiError::node(error)),
     };
     let group = state.node.group().to_string();
-    let first = tokio_stream::once(Ok::<_, std::convert::Infallible>(snapshot_event(
-        &initial, &group,
-    )));
     // Counted as a live watch from its first snapshot until the stream
     // drops, however it ends.
     let watched = state
         .activity
         .watch(&body.db, &body.module, &body.name, initial.revision);
-    let rest = rx.map(move |message| {
+    let initial_id = initial.id;
+    let stream = rx.with_initial(initial).map(move |message| {
         match &message {
-            HubMessage::Snapshot(event) => watched.update(event.revision),
+            HubMessage::Snapshot(event) if event.id != initial_id => watched.update(event.revision),
             HubMessage::Delta(delta) => watched.update(delta.revision),
-            HubMessage::Error { .. } => {}
+            HubMessage::Snapshot(_) | HubMessage::Error { .. } => {}
         }
         hub_event(message, &group)
     });
-    let mut response = Sse::new(first.chain(rest))
+    let mut response = Sse::new(stream)
         .keep_alive(
             KeepAlive::new()
                 .interval(Duration::from_secs(15))
@@ -1603,6 +1584,41 @@ async fn watch_response(
             axum::http::HeaderValue::from_static("text/event-stream; flower-envelope=2"),
         );
     }
+    Ok(response)
+}
+
+fn watch_problem(
+    error: &NodeError,
+    limit: usize,
+    page_node: Option<&Node>,
+) -> Result<Response, ApiError> {
+    let HubMessage::Error {
+        status,
+        code,
+        message,
+        details,
+    } = HubMessage::from_error_bounded(error, limit)
+    else {
+        unreachable!()
+    };
+    let json = crate::watch::error::body(status, &code, &message, details.as_deref(), limit);
+    let status = StatusCode::from_u16(status).expect("valid watch status");
+    let headers = [(axum::http::header::CONTENT_TYPE, "application/json")];
+    let mut response = if let Some(node) = page_node {
+        let bytes = pagination::page_output(node.admission(), status, json.into_bytes())
+            .map_err(ApiError::node)?;
+        let mut response = (status, headers, bytes).into_response();
+        response.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("no-store"),
+        );
+        response
+    } else {
+        (status, headers, json).into_response()
+    };
+    response
+        .extensions_mut()
+        .insert(crate::watch::error::EncodedProblem);
     Ok(response)
 }
 

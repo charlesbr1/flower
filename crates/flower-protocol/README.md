@@ -67,6 +67,11 @@ arguments and caller credentials reach the authorization hook. Modes
 `moving` and `export` take a `page_size` from 1 through 256 and an optional
 opaque `cursor`. Retry a lost response by sending the same request and cursor.
 Only an export response with `done: true` validates the complete attempt.
+Export authorization and the query must prove their time dependencies. Reading
+the guest clock, including through an authorization hook, refuses export even
+when the guest declares its next change for watches. A business failure named
+`cursor_restart` or `cursor_expired` keeps its application origin and HTTP 422.
+
 
 Mode `numbered` additionally requires a one-based `page`. Row data,
 navigation metadata, database revision and history come from a single
@@ -86,7 +91,15 @@ different principal returns `cursor_scope` (403). The module's normal
 authorization errors also apply. Initializing history, failed read fences and
 network loss require synchronization. A watch connects directly to a member
 hosting the serving group. The bounded peer RPC carries unary page calls. A
-non-hosting member answers a watch with `page_group_unavailable` (503). A sealed continuation expires ten
+non-hosting member answers a watch with `page_group_unavailable` (503). Completed unary page bodies remain charged against query admission bytes until
+the HTTP transport releases them, including at a forwarding gateway. Exhausted
+capacity returns a retryable overload. For active numbered watches the host
+checks group authority with a shared read barrier on the one-second sweep.
+When loss of access or authority is known, the stream discards unread frames
+in its application queue and sends the terminal status first. Network bytes
+already sent were authorized on their read view.
+
+A sealed continuation expires ten
 minutes after opening. By default it is specific to the serving process.
 Configure the same dedicated 32-byte random key on compatible members with
 `--sql-cursor-key-file FILE` or `FLOWER_SQL_CURSOR_KEY_FILE` for retries across

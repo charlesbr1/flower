@@ -1,103 +1,63 @@
 # SQL pagination measurements
 
-All published cells ran on an Apple M4 with 16 GiB RAM, macOS arm64, Rust
-1.99.1 and Node 26.8.1. The end-to-end trials use the release CLI, an
-independent redb directory per member, a deployed Wasm module and loopback HTTP.
-The browser version and sample counts are in the raw results. This machine
-also ran builds and tests. The distributions include scheduler, fsync, Wasm,
-JSON and runtime costs. The storage microbenchmark separately times index
-work and record materialization.
+The release measurements used an Apple M4 with 16 GiB RAM, macOS arm64, Rust 1.99.1 and Node 26.8.1. Each end-to-end trial used a fresh single-member database, a deployed Wasm module and loopback HTTP. The end-to-end trials and the three-trial table below were rerun after local builds and tests. The host still ran its usual operating-system services. Times include scheduling, durable storage, Wasm, JSON and transport. The HTTP and browser harnesses use nearest-rank percentiles. With 30 samples the reported p99 is the slowest sample.
 
 ## Depth and order
 
-With 20,000 parcels in one route, the last 25 rows took **6.41 µs** for exact
-count and rank selection at depth 19,975, plus **11.32 µs** for the records.
-The count-and-OFFSET control took **458.98 µs** before producing those records.
-The selector read nine counted nodes (2,562 bytes). Fixed-width controls in
-that storage test have the same ordering as SQL. The deployed correctness
-tests separately exercise nonuniform strings and independent directions.
-[Storage experiment, amplification and commands](storage.md)
+The storage microbenchmark used to choose the index compares an exact count-and-OFFSET scan, a native seek, a counted seek and a numbered selection on identical fixture keys. It reads 25 of 20,000 parcels, including a jump to zero-based rank 19,975, and times record materialization separately. The storage tables isolate the algorithm and record reads. The following tables use independent release-node trials with authorization, SQL projection and HTTP. [Storage experiment, amplification and commands](storage.md)
 
-The HTTP depth trial opens page 80 of 80 in a new call. It examines 25 row
-candidates out of 2,000, the same count as page one. The control fetches the
-full ordinary SQL response and slices it at the client. A warm cached control
-can be fast in wall time while sending all 2,000 rows. Bytes for useful output
-and total JSON are both recorded. Wire diagnostics require the test operator
-credential. [Depths 1, 40 and 80](results/depth.json)
+The HTTP trial verified pages 1, 40 and 80 against the full ordered result of the ordinary SQL query. Page 80 was a fresh numbered request. The moving request used its preceding continuation. The scan control fetched the ordinary SQL result and sliced it at the client. A warm query cache can reduce its compute time. Wire diagnostics require the test operator credential.
+
+| Page 80 of 80, 2,000 authorized rows | HTTP p50 / p95 / p99, ms | Row candidates examined | Counted nodes read | Useful JSON bytes | Response JSON bytes |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Numbered | 1.62 / 1.92 / 2.00 | 25 | 13 | 1,351 | 1,652 |
+| Moving | 1.60 / 1.74 / 1.75 | 25 | 12 | 1,351 | 1,587 |
+| Full SQL control | 1.81 / 2.18 / 2.21 | — | — | 1,351 | 106,586 |
+
+Both indexed requests examined 25 row candidates at all three depths. [All depths and node bytes](results/depth.json)
 
 ## Writes and bounded queries without page requests
 
-`measure.mjs` ran three crossover trials in the orders base/unranked/ranked,
-ranked/base/unranked and unranked/ranked/base. All three use the same parcel
-IDs, priorities, changes, process topology and page-independent queries. Base
-and unranked use byte-identical unranked Wasm. Each trial measures 30
-iterations per cell for 201 and 2,000 rows. Times below are medians of the
-three trial medians in milliseconds for 2,000 parcels. Raw files also include
-p95, p99, writer throughput, CPU time, RSS, payload and allocated file bytes.
+`measure.mjs` ran three crossover trials in the orders base/unranked/ranked, ranked/base/unranked and unranked/ranked/base. All three used the same parcel IDs, priorities, changes and ordinary queries. The baseline and unranked feature loaded byte-identical unranked Wasm. Each trial measured 30 iterations per cell for 201 and 2,000 parcels. Four writers produced 120 write samples per cell. The next table shows the median of the three trial medians, with their minimum and maximum in parentheses, in milliseconds for 2,000 parcels.
 
 | Workload | PR 17 baseline | Feature, ordinary index | Feature, ranked index |
 | --- | ---: | ---: | ---: |
-| Projected field edit, one writer | 7.56 | 8.04 | 7.97 |
-| Priority move, one writer | 7.99 | 7.87 | 8.14 |
-| Priority moves, four writers | 13.61 | 11.66 | 12.84 |
-| Cached ordinary query | 3.11 | 3.51 | 3.61 |
-| Ordinary query after changing a field | 15.35 | 15.26 | 15.98 |
+| Projected field edit, one writer | 9.83 (6.06–15.17) | 6.08 (6.00–9.02) | 6.01 (4.33–6.20) |
+| Priority move, one writer | 6.04 (6.03–12.60) | 6.09 (5.97–8.85) | 6.04 (4.78–6.42) |
+| Priority moves, four writers | 10.64 (10.14–25.18) | 10.26 (10.11–12.12) | 10.79 (7.74–11.67) |
+| Cached ordinary query | 1.97 (1.85–3.50) | 1.88 (1.87–3.44) | 2.14 (1.91–3.03) |
+| Ordinary query after a field edit | 13.78 (8.26–15.17) | 8.20 (8.09–12.31) | 8.41 (8.15–8.44) |
 
-The three baseline hot-read medians span 3.01–3.71 ms. The unranked feature
-medians span 3.30–3.70 ms. A marked ranked fixture used 7,360,512 allocated
-bytes after seeding, versus 4,210,688 for the ordinary index. These are whole
-member files. The [storage measurements](storage.md) isolate logical index
-bytes. [Baseline trials](results/base.json) · [Unranked trials](results/unranked.json) ·
-[Ranked trials](results/ranked.json)
+The unranked feature's median was +0.9% on a single-writer priority move, -4.7% on the cached ordinary query and -40.5% after a field edit, relative to the baseline. The three-trial ranges for the ordinary index and baseline overlapped on every workload. The ranked feature's invalidated ordinary query measured -38.9% relative to baseline. During an earlier pass with concurrent builds, the unranked single-writer move median was 20.7% above baseline. The three-trial ranges overlapped. The ranked projected-field p95 spanned 9.61–32.40 ms. The table uses the subsequent crossover pass after the local builds and tests. The JSON files preserve both series under `trials` (table) and `concurrentBuildTrials` (earlier pass).
 
-A 4-second `sample` of the release node running four ordinary SQL calls per
-mutation found SQL evaluation frames in both controls and zero counted-index
-frames in either. The positive control uses numbered reads. These samples
-identify executed code paths. They cannot establish zero overhead below the
-observed variance. [Baseline profile](results/profile-base.json) ·
-[Unranked profile](results/profile-unranked.json) · [Positive control](results/profile-ranked.json)
+The ranked fixture used 7,360,512 allocated bytes after seeding 2,000 parcels, against 4,210,688 with the ordinary index. These are whole member files. The storage experiment isolates logical index bytes. Each JSON includes writer throughput, CPU, RSS, payload sizes and p95/p99 where measured. [Baseline trials](results/base.json) · [Unranked trials](results/unranked.json) · [Ranked trials](results/ranked.json)
+
+A four-second macOS `sample` ran every millisecond during four reads per projected-field update. The baseline and ordinary feature profiles contained 439 and 403 matching SQL stack lines, with zero counted-index lines in either. The positive control read numbered page 40 and recorded 9 matching rank or page-execution lines. These are counts of matching lines in the process profile. They identify sampled execution paths. Scheduler load and three trials limit estimates of small changes in elapsed time. [Baseline profile](results/profile-base.json) · [Unranked profile](results/profile-unranked.json) · [Positive control](results/profile-ranked.json)
 
 ## Connected screens and exports
 
-The real-node benchmark timestamps the state machine's commit notice after
-apply and before broadcasting it. The example records entry to the SDK
-observer and a browser animation-frame callback after replacing the table.
-The same-host wall clocks are aligned via `performance.timeOrigin`. The time
-origin is **local application of the committed write**. It excludes time before
-local apply, including client submission and consensus. End-to-end writer
-latency, bytes of SSE including patches and CPU time have separate columns.
-[Browser and export samples](results/live.json)
+The release node timestamps the local application of the committed write after apply and before notifying observers. The example records entry to the SDK callback, updates the affected DOM rows and records a timestamp inside the next animation-frame callback. Chromium Element Timing separately reports changed-label paint and compositor presentation. The harness aligns same-host timestamps using `performance.timeOrigin`. The start excludes submission and consensus time. The end is the browser's headless presentation timestamp. Writer latency, SSE payload and server CPU are available in the raw results.
 
-Chrome 158 recorded all 270 expected changed-label Element Timing entries.
-The columns give commit-to-observer, commit-to-text-paint and commit-to-compositor
-presentation, each in milliseconds (p50 / p95 / p99). Each mutation changes
-the first visible label of every distinct page in the cell.
+Chrome 158.0.8127.89 recorded 270 text paints and 270 compositor presentations for 270 expected visible label changes. Columns are milliseconds from local commit apply, p50 / p95 / p99. Each commit changes the first visible label of every distinct page in the cell.
 
-| Screens | SDK observer | Text paint | Compositor presentation |
-| --- | --- | --- | --- |
-| 1 | 1.61 / 2.20 / 2.72 | 7.22 / 8.55 / 8.59 | 9.61 / 13.39 / 13.60 |
-| 4 identical | 2.47 / 3.34 / 3.72 | 5.96 / 19.05 / 19.79 | 10.15 / 22.69 / 23.77 |
-| 4 distinct | 2.32 / 4.37 / 6.59 | 6.82 / 17.31 / 19.90 | 11.01 / 20.86 / 24.51 |
+| Screens | SDK observer | Animation frame | Text paint | Compositor presentation |
+| --- | --- | --- | --- | --- |
+| 1 | 1.27 / 1.83 / 2.29 | 7.34 / 9.32 / 9.57 | 7.44 / 9.32 / 9.57 | 10.21 / 13.29 / 13.38 |
+| 4 identical | 1.78 / 2.43 / 2.75 | 6.83 / 17.97 / 18.55 | 6.89 / 17.97 / 18.55 | 10.27 / 21.36 / 22.37 |
+| 4 distinct | 1.96 / 3.29 / 3.65 | 7.18 / 18.89 / 20.62 | 7.18 / 18.89 / 20.62 | 10.76 / 22.27 / 24.08 |
 
-With 32 identical screens, 30 mutations caused 30 shared evaluations and 960
-delivered frames. With distinct page numbers they caused 960 evaluations and
-960 frames. The corresponding process CPU totals were 140 ms and 520 ms.
-A single watch reserved 1,311,303 bytes in this fixture. The 52nd subscription
-hit the 64 MiB reservation ceiling. Reservation is an admission accounting
-measure; RSS is sampled separately. Foreign writes produced zero application
-frames in the browser benchmark. [Fan-out setup and reservation accounting](fanout.md) ·
-[HTTP/2 flow control and selective authorization](slow-watch.md)
+With 32 identical screens, 30 mutations caused 30 shared evaluations and 960 delivered frames. Distinct pages caused 960 evaluations and 960 frames. Server process CPU totalled 70 ms and 590 ms respectively. A single subscription reserved 1,311,303 bytes. Registration 52 reached the default 64 MiB reservation limit. Foreign writes produced zero application updates and 0 counted SSE payload bytes in the browser benchmark. [Fan-out and reservations](fanout.md) · [Slow-reader recovery and authorization selectivity](slow-watch.md) · [Browser samples](results/live.json)
 
-The export workload streams 2,000 rows in pages of 100 into a provisional
-counting sink. It records whole client-process RSS, serialized JSON row bytes
-discarded across attempts and wall time through publication or abandonment.
-Five stable runs completed in five attempts. Five runs that changed the first
-attempt completed in ten attempts. Five continuously changing runs exhausted
-all fifteen attempts. Median time to successful publication was 65.33 ms
-under stable writes and 182.93 ms after one conflicting attempt. Median
-time to abandonment was 347.37 ms under continuous conflicts. A 5 ms delay at each append exercises backpressure.
-The file-backed native example has separate crash-recovery tests. The counting
-sink measures transport and algorithm work independently of destination fsync.
+The export trial streams 2,000 rows per successful run into a provisional counting sink in pages of 100. Each cell runs five times. The wall-clock percentiles include retries and backoff through publication or abandonment. The p95 and p99 are each the slowest of five runs. Payload columns sum serialized JSON row bytes across the five runs. RSS is the peak sampled RSS of the whole client process, including the benchmark harness.
+
+| Export workload | Published / abandoned | Attempts | Elapsed p50 / p95 / p99, ms | Published JSON bytes | Discarded JSON bytes | Peak client RSS, MiB |
+| --- | ---: | ---: | --- | ---: | ---: | ---: |
+| Stable | 5 / 0 | 5 | 45.05 / 54.55 / 54.55 | 533,190 | 0 | 181.0 |
+| First attempt invalidated | 5 / 0 | 10 | 157.95 / 159.14 / 159.14 | 533,155 | 25,557 | 183.5 |
+| Continuous changes | 0 / 5 | 15 | 336.41 / 349.33 / 349.33 | 0 | 76,650 | 185.0 |
+| Slow sink, 5 ms per append | 5 / 0 | 5 | 174.11 / 176.68 / 176.68 | 533,155 | 0 | 185.2 |
+
+The largest possible attempt count here was three per run. All continuously changing runs exhausted that bound. The sink measures transport, serialization and algorithm work. The native file example exercises durable checkpoints, fsync and atomic publication in its separate crash-recovery tests. [Export samples](results/live.json)
 
 ## Reproduce
 
@@ -118,6 +78,7 @@ node crates/flower-bench/pagination/live.mjs
 node crates/flower-bench/pagination/fanout.mjs
 node crates/flower-bench/pagination/slow-watch.mjs
 node crates/flower-bench/pagination/measure.mjs ranked
+node crates/flower-bench/pagination/profile.mjs ranked
 export FLOWER_TEST_WASM="$PWD/target/control-guest/pagination-parcels.wasm"
 node crates/flower-bench/pagination/measure.mjs unranked
 node crates/flower-bench/pagination/profile.mjs unranked

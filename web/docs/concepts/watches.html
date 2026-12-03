@@ -36,6 +36,8 @@ data: {"revision":5,"id":4,"base":3,"patch":[{"op":"remove","path":"/1"}]}</code
 
 <h2 id="when-a-watch-wakes">When a watch wakes</h2>
 
+<p>For a numbered SQL window, <code>POST /v1/watch-page</code> delivers the ordered rows, authorized total and navigation together. The serving Raft group checks its read authority even while the window is idle. If it loses quorum or access is revoked, a terminal event can supersede an unread snapshot. The SDK clears the displayed value and opens a fresh window when the refusal is retryable. See <a href="../guides/sql.html#pages">Page a courier's route</a>.</p>
+
 <p>Each evaluation of the query produces a <strong>dependency certificate</strong>: the records it read (present or absent), the scan and index ranges it covered (so an insertion into an empty range counts), and the derived values it read, expanded transitively. A commit wakes a watch only if it touched something in that certificate, or changed the module's code. Unrelated writes cost one check against the change journal.</p>
 
 <p>A woken watch re-evaluates its query and publishes only if the result's bytes changed. Revisions are ordered within one identified history. After a reset, a new history can start at a lower revision. Several commits in quick succession may be coalesced into one event. Time also wakes watches: at an instant the query declared with <code>changes_at</code>, or every 250 ms for a query that read <code>now()</code>. See <a href="time.html">Time</a>.</p>

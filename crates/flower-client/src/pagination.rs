@@ -4,10 +4,13 @@ use std::{marker::PhantomData, sync::Arc, time::Duration};
 
 use flower_protocol::{
     WatchHistory,
-    pagination::{MAX_CURSOR_BYTES, MAX_PAGE_NUMBER, MAX_PAGE_SIZE},
+    pagination::{
+        MAX_CURSOR_BYTES, MAX_PAGE_BYTES, MAX_PAGE_NUMBER, MAX_PAGE_SIZE, PageFields, PageMode,
+    },
+    request::QueryRequest,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use serde_json::{Value, json};
+use serde_json::{Value, value::RawValue};
 
 use crate::{
     CancellationToken, Credentials, FlowerClient, FlowerError, RequestOptions,
@@ -45,7 +48,8 @@ impl<T> PageWindow<T> {
         let pages = self.total.div_ceil(u64::from(size));
         let effective = target.min(pages.max(1));
         let visible = (self.total - (effective - 1) * u64::from(size)).min(u64::from(size));
-        if self.page_count != pages
+        if self.total > MAX_PAGE_NUMBER
+            || self.page_count != pages
             || self.page_size != size
             || self.page != effective
             || self.has_previous != (effective > 1)
@@ -85,35 +89,115 @@ fn check_size(size: u32) -> Result<(), FlowerError> {
 
 // A provider may change accounts during a read or a reconnect. Bind the actual bearer
 // sent by this operation and check its owner again before exposing the result.
-struct PageIdentity {
-    source: Credentials,
-    frozen: Credentials,
+enum PageIdentity {
+    Fixed,
+    Provider {
+        provider: Arc<dyn Fn() -> Option<String> + Send + Sync>,
+        token: Option<String>,
+    },
 }
 
 impl PageIdentity {
-    fn capture(source: Option<&Credentials>) -> Option<Self> {
-        let source = source?;
-        let Credentials::Provider(provider) = source else {
-            return None;
-        };
-        let frozen = provider().map_or_else(|| Credentials::from_fn(|| None), Credentials::token);
-        Some(Self {
-            source: source.clone(),
-            frozen,
-        })
+    fn capture(source: Option<&Credentials>) -> Self {
+        match source {
+            Some(Credentials::Provider(provider)) => Self::Provider {
+                provider: provider.clone(),
+                token: provider(),
+            },
+            _ => Self::Fixed,
+        }
+    }
+
+    fn freeze(&self, credentials: &mut Option<Credentials>) {
+        if let Self::Provider { token, .. } = self {
+            // An anonymous snapshot must also override the client's provider.
+            *credentials = Some(
+                token
+                    .clone()
+                    .map_or_else(|| Credentials::from_fn(|| None), Credentials::token),
+            );
+        }
     }
 
     fn verify(&self) -> Result<(), FlowerError> {
-        if self.source.header() != self.frozen.header() {
+        if let Self::Provider { provider, token } = self
+            && provider() != *token
+        {
             return Err(FlowerError::Auth("page credentials changed".into()));
         }
         Ok(())
     }
 }
 
+// Shared across navigations and gap recovery. Serializing through a JSON DOM would
+// change raw numeric argument literals before the host's schema has seen them.
+pub(crate) struct PageRequest {
+    call: Arc<QueryRequest<Box<RawValue>>>,
+    fields: PageFields,
+}
+
+impl PageRequest {
+    pub(crate) fn encode(&self, deltas: Option<bool>) -> Result<Vec<u8>, FlowerError> {
+        #[derive(Serialize)]
+        struct Request<'a> {
+            #[serde(flatten)]
+            call: &'a QueryRequest<Box<RawValue>>,
+            #[serde(flatten)]
+            fields: &'a PageFields,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            deltas: Option<bool>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            watch_envelope: Option<u8>,
+        }
+        serde_json::to_vec(&Request {
+            call: &self.call,
+            fields: &self.fields,
+            deltas,
+            watch_envelope: deltas.map(|_| 2),
+        })
+        .map_err(|e| FlowerError::Decode(e.to_string()))
+    }
+}
+
+#[derive(Deserialize)]
+struct WirePage<'a, M> {
+    ok: Option<bool>,
+    #[serde(borrow)]
+    rows: &'a RawValue,
+    history: WatchHistory,
+    revision: u64,
+    #[serde(flatten)]
+    metadata: M,
+}
+
+impl<'a, M: DeserializeOwned> WirePage<'a, M> {
+    fn decode<T: DeserializeOwned>(
+        bytes: &'a [u8],
+    ) -> Result<(Vec<T>, PageVersion, M), FlowerError> {
+        let wire: Self =
+            serde_json::from_slice(bytes).map_err(|e| FlowerError::Decode(e.to_string()))?;
+        if wire.ok == Some(false) {
+            return Err(FlowerError::Decode("refusal presented as a page".into()));
+        }
+        wire.history.validate().map_err(FlowerError::Decode)?;
+        // Only application values pass through Flower's binary64 decoder.
+        let rows = flower_protocol::json::application_json(wire.rows.get().as_bytes())
+            .map_err(FlowerError::Decode)?;
+        let rows = serde_json::from_value(rows).map_err(|e| FlowerError::Decode(e.to_string()))?;
+        Ok((
+            rows,
+            PageVersion {
+                history: wire.history,
+                revision: wire.revision,
+            },
+            wire.metadata,
+        ))
+    }
+}
+
 pub struct SqlPages<T> {
     client: FlowerClient,
-    call: Value,
+    call: Arc<QueryRequest<Box<RawValue>>>,
     marker: PhantomData<fn() -> T>,
 }
 
@@ -135,10 +219,11 @@ impl FlowerClient {
         name: &str,
         args: &impl Serialize,
     ) -> Result<SqlPages<T>, FlowerError> {
-        let args = serde_json::to_value(args).map_err(|e| FlowerError::Decode(e.to_string()))?;
+        let args = serde_json::value::to_raw_value(args)
+            .map_err(|e| FlowerError::Decode(e.to_string()))?;
         Ok(SqlPages {
             client: self.clone(),
-            call: json!({ "db":db, "module":module, "name":name, "args":args }),
+            call: Arc::new(QueryRequest::with_args(db, module, name, args)),
             marker: PhantomData,
         })
     }
@@ -147,28 +232,34 @@ impl FlowerClient {
 impl<T: DeserializeOwned> SqlPages<T> {
     /// Supply JSON guest credentials for this query's lifetime.
     pub fn with_credentials(mut self, credentials: Value) -> Self {
-        self.call["credentials"] = credentials;
+        Arc::make_mut(&mut self.call).credentials = Some(credentials);
         self
     }
 
-    fn numbered_request(&self, size: u32, number: u64) -> Result<Value, FlowerError> {
-        check_size(size)?;
-        if !(1..=MAX_PAGE_NUMBER).contains(&number) {
-            return Err(FlowerError::Unsupported(
-                "page number is outside its supported range".into(),
-            ));
-        }
-        let mut call = self.call.clone();
-        call["mode"] = "numbered".into();
-        call["page_size"] = size.into();
-        call["page"] = number.into();
-        Ok(call)
+    fn request(&self, fields: PageFields) -> Result<PageRequest, FlowerError> {
+        fields
+            .validate()
+            .map_err(|msg| FlowerError::Unsupported(msg.into()))?;
+        Ok(PageRequest {
+            call: self.call.clone(),
+            fields,
+        })
     }
 
-    async fn read<R: DeserializeOwned>(
+    fn numbered_request(&self, size: u32, number: u64) -> Result<PageRequest, FlowerError> {
+        self.request(PageFields {
+            mode: PageMode::Numbered,
+            page_size: size,
+            page: Some(number),
+            cursor: None,
+        })
+    }
+
+    async fn read<R>(
         &self,
-        call: &Value,
+        request: &PageRequest,
         options: &RequestOptions,
+        decode: impl FnOnce(&[u8]) -> Result<R, FlowerError>,
     ) -> Result<R, FlowerError> {
         if options.at_least.is_some() {
             return Err(FlowerError::Unsupported(
@@ -182,33 +273,36 @@ impl<T: DeserializeOwned> SqlPages<T> {
                 .or(self.client.credentials.as_ref()),
         );
         let mut options = options.clone();
-        if let Some(owner) = &identity {
-            options.credentials = Some(owner.frozen.clone());
-        }
-        let bytes = self
+        identity.freeze(&mut options.credentials);
+        let reply = self
             .client
-            .send(Method::Post, "/v1/page", Some(call), &options)
-            .await?;
-        if let Some(owner) = identity {
-            owner.verify()?;
+            .send_encoded(
+                Method::Post,
+                "/v1/page",
+                &request.encode(None)?,
+                Some(&self.call.db),
+                &[],
+                &options,
+            )
+            .await;
+        identity.verify()?;
+        let reply = reply?;
+        if reply.status != 200 {
+            return Err(FlowerError::Http(Box::new(
+                flower_protocol::Problem::from_body(reply.status, &reply.body, None),
+            )));
         }
-        // Row values follow Flower's binary64 contract. Keep protocol counters
-        // (including the revision) out of the application-number decoder.
-        #[derive(Deserialize)]
-        struct WirePage<'a> {
-            #[serde(borrow)]
-            rows: &'a serde_json::value::RawValue,
-            #[serde(flatten)]
-            metadata: serde_json::Map<String, Value>,
+        if reply.body.len() > MAX_PAGE_BYTES
+            || reply.headers.iter().any(|(key, value)| {
+                key.eq_ignore_ascii_case("x-flower-protocol-version") && value != "1"
+            })
+        {
+            return Err(FlowerError::Decode("unsupported page response".into()));
         }
-        let raw: WirePage =
-            serde_json::from_slice(&bytes).map_err(|e| FlowerError::Decode(e.to_string()))?;
-        let rows = flower_protocol::json::application_json(raw.rows.get().as_bytes())
-            .map_err(FlowerError::Decode)?;
-        let mut metadata = raw.metadata;
-        metadata.insert("rows".into(), rows);
-        serde_json::from_value(Value::Object(metadata))
-            .map_err(|e| FlowerError::Decode(e.to_string()))
+        let result = decode(&reply.body);
+        // Deserializing T runs caller code, which may have changed accounts.
+        identity.verify()?;
+        result
     }
 
     pub async fn numbered(
@@ -217,16 +311,30 @@ impl<T: DeserializeOwned> SqlPages<T> {
         number: u64,
         options: &RequestOptions,
     ) -> Result<NumberedPage<T>, FlowerError> {
-        let result: NumberedPage<T> = self
-            .read(&self.numbered_request(size, number)?, options)
-            .await?;
-        result
-            .version
-            .history
-            .validate()
-            .map_err(FlowerError::Decode)?;
-        result.window.validate(size, number)?;
-        Ok(result)
+        #[derive(Deserialize)]
+        struct Metadata {
+            total: u64,
+            page_count: u64,
+            page: u64,
+            page_size: u32,
+            has_previous: bool,
+            has_next: bool,
+        }
+        self.read(&self.numbered_request(size, number)?, options, |bytes| {
+            let (rows, version, m) = WirePage::<Metadata>::decode(bytes)?;
+            let window = PageWindow {
+                rows,
+                total: m.total,
+                page_count: m.page_count,
+                page: m.page,
+                page_size: m.page_size,
+                has_previous: m.has_previous,
+                has_next: m.has_next,
+            };
+            window.validate(size, number)?;
+            Ok(NumberedPage { version, window })
+        })
+        .await
     }
 
     pub async fn after(
@@ -236,34 +344,45 @@ impl<T: DeserializeOwned> SqlPages<T> {
         cursor: Option<&str>,
         options: &RequestOptions,
     ) -> Result<CursorPage<T>, FlowerError> {
-        check_size(size)?;
-        if cursor.is_some_and(|s| s.is_empty() || s.len() > MAX_CURSOR_BYTES) {
+        #[derive(Deserialize)]
+        struct Metadata {
+            // The final response must explicitly contain a null cursor.
+            #[serde(deserialize_with = "Option::deserialize")]
+            cursor: Option<String>,
+            done: bool,
+        }
+        if cursor.is_some_and(|s| s.len() > MAX_CURSOR_BYTES) {
             return Err(FlowerError::Unsupported("invalid cursor length".into()));
         }
-        let mut call = self.call.clone();
-        call["mode"] = match mode {
-            CursorMode::Moving => "moving",
-            CursorMode::Export => "export",
-        }
-        .into();
-        call["page_size"] = size.into();
-        if let Some(cursor) = cursor {
-            call["cursor"] = cursor.into();
-        }
-        let result: CursorPage<T> = self.read(&call, options).await?;
-        result
-            .version
-            .history
-            .validate()
-            .map_err(FlowerError::Decode)?;
-        if result.rows.len() > size as usize
-            || result.done != result.cursor.is_none()
-            || result.cursor.as_ref().is_some_and(String::is_empty)
-            || (!result.done && result.rows.is_empty())
-        {
-            return Err(FlowerError::Decode("inconsistent cursor page".into()));
-        }
-        Ok(result)
+        let request = self.request(PageFields {
+            mode: match mode {
+                CursorMode::Moving => PageMode::Moving,
+                CursorMode::Export => PageMode::Export,
+            },
+            page_size: size,
+            page: None,
+            cursor: cursor.map(str::to_owned),
+        })?;
+        self.read(&request, options, |bytes| {
+            let (rows, version, metadata) = WirePage::<Metadata>::decode(bytes)?;
+            let Metadata { cursor: next, done } = metadata;
+            if rows.len() > size as usize
+                || done != next.is_none()
+                || next
+                    .as_ref()
+                    .is_some_and(|s| s.is_empty() || s.len() > MAX_CURSOR_BYTES)
+                || (!done && (rows.is_empty() || next.as_deref() == cursor))
+            {
+                return Err(FlowerError::Decode("inconsistent cursor page".into()));
+            }
+            Ok(CursorPage {
+                rows,
+                version,
+                cursor: next,
+                done,
+            })
+        })
+        .await
     }
 
     pub fn watch(
@@ -279,9 +398,7 @@ impl<T: DeserializeOwned> SqlPages<T> {
                 .as_ref()
                 .or(self.client.credentials.as_ref()),
         );
-        if let Some(owner) = &identity {
-            options.credentials = Some(owner.frozen.clone());
-        }
+        identity.freeze(&mut options.credentials);
         Ok(PageWatch {
             identity,
             query: self.clone(),
@@ -310,7 +427,7 @@ pub enum PageState<T> {
 /// A pull-driven watch. Navigation requires exclusive access and drops the previous connection
 /// and its patch baseline before the next poll. Dropping this handle cancels the subscription.
 pub struct PageWatch<T> {
-    identity: Option<PageIdentity>,
+    identity: PageIdentity,
     query: SqlPages<T>,
     size: u32,
     target: u64,
@@ -345,12 +462,17 @@ impl<T: DeserializeOwned> PageWatch<T> {
 
     /// An unavailable authority or a broken stream clears the live state before reconnect.
     pub async fn next(&mut self) -> PageState<T> {
-        if self.closed {
+        if self.closed
+            || self
+                .options
+                .cancel
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+        {
+            self.cancel();
             return PageState::Closed;
         }
-        if let Some(owner) = &self.identity
-            && let Err(error) = owner.verify()
-        {
+        if let Err(error) = self.identity.verify() {
             self.cancel();
             return PageState::Denied(error);
         }
@@ -358,15 +480,16 @@ impl<T: DeserializeOwned> PageWatch<T> {
             self.sync = false;
             return PageState::Synchronizing;
         }
-        let cancel = self.options.cancel.clone().unwrap_or_default();
-        let reply = tokio::select! {
-            biased;
-            () = cancel.cancelled() => Err(FlowerError::Cancelled),
-            item = self.read_window() => item,
+        let reply = if let Some(cancel) = self.options.cancel.clone() {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => Err(FlowerError::Cancelled),
+                item = self.read_window() => item,
+            }
+        } else {
+            self.read_window().await
         };
-        if let Some(owner) = &self.identity
-            && let Err(error) = owner.verify()
-        {
+        if let Err(error) = self.identity.verify() {
             self.cancel();
             return PageState::Denied(error);
         }
@@ -382,7 +505,11 @@ impl<T: DeserializeOwned> PageWatch<T> {
                     || error
                         .problem()
                         .is_some_and(|p| p.status == 401 || p.status == 403)
-                    || error.code() == Some("watch_scope_changed")
+                    || error.problem().is_some_and(|p| {
+                        p.origin == flower_protocol::Origin::Host
+                            && p.status == 503
+                            && p.code == "watch_scope_changed"
+                    })
                 {
                     self.closed = true;
                     PageState::Denied(error)
@@ -412,9 +539,9 @@ impl<T: DeserializeOwned> PageWatch<T> {
                 .query
                 .client
                 .open_delta_stream(
-                    self.query.call["db"].as_str().unwrap(),
-                    self.query.call["module"].as_str().unwrap(),
-                    self.query.call["name"].as_str().unwrap(),
+                    &self.query.call.db,
+                    &self.query.call.module,
+                    &self.query.call.name,
                     Arc::new(WatchArgs::Page(call)),
                     &self.options,
                     0,
@@ -431,7 +558,10 @@ impl<T: DeserializeOwned> PageWatch<T> {
             let event = match frame {
                 Frame::Event(event) => event,
                 Frame::Resynchronizing => return Ok(None),
-                Frame::Activity => continue,
+                Frame::Activity => {
+                    self.identity.verify()?;
+                    continue;
+                }
             };
             let (revision, value) = match event? {
                 WatchEvent::Snapshot { revision, value }
@@ -494,9 +624,14 @@ impl<T: DeserializeOwned> SqlPages<T> {
         }
         let identity = PageIdentity::capture(self.client.credentials.as_ref());
         let mut options = RequestOptions::retrying().cancel(cancel.clone());
-        if let Some(owner) = &identity {
-            options.credentials = Some(owner.frozen.clone());
-        }
+        identity.freeze(&mut options.credentials);
+        let verify_owner = |sink: &mut S| -> Result<(), S::Error> {
+            if let Err(error) = identity.verify() {
+                sink.discard()?;
+                return Err(error.into());
+            }
+            Ok(())
+        };
         for attempt in 1..=max_attempts {
             if cancel.is_cancelled() {
                 return Err(FlowerError::Cancelled.into());
@@ -504,23 +639,13 @@ impl<T: DeserializeOwned> SqlPages<T> {
             let mut cursor = sink.begin()?;
             let mut opened: Option<PageVersion> = None;
             loop {
-                if let Some(owner) = &identity
-                    && let Err(error) = owner.verify()
-                {
-                    sink.discard()?;
-                    return Err(error.into());
-                }
-                match self
+                verify_owner(sink)?;
+                let result = self
                     .after(CursorMode::Export, size, cursor.as_deref(), &options)
-                    .await
-                {
+                    .await;
+                verify_owner(sink)?;
+                match result {
                     Ok(page) => {
-                        if let Some(owner) = &identity
-                            && let Err(error) = owner.verify()
-                        {
-                            sink.discard()?;
-                            return Err(error.into());
-                        }
                         if cancel.is_cancelled() {
                             return Err(FlowerError::Cancelled.into());
                         }
@@ -540,19 +665,20 @@ impl<T: DeserializeOwned> SqlPages<T> {
                             if cancel.is_cancelled() {
                                 return Err(FlowerError::Cancelled.into());
                             }
-                            if let Some(owner) = &identity
-                                && let Err(error) = owner.verify()
-                            {
-                                sink.discard()?;
-                                return Err(error.into());
-                            }
+                            verify_owner(sink)?;
                             sink.publish()?;
                             return Ok(page.version);
                         }
                         cursor = page.cursor;
                     }
                     Err(error)
-                        if matches!(error.code(), Some("cursor_restart" | "cursor_expired")) =>
+                        if error.problem().is_some_and(|p| {
+                            p.origin == flower_protocol::Origin::Host
+                                && matches!(
+                                    (p.status, p.code.as_str()),
+                                    (409, "cursor_restart") | (410, "cursor_expired")
+                                )
+                        }) =>
                     {
                         sink.discard()?;
                         if attempt == max_attempts {

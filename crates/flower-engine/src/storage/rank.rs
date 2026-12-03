@@ -51,7 +51,11 @@ impl Node {
         }
         Ok(out)
     }
-    fn decode(bytes: &[u8]) -> Result<Self> {
+    fn decode(bytes: &[u8], path: &[u8]) -> Result<Self> {
+        // Bound decoding even if storage contains a malformed length prefix.
+        if bytes.len() > 1 + FANOUT * (8 + pagination::KEY_BYTES + pagination::PRIMARY_BYTES) {
+            return Err(bad());
+        }
         let mut r = Reader::new(bytes);
         match r.byte()? {
             0 => {
@@ -60,7 +64,20 @@ impl Node {
                     if rows.len() == FANOUT {
                         return Err(bad());
                     }
-                    rows.push((r.sized()?, r.sized()?));
+                    let key = r.sized()?;
+                    let primary = r.sized()?;
+                    if key.is_empty()
+                        || key.len() > pagination::KEY_BYTES
+                        || !key.starts_with(path)
+                        || primary.len() > pagination::PRIMARY_BYTES
+                        || rows.last().is_some_and(|(previous, _)| previous >= &key)
+                    {
+                        return Err(bad());
+                    }
+                    rows.push((key, primary));
+                }
+                if rows.is_empty() {
+                    return Err(bad());
                 }
                 Ok(Self::Leaf(rows))
             }
@@ -77,7 +94,12 @@ impl Node {
                     }
                     children.push((b, n));
                 }
-                if children.len() < 2 || prefix.len() >= pagination::KEY_BYTES {
+                // Child paths append one distinguishing byte. Checking the stored
+                // prefix against its address guarantees strict progress at every level.
+                if children.len() < 2
+                    || !prefix.starts_with(path)
+                    || prefix.len() >= pagination::KEY_BYTES
+                {
                     return Err(bad());
                 }
                 Ok(Self::Branch { prefix, children })
@@ -107,7 +129,7 @@ impl Writer<'_> {
         self.txn
             .get_db_raw(SnapshotTable::IndexEntries, &node_key(&self.scope, path))?
             .as_deref()
-            .map(Node::decode)
+            .map(|raw| Node::decode(raw, path))
             .transpose()
     }
     fn put(&self, path: &[u8], node: &Node) -> Result<()> {
@@ -135,86 +157,103 @@ impl Writer<'_> {
         }
         Ok(Node::Branch { prefix, children })
     }
-    fn change(&self, path: &[u8], key: &[u8], primary: &[u8], present: bool) -> Result<u64> {
-        let node = self.load(path)?.unwrap_or_else(|| Node::Leaf(Vec::new()));
-        let node = match node {
-            Node::Leaf(mut rows) => {
-                match (
-                    rows.binary_search_by(|(k, _)| k.as_slice().cmp(key)),
-                    present,
-                ) {
-                    (Ok(_), true) | (Err(_), false) => return Ok(rows.len() as u64),
-                    (Ok(i), false) => {
-                        rows.remove(i);
-                    }
-                    (Err(i), true) => rows.insert(i, (key.to_vec(), primary.to_vec())),
+    /// Edit the leaf and then rewrite its ancestors bottom-up. A valid radix
+    /// path can contain hundreds of branches when long keys diverge one byte
+    /// at a time; keep these frames on the heap, independent of thread stack.
+    fn change(&self, key: &[u8], primary: &[u8], present: bool) -> Result<()> {
+        let mut path = Vec::new();
+        let mut ancestors = Vec::new();
+        let mut expected = None;
+        let mut node = loop {
+            let node = match self.load(&path)? {
+                Some(node) if expected.map_or_else(|| path.is_empty(), |n| n == node.count()) => {
+                    node
                 }
-                if rows.len() > FANOUT {
-                    self.split_leaf(rows)?
-                } else {
-                    Node::Leaf(rows)
+                None if expected.is_none() => Node::Leaf(Vec::new()),
+                _ => return Err(bad()),
+            };
+            match node {
+                Node::Leaf(mut rows) => {
+                    match (
+                        rows.binary_search_by(|(k, _)| k.as_slice().cmp(key)),
+                        present,
+                    ) {
+                        (Ok(_), true) | (Err(_), false) => return Ok(()),
+                        (Ok(i), false) => {
+                            rows.remove(i);
+                        }
+                        (Err(i), true) => rows.insert(i, (key.to_vec(), primary.to_vec())),
+                    }
+                    break if rows.len() > FANOUT {
+                        self.split_leaf(rows)?
+                    } else {
+                        Node::Leaf(rows)
+                    };
                 }
-            }
-            Node::Branch {
-                prefix,
-                mut children,
-            } => {
-                let shared = common(key, &prefix);
-                if shared < prefix.len() {
-                    let count = children.iter().map(|(_, n)| n).sum();
-                    if !present {
-                        return Ok(count);
+                Node::Branch { prefix, children } => {
+                    let shared = common(key, &prefix);
+                    if shared < prefix.len() {
+                        if !present {
+                            return Ok(());
+                        }
+                        let base = prefix[..shared].to_vec();
+                        let a = prefix[shared];
+                        let b = *key.get(shared).ok_or_else(bad)?;
+                        let count = children.iter().map(|(_, n)| n).sum();
+                        self.put(&child(&base, a), &Node::Branch { prefix, children })?;
+                        self.put(
+                            &child(&base, b),
+                            &Node::Leaf(vec![(key.to_vec(), primary.to_vec())]),
+                        )?;
+                        let mut children = vec![(a, count), (b, 1)];
+                        children.sort_unstable();
+                        break Node::Branch {
+                            prefix: base,
+                            children,
+                        };
                     }
-                    let base = prefix[..shared].to_vec();
-                    let a = prefix[shared];
-                    let b = *key.get(shared).ok_or_else(bad)?;
-                    self.put(&child(&base, a), &Node::Branch { prefix, children })?;
-                    self.put(
-                        &child(&base, b),
-                        &Node::Leaf(vec![(key.to_vec(), primary.to_vec())]),
-                    )?;
-                    let mut children = vec![(a, count), (b, 1)];
-                    children.sort_unstable();
-                    Node::Branch {
-                        prefix: base,
-                        children,
-                    }
-                } else {
                     let byte = *key.get(prefix.len()).ok_or_else(bad)?;
-                    let address = child(&prefix, byte);
                     let pos = children.binary_search_by_key(&byte, |(b, _)| *b);
                     if !present && pos.is_err() {
-                        return Ok(children.iter().map(|(_, n)| n).sum());
+                        return Ok(());
                     }
-                    let n = self.change(&address, key, primary, present)?;
-                    match pos {
-                        Ok(i) if children[i].1 == n => {
-                            return Ok(children.iter().map(|(_, n)| n).sum());
-                        }
-                        Ok(i) if n == 0 => {
-                            children.remove(i);
-                        }
-                        Ok(i) => children[i].1 = n,
-                        Err(i) => children.insert(i, (byte, n)),
-                    }
-                    if children.len() == 1 {
-                        let address = child(&prefix, children[0].0);
-                        let only = self.load(&address)?.ok_or_else(bad)?;
-                        self.delete(&address)?;
-                        only
-                    } else {
-                        Node::Branch { prefix, children }
-                    }
+                    let next = child(&prefix, byte);
+                    expected = pos.ok().map(|i| children[i].1);
+                    ancestors.push((path, prefix, children, byte, pos));
+                    path = next;
                 }
             }
         };
-        let count = node.count();
-        if count == 0 {
-            self.delete(path)?;
-        } else {
-            self.put(path, &node)?;
+        loop {
+            let count = node.count();
+            if count == 0 {
+                self.delete(&path)?;
+            } else {
+                self.put(&path, &node)?;
+            }
+            let Some((parent, prefix, mut children, byte, pos)) = ancestors.pop() else {
+                return Ok(());
+            };
+            match pos {
+                Ok(i) if count == 0 => {
+                    children.remove(i);
+                }
+                Ok(i) => children[i].1 = count,
+                Err(i) => children.insert(i, (byte, count)),
+            }
+            node = if children.len() == 1 {
+                let address = child(&prefix, children[0].0);
+                let only = self.load(&address)?.ok_or_else(bad)?;
+                if only.count() != children[0].1 {
+                    return Err(bad());
+                }
+                self.delete(&address)?;
+                only
+            } else {
+                Node::Branch { prefix, children }
+            };
+            path = parent;
         }
-        Ok(count)
     }
 }
 
@@ -271,9 +310,7 @@ impl WriteTxn {
             }
             Err(error) => return Err(error),
         };
-        Writer { txn: self, scope }
-            .change(&[], &key, primary, present)
-            .map(drop)
+        Writer { txn: self, scope }.change(&key, primary, present)
     }
 }
 
@@ -284,24 +321,32 @@ pub(crate) struct Directions<'a> {
     pub tag: &'a str,
 }
 
-pub(crate) struct RankedRead<'a> {
-    txn: &'a ReadTxn,
+pub(crate) struct RankedRead {
+    table: redb::ReadOnlyTable<&'static [u8], &'static [u8]>,
     scope: Vec<u8>,
     pub bytes: usize,
     pub nodes: u32,
     budget: usize,
 }
-impl<'a> RankedRead<'a> {
+impl RankedRead {
     pub fn new(
-        txn: &'a ReadTxn,
+        txn: &ReadTxn,
         db: &[u8],
         index: u32,
         partition: &[Vec<u8>],
         budget: usize,
     ) -> Result<Self> {
         let parts: Vec<_> = partition.iter().map(Vec::as_slice).collect();
+        let super::Source::Snapshot(snapshot) = &txn.source else {
+            return Err(bad());
+        };
+        if txn.reads.is_some() {
+            return Err(bad());
+        }
         Ok(Self {
-            txn,
+            table: snapshot
+                .open_table(super::INDEX_ENTRIES)
+                .map_err(super::storage)?,
             scope: index_prefix(db, index, &parts)?,
             bytes: 0,
             nodes: 0,
@@ -311,15 +356,16 @@ impl<'a> RankedRead<'a> {
     fn load(&mut self, path: &[u8]) -> Result<Node> {
         self.nodes += 1;
         let key = node_key(&self.scope, path);
-        let raw = self.txn.rank_node(&key)?;
-        self.bytes = self
-            .bytes
-            .saturating_add(raw.as_ref().map_or(0, Vec::len) + key.len());
+        let raw = self.table.get(key.as_slice()).map_err(super::storage)?;
+        self.bytes = self.bytes.saturating_add(key.len());
+        if let Some(raw) = &raw {
+            self.bytes = self.bytes.saturating_add(raw.value().len());
+        }
         if self.bytes > self.budget {
             return Err(Error::Budget);
         }
         match raw {
-            Some(data) => Node::decode(&data),
+            Some(data) => Node::decode(data.value(), path),
             None if path.is_empty() => Ok(Node::Leaf(vec![])),
             None => Err(bad()),
         }
@@ -359,9 +405,9 @@ impl<'a> RankedRead<'a> {
             }
         }
     }
-    /// Reversing the primary key within a tie group preserves the group's
-    /// size and position. Its two byte bounds give the rank of either end.
-    fn tie_span(&mut self, key: &[u8], tag: &str, total: u64) -> Result<(u64, u64)> {
+    /// Distinct sort values have disjoint, prefix-free encodings. The primary
+    /// key occupies the suffix and is never part of a tie-group bound.
+    fn sort_prefix<'k>(key: &'k [u8], tag: &str) -> Result<&'k [u8]> {
         let n = match key.first() {
             Some(0) => 1,
             Some(1) => match tag {
@@ -385,7 +431,11 @@ impl<'a> RankedRead<'a> {
             },
             _ => return Err(bad()),
         };
-        let prefix = key.get(..n).ok_or_else(bad)?;
+        key.get(..n).ok_or_else(bad)
+    }
+
+    fn tie_span(&mut self, key: &[u8], tag: &str, total: u64) -> Result<(u64, u64)> {
+        let prefix = Self::sort_prefix(key, tag)?;
         let lo = self.bound(prefix, false)?;
         let hi = match super::keys::prefix_end(prefix) {
             Some(end) => self.bound(&end, false)?,
@@ -416,40 +466,70 @@ impl<'a> RankedRead<'a> {
         order: Directions<'_>,
         total: u64,
     ) -> Result<Vec<Entry>> {
-        let remaining = total.saturating_sub(skip).min(take as u64) as usize;
-        let mut out = Vec::with_capacity(remaining);
-        while out.len() < remaining {
-            let at = skip + out.len() as u64;
-            let (mut offset, mut n) = if order.sort_desc {
-                (total - 1 - at, remaining - out.len())
-            } else {
-                (at, remaining - out.len())
-            };
-            if order.sort_desc != order.key_desc {
-                let one = self.window(offset, 1)?;
-                let key = &one.first().ok_or_else(bad)?.0;
-                let (lo, hi) = self.tie_span(key, order.tag, total)?;
-                offset = lo + (hi - 1 - offset);
-                let in_group = if order.key_desc {
-                    offset - lo + 1
-                } else {
-                    hi - offset
-                };
-                n = n.min(in_group as usize);
-            }
-            if order.key_desc {
-                offset -= n as u64 - 1;
-            }
-            let mut rows = self.window(offset, n)?;
-            if rows.len() != n {
-                return Err(bad());
-            }
-            if order.key_desc {
-                rows.reverse();
-            }
-            out.append(&mut rows);
+        let count = total.saturating_sub(skip).min(take as u64);
+        if count == 0 {
+            return Ok(vec![]);
         }
-        Ok(out)
+        // Work in ascending sort order; a final reversal handles descending sorts.
+        let start = if order.sort_desc {
+            total - skip - count
+        } else {
+            skip
+        };
+        let mut rows = if order.sort_desc == order.key_desc {
+            self.window(start, count as usize)?
+        } else {
+            self.mixed_window(start, start + count, order.tag, total)?
+        };
+        if rows.len() != count as usize {
+            return Err(bad());
+        }
+        if order.sort_desc {
+            rows.reverse();
+        }
+        Ok(rows)
+    }
+
+    /// Keep sort groups ascending but reverse the keys inside each group. Only
+    /// the first and last groups can be cut. Reflect their partial intervals
+    /// about the group bounds; read the complete interior in a single walk.
+    fn mixed_window(&mut self, start: u64, end: u64, tag: &str, total: u64) -> Result<Vec<Entry>> {
+        let first = self.window(start, 1)?;
+        let (first_lo, first_hi) = self.tie_span(&first.first().ok_or_else(bad)?.0, tag, total)?;
+        if end <= first_hi {
+            let mut rows = self.window(first_lo + (first_hi - end), (end - start) as usize)?;
+            rows.reverse();
+            return Ok(rows);
+        }
+        let last = self.window(end - 1, 1)?;
+        let (last_lo, last_hi) = self.tie_span(&last.first().ok_or_else(bad)?.0, tag, total)?;
+        let mut rows = Vec::with_capacity((end - start) as usize);
+        let mut interior_start = start;
+        if start > first_lo {
+            rows = self.window(first_lo, (first_hi - start) as usize)?;
+            rows.reverse();
+            interior_start = first_hi;
+        }
+        let interior_end = if end < last_hi { last_lo } else { end };
+        let mut interior = self.window(interior_start, (interior_end - interior_start) as usize)?;
+        let mut rest = interior.as_mut_slice();
+        while let Some((key, _)) = rest.first() {
+            let prefix = Self::sort_prefix(key, tag)?;
+            let count = rest
+                .iter()
+                .take_while(|(k, _)| k.starts_with(prefix))
+                .count();
+            let (group, tail) = rest.split_at_mut(count);
+            group.reverse();
+            rest = tail;
+        }
+        rows.append(&mut interior);
+        if end < last_hi {
+            let count = end - last_lo;
+            let right = self.window(last_hi - count, count as usize)?;
+            rows.extend(right.into_iter().rev());
+        }
+        Ok(rows)
     }
     /// Seek directly to an exclusive total key. All subtrees before that key
     /// are skipped; a same-direction sequential traversal needs no rank/count.

@@ -109,11 +109,29 @@ test(
     t.after(relay.close);
     const proxy = await serve(relay.endpoint);
     t.after(proxy.close);
+    const viaGateway = await fetch(new URL("/flower/v1/page", proxy.url), {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        db: "dispatch",
+        module: "parcels",
+        name: "route",
+        args: { org, driver: "Alice" },
+        credentials: n.tokens.Alice,
+        mode: "numbered",
+        page: 1,
+        page_size: 25,
+      }),
+    });
+    assert.equal(viaGateway.headers.get("cache-control"), "no-store");
+    assert.equal(viaGateway.headers.get("x-flower-protocol-version"), "1");
+    assert.equal((await viaGateway.json()).total, 201);
     const browser = await chromium.launch({
       executablePath: process.env.CHROME_BIN || undefined,
       headless: true,
     });
     t.after(() => browser.close());
+    const pageErrors = [];
     async function screen(driver) {
       const tab = await browser.newPage();
       tab.setDefaultTimeout(15000);
@@ -133,7 +151,7 @@ test(
           });
         });
       });
-      tab.on("pageerror", (err) => console.error("Example error:", err.message));
+      tab.on("pageerror", (err) => pageErrors.push(err.message));
       await tab.goto(proxy.url);
       await tab.locator("#driver").fill(driver);
       await tab.locator("#credential").fill(n.tokens[driver]);
@@ -159,15 +177,43 @@ test(
     let rev = await write([fixtureParcel(201, "Karim")]);
     await until(alice, 8, 200, rev);
     await until(karim, 1, 1, rev);
+    const previousRows = await alice.evaluateHandle(
+      () =>
+        new Map(
+          [...document.querySelector("#rows").rows].map((row) => [row.cells[0].textContent, row]),
+        ),
+    );
+    const retainedRows = () =>
+      alice.evaluate(
+        (before) =>
+          [...document.querySelector("#rows").rows].filter(
+            (row) => before.get(row.cells[0].textContent) === row,
+          ).length,
+        previousRows,
+      );
     rev = await write([fixtureParcel(300)]);
     await until(alice, 8, 201, rev); // total only; clamped target stays at eight
+    assert.equal(await retainedRows(), 25, "a total change preserves the visible rows");
     const head = fixtureParcel(300);
     head.parcel.priority = 0;
     rev = await write([head]);
     await until(alice, 8, 201, rev); // a whole window shifts, without a write to its rows
+    assert.equal(await retainedRows(), 24, "rows keep their identity when the window shifts");
+    await previousRows.dispose();
     const edit = fixtureParcel(190);
     edit.parcel.label = "Fragile";
     rev = await write([edit]);
+    await until(alice, 8, 201, rev);
+    const size = alice.locator("#size");
+    await size.fill("");
+    await size.blur();
+    await alice.locator("#connect").click();
+    assert.equal(await size.evaluate((input) => input.validity.valueMissing), true);
+    await size.fill("25");
+    await size.blur();
+    await until(alice, 1, 201, rev);
+    await alice.locator("#page").fill("8");
+    await alice.locator("#go").click();
     await until(alice, 8, 201, rev);
     const before = await alice.evaluate(() => window.framesSeen.length);
     for (let i = 0; i < 6; i++) await write([fixtureParcel(500 + i, "Alice", "south")]);
@@ -305,6 +351,7 @@ test(
       .split("\n")
       .map((line) => JSON.parse(line));
     assert.deepEqual(published, oracle.rows("Alice", rev));
+    assert.deepEqual(pageErrors, []);
     for (const [tab, driver] of [
       [alice, "Alice"],
       [karim, "Karim"],

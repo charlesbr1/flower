@@ -247,3 +247,256 @@ async fn a_new_history_can_restart_its_revision_and_cancel_releases_the_waiting_
     assert!(matches!(state, PageState::Closed));
     assert!(!lane.open());
 }
+
+#[tokio::test]
+async fn raw_query_arguments_are_identical_on_unary_and_watch_routes() {
+    // Decimal integer literals are validated by the host against the deployed schema.
+    let raw = serde_json::value::RawValue::from_string(
+        r#"{"exact":9007199254740993.0,"zero":-0}"#.to_owned(),
+    )
+    .unwrap();
+    let f = fixture();
+    let mock = MockTransport::scripted([
+        MockReply::json(200, &f["open"]),
+        MockReply::events(&frame(f["page1"].clone(), 1)),
+    ]);
+    let pages = mock
+        .client()
+        .sql_pages::<Parcel>("dispatch", "parcels", "route", &raw)
+        .unwrap();
+    pages
+        .after(CursorMode::Moving, 2, None, &RequestOptions::default())
+        .await
+        .unwrap();
+    let mut watch = pages.watch(2, 1, WatchOptions::default()).unwrap();
+    assert!(matches!(watch.next().await, PageState::Synchronizing));
+    assert!(matches!(watch.next().await, PageState::Live(_)));
+    for req in mock.requests() {
+        assert!(std::str::from_utf8(&req.body).unwrap().contains(raw.get()));
+    }
+}
+
+#[tokio::test]
+async fn refusals_keep_their_status_and_are_fenced_by_the_sending_identity() {
+    use flower_client::{Credentials, FlowerError};
+    use std::sync::{Arc, Mutex};
+    let owner = Arc::new(Mutex::new("Alice".to_owned()));
+    let changed = owner.clone();
+    let mock = MockTransport::with_handler(move |request| {
+        assert_eq!(request.authorization.as_deref(), Some("Bearer Alice"));
+        *changed.lock().unwrap() = "Karim".into();
+        MockReply::error(403, "custom_refusal", "Alice-only diagnostic")
+    });
+    let pages = mock
+        .client()
+        .sql_pages::<Value>("d", "m", "f", &())
+        .unwrap();
+    mock.push(MockReply::error(422, "page_budget", "work budget exceeded"));
+    let opts = RequestOptions::default().credentials(Credentials::from_fn(move || {
+        Some(owner.lock().unwrap().clone())
+    }));
+    let budget = pages.numbered(2, 1, &opts).await.unwrap_err();
+    assert_eq!(budget.code(), Some("page_budget"));
+    assert_eq!(budget.problem().unwrap().status, 422);
+    let refused = pages.numbered(2, 1, &opts).await.unwrap_err();
+    assert!(matches!(refused, FlowerError::Auth(_)));
+    assert!(!refused.to_string().contains("Alice"));
+}
+
+#[tokio::test]
+async fn strict_page_fields_reject_ambiguous_metadata_and_unusable_continuations() {
+    use flower_client::{FlowerError, testing::MockBody};
+    let encoded = fixture()["open"].to_string();
+    let cursor = "sealed-after-1-b";
+    let inputs = [
+        encoded.replace("\"done\":false", "\"done\":true,\"done\":false"),
+        encoded.replace("\"revision\":20", "\"revision\":1,\"revision\":20"),
+        encoded.replace("\"group\":", "\"group\":\"other\",\"group\":"),
+        encoded
+            .replace(&format!("\"cursor\":\"{cursor}\","), "")
+            .replace("\"done\":false", "\"done\":true"),
+        encoded.replace(cursor, &"é".repeat(8193)),
+        encoded.replace("\"rows\":", "\"ok\":false,\"rows\":"),
+        encoded.clone(),
+    ];
+    let count = inputs.len();
+    let mock = MockTransport::scripted(inputs.map(|raw| {
+        let mut reply = MockReply::json(200, &Value::Null);
+        reply.body = MockBody::Full(raw.into_bytes());
+        reply
+    }));
+    let pages = mock
+        .client()
+        .sql_pages::<Value>("d", "m", "f", &())
+        .unwrap();
+    for index in 0..count {
+        let previous = (index + 1 == count).then_some(cursor);
+        let result = pages
+            .after(CursorMode::Export, 2, previous, &RequestOptions::default())
+            .await;
+        assert!(
+            matches!(result, Err(FlowerError::Decode(_))),
+            "case {index}: {result:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn pre_cancelled_page_watch_closes_before_connecting() {
+    let mock = MockTransport::scripted([]);
+    let pages = mock
+        .client()
+        .sql_pages::<Value>("d", "m", "f", &())
+        .unwrap();
+    let cancel = flower_client::CancellationToken::new();
+    cancel.cancel();
+    let mut watch = pages
+        .watch(
+            2,
+            1,
+            WatchOptions {
+                cancel: Some(cancel),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(matches!(watch.next().await, PageState::Closed));
+    assert!(mock.requests().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn export_restarts_only_on_host_invalidation_and_checks_cancel_at_publish() {
+    use flower_client::{
+        CancellationToken, FlowerError,
+        pagination::{CursorPage, ExportSink},
+    };
+    #[derive(Default)]
+    struct Sink {
+        begins: u32,
+        discards: u32,
+        published: bool,
+        cancel_at_append: Option<CancellationToken>,
+    }
+    impl ExportSink<Value> for Sink {
+        type Error = FlowerError;
+        fn begin(&mut self) -> Result<Option<String>, FlowerError> {
+            self.begins += 1;
+            Ok(None)
+        }
+        fn append(&mut self, _: &CursorPage<Value>) -> Result<(), FlowerError> {
+            if let Some(token) = &self.cancel_at_append {
+                token.cancel();
+            }
+            Ok(())
+        }
+        fn publish(&mut self) -> Result<(), FlowerError> {
+            self.published = true;
+            Ok(())
+        }
+        fn discard(&mut self) -> Result<(), FlowerError> {
+            self.discards += 1;
+            Ok(())
+        }
+    }
+    let f = fixture();
+    let mock = MockTransport::scripted([
+        MockReply::error(422, "cursor_restart", "guest refusal"),
+        MockReply::json(409, &f["restart"]["body"]),
+        MockReply::json(200, &f["after_move"]),
+        MockReply::json(200, &f["after_move"]),
+    ]);
+    let pages = mock
+        .client()
+        .sql_pages::<Value>("d", "m", "f", &())
+        .unwrap();
+    let cancel = CancellationToken::new();
+    let mut sink = Sink::default();
+    let refused = pages.export(2, 2, &cancel, &mut sink).await.unwrap_err();
+    assert_eq!(refused.problem().unwrap().status, 422);
+    assert_eq!((sink.begins, sink.discards, sink.published), (1, 1, false));
+    let mut sink = Sink::default();
+    pages.export(2, 2, &cancel, &mut sink).await.unwrap();
+    assert_eq!((sink.begins, sink.discards, sink.published), (2, 1, true));
+    let mut sink = Sink {
+        cancel_at_append: Some(cancel.clone()),
+        ..Sink::default()
+    };
+    assert!(matches!(
+        pages.export(2, 2, &cancel, &mut sink).await,
+        Err(FlowerError::Cancelled)
+    ));
+    assert!(!sink.published);
+}
+
+#[tokio::test]
+async fn page_watch_observes_changed_credentials_on_a_heartbeat_without_rows() {
+    use flower_client::Credentials;
+    use std::sync::{Arc, Mutex};
+    let owner = Arc::new(Mutex::new("Alice".to_owned()));
+    let provider = owner.clone();
+    let (stream, lane) = MockReply::event_stream(&frame(fixture()["page1"].clone(), 1));
+    let pages = MockTransport::scripted([stream])
+        .client()
+        .sql_pages::<Parcel>("d", "m", "f", &())
+        .unwrap();
+    let mut watch = pages
+        .watch(
+            2,
+            1,
+            WatchOptions {
+                credentials: Some(Credentials::from_fn(move || {
+                    Some(provider.lock().unwrap().clone())
+                })),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(matches!(watch.next().await, PageState::Synchronizing));
+    assert!(matches!(watch.next().await, PageState::Live(_)));
+    let change = async {
+        tokio::task::yield_now().await;
+        *owner.lock().unwrap() = "Karim".into();
+        assert!(lane.push(": heartbeat\n\n"));
+    };
+    let (state, ()) = tokio::join!(watch.next(), change);
+    assert!(matches!(state, PageState::Denied(_)));
+    assert!(!lane.open());
+}
+
+#[tokio::test]
+async fn incomplete_http_refusal_still_ends_the_page_read_as_denied() {
+    use flower_client::{FlowerClient, Protocol, TransportOptions};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", server.local_addr().unwrap());
+    let peer = tokio::spawn(async move {
+        let (mut socket, _) = server.accept().await.unwrap();
+        let mut bytes = [0; 4096];
+        assert!(socket.read(&mut bytes).await.unwrap() > 0);
+        socket
+            .write_all(
+                b"HTTP/1.1 403 Forbidden\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{",
+            )
+            .await
+            .unwrap();
+        socket.shutdown().await.unwrap();
+    });
+    let client = FlowerClient::builder(endpoint)
+        .transport_options(TransportOptions {
+            protocol: Protocol::Http1,
+            ..Default::default()
+        })
+        .build()
+        .unwrap();
+    let pages = client.sql_pages::<Value>("d", "m", "f", &()).unwrap();
+    let error = pages
+        .numbered(2, 1, &RequestOptions::default())
+        .await
+        .unwrap_err();
+    assert!(error.is_auth(), "{error}");
+    assert!(!error.is_transient());
+    peer.await.unwrap();
+}

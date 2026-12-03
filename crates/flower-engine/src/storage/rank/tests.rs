@@ -282,7 +282,198 @@ fn count_and_seek_beyond_ten_thousand_rows() {
     assert!(tree.nodes < 40, "{}", tree.nodes);
 }
 
+#[test]
+fn moving_boundaries_survive_a_deleted_key_and_a_vanished_tie_group() {
+    let store = memory_store();
+    let write = store.begin_write().unwrap();
+    for (id, priority) in [("a", 1), ("b", 1), ("c", 1), ("d", 2), ("e", 3)] {
+        replace(&write, id, Some(&Value::Number(priority as f64)), "number");
+    }
+    write.commit().unwrap();
+    let write = store.begin_write().unwrap();
+    replace(&write, "b", None, "number");
+    replace(&write, "d", Some(&Value::Number(3.0)), "number");
+    write.commit().unwrap();
+    let view = store.begin_read().unwrap();
+    for sort_desc in [false, true] {
+        for key_desc in [false, true] {
+            let direction = Directions {
+                sort_desc,
+                key_desc,
+                tag: "number",
+            };
+            let plan = oracle_plan(f64::SCHEMA, sort_desc, key_desc);
+            let ordered = oracle(&view, &plan);
+            for (id, priority) in [("b", 1), ("d", 2)] {
+                let mut tree =
+                    RankedRead::new(&view, DB, INDEX, &[MARKER.to_vec()], 1 << 20).unwrap();
+                let pk = render(&Value::from(id)).unwrap();
+                let key = pagination::total_key(
+                    &pagination::ordered(&Value::Number(priority as f64), "number").unwrap(),
+                    &pk,
+                )
+                .unwrap();
+                let expected = ordered
+                    .iter()
+                    .filter(|other| {
+                        let row =
+                            parse_value(&view.get_record(DB, COLLECTION, other).unwrap().unwrap())
+                                .unwrap();
+                        let value = &row.as_object().unwrap()["sort"];
+                        let mut by_sort = flower_sql::compare(
+                            value,
+                            &Value::Number(priority as f64),
+                            f64::SCHEMA,
+                        )
+                        .unwrap();
+                        if sort_desc {
+                            by_sort = by_sort.reverse();
+                        }
+                        let mut by_key = flower_sql::compare(
+                            &parse_value(other).unwrap(),
+                            &Value::from(id),
+                            String::SCHEMA,
+                        )
+                        .unwrap();
+                        if key_desc {
+                            by_key = by_key.reverse();
+                        }
+                        by_sort.then(by_key).is_gt()
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
+                let found = if sort_desc == key_desc {
+                    tree.seek(Some(&key), 10, key_desc).unwrap()
+                } else {
+                    let total = tree.total().unwrap();
+                    let rank = tree.after_key(&key, direction, total).unwrap();
+                    tree.ordered_window(rank, 10, direction, total).unwrap()
+                };
+                assert_eq!(
+                    found.into_iter().map(|(_, p)| p).collect::<Vec<_>>(),
+                    expected
+                );
+            }
+        }
+    }
+}
+
+// A mixed-order window crosses hundreds of tie groups when all priorities differ.
+// A single long tie group exercises reflection across both ends of a partial page.
+fn mixed_order_fixture(group_size: u32) -> GroupStore {
+    let store = memory_store();
+    let write = store.begin_write().unwrap();
+    for i in 0..4096 {
+        let sort = Value::Number(f64::from(i / group_size));
+        let primary = render(&Value::from(format!("p{i:04}"))).unwrap();
+        write
+            .update_rank(DB, INDEX, &components(&sort, "number"), &primary, true)
+            .unwrap();
+    }
+    write.commit().unwrap();
+    store
+}
+
+#[test]
+fn mixed_windows_bound_node_reads_independently_of_distinct_priorities() {
+    for group_size in [1, 21, 4096] {
+        let store = mixed_order_fixture(group_size);
+        let read = store.begin_read().unwrap();
+        for sort_desc in [false, true] {
+            let direction = Directions {
+                sort_desc,
+                key_desc: !sort_desc,
+                tag: "number",
+            };
+            let mut reader =
+                RankedRead::new(&read, DB, INDEX, &[MARKER.to_vec()], usize::MAX).unwrap();
+            let page = reader.ordered_window(3001, 256, direction, 4096).unwrap();
+            let mut expected = (0..4096).collect::<Vec<_>>();
+            expected.sort_by(|&a, &b| {
+                let by_sort = (a / group_size).cmp(&(b / group_size));
+                if sort_desc {
+                    by_sort.reverse().then(a.cmp(&b))
+                } else {
+                    by_sort.then(b.cmp(&a))
+                }
+            });
+            for ((_, pk), i) in page.iter().zip(&expected[3001..3257]) {
+                assert_eq!(*pk, render(&Value::from(format!("p{i:04}"))).unwrap());
+            }
+            assert_eq!(page.len(), 256);
+            let mut ascending =
+                RankedRead::new(&read, DB, INDEX, &[MARKER.to_vec()], usize::MAX).unwrap();
+            ascending
+                .window(if sort_desc { 4096 - 3001 - 256 } else { 3001 }, 256)
+                .unwrap();
+            // Include the physical cost of the page: sparse radix branches can
+            // use one small leaf per value. Mixed order adds only boundary walks.
+            assert!(
+                reader.nodes <= ascending.nodes * 2 + 40,
+                "group={group_size} mixed={} ascending={}",
+                reader.nodes,
+                ascending.nodes
+            );
+        }
+    }
+}
+
 mod bench;
+
+#[test]
+fn reject_rank_nodes_outside_their_address_and_unsorted_leaf_rows() {
+    let rows = |keys: &[&[u8]]| {
+        Node::Leaf(
+            keys.iter()
+                .map(|&k| (k.to_vec(), br#""pk""#.to_vec()))
+                .collect(),
+        )
+        .encode()
+        .unwrap()
+    };
+    let store = memory_store();
+    let write = store.begin_write().unwrap();
+    let scope = index_prefix(DB, INDEX, &[MARKER]).unwrap();
+    let root = Node::Branch {
+        prefix: vec![1],
+        children: vec![(2, 1), (3, 1)],
+    };
+    write
+        .put_db_raw(SnapshotTable::IndexEntries, &scope, &root.encode().unwrap())
+        .unwrap();
+    // The branch at [1,2] was stored under a mismatched path. Its child
+    // must not be followed, even if a different branch has that child.
+    let misplaced = Node::Branch {
+        prefix: vec![9],
+        children: vec![(0, 1), (1, 1)],
+    };
+    write
+        .put_db_raw(
+            SnapshotTable::IndexEntries,
+            &node_key(&scope, &[1, 2]),
+            &misplaced.encode().unwrap(),
+        )
+        .unwrap();
+    write
+        .put_db_raw(
+            SnapshotTable::IndexEntries,
+            &node_key(&scope, &[9, 0]),
+            &rows(&[&[9, 0, 1]]),
+        )
+        .unwrap();
+    write
+        .put_db_raw(
+            SnapshotTable::IndexEntries,
+            &node_key(&scope, &[1, 3]),
+            &rows(&[&[1, 3, 7], &[1, 3, 6]]),
+        )
+        .unwrap();
+    write.commit().unwrap();
+    let view = store.begin_read().unwrap();
+    let mut tree = RankedRead::new(&view, DB, INDEX, &[MARKER.to_vec()], 1 << 20).unwrap();
+    assert!(matches!(tree.window(0, 1), Err(Error::Corrupt(_))));
+    assert!(matches!(tree.window(1, 1), Err(Error::Corrupt(_))));
+}
 
 #[test]
 fn readiness_waits_for_backfill_and_incompatible_rows_to_be_repaired() {

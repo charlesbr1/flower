@@ -44,6 +44,24 @@ fn window(ctx: &mut QueryCtx<'_, '_>) -> Result<Vec<Item>> {
 }
 
 #[query(http)]
+fn stable(ctx: &mut QueryCtx<'_, '_>) -> Result<Vec<Item>> {
+    ORDER.page(ctx, &())
+}
+
+#[query(http)]
+fn export_rule(ctx: &mut QueryCtx<'_, '_>, code: String) -> Result<Vec<Item>> {
+    let rows = ORDER.page(ctx, &())?;
+    if rows.first().is_some_and(|item| item.priority == 1) {
+        return Err(flower_sdk::Failure::with_details(
+            code,
+            "application rule",
+            Value::Bool(true),
+        ));
+    }
+    Ok(rows)
+}
+
+#[query(http)]
 fn timed(ctx: &mut QueryCtx<'_, '_>) -> Result<Vec<Item>> {
     let _now = ctx.now()?;
     ORDER.page(ctx, &())
@@ -54,18 +72,69 @@ fn put(ctx: &mut MutationCtx<'_, '_>, id: String, priority: u32, label: String) 
     Items::set(ctx, &id, &Item { priority, label })
 }
 
-static APP: App = App::new(&[&Items, &ORDER, &WINDOW, &TIMED, &PUT]);
+static APP: App = App::new(&[&Items, &ORDER, &WINDOW, &STABLE, &EXPORT_RULE, &TIMED, &PUT]);
+
+#[query(http)]
+fn clocked(ctx: &mut QueryCtx<'_, '_>, hint: bool) -> Result<Vec<Item>> {
+    let now = ctx.clock()?;
+    if hint {
+        ctx.changes_at(Some(now + 60_000.0))?;
+    }
+    ORDER.page(ctx, &())
+}
+
+fn authenticate_clock(
+    ctx: &mut QueryCtx<'_, '_>,
+    credentials: &Value,
+    _: &flower_sdk::auth::AuthRequest,
+) -> Result<Option<flower_sdk::auth::Principal>> {
+    if let Value::String(token) = credentials
+        && let Some(expiry) = token
+            .strip_prefix("until:")
+            .and_then(|s| s.parse::<u64>().ok())
+    {
+        if (ctx.clock()? as u64) < expiry {
+            return Ok(Some(flower_sdk::auth::Principal::new(
+                "reader".into(),
+                None,
+                None,
+            )?));
+        }
+        return Err(flower_sdk::fail("expired_credentials", "session ended"));
+    }
+    if let Value::String(token) = credentials
+        && token.starts_with("clock")
+    {
+        let now = ctx.clock()?;
+        if token == "clock-with-hint" {
+            ctx.changes_at(Some(now + 60_000.0))?;
+        }
+    }
+    Ok(None)
+}
+
+static CLOCK_AUTH: flower_sdk::auth::Authorization = flower_sdk::auth::Authorization {
+    authenticate: flower_sdk::auth::Authentication::Callback(authenticate_clock),
+    default: flower_sdk::auth::Access::Public,
+    sessions: flower_sdk::auth::Access::Public,
+    methods: &[],
+};
+static CLOCK_APP: App = App::new(&[&Items, &ORDER, &STABLE, &CLOCKED, &CLOCK_AUTH]);
 
 struct Factory;
 impl RuntimeFactory for Factory {
     fn build(
         &self,
         _: &[u8],
-        _: &str,
+        module: &str,
         _: &[u8],
         _: &Value,
     ) -> std::result::Result<Box<dyn Runtime>, String> {
-        Ok(Box::new(NativeRuntime::new(&APP)))
+        Ok(Box::new(NativeRuntime::new(if module == "clock_calls" {
+            &CLOCK_APP
+        } else {
+            &APP
+        })))
     }
 }
 
@@ -184,6 +253,35 @@ async fn pages_recover_the_registration_gap_and_end_on_loss_of_authority() {
     assert!(charged.reserved_bytes() >= flower_protocol::pagination::MAX_PAGE_BYTES);
     drop(held);
     assert_eq!(charged.reserved_bytes(), 0);
+    // A one-shot response retains bytes in the node's admission budget until the
+    // transport releases its last slice, even after the read slot is available.
+    let serving = &cluster.nodes[follower];
+    let held = flower_server::api::router(flower_server::api::AppState::new(serving.clone()))
+        .oneshot(
+            axum::http::Request::post("/v1/page")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    json!({
+                        "db":"db","module":"app","name":"window","args":{},
+                        "mode":"moving","page_size":25
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(held.status(), 200);
+    let bytes = axum::body::to_bytes(held.into_body(), 262_144)
+        .await
+        .unwrap();
+    let slice = bytes.slice(..1);
+    let charged = serving.admission().metrics().ingress_bytes;
+    assert!(charged >= bytes.len());
+    drop(bytes);
+    assert_eq!(serving.admission().metrics().ingress_bytes, charged);
+    drop(slice);
+    assert_eq!(serving.admission().metrics().ingress_bytes, 0);
     let mut existing = open(watch(&http, follower_url, 1)).await;
     assert_eq!(existing.frame().await.1["revision"], initial);
 
@@ -306,4 +404,228 @@ async fn pages_recover_the_registration_gap_and_end_on_loss_of_authority() {
     let (kind, refusal) = resumed.frame().await;
     assert_eq!(kind, "error");
     assert_eq!(refusal["code"], flower_engine::placement::PARTITION_MOVING);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn idle_page_requires_quorum_even_with_its_previous_leader_reachable() {
+    let cluster = Cluster::start_with_voters(Arc::new(Factory), 5).await;
+    let leader = cluster.leader().await;
+    let follower = cluster.follower().await;
+    let serving = &cluster.nodes[leader];
+    assert_ne!(serving.establish_incarnation().await.unwrap(), 0);
+    let manifest = NativeRuntime::new(&APP).manifest().unwrap();
+    let deployed = serving
+        .deploy(b"db", "app", [28; 32], b"", &manifest)
+        .await
+        .unwrap();
+    assert!(matches!(
+        deployed.outcome,
+        flower_cluster::types::ResponseOutcome::Value(_)
+    ));
+
+    let client = reqwest::Client::new();
+    let url = &cluster.bases[follower];
+    let mut stream = open(client.post(format!("{url}/v1/watch-page")).json(&json!({
+        "db":"db","module":"app","name":"stable","args":{},
+        "mode":"numbered", "page":1,"page_size":25
+    })))
+    .await;
+    assert_eq!(stream.frame().await.1["value"]["total"], 0);
+    let minority = [serving.id(), cluster.nodes[follower].id()];
+    for local in minority {
+        for other in cluster
+            .nodes
+            .iter()
+            .map(|n| n.id())
+            .filter(|id| !minority.contains(id))
+        {
+            cluster.registry.block(local, other);
+            cluster.registry.block(other, local);
+        }
+    }
+    // The follower and old leader can still exchange heartbeats. No business
+    // write or clock-dependent query wakes this page to expose the lost quorum.
+    let (kind, problem) = stream.frame().await;
+    assert_eq!(kind, "error", "{problem}");
+    assert_eq!(problem["problem"]["status"], 503, "{problem}");
+    drop(stream);
+    // Activity counts the first model once. Closing the connection after a
+    // quorum failure retires exactly one stream without publishing another model.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let activity: Json = client
+                .get(format!("{url}/v1/admin/activity"))
+                .bearer_auth("secret")
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let watched = &activity["watches"];
+            if watched["active"] == 0 {
+                assert_eq!(watched["ended"], 1, "{watched}");
+                assert_eq!(watched["updates"], 1, "{watched}");
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("monitor retired the page stream");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cursor_failures_keep_their_origin_across_http() {
+    let cluster = Cluster::start_with(Arc::new(Factory)).await;
+    let leader = cluster.leader().await;
+    let node = &cluster.nodes[leader];
+    let base = &cluster.bases[leader];
+    assert_ne!(node.establish_incarnation().await.unwrap(), 0);
+    let manifest = NativeRuntime::new(&APP).manifest().unwrap();
+    let deployed = node
+        .deploy(b"db", "app", [63; 32], b"", &manifest)
+        .await
+        .unwrap();
+    assert!(matches!(
+        deployed.outcome,
+        flower_cluster::types::ResponseOutcome::Value(_)
+    ));
+    let http = reqwest::Client::new();
+    write(&http, base, "a", 0, "opening").await;
+    write(&http, base, "b", 1, "next").await;
+    let page = |mode: &str, name: &str, args: &Json, cursor: &Json| {
+        http.post(format!("{base}/v1/page")).json(&json!({
+            "db":"db", "module":"app", "name": name, "args": args,
+            "mode":mode, "page_size":1, "cursor":cursor
+        }))
+    };
+    for code in ["cursor_restart", "cursor_expired", "SQL_PAGE_UNSUPPORTED"] {
+        let args = json!({"code":code});
+        let first: Json = page("export", "export_rule", &args, &Json::Null)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(first["cursor"].is_string());
+        let next = page("export", "export_rule", &args, &first["cursor"])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(next.status(), 422);
+        let body: Json = next.json().await.unwrap();
+        assert_eq!(body["code"], code);
+        assert_eq!(body["details"], true);
+        assert_eq!(body["problem"]["origin"], "application");
+    }
+
+    let first: Json = page("moving", "stable", &json!({}), &Json::Null)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let replacement = node
+        .deploy(b"db", "app", [64; 32], b"", &manifest)
+        .await
+        .unwrap();
+    assert!(matches!(
+        replacement.outcome,
+        flower_cluster::types::ResponseOutcome::Value(_)
+    ));
+    let next = page("moving", "stable", &json!({}), &first["cursor"])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(next.status(), 409);
+    let body: Json = next.json().await.unwrap();
+    assert_eq!(body["code"], "cursor_restart");
+    assert_eq!(body["problem"]["origin"], "host");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn export_rechecks_query_and_authorization_clock_reads_after_warm_numbered_calls() {
+    let cluster =
+        Cluster::start_with_reauthorization(Arc::new(Factory), 3, Some(Duration::from_millis(70)))
+            .await;
+    let leader = cluster.leader().await;
+    let node = &cluster.nodes[leader];
+    assert_ne!(node.establish_incarnation().await.unwrap(), 0);
+    let manifest = NativeRuntime::new(&CLOCK_APP).manifest().unwrap();
+    let deployed = node
+        .deploy(b"db", "clock_calls", [65; 32], b"", &manifest)
+        .await
+        .unwrap();
+    assert!(matches!(
+        deployed.outcome,
+        flower_cluster::types::ResponseOutcome::Value(_)
+    ));
+
+    let client = reqwest::Client::new();
+    let endpoint = format!("{}/v1/page", cluster.bases[leader]);
+    for (name, args, credentials, refused) in [
+        ("stable", json!({}), "stable", false),
+        ("stable", json!({}), "clock", true),
+        ("stable", json!({}), "clock-with-hint", true),
+        ("clocked", json!({"hint":false}), "stable", true),
+        ("clocked", json!({"hint":true}), "stable", true),
+    ] {
+        let mut call = json!({"db":"db","module":"clock_calls","name":name,"args":args,
+                              "credentials":credentials,"mode":"numbered","page_size":1,"page":1});
+        let warm = client.post(&endpoint).json(&call).send().await.unwrap();
+        assert_eq!(warm.status(), 200, "{name}/{credentials}");
+        call["mode"] = json!("export");
+        call.as_object_mut().unwrap().remove("page");
+        let page = client.post(&endpoint).json(&call).send().await.unwrap();
+        let status = page.status();
+        let body: Json = page.json().await.unwrap();
+        if refused {
+            assert_eq!(status, 422, "{name}/{credentials}: {body}");
+            assert_eq!(body["code"], "page_unsupported");
+            assert!(body.get("rows").is_none());
+        } else {
+            assert_eq!(status, 200, "{body}");
+            assert_eq!(body["done"], true);
+        }
+    }
+
+    // A hook can use the clock without publishing an expiry hint. Each page
+    // decision is fresh, including an idle stream's periodic reauthorization.
+    let expires = flower_cluster::exec::now_ms() + 2_500;
+    let mut call = json!({"db":"db","module":"clock_calls","name":"stable","args":{},
+                         "credentials":format!("until:{expires}"),"mode":"numbered","page_size":1,"page":1});
+    let mut export = call.clone();
+    export["mode"] = json!("export");
+    export.as_object_mut().unwrap().remove("page");
+    let still_authorized = client.post(&endpoint).json(&export).send().await.unwrap();
+    assert_eq!(still_authorized.status(), 422);
+    let problem: Json = still_authorized.json().await.unwrap();
+    assert_eq!(problem["code"], "page_unsupported");
+    let mut stream = open(
+        client
+            .post(format!("{}/v1/watch-page", cluster.bases[leader]))
+            .json(&call),
+    )
+    .await;
+    assert_eq!(stream.frame().await.0, "snapshot");
+    let (kind, refusal) = stream.frame().await;
+    assert_eq!(kind, "error");
+    assert_eq!(refusal["problem"]["status"], 403, "{refusal}");
+    for mode in ["numbered", "moving", "export"] {
+        call["mode"] = json!(mode);
+        if mode != "numbered" {
+            call.as_object_mut().unwrap().remove("page");
+        }
+        let result = client.post(&endpoint).json(&call).send().await.unwrap();
+        assert_eq!(result.status(), 403, "{mode}");
+    }
 }

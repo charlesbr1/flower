@@ -16,12 +16,12 @@ FLOWER_RANK_ROWS=20000 cargo test --release --locked -p flower-engine --lib \
 
 | Partition rows | Zero-based depth | Count and OFFSET, µs | Keyset, µs | Rank and count, µs | Rank nodes | Node bytes | 25 record reads, µs |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 20,000 | 0 | 466.56 | 5.58 | 6.05 | 8 | 2,234 | 11.34 |
-| 20,000 | 10,000 | 469.32 | 9.35 | 9.78 | 14 | 3,628 | 11.14 |
-| 20,000 | 19,975 | 458.98 | 6.95 | 6.41 | 9 | 2,562 | 11.32 |
-| 625 | 0 | 15.89 | 5.80 | 6.32 | 8 | 2,492 | 13.13 |
-| 625 | 312 | 14.49 | 4.57 | 5.02 | 5 | 3,025 | 11.68 |
-| 625 | 600 | 13.78 | 4.65 | 3.53 | 4 | 2,063 | 11.29 |
+| 20,000 | 0 | 463.23 | 3.56 | 3.70 | 8 | 2,234 | 10.62 |
+| 20,000 | 10,000 | 461.15 | 6.01 | 6.17 | 14 | 3,628 | 21.13 |
+| 20,000 | 19,975 | 458.69 | 4.35 | 3.92 | 9 | 2,562 | 10.87 |
+| 625 | 0 | 13.80 | 3.44 | 3.63 | 8 | 2,492 | 10.59 |
+| 625 | 312 | 13.71 | 4.28 | 4.46 | 5 | 3,025 | 10.62 |
+| 625 | 600 | 13.52 | 3.67 | 2.65 | 4 | 2,063 | 10.47 |
 
 The streaming count/offset control visits each authorized index entry once
 and copies the visible keys. The radix tree reads counted pages, including
@@ -35,10 +35,10 @@ row for both configurations. [Raw storage results](results/storage.csv)
 
 | Routes | Indexes | Logical index bytes | File bytes | Insert ns/row | Batch p50, ms | p95, ms | p99, ms |
 | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | Native | 1,220,000 | 4,919,296 | 75,498 | 6.03 | 14.96 | 18.09 |
-| 1 | Native and counted | 2,457,670 | 8,425,472 | 90,815 | 8.10 | 14.88 | 24.06 |
-| 32 | Native | 1,220,000 | 4,919,296 | 71,757 | 6.07 | 11.10 | 13.19 |
-| 32 | Native and counted | 2,351,766 | 8,425,472 | 86,056 | 8.00 | 13.02 | 15.06 |
+| 1 | Native | 1,220,000 | 4,919,296 | 73,137 | 7.03 | 11.69 | 17.69 |
+| 1 | Native and counted | 2,457,670 | 8,425,472 | 89,300 | 8.48 | 12.95 | 19.41 |
+| 32 | Native | 1,220,000 | 4,919,296 | 88,383 | 6.57 | 16.83 | 20.75 |
+| 32 | Native and counted | 2,351,766 | 8,425,472 | 81,498 | 7.69 | 12.54 | 14.80 |
 
 Logical bytes sum persisted index keys and payloads, including Flower key
 framing for the database and index ID. File size also includes records,
@@ -58,3 +58,42 @@ and three levels on this corpus. The selected adaptive radix pages compress
 common prefixes and keep up to 32 entries in each leaf. This uses ordinary
 redb keys, existing group transactions and index lifecycle machinery. The
 existing redb branch pages expose neither rank selection nor per-child counts.
+
+A separate run of the same benchmark during concurrent CI compilation
+measured 1,638.20 µs for count and OFFSET, 9.39 µs for keyset, 8.49 µs for
+rank and count, and 21.90 µs for the separate 25 record reads at depth
+19,975 on the hot route. Each run examined nine counted nodes and 2,562
+bytes for rank selection. Disk and CPU contention affect absolute timings.
+
+### Mixed sort and key directions
+
+The following release microbenchmark reads 256 index entries at zero-based
+rank 3,001 in a 4,096-row redb memory store. The sort is ascending and ties
+use descending primary keys. It uses 31 samples of ten warm repetitions on
+the machine above. Each row has a fixed-width string primary key. Times cover
+index selection and decoding. They exclude reads of projected records.
+
+```sh
+cargo test --release --locked -p flower-engine --lib \
+  storage::rank::tests::bench::mixed_order_rank_cost -- --ignored --nocapture --test-threads=1
+```
+
+| Rows per priority | Before, µs | After, µs | Nodes before → after | Key and node bytes before → after |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 2,492.83 | 79.59 | 4,096 → 285 | 2,690,048 → 36,834 |
+| 21 | 151.65 | 32.39 | 224 → 49 | 85,568 → 21,485 |
+| 4,096 | 28.43 | 23.10 | 39 → 39 | 11,192 → 11,192 |
+
+The original implementation looked up the rank bounds of each tie group.
+The current reader locates at most two boundary groups, reflects the partial
+intervals within those groups and scans whole interior groups once. It
+reverses each complete group in memory and uses one pinned redb table handle
+for these lookups. A window of distinct priorities can still visit a sparse
+leaf for each returned entry.
+
+Three further executions under concurrent CI compilation yielded mixed-window
+medians of 77–160 µs for distinct priorities, 32–58 µs for groups of 21 and
+23–50 µs for one large tie group. The node and byte counts were identical in
+all runs. Active record updates with unchanged index components generate no
+counted index patch entries. During a live rebuild the staging still performs
+remove and insert maintenance on row writes. This cost ends at activation.

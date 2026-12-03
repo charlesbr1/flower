@@ -63,6 +63,12 @@ for embedded NUL, unequal lengths, prefix strings and non-ASCII text.
 Appending the unique primary key breaks every scalar tie in SQL order.
 [Encoding](../../crates/flower-engine/src/pagination.rs)
 
+Reversing a multicolumn index walk reverses both components. A second index
+with the opposite tie direction would enable a single physical scan at the
+cost of maintaining another ordered entry per row. Flower uses the stored
+subtree counts to handle both mixed directions on its existing companion.
+[PostgreSQL multicolumn index ordering](https://www.postgresql.org/docs/19/indexes-ordering.html)
+
 With matching directions the sequential seek can start directly at an
 exclusive physical key. With mixed directions the sort field determines the
 order of tie groups, and the key direction determines order inside each group.
@@ -70,8 +76,11 @@ For a group occupying physical ranks [L,U), reflecting physical rank r inside
 the group gives L + U − 1 − r. Lower and upper bounds also locate a deleted
 boundary between remaining keys. Reversing the sequence of groups handles
 descending sort independently of the tie breaker. Numbered selection uses
-the same ordering, including when a page begins or ends in the middle of a
-large tie. A declared partition equality with NULL has no matches under
+the same ordering. A mixed-direction window needs the bounds of at most two
+partially included tie groups. The interior groups occupy one contiguous
+physical range and can be reordered within the page buffer in linear time.
+The number of root descents stays bounded as the number of distinct sort
+values inside a page grows. A declared partition equality with NULL has no matches under
 SQL three-valued logic. The differential tests compare values and occurrences
 with the ordinary SELECT on the same redb snapshot after commits, rollbacks
 and restore. [Properties and reference queries](../../crates/flower-engine/src/storage/rank/tests.rs)
@@ -101,6 +110,21 @@ member can still prove equality at the identical durable revision. The backup
 exercise checks both this success and refusal across an intervening write
 followed by a journal gap. A shared per-partition generation covering payload
 updates would trade additional write contention for fewer false conflicts.
+Export invokes both the guest and its authorization hook with
+`PageProof::Export`. It bypasses the authorization memo. The host observes
+each guest `Clock` as a time dependency independently of `ChangesAt`.
+A persisted derived outcome cannot prove the absence of an unreported clock
+read, so consuming any declared derived instance prevents export. Current
+authorization denials take precedence over a missing proof. Numbered and
+moving page calls re-evaluate derived inputs on their pinned view in an
+ephemeral overlay and reauthorize on delivery. These checks do not change
+the stored outcome or ordinary watch semantics.
+The node runs isolated Wasm with Flower's host imports and the engine's
+built-in host policy. Embedders supplying their own native `Runtime` or
+`Policy` must ensure that it behaves deterministically. Flower cannot
+certify I/O, process state or time read by native code outside its host
+imports.
+
 The release export trials quantify the cost of the conservative choice.
 [Change journal](../../crates/flower-engine/src/certificate.rs) ·
 [Export measurements](../../crates/flower-bench/pagination/results/live.json)
@@ -115,3 +139,14 @@ one window after the group read fence. History and revision in the watch
 envelope apply to the entire model, including its count and navigation state.
 [Read barrier](../../crates/flower-cluster/src/node/reads.rs) · [Watch hub](../../crates/flower-server/src/watch.rs) ·
 [Flower watch contract](../../web/docs/concepts/watches.html) · [Differential dataflow](https://www.cidrdb.org/cidr2013/Papers/CIDR13_Paper111.pdf)
+
+A follower can still receive heartbeats from its old leader after the two
+become isolated from a majority. While numbered windows exist, the hub runs
+one background read barrier per serving group a second after the preceding
+check. This check is independent of page evaluations. A failure ends the page
+streams present when the check started, including idle streams. A newly
+authorized stream has its own opening fence. The check emits no revision
+or activity notification to healthy screens. A known terminal refusal takes
+priority over an unread initial snapshot and queued page frames. Bytes already
+handed to the transport retain their original read's authorization.
+[Five-voter isolation test](../../crates/flower-server/tests/fixtures/page_follower.rs)

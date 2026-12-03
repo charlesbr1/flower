@@ -15,131 +15,131 @@
     {
       "screens": 0,
       "writerLatencyMs": {
-        "p50": 7.537,
-        "p95": 9.379,
-        "p99": 25.787
+        "p50": 7.902,
+        "p95": 14.793,
+        "p99": 36.03
       },
-      "writesPerSecond": 120.29,
-      "serverCpuMs": 130,
-      "rssBeforeScreensKiB": 132160,
-      "rssAfterOpenKiB": 132304,
-      "serverPeakSampleRssKiB": 134768,
-      "peakClientProcessRssBytes": 91668480,
+      "writesPerSecond": 107.01,
+      "serverCpuMs": 110,
+      "rssBeforeScreensKiB": 133184,
+      "rssAfterOpenKiB": 133264,
+      "serverPeakSampleRssKiB": 138576,
+      "peakClientProcessRssBytes": 96141312,
       "sharedRefreshEvaluations": 0,
-      "allScreensConvergedAfterResumeMs": 0.006,
+      "allScreensConvergedAfterResumeMs": 0.003,
       "clients": []
     },
     {
       "screens": 1,
       "writerLatencyMs": {
-        "p50": 7.154,
-        "p95": 9.304,
-        "p99": 20.702
+        "p50": 7.091,
+        "p95": 8.789,
+        "p99": 13.996
       },
-      "writesPerSecond": 126.46,
-      "serverCpuMs": 140,
-      "rssBeforeScreensKiB": 133568,
-      "rssAfterOpenKiB": 134080,
-      "serverPeakSampleRssKiB": 136608,
-      "peakClientProcessRssBytes": 102727680,
+      "writesPerSecond": 131.65,
+      "serverCpuMs": 110,
+      "rssBeforeScreensKiB": 134864,
+      "rssAfterOpenKiB": 135168,
+      "serverPeakSampleRssKiB": 137168,
+      "peakClientProcessRssBytes": 109953024,
       "sharedRefreshEvaluations": 14,
-      "allScreensConvergedAfterResumeMs": 259.503,
+      "allScreensConvergedAfterResumeMs": 257.052,
       "clients": [
         {
           "driver": "Alice",
           "page": 1,
           "slow": true,
-          "deliveredStates": 14,
+          "deliveredStates": 12,
           "opens": 2,
           "offline": 1,
-          "receivedSseBytes": 117617,
+          "receivedSseBytes": 101276,
           "peakNodeReadableBytes": 74519,
           "statesWhilePaused": 0,
-          "lastCommitToSdkMs": 263.008
+          "lastCommitToSdkMs": 259.205
         }
       ]
     },
     {
       "screens": 1,
       "writerLatencyMs": {
-        "p50": 9.096,
-        "p95": 11.697,
-        "p99": 20.95
+        "p50": 6.114,
+        "p95": 8.194,
+        "p99": 12.677
       },
-      "writesPerSecond": 98.32,
-      "serverCpuMs": 240,
-      "rssBeforeScreensKiB": 133888,
-      "rssAfterOpenKiB": 134352,
-      "serverPeakSampleRssKiB": 145024,
-      "peakClientProcessRssBytes": 121733120,
+      "writesPerSecond": 147.31,
+      "serverCpuMs": 90,
+      "rssBeforeScreensKiB": 134720,
+      "rssAfterOpenKiB": 135024,
+      "serverPeakSampleRssKiB": 137312,
+      "peakClientProcessRssBytes": 120569856,
       "sharedRefreshEvaluations": 14,
-      "allScreensConvergedAfterResumeMs": 256.644,
+      "allScreensConvergedAfterResumeMs": 254.267,
       "clients": [
         {
           "driver": "Karim",
           "page": 1,
           "slow": true,
-          "deliveredStates": 14,
+          "deliveredStates": 12,
           "opens": 2,
           "offline": 1,
-          "receivedSseBytes": 117677,
+          "receivedSseBytes": 101334,
           "peakNodeReadableBytes": 74519,
           "statesWhilePaused": 0,
-          "lastCommitToSdkMs": 260.998
+          "lastCommitToSdkMs": 256.299
         }
       ]
     },
     {
       "screens": 4,
       "writerLatencyMs": {
-        "p50": 7.88,
-        "p95": 9.796,
-        "p99": 20.887
+        "p50": 7.043,
+        "p95": 11.547,
+        "p99": 16.175
       },
-      "writesPerSecond": 116.49,
-      "serverCpuMs": 290,
-      "rssBeforeScreensKiB": 134832,
-      "rssAfterOpenKiB": 135520,
-      "serverPeakSampleRssKiB": 145392,
-      "peakClientProcessRssBytes": 131858432,
+      "writesPerSecond": 128.96,
+      "serverCpuMs": 130,
+      "rssBeforeScreensKiB": 134576,
+      "rssAfterOpenKiB": 135056,
+      "serverPeakSampleRssKiB": 137168,
+      "peakClientProcessRssBytes": 130973696,
       "sharedRefreshEvaluations": 80,
-      "allScreensConvergedAfterResumeMs": 260.451,
+      "allScreensConvergedAfterResumeMs": 255.069,
       "clients": [
         {
           "driver": "Alice",
           "page": 1,
           "slow": true,
-          "deliveredStates": 14,
+          "deliveredStates": 12,
           "opens": 2,
           "offline": 1,
-          "receivedSseBytes": 117623,
+          "receivedSseBytes": 101282,
           "peakNodeReadableBytes": 74524,
           "statesWhilePaused": 0,
-          "lastCommitToSdkMs": 264.348
+          "lastCommitToSdkMs": 257.369
         },
         {
           "driver": "Alice",
           "page": 1,
           "slow": true,
-          "deliveredStates": 14,
+          "deliveredStates": 12,
           "opens": 2,
           "offline": 1,
-          "receivedSseBytes": 117623,
+          "receivedSseBytes": 101282,
           "peakNodeReadableBytes": 74524,
           "statesWhilePaused": 0,
-          "lastCommitToSdkMs": 263.958
+          "lastCommitToSdkMs": 257.051
         },
         {
           "driver": "Alice",
           "page": 1,
           "slow": true,
-          "deliveredStates": 14,
+          "deliveredStates": 12,
           "opens": 2,
           "offline": 1,
-          "receivedSseBytes": 117623,
+          "receivedSseBytes": 101282,
           "peakNodeReadableBytes": 74524,
           "statesWhilePaused": 0,
-          "lastCommitToSdkMs": 264.632
+          "lastCommitToSdkMs": 257.228
         },
         {
           "driver": "Alice",
@@ -151,49 +151,49 @@
           "receivedSseBytes": 664596,
           "peakNodeReadableBytes": 0,
           "statesWhilePaused": 79,
-          "lastCommitToSdkMs": 7.495
+          "lastCommitToSdkMs": 3.796
         }
       ]
     },
     {
       "screens": 4,
       "writerLatencyMs": {
-        "p50": 8.915,
-        "p95": 12.056,
-        "p99": 18.951
+        "p50": 7.045,
+        "p95": 8.727,
+        "p99": 13.061
       },
-      "writesPerSecond": 103.02,
-      "serverCpuMs": 360,
-      "rssBeforeScreensKiB": 134032,
-      "rssAfterOpenKiB": 134784,
-      "serverPeakSampleRssKiB": 147184,
-      "peakClientProcessRssBytes": 142082048,
+      "writesPerSecond": 133.93,
+      "serverCpuMs": 200,
+      "rssBeforeScreensKiB": 132704,
+      "rssAfterOpenKiB": 133200,
+      "serverPeakSampleRssKiB": 136320,
+      "peakClientProcessRssBytes": 142213120,
       "sharedRefreshEvaluations": 188,
-      "allScreensConvergedAfterResumeMs": 257.774,
+      "allScreensConvergedAfterResumeMs": 254.912,
       "clients": [
         {
           "driver": "Alice",
           "page": 1,
           "slow": true,
-          "deliveredStates": 14,
+          "deliveredStates": 12,
           "opens": 2,
           "offline": 1,
-          "receivedSseBytes": 117632,
+          "receivedSseBytes": 101291,
           "peakNodeReadableBytes": 74532,
           "statesWhilePaused": 0,
-          "lastCommitToSdkMs": 261.465
+          "lastCommitToSdkMs": 257.195
         },
         {
           "driver": "Alice",
           "page": 2,
           "slow": true,
-          "deliveredStates": 14,
+          "deliveredStates": 12,
           "opens": 2,
           "offline": 1,
-          "receivedSseBytes": 117658,
+          "receivedSseBytes": 101317,
           "peakNodeReadableBytes": 74530,
           "statesWhilePaused": 0,
-          "lastCommitToSdkMs": 261.667
+          "lastCommitToSdkMs": 257.351
         },
         {
           "driver": "Karim",
@@ -205,7 +205,7 @@
           "receivedSseBytes": 664695,
           "peakNodeReadableBytes": 0,
           "statesWhilePaused": 79,
-          "lastCommitToSdkMs": 6.121
+          "lastCommitToSdkMs": 3.483
         },
         {
           "driver": "Karim",
@@ -217,7 +217,7 @@
           "receivedSseBytes": 664697,
           "peakNodeReadableBytes": 0,
           "statesWhilePaused": 79,
-          "lastCommitToSdkMs": 5.992
+          "lastCommitToSdkMs": 3.544
         }
       ]
     }

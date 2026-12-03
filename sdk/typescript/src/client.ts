@@ -17,15 +17,18 @@ import {
 import {
   type CursorOptions,
   type CursorPage,
+  cursorRead,
   type ExportOptions,
   exportPages,
-  fields,
   type NumberedOptions,
   type NumberedPage,
   navigate,
+  numberedRead,
   type PageNavigation,
+  type PageRead,
   type PageState,
   type PageVersion,
+  pageSize,
   receivePage,
 } from "./pagination.js";
 import {
@@ -33,6 +36,7 @@ import {
   type CallResult,
   decodeCall,
   encodeReadBound,
+  identityChanged,
   invalidResponse,
   type ReadToken,
   transportError,
@@ -288,16 +292,6 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
     return { ...transportError(signal.reason, execution, response), retryable: false };
   }
 
-  function identityChanged(execution: "not_started" | "unknown"): CallError<never> {
-    return {
-      kind: "authorization",
-      code: "client_identity_changed",
-      message: "This request belongs to a previous credential context",
-      execution,
-      retryable: false,
-    };
-  }
-
   function call<T, E>(
     path: "mutate",
     requestBody: ReturnType<typeof body>,
@@ -434,8 +428,7 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
       },
       request.owner,
       options,
-      onAccessRefused,
-      source,
+      { onAccessRefused, source },
     );
   }
 
@@ -448,17 +441,27 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
     return !owner.aborted;
   }
 
+  function readPage<T, E>(
+    request: ReturnType<typeof body>,
+    read: PageRead<T>,
+    signal?: AbortSignal,
+  ) {
+    return receivePage<T, E>(
+      (extra, signal) =>
+        post("page", `${request.payload.slice(0, -1)},${serialize(extra).slice(1)}`, signal),
+      read,
+      AbortSignal.any(signal ? [request.owner, signal] : [request.owner]),
+      () => verifyPageOwner(request.owner),
+    );
+  }
+
   return {
     cursorPage<K extends ListAlias<Q>>(name: K, args: NoInfer<Args<Q, K>>, options: CursorOptions) {
-      const prepared = body(name, args, fields(options));
-      const signal = options.signal
-        ? AbortSignal.any([options.signal, prepared.owner])
-        : prepared.owner;
-      return receivePage<Row<Q[K]["result"]>, Q[K]["errors"]>(
-        (signal) => post("page", prepared.payload, signal),
-        options,
-        signal,
-        () => verifyPageOwner(prepared.owner),
+      type T = Row<Q[K]["result"]>;
+      return readPage<CursorPage<T>, Q[K]["errors"]>(
+        body(name, args),
+        cursorRead<T>(options),
+        options.signal,
       );
     },
     numberedPage<K extends ListAlias<Q>>(
@@ -466,15 +469,11 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
       args: NoInfer<Args<Q, K>>,
       options: NumberedOptions,
     ) {
-      const prepared = body(name, args, fields(options));
-      const signal = options.signal
-        ? AbortSignal.any([options.signal, prepared.owner])
-        : prepared.owner;
-      return receivePage<Row<Q[K]["result"]>, Q[K]["errors"]>(
-        (signal) => post("page", prepared.payload, signal),
-        options,
-        signal,
-        () => verifyPageOwner(prepared.owner),
+      type T = Row<Q[K]["result"]>;
+      return readPage<NumberedPage<T>, Q[K]["errors"]>(
+        body(name, args),
+        numberedRead<T>(options),
+        options.signal,
       );
     },
     watchPage<K extends ListAlias<Q>>(
@@ -490,7 +489,9 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
           signal.throwIfAborted();
           prepared.owner.throwIfAborted();
           const extra = serialize({
-            ...fields({ page, pageSize: size }),
+            mode: "numbered",
+            page,
+            page_size: size,
             deltas,
             watch_envelope: 2,
           });
@@ -498,9 +499,8 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
         },
         prepared.owner,
         options,
-        (state) => {
-          if (state.status !== "live" || verifyPageOwner(prepared.owner)) observe(state);
-        },
+        () => verifyPageOwner(prepared.owner),
+        observe,
       );
     },
     exportSql<K extends ListAlias<Q>>(
@@ -509,24 +509,17 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
       options: ExportOptions<Row<Q[K]["result"]>>,
     ) {
       const prepared = body(name, args);
-      const signal = options.signal
-        ? AbortSignal.any([options.signal, prepared.owner])
-        : prepared.owner;
-      const size = options.pageSize;
-      fields({ mode: "export", pageSize: size });
-      return exportPages<Row<Q[K]["result"]>, Q[K]["errors"]>(
-        (cursor) => {
-          currentCredentials();
-          signal.throwIfAborted();
-          const opts: CursorOptions = { mode: "export", pageSize: size, ...(cursor && { cursor }) };
-          const payload = `${prepared.payload.slice(0, -1)},${serialize(fields(opts)).slice(1)}`;
-          return receivePage(
-            (signal) => post("page", payload, signal),
-            opts,
+      const source = options.signal;
+      const signal = AbortSignal.any(source ? [source, prepared.owner] : [prepared.owner]);
+      const size = pageSize(options.pageSize);
+      type T = Row<Q[K]["result"]>;
+      return exportPages<T, Q[K]["errors"]>(
+        (cursor) =>
+          readPage<CursorPage<T>, Q[K]["errors"]>(
+            prepared,
+            cursorRead<T>({ mode: "export", pageSize: size, ...(cursor !== null && { cursor }) }),
             signal,
-            () => verifyPageOwner(prepared.owner),
-          );
-        },
+          ),
         signal,
         options,
         () => verifyPageOwner(prepared.owner),

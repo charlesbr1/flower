@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { spawn, execFile, execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { once } from "node:events";
+import { EventEmitter, once } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -23,8 +23,7 @@ export const fixtureParcel = (i, driver = "Alice", organization = org) => ({
     label: `Parcel ${i}`,
   },
 });
-export const digest = (value) =>
-  createHash("sha256").update(value).digest("hex");
+export const digest = (value) => createHash("sha256").update(value).digest("hex");
 
 export async function provision({
   ranked = true,
@@ -36,9 +35,7 @@ export async function provision({
 } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "flower-pagination-"));
   let cli =
-    executable ||
-    process.env.FLOWER_TEST_CLI ||
-    resolve(root, "target/release/cargo-flower");
+    executable || process.env.FLOWER_TEST_CLI || resolve(root, "target/release/cargo-flower");
   const admin = randomUUID();
   const tokens = {
     Alice: randomUUID(),
@@ -52,13 +49,15 @@ export async function provision({
   let server;
   let closed;
   const stop = async () => {
-    if (server && server.exitCode === null && server.signalCode === null)
-      server.kill();
+    if (server && server.exitCode === null && server.signalCode === null) server.kill();
     if (closed) await closed;
   };
   const close = async () => {
-    await stop();
-    await rm(dir, { recursive: true, force: true });
+    try {
+      await stop();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   };
   try {
     let wasm = initialWasm || process.env.FLOWER_TEST_WASM;
@@ -75,9 +74,19 @@ export async function provision({
       wasm = join(dir, "pagination-parcels.wasm");
     }
     const data = join(dir, "member");
-    const commits = new Map();
+    const recentCommits = new Map();
+    const applied = new EventEmitter();
+    const appliedAt = async ({ revision, position }) => {
+      assert.ok(trace, "commit timing requires a traced member");
+      const key = `${position}/${revision}`;
+      if (recentCommits.has(key)) return recentCommits.get(key);
+      // The response and the trace line travel over separate pipes.
+      const [timestamp] = await once(applied, key, { signal: AbortSignal.timeout(5000) });
+      return timestamp;
+    };
     let endpoint;
     const launch = async () => {
+      recentCommits.clear();
       server = spawn(
         cli,
         [
@@ -106,16 +115,18 @@ export async function provision({
       const listening = Promise.withResolvers();
       function line(raw) {
         const text = raw.replace(/\x1b\[[0-9;]*m/g, "");
-        if (text.startsWith("listening http="))
-          listening.resolve("http://" + text.slice(15));
-        const match =
-          /^(\S+) .*flower::commit_notice.*applied revision=(\d+)/.exec(text);
+        if (text.startsWith("listening http=")) listening.resolve("http://" + text.slice(15));
+        if (!trace) return;
+        const match = /^(\S+) .*flower::commit_notice.*applied revision=(\d+) position=(\d+)/.exec(
+          text,
+        );
         if (match) {
           const [seconds, fraction] = match[1].replace(/Z$/, "").split(".");
-          commits.set(
-            match[2],
-            Date.parse(seconds + "Z") + Number("0." + (fraction || "0")) * 1e3,
-          );
+          const timestamp = Date.parse(seconds + "Z") + Number("0." + (fraction || "0")) * 1e3;
+          const key = `${match[3]}/${match[2]}`;
+          recentCommits.set(key, timestamp);
+          if (recentCommits.size > 1024) recentCommits.delete(recentCommits.keys().next().value);
+          applied.emit(key, timestamp);
         }
       }
       for (const stream of [server.stdout, server.stderr])
@@ -132,9 +143,7 @@ export async function provision({
       env.FLOWER_ENDPOINT = endpoint;
       let ready = false;
       for (let i = 0; i < 80; i++) {
-        if (
-          (await fetch(endpoint + "/health/ready").catch(() => undefined))?.ok
-        ) {
+        if ((await fetch(endpoint + "/health/ready").catch(() => undefined))?.ok) {
           ready = true;
           break;
         }
@@ -176,7 +185,25 @@ export async function provision({
       assert.ok(data.ok, JSON.stringify(data));
       return data;
     }
-    // A standalone deployment gets a durable, scope-qualified history on first rotation.
+    async function waitForHistory() {
+      // Rotation initializes retention. Raft establishes the database incarnation
+      // separately, including after a restore that changes its history.
+      const signal = AbortSignal.timeout(15000);
+      for (;;) {
+        const response = await fetch(endpoint + "/v1/retry?db=dispatch", { signal });
+        const state = await response.json();
+        if (
+          response.ok &&
+          /^[0-9a-f]{16}$/.test(state.incarnation) &&
+          BigInt("0x" + state.incarnation) > 0n
+        )
+          return;
+        if (!response.ok && response.status !== 503)
+          throw new Error(`Retry status failed (${response.status})`);
+        await sleep(50, undefined, { signal });
+      }
+    }
+
     const rotated = await fetch(endpoint + "/v1/admin/retention", {
       method: "POST",
       headers: {
@@ -196,27 +223,22 @@ export async function provision({
         account: driver === null ? null : { org: organization, driver },
       });
     for (const [name, token] of Object.entries(tokens)) {
-      await grant(
-        token,
-        name === "South" ? "Alice" : name,
-        name === "South" ? "south" : org,
-      );
+      await grant(token, name === "South" ? "Alice" : name, name === "South" ? "south" : org);
     }
     const update = (changes) => mutate("update", { changes });
     for (let i = 1; i <= count; i += 32) {
       await update(
-        Array.from({ length: Math.min(count - i + 1, 32) }, (_, j) =>
-          fixtureParcel(i + j),
-        ),
+        Array.from({ length: Math.min(count - i + 1, 32) }, (_, j) => fixtureParcel(i + j)),
       );
     }
-    const operator = (args) =>
-      promisify(execFile)(cli, args, { cwd: root, env, timeout: 60000 });
+    await waitForHistory();
+    const operator = (args) => promisify(execFile)(cli, args, { cwd: root, env, timeout: 60000 });
     const restart = async (prepare, nextCli = cli) => {
       await stop();
       if (prepare) await prepare(data);
       cli = nextCli;
       await launch();
+      await waitForHistory();
     };
     return {
       data,
@@ -224,7 +246,7 @@ export async function provision({
         return endpoint;
       },
       tokens,
-      commits,
+      appliedAt,
       get pid() {
         return server.pid;
       },

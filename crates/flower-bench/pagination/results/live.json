@@ -9,14 +9,17 @@
       "pages": [
         1
       ],
+      "appliedStates": [
+        0
+      ],
       "wireBytes": [
         0
       ],
-      "serverCpuMs": 60,
+      "serverCpuMs": 50,
       "writerMs": {
-        "p50": 7.948,
-        "p95": 10.688,
-        "p99": 15.121
+        "p50": 7.849,
+        "p95": 13.102,
+        "p99": 19.205
       }
     },
     {
@@ -26,19 +29,19 @@
       ],
       "samples": 30,
       "writerMs": {
-        "p50": 7.931,
-        "p95": 11.211,
-        "p99": 11.827
+        "p50": 8.736,
+        "p95": 15.479,
+        "p99": 17.192
       },
       "commitToAppliedMs": {
-        "p50": 1.605,
-        "p95": 2.202,
-        "p99": 2.722
+        "p50": 1.268,
+        "p95": 1.831,
+        "p99": 2.288
       },
       "commitToAnimationFrameMs": {
-        "p50": 7.218,
-        "p95": 8.552,
-        "p99": 8.591
+        "p50": 7.338,
+        "p95": 9.322,
+        "p99": 9.575
       },
       "textTiming": {
         "expected": 30,
@@ -46,24 +49,24 @@
         "presentationSamples": 30,
         "renderSamples": 30,
         "commitToPaintMs": {
-          "p50": 7.218,
-          "p95": 8.552,
-          "p99": 8.591
+          "p50": 7.438,
+          "p95": 9.322,
+          "p99": 9.575
         },
         "commitToPresentationMs": {
-          "p50": 9.605,
-          "p95": 13.391,
-          "p99": 13.599
+          "p50": 10.211,
+          "p95": 13.292,
+          "p99": 13.375
         },
         "commitToRenderMs": {
-          "p50": 9.605,
-          "p95": 13.391,
-          "p99": 13.599
+          "p50": 10.211,
+          "p95": 13.292,
+          "p99": 13.375
         }
       },
-      "serverCpuMs": 70,
+      "serverCpuMs": 50,
       "wireBytes": [
-        3810
+        3930
       ]
     },
     {
@@ -74,6 +77,12 @@
         1,
         1
       ],
+      "appliedStates": [
+        0,
+        0,
+        0,
+        0
+      ],
       "wireBytes": [
         0,
         0,
@@ -82,9 +91,9 @@
       ],
       "serverCpuMs": 40,
       "writerMs": {
-        "p50": 7.118,
-        "p95": 11.982,
-        "p99": 12.041
+        "p50": 7.343,
+        "p95": 8.102,
+        "p99": 9.161
       }
     },
     {
@@ -97,19 +106,19 @@
       ],
       "samples": 120,
       "writerMs": {
-        "p50": 8.082,
-        "p95": 18.397,
-        "p99": 22.803
+        "p50": 8.099,
+        "p95": 11.497,
+        "p99": 19.256
       },
       "commitToAppliedMs": {
-        "p50": 2.472,
-        "p95": 3.339,
-        "p99": 3.716
+        "p50": 1.78,
+        "p95": 2.428,
+        "p99": 2.753
       },
       "commitToAnimationFrameMs": {
-        "p50": 5.96,
-        "p95": 19.047,
-        "p99": 19.786
+        "p50": 6.828,
+        "p95": 17.968,
+        "p99": 18.55
       },
       "textTiming": {
         "expected": 120,
@@ -117,27 +126,27 @@
         "presentationSamples": 120,
         "renderSamples": 120,
         "commitToPaintMs": {
-          "p50": 5.96,
-          "p95": 19.047,
-          "p99": 19.786
+          "p50": 6.892,
+          "p95": 17.968,
+          "p99": 18.55
         },
         "commitToPresentationMs": {
-          "p50": 10.15,
-          "p95": 22.686,
-          "p99": 23.772
+          "p50": 10.268,
+          "p95": 21.356,
+          "p99": 22.366
         },
         "commitToRenderMs": {
-          "p50": 10.15,
-          "p95": 22.686,
-          "p99": 23.772
+          "p50": 10.268,
+          "p95": 21.356,
+          "p99": 22.366
         }
       },
       "serverCpuMs": 70,
       "wireBytes": [
-        3830,
-        3830,
-        3830,
-        3830
+        4130,
+        4130,
+        4130,
+        4130
       ]
     },
     {
@@ -148,17 +157,23 @@
         3,
         4
       ],
+      "appliedStates": [
+        0,
+        0,
+        0,
+        0
+      ],
       "wireBytes": [
         0,
         0,
         0,
         0
       ],
-      "serverCpuMs": 40,
+      "serverCpuMs": 50,
       "writerMs": {
-        "p50": 6.926,
-        "p95": 8.722,
-        "p99": 8.849
+        "p50": 7.216,
+        "p95": 9.167,
+        "p99": 9.408
       }
     },
     {
@@ -171,19 +186,19 @@
       ],
       "samples": 120,
       "writerMs": {
-        "p50": 8.658,
-        "p95": 16.396,
-        "p99": 18.274
+        "p50": 9.168,
+        "p95": 13.974,
+        "p99": 31.612
       },
       "commitToAppliedMs": {
-        "p50": 2.316,
-        "p95": 4.373,
-        "p99": 6.593
+        "p50": 1.956,
+        "p95": 3.293,
+        "p99": 3.65
       },
       "commitToAnimationFrameMs": {
-        "p50": 6.74,
-        "p95": 17.309,
-        "p99": 19.897
+        "p50": 7.183,
+        "p95": 18.893,
+        "p99": 20.624
       },
       "textTiming": {
         "expected": 120,
@@ -191,27 +206,27 @@
         "presentationSamples": 120,
         "renderSamples": 120,
         "commitToPaintMs": {
-          "p50": 6.818,
-          "p95": 17.309,
-          "p99": 19.897
+          "p50": 7.183,
+          "p95": 18.893,
+          "p99": 20.624
         },
         "commitToPresentationMs": {
-          "p50": 11.009,
-          "p95": 20.859,
-          "p99": 24.511
+          "p50": 10.758,
+          "p95": 22.274,
+          "p99": 24.077
         },
         "commitToRenderMs": {
-          "p50": 11.009,
-          "p95": 20.859,
-          "p99": 24.511
+          "p50": 10.758,
+          "p95": 22.274,
+          "p99": 24.077
         }
       },
-      "serverCpuMs": 130,
+      "serverCpuMs": 120,
       "wireBytes": [
-        3875,
-        3877,
-        3875,
-        3875
+        4175,
+        4177,
+        4175,
+        4175
       ]
     },
     {
@@ -220,12 +235,13 @@
       "succeeded": 5,
       "abandoned": 0,
       "attempts": 5,
+      "publishedJsonBytes": 533190,
       "discardedJsonBytes": 0,
-      "peakClientProcessRssBytes": 188170240,
+      "peakClientProcessRssBytes": 189792256,
       "elapsedMs": {
-        "p50": 65.334,
-        "p95": 71.771,
-        "p99": 71.771
+        "p50": 45.051,
+        "p95": 54.546,
+        "p99": 54.546
       }
     },
     {
@@ -234,12 +250,13 @@
       "succeeded": 5,
       "abandoned": 0,
       "attempts": 10,
-      "discardedJsonBytes": 25397,
-      "peakClientProcessRssBytes": 189939712,
+      "publishedJsonBytes": 533155,
+      "discardedJsonBytes": 25557,
+      "peakClientProcessRssBytes": 192397312,
       "elapsedMs": {
-        "p50": 182.931,
-        "p95": 191.539,
-        "p99": 191.539
+        "p50": 157.954,
+        "p95": 159.139,
+        "p99": 159.139
       }
     },
     {
@@ -248,12 +265,13 @@
       "succeeded": 0,
       "abandoned": 5,
       "attempts": 15,
-      "discardedJsonBytes": 76200,
-      "peakClientProcessRssBytes": 187924480,
+      "publishedJsonBytes": 0,
+      "discardedJsonBytes": 76650,
+      "peakClientProcessRssBytes": 193953792,
       "elapsedMs": {
-        "p50": 347.368,
-        "p95": 348.71,
-        "p99": 348.71
+        "p50": 336.41,
+        "p95": 349.327,
+        "p99": 349.327
       }
     },
     {
@@ -262,12 +280,13 @@
       "succeeded": 5,
       "abandoned": 0,
       "attempts": 5,
+      "publishedJsonBytes": 533155,
       "discardedJsonBytes": 0,
-      "peakClientProcessRssBytes": 188907520,
+      "peakClientProcessRssBytes": 194199552,
       "elapsedMs": {
-        "p50": 197.773,
-        "p95": 198.952,
-        "p99": 198.952
+        "p50": 174.11,
+        "p95": 176.676,
+        "p99": 176.676
       }
     }
   ]

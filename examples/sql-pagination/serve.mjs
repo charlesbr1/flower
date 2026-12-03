@@ -47,10 +47,15 @@ export async function serve(endpoint, port = 0) {
             signal: abort.signal,
           },
         );
-        res.writeHead(upstream.status, {
-          "content-type":
-            upstream.headers.get("content-type") ?? "application/json",
-        });
+        const headers = {
+          "content-type": upstream.headers.get("content-type") ?? "application/json",
+          "cache-control": "no-store",
+        };
+        for (const name of ["retry-after", "x-flower-protocol-version"]) {
+          const value = upstream.headers.get(name);
+          if (value !== null) headers[name] = value;
+        }
+        res.writeHead(upstream.status, headers);
         res.flushHeaders();
         if (upstream.body)
           Readable.fromWeb(upstream.body)
@@ -97,15 +102,14 @@ export async function serve(endpoint, port = 0) {
   return {
     url: "http://127.0.0.1:" + server.address().port,
     close: async () => {
+      const closed = new Promise((ok) => server.close(ok));
       server.closeAllConnections();
-      await new Promise((ok) => server.close(ok));
+      await closed;
     },
   };
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const node = await provision();
-  const app = await serve(node.endpoint, Number(process.env.PORT ?? 4173));
+async function dispatchConsole(node, app) {
   console.log("Open " + app.url + " in two tabs and sign in as each courier.");
   for (const driver of ["Alice", "Karim"])
     console.log(driver, node.tokens[driver]);
@@ -158,7 +162,20 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   } finally {
     process.off("SIGINT", endInput);
     process.off("SIGTERM", endInput);
-    await app.close();
+    cli.close();
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const node = await provision();
+  try {
+    const app = await serve(node.endpoint, Number(process.env.PORT ?? 4173));
+    try {
+      await dispatchConsole(node, app);
+    } finally {
+      await app.close();
+    }
+  } finally {
     await node.close();
   }
 }

@@ -101,6 +101,7 @@ async function consume<T, E>(
   deltas: boolean,
   clearView: () => void,
   deliver: (update: WatchSnapshot<T>, patched: boolean) => void,
+  onHeartbeat?: () => void,
 ): Promise<CallError<E> | { gap: CallError<E> }> {
   try {
     if (typeof response?.status !== "number" || typeof response.headers?.get !== "function") {
@@ -138,7 +139,7 @@ async function consume<T, E>(
     let byteBound = 0;
     let group: string | undefined;
     let incarnation: string | undefined;
-    for await (const frame of readEvents(response.body, signal)) {
+    for await (const frame of readEvents(response.body, signal, onHeartbeat)) {
       let update: WatchSnapshot<T>;
       try {
         switch (frame.type) {
@@ -269,12 +270,17 @@ export function dependentSignal(source: AbortSignal): AbortSignal {
   return AbortSignal.any([source]);
 }
 
+interface WatchLifecycle {
+  source?: AbortSignal | null;
+  onAccessRefused?: (() => void) | undefined;
+  onHeartbeat?: () => void;
+}
+
 export function startWatch<T, E>(
   open: (signal: AbortSignal, deltas: boolean) => Promise<Response>,
   identity: AbortSignal,
   options: WatchOptions<T, E>,
-  onAccessRefused?: () => void,
-  source: AbortSignal | null = options.signal ?? null,
+  { onAccessRefused, source = options.signal ?? null, onHeartbeat }: WatchLifecycle = {},
 ): WatchSubscription<T> {
   let deltas = options.deltas === true;
   let latest: WatchSnapshot<T> | undefined;
@@ -289,6 +295,7 @@ export function startWatch<T, E>(
     observer = undefined;
     connect = undefined;
     onAccessRefused = undefined;
+    onHeartbeat = undefined;
     identity.removeEventListener("abort", retire);
     external?.removeEventListener("abort", cancel);
     controller.abort();
@@ -374,6 +381,7 @@ export function startWatch<T, E>(
             delay = INITIAL_DELAY;
             notify((listener) => listener.onSnapshot, update);
           },
+          onHeartbeat,
         );
         if ("gap" in result) {
           if (++gaps >= MAX_GAPS) deltas = false;

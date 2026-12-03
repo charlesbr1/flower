@@ -2506,7 +2506,12 @@ impl<'a> Host<'a> {
 
     /// The invocation timestamp without polling: the guest declares
     /// with `changes_at` when its result next depends on it.
-    fn op_clock(&self) -> Value {
+    fn op_clock(&mut self) -> Value {
+        // A guest-provided transition is a scheduling hint. For pagination
+        // the host observes the actual clock read, even without that hint.
+        if self.session.page_proof != crate::session::PageProof::Ordinary {
+            self.session.poll_time();
+        }
         Value::Number(self.session.timestamp_ms as f64)
     }
 

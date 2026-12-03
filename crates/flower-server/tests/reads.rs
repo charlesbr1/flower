@@ -104,11 +104,23 @@ impl Cluster {
     }
 
     async fn start_with(factory: Arc<dyn RuntimeFactory>) -> Self {
+        Self::start_with_voters(factory, 3).await
+    }
+
+    async fn start_with_voters(factory: Arc<dyn RuntimeFactory>, voters: u64) -> Self {
+        Self::start_with_reauthorization(factory, voters, None).await
+    }
+
+    async fn start_with_reauthorization(
+        factory: Arc<dyn RuntimeFactory>,
+        voters: u64,
+        interval: Option<Duration>,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let registry = Registry::new();
         let mut nodes = Vec::new();
         let mut bases = Vec::new();
-        for id in 1..=3u64 {
+        for id in 1..=voters {
             let node = Node::open(
                 id,
                 &dir.path().join(format!("n{id}")),
@@ -122,18 +134,21 @@ impl Cluster {
             let node = Arc::new(node);
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let base = format!("http://{}", listener.local_addr().unwrap());
-            let state = AppState::new(node.clone())
+            let mut state = AppState::new(node.clone())
                 .with_sql_cursor_key([43; 32])
                 .with_admin_token("secret".to_string())
                 .with_api_url(base.clone());
+            if let Some(interval) = interval {
+                state.hub = Arc::new(
+                    flower_server::watch::Hub::new(node.clone())
+                        .with_reauthorize_interval(interval),
+                );
+            }
             tokio::spawn(serve(listener, state));
             nodes.push(node);
             bases.push(base);
         }
-        nodes[0]
-            .initialize(BTreeSet::from([1, 2, 3]))
-            .await
-            .unwrap();
+        nodes[0].initialize((1..=voters).collect()).await.unwrap();
         let cluster = Cluster {
             _dir: dir,
             registry,

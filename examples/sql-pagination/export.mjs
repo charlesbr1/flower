@@ -36,10 +36,16 @@ try {
     ],
     { cwd: root, env, stdio: "inherit" },
   );
-  for (const signal of ["SIGINT", "SIGTERM"])
-    process.once(signal, () => child.kill());
-  const [code, signal] = await once(child, "exit");
-  if (code || signal) process.exitCode = code || 1;
+  const interrupt = () => child.kill("SIGINT");
+  process.once("SIGINT", interrupt);
+  process.once("SIGTERM", interrupt);
+  try {
+    const [code, signal] = await once(child, "exit");
+    if (code || signal) process.exitCode = code || 1;
+  } finally {
+    process.off("SIGINT", interrupt);
+    process.off("SIGTERM", interrupt);
+  }
 } finally {
   await n.close();
 }

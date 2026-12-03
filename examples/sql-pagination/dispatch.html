@@ -34,9 +34,9 @@
   <button type="button" id="previous" disabled>Previous</button>
   <button type="button" id="next" disabled>Next</button>
   <button type="button" id="last" disabled>Last</button>
-  <label>Go to page <input type="number" id="page" step="1" min="1" value="1" required></label>
+  <label>Go to page <input type="number" id="page" step="1" min="1" max="9007199254740991" value="1" required></label>
   <button id="go" disabled>Go</button>
-  <label>Rows per page <input type="number" id="size" min="1" max="256" value="25"></label>
+  <label>Rows per page <input type="number" id="size" min="1" max="256" value="25" required></label>
 </form>
 <table><thead><tr><th>Parcel</th><th>Priority</th><th>Label</th></tr></thead><tbody id="rows"></tbody></table>
 <script type="module" src="./dispatch.js"></script>

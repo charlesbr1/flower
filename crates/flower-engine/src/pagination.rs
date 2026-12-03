@@ -2,6 +2,20 @@
 use crate::{descriptors::IndexDescriptor, error::Error};
 use flower_sdk::{Value, schema::Schema};
 
+/// The origin of a failed pageable invocation, retained before the guest ABI
+/// returns its code and optional typed details to the caller.
+#[derive(Debug)]
+pub enum SqlPageError {
+    Host(flower_sdk::Failure),
+    Application(flower_sdk::Failure),
+}
+
+impl From<flower_sdk::Failure> for SqlPageError {
+    fn from(failure: flower_sdk::Failure) -> Self {
+        Self::Host(failure)
+    }
+}
+
 /// Query input after the transport has authenticated and decoded any cursor.
 #[derive(Clone, Debug)]
 pub struct SqlPageRequest {
@@ -40,6 +54,8 @@ pub(crate) const MARKER: &[u8] = b"\xffSQLrank1";
 pub(crate) const INVALID_SORT: &[u8] = &[255];
 pub(crate) const KEY_BYTES: usize = 512;
 pub(crate) const PARTITION_BYTES: usize = 1024;
+// Canonical JSON can encode one source byte using a six-byte escape.
+pub(crate) const PRIMARY_BYTES: usize = 6 * KEY_BYTES + 2;
 
 /// Generate an independent interned ID. The staging diff treats a change in
 /// the encoding descriptor as an incompatible index change requiring a new name.
@@ -187,7 +203,7 @@ pub(crate) fn total_key(sort: &[u8], primary: &[u8]) -> Result<Vec<u8>, Error> {
             "row exceeds its ranked index contract".into(),
         ));
     }
-    if primary.len() > 6 * KEY_BYTES + 2 {
+    if primary.len() > PRIMARY_BYTES {
         return Err(Error::Manifest(
             "ranked primary key exceeds its limit".into(),
         ));

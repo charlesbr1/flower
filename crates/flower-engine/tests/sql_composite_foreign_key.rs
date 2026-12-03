@@ -98,6 +98,42 @@ mod app {
         Ok(())
     }
 
+    #[mutation]
+    pub fn seed_neighbours(ctx: &mut MutationCtx<'_, '_>, select_ten: bool) -> Result<()> {
+        for point in [1.0, 10.0] {
+            let group = if (point == 10.0) == select_ten {
+                "selected"
+            } else {
+                "other"
+            };
+            Parents::set(
+                ctx,
+                &("p".into(), point),
+                &Parent {
+                    group: group.into(),
+                },
+            )?;
+        }
+        let owner = |point, tail| ("p".into(), point, tail);
+        Members::set(ctx, &owner(1.0, "short".into()), &"member".into())?;
+        // All neighbours share one encoded length, isolating candidate visits
+        // from the single seek needed to discover an occupied length class.
+        let padding = "x".repeat(8192);
+        for id in 0..64 {
+            Members::set(
+                ctx,
+                &owner(10.0, format!("{id:02}{padding}")),
+                &"member".into(),
+            )?;
+        }
+        Ok(())
+    }
+
+    #[mutation(timeout = "300ms")]
+    pub fn remove_with_bounded_fuel(ctx: &mut MutationCtx<'_, '_>) -> Result<u32> {
+        DELETE.run(ctx, &())
+    }
+
     static DELETE: SqlWrite<()> = SqlWrite::new(
         "remove",
         "DELETE FROM parents WHERE group = 'selected'",
@@ -107,8 +143,7 @@ mod app {
 
     #[mutation]
     pub fn seed(ctx: &mut MutationCtx<'_, '_>, restrict: bool) -> Result<()> {
-        // The default stored-value decoder moves this float by one ULP on
-        // each of two successive round trips.
+        // This coordinate exposed rounding differences between field and key decoding.
         let point = -6.07390997770255e-56;
         for (scope, group) in [("p", "selected"), ("q", "unrelated")] {
             Parents::set(
@@ -146,6 +181,8 @@ mod app {
         &DELETE_OBJECTS,
         &REMOVE_OBJECTS,
         &SEED_PREFIX,
+        &SEED_NEIGHBOURS,
+        &REMOVE_WITH_BOUNDED_FUEL,
         &DELETE,
         &SEED,
         &REMOVE,
@@ -292,9 +329,60 @@ fn cascade_finds_numeric_key_prefixes_admitted_by_the_outgoing_check() {
 
 #[test]
 fn cascade_finds_an_object_as_the_first_element_of_a_child_key() {
-    // The parent starts with an object. Its tuple children start with an
-    // opening bracket and require a second seek under the legacy decoder.
+    // The scalar parent and the tuple children occupy separate key ranges.
     let keys = surviving_member_keys("seed_objects", "remove_objects", "object_members");
     assert_eq!(keys.len(), 1);
     assert_eq!(keys[0][0]["scope"], "q");
+}
+
+#[test]
+fn bounded_cascade_charges_matching_children_and_skips_numeric_prefix_neighbours() {
+    for select_ten in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = Engine::new(GroupStore::create(dir.path().join("db")).unwrap());
+        let rt = NativeRuntime::new(&app::APP);
+        engine
+            .deploy(
+                b"db",
+                "app",
+                [1; 32],
+                b"",
+                &rt.manifest().unwrap(),
+                Box::new(rt),
+            )
+            .unwrap();
+        let opts = MutationOptions::default();
+        let args = Value::Object([("select_ten".into(), Value::Bool(select_ten))].into());
+        engine
+            .invoke_mutation(b"db", "app", "seed_neighbours", &args, &opts)
+            .unwrap();
+        let removed = engine.invoke_mutation(
+            b"db",
+            "app",
+            "remove_with_bounded_fuel",
+            &Value::Object(Default::default()),
+            &opts,
+        );
+        if select_ten {
+            // The very same 64 keys, when they truly match, exceed 300k fuel.
+            assert_eq!(removed.unwrap_err().code, "budget_exhausted");
+        } else {
+            assert_eq!(removed.unwrap(), Value::Number(1.0));
+        }
+        let read = engine.snapshot().unwrap();
+        let id = read
+            .intern_id(b"db", qualify_collection("app", "members").as_bytes())
+            .unwrap()
+            .unwrap();
+        let rows = read
+            .scan_records(b"db", id, None, None, None, false)
+            .unwrap();
+        assert_eq!(rows.len(), if select_ten { 65 } else { 64 });
+        assert_eq!(
+            rows.iter()
+                .filter(|(key, _)| key.starts_with(br#"["p",10,"#))
+                .count(),
+            64
+        );
+    }
 }

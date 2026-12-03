@@ -33,11 +33,7 @@ fn fixture(dir: &Path) -> (Replacement, Group, Group) {
     let data = dir.join("groups/east");
     fs::create_dir_all(&data).unwrap();
     for path in [dir, &data] {
-        GroupStore::create(path.join(GROUP_FILE))
-            .unwrap()
-            .claim_contract(flower_cluster::compat::storage_contract())
-            .unwrap()
-            .unwrap();
+        GroupStore::create(path.join(GROUP_FILE)).unwrap();
     }
     let root = Group::open(0, &dir.join(GROUP_FILE)).unwrap();
     let east = Group::open(42, &data.join(GROUP_FILE)).unwrap();

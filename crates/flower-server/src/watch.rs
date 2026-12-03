@@ -330,8 +330,7 @@ struct Spec {
     /// Shared by every round, never copied.
     args: Arc<Value>,
     /// The evaluation's options: standing (no request deadline, the
-    /// member's clock) and without credentials, which each subscriber
-    /// presents itself.
+    /// member's clock). Each subscriber owns its authorization inputs.
     options: CallOptions,
 }
 
@@ -451,11 +450,18 @@ impl Drop for Charge {
 
 /// The options a subscription keeps for its later rounds: the member's
 /// clock and no request deadline.
-fn standing(options: &CallOptions) -> CallOptions {
+fn standing(options: &CallOptions, db: &[u8]) -> CallOptions {
     CallOptions {
-        deadline: None,
-        timestamp_ms: None,
-        ..options.clone()
+        external: options.external,
+        credentials: options.credentials.clone(),
+        principal: options.principal.clone(),
+        numeric_inputs: options
+            .numeric_inputs
+            .get_key_value(db)
+            .map(|(key, raw)| (key.clone(), raw.clone()))
+            .into_iter()
+            .collect(),
+        ..CallOptions::default()
     }
 }
 
@@ -815,7 +821,10 @@ impl Round {
         let mut verdicts = HashMap::with_capacity(self.presented.len());
         let mut wants_delta = false;
         for (id, presented, eligible) in &self.presented {
-            let memo = presentation_key(presented)?;
+            let memo = (
+                presentation_key(presented)?,
+                presented.numeric_inputs.get(db).map(AsRef::as_ref),
+            );
             let verdict = match decided.entry(memo) {
                 std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::hash_map::Entry::Vacant(entry) => {
@@ -1231,7 +1240,7 @@ impl Hub {
         options: &CallOptions,
         declared: Option<ReadConsistency>,
     ) -> Result<Option<First>, NodeError> {
-        let bytes = input_bytes(args) + module.len() + name.len();
+        let bytes = input_bytes(args) + options.numeric_input_bytes(db) + module.len() + name.len();
         let permit = self
             .node
             .admission()
@@ -1311,13 +1320,15 @@ impl Hub {
         // Later rounds run on the member's clock without the request's
         // deadline; the first snapshot keeps the deadline, never a
         // pinned clock.
-        let standing = Arc::new(standing(options));
+        let standing = Arc::new(standing(options, db));
         let options = &CallOptions {
-            timestamp_ms: None,
-            ..options.clone()
+            deadline: options.deadline,
+            ..(*standing).clone()
         };
         let charge = self.charge(
-            render(args).map_err(engine_error)?.len() + presentation_key(&standing)?.len(),
+            render(args).map_err(engine_error)?.len()
+                + presentation_key(&standing)?.len()
+                + standing.numeric_input_bytes(db),
         )?;
         let plan = self
             .node
@@ -2308,6 +2319,41 @@ mod tests {
                 patch: "[1]".into(),
             })
         );
+    }
+
+    #[test]
+    fn deltas_preserve_both_zero_signs_when_other_members_change() {
+        #[derive(serde::Deserialize)]
+        struct Replacement<'a> {
+            op: &'a str,
+            path: &'a str,
+            value: f64,
+        }
+
+        let padding = "p".repeat(300);
+        let document =
+            |zero, field| format!(r#"{{"items":[{zero}],"pad":"{padding}","x":{field}}}"#);
+        for (old, new, field) in [
+            ("-0", "0", r#"{"$serde_json::private::Number":"2"}"#),
+            ("0", "-0", r#"{"$serde_json::private::RawValue":"2"}"#),
+        ] {
+            let previous = event_with(1, &document(old, field), 7);
+            let next = document(new, "2");
+            let patch = delta(&previous, next.as_bytes()).expect("small patch");
+            let ops: Vec<Replacement> = serde_json::from_str(&patch.patch).unwrap();
+            let replacements: std::collections::BTreeMap<_, _> = ops
+                .iter()
+                .map(|op| {
+                    assert_eq!(op.op, "replace");
+                    (op.path, op.value.to_bits())
+                })
+                .collect();
+            assert_eq!(
+                replacements.get("/items/0"),
+                Some(&new.parse::<f64>().unwrap().to_bits())
+            );
+            assert_eq!(replacements.get("/x"), Some(&2f64.to_bits()));
+        }
     }
 
     #[test]

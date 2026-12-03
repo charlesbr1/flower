@@ -154,7 +154,7 @@ Use `onStorageError` to report a quota failure or inaccessible storage. A server
 
 A failed server-triggered erase calls `onStorageError`. When Web Storage and Web Locks are available, the SDK can queue up to 64 pending deletions and retries matching ones before reopening a saved view. An explicit scope invalidation resolves only after the records have been deleted.
 
-Upgrades preserve compatible, unambiguous records. IndexedDB schema v3 views remain available in v4. Upgrading from v1 or v2 discards origin-only keys, whose API mount path is unknown. The old numeric key format could have rounded raw JSON numbers, so the upgrade also drops all keys from those schemas whose arguments contain a number. The affected views need one online confirmation to repopulate them. A pending deletion from an older SDK without generation information clears its recorded target when a matching storage operation replays it.
+Offline view format 5 keys each snapshot by its normalized deployment and the exact numeric arguments sent to Flower. A browser with an older view database reports an incompatible format and keeps that database intact. Use a fresh view database with this SDK. The action journal is separate.
 
 ## Mutation outcomes and recovery
 
@@ -286,7 +286,7 @@ The SDK checks the protocol envelope. Flower checks method arguments on the serv
 
 A failed call returns `error.kind` (`authorization`, `business`, `server`, `transport` or `invalid-response`), `execution` and `retryable`. When reported, status, headers, code, message, details, ordering, read token and retry delay remain available. On a successful mutation, `revision` and `position` are both present. For conflicting receipt or retry advice, `reportedExecution` and `reportedRetryAfterMs` preserve the server’s values. Local configuration and JSON serialization errors reject the call promise. Invalid inputs to `prepareMutation` throw synchronously. On a business failure, `error.declared("TASK_DONE")` matches a code declared by a typed Rust method and returns its generated error shape or `undefined`. Host or validation codes can also occur. Direct calls trust method-specific payloads. The optional action queue also supports application-supplied result decoders.
 
-Numeric protocol counters (including revision and position) are `bigint`. Decimal strings in read tokens and application wire types stay strings. The decoder reads numeric protocol counters from the original JSON text and preserves the full u64 range. Application values use ordinary JSON number semantics.
+Numeric protocol counters (including revision and position) are `bigint`. Decimal strings in read tokens and application wire types stay strings. The decoder reads numeric protocol counters from the original JSON text and preserves the full u64 range. Application values use ordinary JSON number semantics. Rust `DecimalI64` and `DecimalU64` arguments and results are decimal strings in the generated TypeScript contract. Convert a JavaScript `bigint` with `.toString()` to send the full range. An argument supplied as a JavaScript `number` carries its existing binary64 value, including the sign of zero. The SDK writes an integral number outside the safe interval using the exact integer held by that binary64. For example, `Number(1000000000000000128n)` travels as `1000000000000000128`. An explicit raw JSON number keeps its supplied token. For integer arguments Flower checks the exact JSON number it receives.
 
 ## Development
 

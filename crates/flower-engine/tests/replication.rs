@@ -5,7 +5,7 @@
 mod fixtures;
 
 use fixtures::{
-    Guest, arr, field, hc, index, json_schema, k, n, num_schema, obj, object_schema, s, str_schema,
+    Guest, arr, field, hc, index, json_schema, n, num_schema, obj, object_schema, s, str_schema,
 };
 
 use flower_engine::engine::{
@@ -107,7 +107,7 @@ fn cells_runtime() -> ClosureRuntime<impl Guest> {
                     Some(Value::Number(_)) => map.get("v").unwrap().clone(),
                     _ => return Err(fail("TYPE_MISMATCH", "put v is not a number")),
                 };
-                set(host, "cells", &k(&key), obj(vec![("v", value)]))?;
+                set(host, "cells", &key, obj(vec![("v", value)]))?;
                 Ok(s("put-ok"))
             }
             (CallKind::Mutation, "fail") => Err(fail("BOOM", "it broke")),
@@ -119,7 +119,7 @@ fn cells_runtime() -> ClosureRuntime<impl Guest> {
                     Some(Value::String(key)) => key.clone(),
                     _ => return Err(fail("TYPE_MISMATCH", "get key is not a string")),
                 };
-                let value = get(host, "cells", &k(&key))?;
+                let value = get(host, "cells", &key)?;
                 match value {
                     Value::Null => Ok(Value::Null),
                     Value::Object(map) => Ok(map.get("v").cloned().unwrap_or(Value::Null)),

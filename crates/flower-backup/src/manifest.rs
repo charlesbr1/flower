@@ -77,6 +77,22 @@ pub struct BackupManifest {
     pub objects: Vec<ManifestObject>,
 }
 
+impl BackupManifest {
+    /// Check the numeric identity contract before opening or installing any views.
+    pub(crate) fn check_value_format(&self) -> Result<(), crate::BackupError> {
+        let local = flower_cluster::compat::compatibility().value_format;
+        match self.value_format {
+            Some(source) if source == local => Ok(()),
+            Some(source) => Err(crate::BackupError::Refused(format!(
+                "backup value format {source} does not match local value format {local}"
+            ))),
+            None => Err(crate::BackupError::Refused(format!(
+                "backup has no value format marker (local value format {local})"
+            ))),
+        }
+    }
+}
+
 /// One entry inside a log segment.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct SegmentEntry {

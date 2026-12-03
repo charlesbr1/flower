@@ -8,7 +8,7 @@
 
 mod fixtures;
 
-use fixtures::{hc, k, obj, read_dispatch, read_until_end, s};
+use fixtures::{hc, obj, read_dispatch, read_until_end, s};
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
@@ -65,7 +65,7 @@ fn handler(seen: Seen) -> Handler {
                     let Some(token) = field(field(args, "credentials"), "bearer").as_str() else {
                         return Err(fail("UNAUTHENTICATED", "no bearer token"));
                     };
-                    let session = get(host, "sessions", &k(token))?;
+                    let session = get(host, "sessions", token)?;
                     if session.is_null() {
                         return Err(fail("UNAUTHENTICATED", "unknown session"));
                     }
@@ -86,7 +86,7 @@ fn handler(seen: Seen) -> Handler {
                 }
                 (CallKind::Query, "whoami" | "whoami_local") => {
                     let principal = hc(host, HostOp::Principal, vec![])?;
-                    let note = get(host, "notes", &k("n"))?;
+                    let note = get(host, "notes", "n")?;
                     if field(&note, "failure").as_str().is_some() {
                         return Err(Failure::with_details("note_error", "note rejected", note));
                     }
@@ -100,7 +100,7 @@ fn handler(seen: Seen) -> Handler {
                     hc(
                         host,
                         HostOp::Set,
-                        vec![s(""), s("notes"), s(&k("n")), field(args, "text").clone()],
+                        vec![s(""), s("notes"), s("n"), field(args, "text").clone()],
                     )?;
                     Ok(s("noted"))
                 }
@@ -117,7 +117,7 @@ fn handler(seen: Seen) -> Handler {
                     hc(
                         host,
                         HostOp::Set,
-                        vec![s(""), s("sessions"), s(&k(&token)), session],
+                        vec![s(""), s("sessions"), s(&token), session],
                     )?;
                     Ok(Value::Null)
                 }
@@ -126,17 +126,13 @@ fn handler(seen: Seen) -> Handler {
                         .as_str()
                         .unwrap_or_default()
                         .to_string();
-                    hc(
-                        host,
-                        HostOp::Delete,
-                        vec![s(""), s("sessions"), s(&k(&token))],
-                    )?;
+                    hc(host, HostOp::Delete, vec![s(""), s("sessions"), s(&token)])?;
                     // A revocation and an application change can commit together.
                     if let Some(note) = args.as_object().and_then(|fields| fields.get("note")) {
                         hc(
                             host,
                             HostOp::Set,
-                            vec![s(""), s("notes"), s(&k("n")), note.clone()],
+                            vec![s(""), s("notes"), s("n"), note.clone()],
                         )?;
                     }
                     Ok(Value::Null)

@@ -48,9 +48,6 @@ fn plan(addrs: &[String]) -> Replacement {
 fn images(plan: &Replacement, dir: &Path) {
     fs::create_dir(dir).unwrap();
     let root = GroupStore::create(dir.join("group.redb")).unwrap();
-    root.claim_contract(flower_cluster::compat::storage_contract())
-        .unwrap()
-        .unwrap();
     StateMachine::register_database(&root, CATALOG_DB).unwrap();
     StateMachine::register_database(&root, b"unpartitioned").unwrap();
     let tx = root.begin_write().unwrap();
@@ -61,11 +58,7 @@ fn images(plan: &Replacement, dir: &Path) {
         let uid = layout.group.uid;
         let path = dir.join("groups").join(&group);
         fs::create_dir_all(&path).unwrap();
-        GroupStore::create(path.join("group.redb"))
-            .unwrap()
-            .claim_contract(flower_cluster::compat::storage_contract())
-            .unwrap()
-            .unwrap();
+        GroupStore::create(path.join("group.redb")).unwrap();
         for command in [
             CatalogChange::CreateGroup {
                 group: group.clone(),

@@ -2389,11 +2389,6 @@ impl Driver {
             .map_err(io_error)?;
         let ready = staging.path().join("group.redb");
         let store = GroupStore::create(&ready).map_err(BackupError::engine)?;
-        // The member that opens it checks what it was written under.
-        store
-            .claim_contract(flower_cluster::compat::storage_contract())
-            .map_err(BackupError::engine)?
-            .map_err(|_| BackupError::Refused("a new group file holds rows".to_string()))?;
         let dbs = Self::apply_views(&store, views, expiry_clock, head, replay)?;
         let mut engine = Engine::new(store);
         for db in &dbs {
@@ -2661,14 +2656,7 @@ impl Driver {
         manifest: &BackupManifest,
         group_path: &Path,
     ) -> Result<Vec<SpooledView>, BackupError> {
-        let local = flower_cluster::compat::compatibility().value_format;
-        if let Some(source) = manifest.value_format
-            && source != local
-        {
-            return Err(BackupError::Refused(format!(
-                "backup value format {source} does not match local value format {local}"
-            )));
-        }
+        manifest.check_value_format()?;
         let dir = restore_dir(group_path);
         let mut views = Vec::with_capacity(manifest.objects.len());
         for object in &manifest.objects {

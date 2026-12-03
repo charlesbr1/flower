@@ -2,17 +2,16 @@
 //! tagged binary codec used across the guest/host ABI.
 //!
 //! Data validity: finite numbers, well-formed strings, unique object keys and
-//! bounded depth. [`Value::validate`] enforces this iteratively; every entry
-//! point below validates before recursing, so recursion always runs under
-//! [`MAX_VALUE_DEPTH`]. Binary decoding runs iteratively with an explicit
+//! bounded depth. [`Value::validate`] enforces this iteratively. Binary encoding
+//! checks finiteness and [`MAX_VALUE_DEPTH`] as it writes each value.
+//! Binary decoding runs iteratively with an explicit
 //! stack and never pre-allocates from untrusted lengths.
 //!
 //! Canonical JSON is byte-deterministic: object keys sort byte-lexicographically
 //! ([`BTreeMap`] order), strings use minimal JSON escaping with UTF-8 passed
 //! through, and numbers render with Rust `Display` semantics (shortest
-//! round-trip decimal expansion, no exponent notation). Hosts must treat
-//! guest-rendered key bytes as opaque or replicate `Display` exactly; native
-//! canonicalization with `ryu` differs on extreme magnitudes.
+//! round-trip decimal expansion, no exponent notation). The host uses this
+//! rendering for physical collection keys after decoding typed ABI operands.
 //!
 //! Binary encoding (normative): one tag byte, then the payload. Integers are
 //! little-endian; lengths are `u32` element or byte counts.
@@ -174,11 +173,23 @@ impl Value {
 
     /// Render canonical JSON. See the module documentation for the exact rules.
     pub fn canonical_json(&self) -> Result<String> {
+        // The number renderer already owns exactly the desired bytes.
+        if let Value::Number(number) = self {
+            if !number.is_finite() {
+                return Err(fail(codes::INVALID_VALUE, "non-finite number"));
+            }
+            return Ok(number.to_string());
+        }
         let mut out = String::new();
-        self.write_canonical_json(&mut |part| {
-            out.push_str(part);
-            Ok(())
-        })?;
+        render_into(
+            &mut |part| {
+                out.push_str(part);
+                Ok(())
+            },
+            self,
+            &mut None,
+            0,
+        )?;
         Ok(out)
     }
 
@@ -186,14 +197,26 @@ impl Value {
     /// fragment before allocating space for it; its error stops the encoder.
     pub fn write_canonical_json(&self, write: &mut impl FnMut(&str) -> Result<()>) -> Result<()> {
         self.validate()?;
-        render_into(write, self)
+        render_into(write, self, &mut None, 0)
+    }
+
+    /// Stream a physical equality selector. Each zero consumes the next
+    /// low bit (set means negative) when a sign mask is supplied. Depth and
+    /// finiteness are checked during traversal, so a bounded sink can stop
+    /// even a wide tuple before traversing or copying its remaining members.
+    #[cfg(feature = "native-host")]
+    pub fn write_key_json(
+        &self,
+        mut zero_signs: Option<&mut usize>,
+        write: &mut impl FnMut(&str) -> Result<()>,
+    ) -> Result<()> {
+        render_into(write, self, &mut zero_signs, 0)
     }
 
     /// Encode the tagged binary form.
     pub fn encode_binary(&self) -> Result<Vec<u8>> {
-        self.validate()?;
         let mut out = Vec::new();
-        encode_into(&mut out, self)?;
+        encode_into(&mut out, self, 0)?;
         Ok(out)
     }
 
@@ -342,12 +365,32 @@ fn write_escaped(write: &mut impl FnMut(&str) -> Result<()>, text: &str) -> Resu
     write(&text[start..])
 }
 
-fn render_into(write: &mut impl FnMut(&str) -> Result<()>, value: &Value) -> Result<()> {
+fn render_into(
+    write: &mut impl FnMut(&str) -> Result<()>,
+    value: &Value,
+    zero_signs: &mut Option<&mut usize>,
+    depth: usize,
+) -> Result<()> {
+    if depth > MAX_VALUE_DEPTH {
+        return Err(fail(codes::DEPTH_LIMIT, "value exceeds maximum depth"));
+    }
     match value {
         Value::Null => write("null"),
         Value::Bool(true) => write("true"),
         Value::Bool(false) => write("false"),
-        Value::Number(value) => write(&value.to_string()),
+        Value::Number(value) => {
+            if !value.is_finite() {
+                return Err(fail(codes::INVALID_VALUE, "non-finite number"));
+            }
+            if *value == 0.0
+                && let Some(bits) = zero_signs
+            {
+                let negative = **bits & 1 != 0;
+                **bits >>= 1;
+                return write(if negative { "-0" } else { "0" });
+            }
+            write(&value.to_string())
+        }
         Value::String(value) => {
             write("\"")?;
             write_escaped(write, value)?;
@@ -359,7 +402,7 @@ fn render_into(write: &mut impl FnMut(&str) -> Result<()>, value: &Value) -> Res
                 if index > 0 {
                     write(",")?;
                 }
-                render_into(write, item)?;
+                render_into(write, item, zero_signs, depth + 1)?;
             }
             write("]")
         }
@@ -372,32 +415,67 @@ fn render_into(write: &mut impl FnMut(&str) -> Result<()>, value: &Value) -> Res
                 write("\"")?;
                 write_escaped(write, key)?;
                 write("\":")?;
-                render_into(write, value)?;
+                render_into(write, value, zero_signs, depth + 1)?;
             }
             write("}")
         }
     }
 }
 
-fn encode_into(out: &mut Vec<u8>, value: &Value) -> Result<()> {
+/// Build [module, collection, key, ...] directly from borrowed operands.
+pub(crate) fn encode_key_call(
+    module: &str,
+    collection: &str,
+    key: &Value,
+    extra: &[&Value],
+) -> Result<Vec<u8>> {
+    // Array header, two string headers, names, one scalar key and optional
+    // scalar arguments. Composite payloads grow as needed.
+    if collection.starts_with("$raw/") && !matches!(key, Value::String(_)) {
+        return Err(fail(codes::TYPE_MISMATCH, "raw storage keys are strings"));
+    }
+    let key_size = key.as_str().map_or(9, |text| 5 + text.len());
+    let mut out =
+        Vec::with_capacity(15 + module.len() + collection.len() + key_size + 9 * extra.len());
+    out.push(0x05);
+    push_len(&mut out, 3 + extra.len())?;
+    encode_string(&mut out, module)?;
+    encode_string(&mut out, collection)?;
+    encode_into(&mut out, key, 1)?;
+    for arg in extra {
+        encode_into(&mut out, arg, 1)?;
+    }
+    Ok(out)
+}
+
+fn encode_string(out: &mut Vec<u8>, text: &str) -> Result<()> {
+    out.push(0x04);
+    push_len(out, text.len())?;
+    out.extend_from_slice(text.as_bytes());
+    Ok(())
+}
+
+fn encode_into(out: &mut Vec<u8>, value: &Value, depth: usize) -> Result<()> {
+    if depth > MAX_VALUE_DEPTH {
+        return Err(fail(codes::DEPTH_LIMIT, "value exceeds maximum depth"));
+    }
     match value {
         Value::Null => out.push(0x00),
         Value::Bool(false) => out.push(0x01),
         Value::Bool(true) => out.push(0x02),
         Value::Number(value) => {
+            if !value.is_finite() {
+                return Err(fail(codes::INVALID_VALUE, "non-finite number"));
+            }
             out.push(0x03);
             out.extend_from_slice(&value.to_le_bytes());
         }
-        Value::String(value) => {
-            out.push(0x04);
-            push_len(out, value.len())?;
-            out.extend_from_slice(value.as_bytes());
-        }
+        Value::String(value) => encode_string(out, value)?,
         Value::Array(items) => {
             out.push(0x05);
             push_len(out, items.len())?;
             for item in items {
-                encode_into(out, item)?;
+                encode_into(out, item, depth + 1)?;
             }
         }
         Value::Object(map) => {
@@ -406,7 +484,7 @@ fn encode_into(out: &mut Vec<u8>, value: &Value) -> Result<()> {
             for (key, value) in map {
                 push_len(out, key.len())?;
                 out.extend_from_slice(key.as_bytes());
-                encode_into(out, value)?;
+                encode_into(out, value, depth + 1)?;
             }
         }
     }
@@ -414,10 +492,9 @@ fn encode_into(out: &mut Vec<u8>, value: &Value) -> Result<()> {
 }
 
 fn push_len(out: &mut Vec<u8>, len: usize) -> Result<()> {
-    if len > u32::MAX as usize {
-        return Err(fail(codes::INVALID_VALUE, "value too large to encode"));
-    }
-    out.extend_from_slice(&(len as u32).to_le_bytes());
+    let count =
+        u32::try_from(len).map_err(|_| fail(codes::INVALID_VALUE, "value too large to encode"))?;
+    out.extend_from_slice(&count.to_le_bytes());
     Ok(())
 }
 

@@ -130,7 +130,10 @@ them, or `bun run --cwd web build` to generate the static site in `web/_site/`.
   The SQL example demonstrates this style. Existing `App::new` assembly remains
   available for custom initialization and composition.
 - `cargo flower call --args-file request.json` reads arguments from a file;
-  `--args-file -` reads standard input. It is exclusive with inline `--args`.
+  `--args-file -` reads standard input. It is exclusive with inline `--args`. Inline, file and
+  transaction step arguments retain the original JSON numeric tokens for schema
+  validation. Integer fields reject fractional input even when it rounds to an
+  integer in binary64. Number fields round once to binary64.
 
 - Toolchain: Rust 1.96 or newer, edition 2024, plus the
   `wasm32-unknown-unknown` target (`rustup target add

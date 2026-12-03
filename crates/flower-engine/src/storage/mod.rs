@@ -283,6 +283,29 @@ impl SnapshotTable {
     }
 }
 
+/// The value decoder required by data in group files and standalone replicas.
+pub use flower_protocol::VALUE_FORMAT;
+
+/// Replicated execution semantics shared by cluster members and standalone replicas.
+pub const STATE_MACHINE_VERSION: u32 = 0x5715;
+
+/// File marker recognized by every reader of group data, including recovery tools.
+pub fn storage_contract(state_machine: u32, snapshot: u32, value: u32) -> String {
+    format!("state{state_machine}-snapshot{snapshot}-value{value}")
+}
+
+/// This build's marker for standalone, restored and replicated files.
+pub fn current_storage_contract() -> &'static str {
+    static CONTRACT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    CONTRACT.get_or_init(|| {
+        storage_contract(
+            STATE_MACHINE_VERSION,
+            flower_protocol::SYNC_SNAPSHOT_VERSION,
+            u32::from(VALUE_FORMAT),
+        )
+    })
+}
+
 /// One group's durable store: a single redb file.
 pub struct GroupStore {
     db: Arc<redb::Database>,
@@ -309,6 +332,20 @@ impl GroupStore {
     /// backend, creating any missing tables. `path` names its file, for
     /// online compaction; without one the store never compacts.
     pub fn from_database(db: redb::Database, path: Option<&Path>) -> Result<Self> {
+        Self::from_database_checked(db, path)?.map_err(|other| {
+            Error::Storage(format!(
+                "incompatible store: found {}, expected {}",
+                other.as_deref().unwrap_or("an unmarked populated store"),
+                current_storage_contract()
+            ))
+        })
+    }
+
+    /// Open under this build's contract, returning the original marker on mismatch.
+    pub fn from_database_checked(
+        db: redb::Database,
+        path: Option<&Path>,
+    ) -> Result<std::result::Result<Self, Option<String>>> {
         let db = Arc::new(db);
         let hook = Arc::new(DurableHook::default());
         let store = GroupStore {
@@ -316,8 +353,8 @@ impl GroupStore {
             db,
             hook,
         };
-        store.ensure_tables()?;
-        Ok(store)
+        let claimed = store.claim_contract(current_storage_contract())?;
+        Ok(claimed.map(|()| store))
     }
 
     /// Run `hook` before every later durable commit of this file, the
@@ -369,40 +406,32 @@ impl GroupStore {
                 Some(stored) if stored == contract => Ok(()),
                 Some(stored) => Err(Some(stored)),
                 None => {
-                    let meta = txn.open_table(META).map_err(storage)?;
-                    if ReadableTable::first(&meta).map_err(storage)?.is_some() {
-                        Err(None)
-                    } else {
+                    let mut empty = true;
+                    for name in SnapshotTable::ALL {
+                        let data = txn.open_table(name.def()).map_err(storage)?;
+                        if ReadableTable::first(&data).map_err(storage)?.is_some() {
+                            empty = false;
+                            break;
+                        }
+                    }
+                    if empty {
                         table
                             .insert(STORE_CONTRACT, contract.as_bytes())
                             .map_err(storage)?;
                         Ok(())
+                    } else {
+                        Err(None)
                     }
                 }
             }
         };
-        txn.commit().map_err(storage)?;
-        Ok(claimed)
-    }
-
-    fn ensure_tables(&self) -> Result<()> {
-        let txn = self.db.begin_write().map_err(storage)?;
-        for table in [
-            META,
-            INTERN_ID,
-            INTERN_NAME,
-            RECORDS,
-            INDEX_ENTRIES,
-            DERIVED,
-            DEP_EDGES,
-            DEPENDENT_EDGES,
-            RECEIPTS,
-            CODE,
-        ] {
-            txn.open_table(table).map_err(storage)?;
+        if claimed.is_ok() {
+            for table in SnapshotTable::ALL {
+                txn.open_table(table.def()).map_err(storage)?;
+            }
+            txn.commit().map_err(storage)?;
         }
-        txn.commit().map_err(storage)?;
-        Ok(())
+        Ok(claimed)
     }
 
     /// Begin a read transaction: a pinned snapshot.
@@ -2244,6 +2273,49 @@ mod tests {
         let mut dir = std::env::temp_dir();
         dir.push(format!("flower-engine-test-{name}-{}", std::process::id()));
         dir
+    }
+
+    #[test]
+    fn standalone_store_refuses_unmarked_rows_and_old_member_formats() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("device.redb");
+        // Even data without a meta row must keep its original interpretation.
+        let db = redb::Database::create(&path).unwrap();
+        let write = db.begin_write().unwrap();
+        write
+            .open_table(RECORDS)
+            .unwrap()
+            .insert(b"key".as_slice(), b"row".as_slice())
+            .unwrap();
+        write.commit().unwrap();
+        drop(db);
+        for result in [GroupStore::open(&path), GroupStore::create(&path)] {
+            let error = result.err().unwrap().to_string();
+            assert!(error.contains("unmarked populated store"), "{error}");
+        }
+
+        for old in [
+            "value6",
+            "state22292-snapshot1-value6",
+            "state1-snapshot1-value7",
+            "state22293-snapshot2-value7",
+        ] {
+            let path = dir.path().join(old);
+            let db = redb::Database::create(&path).unwrap();
+            let write = db.begin_write().unwrap();
+            write
+                .open_table(STORE)
+                .unwrap()
+                .insert(STORE_CONTRACT, old.as_bytes())
+                .unwrap();
+            write.commit().unwrap();
+            drop(db);
+            let error = GroupStore::open(&path).err().unwrap().to_string();
+            assert!(
+                error.contains(old) && error.contains("expected state22293-snapshot1-value7"),
+                "{error}"
+            );
+        }
     }
 
     #[test]

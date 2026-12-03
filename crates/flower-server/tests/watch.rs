@@ -30,10 +30,10 @@ fn n(num: f64) -> Value {
     Value::Number(num)
 }
 
-/// Canonical key text of the `key` argument.
+/// String key of the `key` argument.
 fn key_of(args: &Value) -> Result<String, Failure> {
     match field(args, "key") {
-        Value::String(key) => Ok(format!("\"{key}\"")),
+        Value::String(key) => Ok(key),
         _ => Err(fail("TYPE_MISMATCH", "needs a key")),
     }
 }
@@ -510,6 +510,34 @@ async fn watches_read_the_members_clock_not_a_pinned_one() {
     assert!(first > pinned as f64, "{first}");
     let later = snapshot(&mut watch).await.as_f64().unwrap();
     assert!(later > first, "{later} after {first}");
+}
+
+#[tokio::test]
+async fn shared_watch_releases_the_departing_subscribers_numeric_input() {
+    let (_dir, served) = serve_node(|hub| hub).await;
+    let raw: Arc<str> = r#"{"key":"a","n":1.9999999999999999999}"#.into();
+    let source = Arc::downgrade(&raw);
+    let other: Arc<str> = "1.9999999999999999999".into();
+    let unrelated = Arc::downgrade(&other);
+    let (args, pending) = flower_protocol::json::parse_args(raw.as_bytes()).unwrap();
+    assert!(pending);
+    let options = CallOptions {
+        external: true,
+        numeric_inputs: [(b"db".to_vec(), raw), (b"other".to_vec(), other)].into(),
+        ..CallOptions::default()
+    };
+    let (_, first) = served
+        .hub
+        .subscribe(b"db", "app", "get", &args, &options)
+        .await
+        .unwrap();
+    let (_, mut remaining) = served.watch("get", args, false).await;
+    drop(options);
+    assert!(unrelated.upgrade().is_none());
+    drop(first);
+    served.put("a", "still subscribed").await;
+    assert_eq!(snapshot(&mut remaining).await, "still subscribed");
+    assert!(source.upgrade().is_none());
 }
 
 #[tokio::test]

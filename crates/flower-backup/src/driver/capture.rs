@@ -846,15 +846,7 @@ impl Driver {
         {
             return Err(format(format!("invalid recovery base {}", base.manifest)));
         }
-        let local = flower_cluster::compat::compatibility().value_format;
-        if let Some(source) = image.views.value_format
-            && source != local
-        {
-            return Err(refused(format!(
-                "recovery base {} for group {} uses value format {source}, local format is {local}",
-                base.manifest, base.probe.group
-            )));
-        }
+        image.views.check_value_format()?;
         Ok(image)
     }
 
@@ -1043,10 +1035,6 @@ impl Driver {
         }
         times.download_ns += lap();
         let store = GroupStore::create(&staged).map_err(BackupError::engine)?;
-        let claimed = store
-            .claim_contract(flower_cluster::compat::storage_contract())
-            .map_err(BackupError::engine)?;
-        flower_cluster::compat::check_store(&staged, claimed).map_err(BackupError::Refused)?;
         let dbs = Self::apply_views(
             &store,
             views,

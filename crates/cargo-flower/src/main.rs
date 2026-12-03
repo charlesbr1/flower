@@ -2352,10 +2352,10 @@ async fn run(command: Command) -> Result<(), String> {
                 Some(path) => std::fs::read_to_string(path).map_err(|error| error.to_string())?,
                 None => args,
             };
-            let args: serde_json::Value =
+            let args: &serde_json::value::RawValue =
                 serde_json::from_str(&args).map_err(|error| error.to_string())?;
             if let Some(path) = contract {
-                codegen::validate_call(&load_manifest(&path)?, &name, mutation, &args)?;
+                codegen::validate_call(&load_manifest(&path)?, &name, mutation, args.get())?;
             }
             let client = client(&endpoint, token)?;
             if mutation {
@@ -2364,7 +2364,7 @@ async fn run(command: Command) -> Result<(), String> {
                     ..MutationOptions::default()
                 };
                 let result = client
-                    .mutate_value(&db, &module, &name, &args, &options)
+                    .mutate_with_args(&db, &module, &name, args, &options)
                     .await
                     .map_err(|error| error.to_string())?;
                 println!("{}", result.value);
@@ -2374,7 +2374,7 @@ async fn run(command: Command) -> Result<(), String> {
                 );
             } else {
                 let result = client
-                    .query_value(&db, &module, &name, &args, &RequestOptions::default())
+                    .query_with_args(&db, &module, &name, args, &RequestOptions::default())
                     .await
                     .map_err(|error| error.to_string())?;
                 println!("{}", result.value);
@@ -3215,14 +3215,14 @@ async fn run_transaction(
     request_id: Option<String>,
 ) -> Result<(), String> {
     let client = client(endpoint, token)?;
-    let steps: Vec<TransactionStep> =
+    let steps: Vec<TransactionStep<Option<&serde_json::value::RawValue>>> =
         serde_json::from_str(steps_json).map_err(|error| format!("bad steps JSON: {error}"))?;
     let options = TransactionOptions {
         request_id,
         base: RequestOptions::default(),
     };
     let result = client
-        .transaction(&steps, &options)
+        .transaction_with_args(&steps, &options)
         .await
         .map_err(|error| error.to_string())?;
     println!(
@@ -5619,7 +5619,7 @@ mod tests {
         }
     }
 
-    /// A guest importing `flower.host_call` and exporting the ABI over
+    /// A guest importing `flower.host_call_v2` and exporting the ABI over
     /// 2,064 pages (129 MiB) of memory, one page past the default
     /// instance limit.
     fn large_guest() -> Vec<u8> {
@@ -5629,10 +5629,10 @@ mod tests {
             0x01, 0x11, 0x03, 0x60, 0x03, 0x7f, 0x7f, 0x7f, 0x01, 0x7e, 0x60, 0x01, 0x7f, 0x01,
             0x7f, 0x60, 0x00, 0x01, 0x7e,
         ]);
-        wasm.extend([0x02, 0x14, 0x01, 0x06]);
+        wasm.extend([0x02, 0x17, 0x01, 0x06]);
         wasm.extend(b"flower");
-        wasm.push(0x09);
-        wasm.extend(b"host_call");
+        wasm.push(0x0c);
+        wasm.extend(b"host_call_v2");
         wasm.extend([0x00, 0x00]);
         // Functions 1 alloc, 2 invoke, 3 manifest; 2,064 pages minimum.
         wasm.extend([0x03, 0x04, 0x03, 0x01, 0x00, 0x02]);

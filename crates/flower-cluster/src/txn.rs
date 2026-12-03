@@ -103,19 +103,46 @@ pub struct StepWire {
     pub module: String,
     /// Its mutation (or HTTP alias).
     pub method: String,
-    /// Its arguments, canonical JSON text.
+    /// Canonical typed arguments or original JSON when integer precision is pending.
     pub args: String,
+    /// Recheck original number tokens against this participant's executing schema.
+    pub check_integer_input: bool,
 }
 
 impl StepWire {
-    /// The engine's step.
-    pub fn step(&self) -> Result<MultiStep, NodeError> {
+    fn from_step(
+        index: usize,
+        db: String,
+        step: &MultiStep,
+        call: &CallOptions,
+    ) -> Result<Self, NodeError> {
+        let raw = call.numeric_inputs.get(&step.db);
+        Ok(Self {
+            index,
+            db,
+            module: step.module.clone(),
+            method: step.method.clone(),
+            args: match raw {
+                Some(text) => text.to_string(),
+                None => render(&step.args)?,
+            },
+            check_integer_input: raw.is_some(),
+        })
+    }
+
+    /// The engine's step and any integer precision check pending on this group.
+    pub fn step(&self, options: &mut CallOptions) -> Result<MultiStep, NodeError> {
+        let args = parse(&self.args)?;
+        if self.check_integer_input {
+            options
+                .numeric_inputs
+                .insert(self.db.as_bytes().to_vec(), self.args.as_str().into());
+        }
         Ok(MultiStep {
             db: self.db.as_bytes().to_vec(),
             module: self.module.clone(),
             method: self.method.clone(),
-            args: flower_engine::json::parse_value(self.args.as_bytes())
-                .map_err(NodeError::engine)?,
+            args,
         })
     }
 }
@@ -197,6 +224,7 @@ impl CallWire {
             timestamp_ms: self.timestamp_ms,
             credentials: self.credentials.as_deref().map(parse).transpose()?,
             external: self.external,
+            numeric_inputs: Default::default(),
         })
     }
 }
@@ -392,12 +420,15 @@ pub(crate) async fn answer(
         } => {
             node.forward_unless_leading()?;
             node.read_barrier().await?;
-            let step = step.step()?;
-            let call = options.call_options()?;
+            let mut call = options.call_options()?;
+            let step = step.step(&mut call)?;
             node.with_reader(move |reader| {
                 let view = reader.view().map_err(NodeError::failure)?;
-                view.authorize_transaction_step(&step, &call)
-                    .map_err(NodeError::failure)?;
+                if let Err(failure) = view.authorize_transaction_step(&step, &call) {
+                    // A control refusal preserves the argument's structured path
+                    // across groups. Transport errors only carry a code and message.
+                    return applied(Err(failure));
+                }
                 if let Some(key) = check_native {
                     let key = flower_engine::hex::decode(&key).ok_or_else(|| {
                         NodeError::coded("transaction_history_conflict", "invalid caller key")
@@ -413,10 +444,9 @@ pub(crate) async fn answer(
                         ));
                     }
                 }
-                Ok(())
+                Ok(ControlAnswer::Applied("null".into()))
             })
-            .await?;
-            Ok(ControlAnswer::Applied("null".into()))
+            .await
         }
         TxnRequest::Prepare(request) => applied(node.prepare_txn(*request).await?),
         TxnRequest::Finish { id, decision } => applied(node.finish_txn(&id, decision).await?),
@@ -688,7 +718,11 @@ impl Host {
                 "transaction key belongs to different databases",
             ));
         }
-        self.authorize_retry_steps(steps.iter().enumerate(), options, record.key.as_deref())
+        let native_key = record
+            .key
+            .as_deref()
+            .filter(|_| self.check_native_transaction_receipts);
+        self.authorize_retry_steps(steps.iter().enumerate(), options, native_key)
             .await
     }
 
@@ -704,14 +738,12 @@ impl Host {
                 .route(&db)
                 .ok_or_else(|| NodeError::coded("partition", "missing owner during retry"))?
                 .group;
-            let step = StepWire {
-                index,
-                db: db.into_owned(),
-                module: step.module.clone(),
-                method: step.method.clone(),
-                args: render(&step.args)?,
-            };
-            if let ControlAnswer::Refused { code, message, .. } = self
+            let step = StepWire::from_step(index, db.into_owned(), step, &options.call)?;
+            if let ControlAnswer::Refused {
+                code,
+                message,
+                details,
+            } = self
                 .txn_request(
                     &owner,
                     TxnRequest::AuthorizeRestored {
@@ -722,7 +754,9 @@ impl Host {
                 )
                 .await?
             {
-                return Err(NodeError::coded(&code, message));
+                let mut failure = Failure::new(code, message);
+                failure.details = details.as_deref().map(parse).transpose()?;
+                return Err(NodeError::failure(failure));
             }
         }
         Ok(())
@@ -845,12 +879,10 @@ impl Host {
                 }
             }
             if let Some(record) = record {
-                if self.check_native_transaction_receipts {
-                    // The native coordinator keys by caller bytes. It can hold
-                    // a transaction of another database that now routes here.
-                    self.authorize_coordinator_retry(&record, steps, options)
-                        .await?;
-                }
+                // Access and integer precision both depend on the participants'
+                // current schemas. Apply the same checks to every caller retry.
+                self.authorize_coordinator_retry(&record, steps, options)
+                    .await?;
                 let mut response = self.finish_coordination(&coordinator_group, record).await?;
                 response.duplicate = true;
                 return Ok(response);
@@ -910,13 +942,12 @@ impl Host {
             for placed in &participant.dbs {
                 for index in &placed.steps {
                     let step = &steps[*index];
-                    wire.push(StepWire {
-                        index: *index,
-                        db: placed.db.clone(),
-                        module: step.module.clone(),
-                        method: step.method.clone(),
-                        args: render(&step.args)?,
-                    });
+                    wire.push(StepWire::from_step(
+                        *index,
+                        placed.db.clone(),
+                        step,
+                        &options.call,
+                    )?);
                 }
             }
             let request = PrepareRequest {
@@ -1515,4 +1546,31 @@ pub fn participant_groups(record: &CoordinatorRecord) -> BTreeSet<String> {
         .iter()
         .map(|participant| participant.group.clone())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_source_decimals_need_validation_at_the_participant() {
+        let step = MultiStep {
+            db: b"a".to_vec(),
+            module: "test".into(),
+            method: "write".into(),
+            args: Value::Number(1e30),
+        };
+        let mut call = CallOptions::default();
+        for check in [false, true] {
+            if check {
+                call.numeric_inputs.insert(step.db.clone(), "1e30".into());
+            }
+            let wire = StepWire::from_step(0, "a".into(), &step, &call).unwrap();
+            let wire: StepWire =
+                serde_json::from_slice(&serde_json::to_vec(&wire).unwrap()).unwrap();
+            let mut received = CallOptions::default();
+            assert_eq!(wire.step(&mut received).unwrap(), step);
+            assert_eq!(received.numeric_inputs, call.numeric_inputs);
+        }
+    }
 }

@@ -56,12 +56,7 @@ impl RuntimeFactory for Factory {
                         hc(
                             host,
                             HostOp::Set,
-                            vec![
-                                s(""),
-                                s("tasks"),
-                                s(&format!("\"{key}\"")),
-                                Value::Object(row),
-                            ],
+                            vec![s(""), s("tasks"), Value::String(key), Value::Object(row)],
                         )?;
                         Ok(s("ok"))
                     }

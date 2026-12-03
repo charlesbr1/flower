@@ -152,7 +152,7 @@ A device deployment links `flower-engine` with `flower-client` for sync; it neve
 
 A Rust guest is a `wasm32-unknown-unknown` `cdylib`, not a native plugin and not a WASI application. Normal Rust allocation is available through `alloc`; operating-system APIs are not guest capabilities. Guest execution requires an OS that permits JIT-compiled code; platforms that forbid runtime-generated code cannot run the executor.
 
-The host validates the Wasm module and imports. The ABI exposes memory, `flower_alloc`, `flower_invoke`, `flower_manifest` and optional `flower_init`; guests import `host_call` and `crypto_call` at most once each (a guest that never calls the host, a crypto-only module, imports no `host_call`). Backends link `crypto_call` when a crypto manager is configured; without one, invocations of guests importing it fail instantiation, while registration still validates them. `cargo flower serve` always configures one: without key flags it holds no keys, so hashing, verification with keys a guest carries and entropy work, and only a managed key nobody provided fails. Invocation kinds distinguish query, mutation, transaction planner, derived computation and aggregate reducer.
+The host validates the Wasm module and imports. The ABI exposes memory, `flower_alloc`, `flower_invoke`, `flower_manifest` and optional `flower_init`; guests import `host_call_v2` and `crypto_call` at most once each (a guest that never calls the host, a crypto-only module, imports no `host_call_v2`). Backends link `crypto_call` when a crypto manager is configured; without one, invocations of guests importing it fail instantiation, while registration still validates them. `cargo flower serve` always configures one: without key flags it holds no keys, so hashing, verification with keys a guest carries and entropy work, and only a managed key nobody provided fails. Invocation kinds distinguish query, mutation, transaction planner, derived computation and aggregate reducer.
 
 Buffers cross as packed `u64` (`ptr << 32 | len`). A zero return means the guest failed to respond (out of memory or an unencodable envelope); the host treats it as fatal for the invocation. The SDK's `flower_alloc` is a 64 MiB bump region in the guest's static memory for the buffers the host writes and the responses the guest returns; the guest's own values live on its global allocator (std's on `wasm32-unknown-unknown`, which frees). A host-call output lives there only until the guest copies it, synchronously, and each host call then returns the bump pointer to where it found it: nothing the host allocated during the call, a nested invocation's input and response included, outlives the copy, so a loop of host calls runs in constant memory however long it lasts. `flower_alloc` returns null on exhaustion, which the host reports as out of memory rather than crashing, and a limit firing inside it while the host writes an output (the deadline, the fuel) is reported as that limit, not as a host trap.
 
@@ -200,7 +200,7 @@ Host-call operations and their stable numbers:
 | `SqlDynamic` | 36 | `[declared SQL endpoint, statement, named parameters, explain]` |
 | `SqlWrite` | `0x57` | `[module-local write plan name, named parameters, explain]` |
 
-Numbers are stable wire contract: new operations append, never reuse. Keys in arguments are canonical text; scan, range and history responses carry decoded values and host-opaque cursors. Distributed planners run without a context and return `{"calls": [...], "value": ...}` with `{"partition": name}` or `{"group": name}` targets. The core single-group profile is narrower: a core planner returns a bare array of `{module, name, args, savepoint}` calls (bounded by what they commit, see [Transaction size](#transaction-size)), the engine validates the shape and each call's arguments, then runs the batch in one session and commits it atomically; the transaction result is the array of per-call outcomes, with savepoint-continued failures encoded as `{code, message, details}` in place.
+Operation numbers are stable. New operations receive new numbers. Collection keys and range bounds cross the guest ABI as typed binary values. Raw storage takes string keys verbatim. Scan and range return decoded keys and opaque cursors. History returns revision and value pairs. Distributed planners run without a context and return `{"calls": [...], "value": ...}` with `{"partition": name}` or `{"group": name}` targets. The core single-group profile is narrower: a core planner returns a bare array of `{module, name, args, savepoint}` calls (bounded by what they commit, see [Transaction size](#transaction-size)), the engine validates the shape and each call's arguments, then runs the batch in one session and commits it atomically; the transaction result is the array of per-call outcomes, with savepoint-continued failures encoded as `{code, message, details}` in place.
 
 Initialization produces a pristine memory/global image. Each Rust callback starts from that image: module statics are configuration, not durable mutable state. Arguments/results cross a bounded tagged binary value encoding. Data validity remains JSON-compatible: finite numbers, well-formed strings, unique object keys and bounded depth. The ABI maximum value depth is 128.
 
@@ -302,7 +302,7 @@ The crate runs `run_queue_worker` over any `QueueClient` (`FlowerClient` impleme
 
 #### `cargo-flower` 0.1.0: operator tooling and serving
 
-Direct dependencies are path `flower-server`, `flower-client`, `flower-cluster`, `flower-engine`, `flower-sdk`, `flower-crypto` and `flower-backup`, plus `clap` `4` with `derive,env`, `openraft` `0.9`, `serde` `1` (derive, for Cargo's JSON messages), `serde_json` `1`, `sha2` `0.10` (artifact digests) and Tokio `1` with `rt-multi-thread,macros,signal`. The CLI uses `tempfile` to stage build artifacts before publishing them. Subprocess tests also enable Tokio process and I/O support.
+Direct dependencies are path `flower-server`, `flower-client`, `flower-cluster`, `flower-engine`, `flower-protocol`, `flower-sdk`, `flower-crypto` and `flower-backup`, plus `clap` `4` with `derive,env`, `openraft` `0.9`, `serde` `1` (derive, for Cargo's JSON messages), `serde_json` `1`, `sha2` `0.10` (artifact digests) and Tokio `1` with `rt-multi-thread,macros,signal`. The CLI uses `tempfile` to stage build artifacts before publishing them. Subprocess tests also enable Tokio process and I/O support.
 
 Contract inspection, diffs, `build` and `plan` link the engine core (and its wasmtime backend) and need no operating cluster. Serving links the server and cluster crates. The tool reports string errors to stderr with a nonzero exit; there is no `anyhow` dependency.
 
@@ -327,7 +327,7 @@ The following are **direct dependencies**, grouped by responsibility. Versions a
 | `tokio-stream` | `0.1` | SSE stream combinators for watches. |
 | `base64` | `0.22` | Binary/key/artifact encoding. |
 
-There is no `anyhow` dependency: crates report typed or string errors. There is no `ryu-js`, `rustc-hash` or `futures-executor` dependency, and `libc` only on Unix in `flower-cluster` (the evaluating thread's CPU time, free disk space before a failed member exits, macOS's boot session for `FLOWER_FSYNC=off`), as `windows-sys` is on Windows; canonical number rendering goes through the engine's canonicalizer over `serde_json`. Neither `serde_json/preserve_order` nor `arbitrary_precision` is enabled: workspace feature unification must not change the map/number representation on which server canonicalization relies. Float round-trip parsing policy needs consistency when native callers re-canonicalize read values.
+There is no `anyhow` dependency: crates report typed or string errors. There is no `ryu-js`, `rustc-hash` or `futures-executor` dependency, and `libc` only on Unix in `flower-cluster` (the evaluating thread's CPU time, free disk space before a failed member exits, macOS's boot session for `FLOWER_FSYNC=off`), as `windows-sys` is on Windows; the SDK uses Rust’s binary64 `Display` for canonical numbers. The protocol crate requires `serde_json/float_roundtrip` in both the standalone server and the workspace. Flower’s supplied builds use ordered maps and finite binary64 values.
 
 #### Persistence, consensus and allocation
 
@@ -360,7 +360,7 @@ All backends share one process-wide Wasmtime engine, one epoch ticker thread, on
 1. Check that linear memory and the mutable globals are the module's whole mutable state: one private 32-bit memory with 64 KiB pages, function imports only, numeric mutable globals, and no instruction that changes a table or a segment (`table.set`, `table.grow`, `table.fill`, `table.copy`, `table.init`, `elem.drop`, `memory.init`, `data.drop`). Modules failing this are refused at deployment.
 2. Compile a copy of the module that exports every mutable global, hidden ones such as the shadow-stack pointer included. Instantiate it under the registering backend's limits with neither host nor crypto (host calls answer `invalid_invocation`, `crypto_call` traps), which runs any start function, then run `flower_init`.
 3. Snapshot linear memory and every mutable global, and write the *initialized image*: the original module with that state as its initial state. Memory's minimum becomes the snapshot's size, its non-zero bytes become the only data segments, mutable globals start at their snapshot values, and the start function and the `flower_init` export go, since what they did is in the snapshot. Code, tables, element segments and the global exports step 2 added stay as they are.
-4. Compile the image and link its `host_call` and `crypto_call` imports once into a reusable `InstancePre`. Its functions are those step 2 compiled, so Cranelift's incremental cache reuses every one of them: in a release build the image compiles in about a third of the first compilation's time.
+4. Compile the image and link its `host_call_v2` and `crypto_call` imports once into a reusable `InstancePre`. Its functions are those step 2 compiled, so Cranelift's incremental cache reuses every one of them: in a release build the image compiles in about a third of the first compilation's time.
 
 Preparation is deterministic, since `flower_init` sees no host, clock, key or entropy, so images are keyed by the bytes alone and shared across databases, modules and backends with different limits. Registration then holds the image to the registering backend's own limits, the same way whether the image was cached or just prepared: an image whose `flower_init` used more instruction fuel than an invocation has fails with `budget_exhausted`, and one instantiation under the backend's limits fails an image past its memory or table caps with `out_of_memory`. Only a fresh preparation measures `flower_init` against the wall-clock deadline. A broken module fails deployment, not its first call; a Rust compiler targeting Wasm does not itself prove that every produced module instantiates cleanly.
 
@@ -514,7 +514,7 @@ Registry crates may support multiple targets; the native build links only its ta
 
 Flower does not enable HTTP/3. The resolved build graph establishes what is active.
 
-Canonical JSON rendering goes through the engine's canonicalizer over `serde_json`; there is no `ryu-js` dependency. Replacing the formatting rules changes fingerprints, derived identities and potentially persisted keys. Switching renderings is a data/protocol change.
+The engine and SDK share the canonical JSON renderer in `flower_sdk::Value`. Replacing the formatting rules changes fingerprints, derived identities and potentially persisted keys. Switching renderings is a data/protocol change.
 
 ### Build and deployment boundary
 
@@ -548,7 +548,7 @@ Built-in types include `()`, `bool`, `String`, finite `f64`, checked integer typ
 Important distinctions:
 
 - `i64` and `u64` accept only the exact safe-integer interval supported by the value model. They reject inexact wide values instead of rounding.
-- `DecimalI64` and `DecimalU64` preserve the full integer range as canonical decimal **strings**, with explicit `decimal_i64` / `decimal_u64` schemas validating syntax and range. Legacy indexes still compare their canonical JSON bytes; SQL compares these logical types numerically without floating-point conversion. Old manifests declaring `string` retain string semantics.
+- `DecimalI64` and `DecimalU64` preserve the full integer range as canonical decimal **strings**, with explicit `decimal_i64` / `decimal_u64` schemas validating syntax and range. Storage indexes order their canonical JSON bytes by length, then bytewise. SQL compares decimal types numerically across the full range. A manifest declaring `string` selects string semantics.
 - `Option<T>` represents visible JSON null. It does not by itself make an object member optional.
 - `Field<T>::Redacted` is policy-hidden/absent data. `Field<Option<T>>::Visible(None)` is visible null. Encoding redacted data fails rather than overwriting an unknown field.
 - `Collection::get` returns `None` for a missing row. Typed stored records cannot be null; deliberately nullable low-level records need explicit existence-aware handling.
@@ -634,7 +634,7 @@ pub struct Tasks;
 
 The macro keeps the marker struct, makes it the component an app lists (`App::new(&[&Tasks, ...])`), and gives it an inherent handle: `NAME`, `raw()` (a `const fn`), and typed `get`/`set`/`delete` by key (`Tasks::get(ctx, &id)`). Writes take `&mut MutationCtx`; reads take `&mut impl ReadCtx`. A field reference needs a covering index (an index leading with its fields, after the discriminator for a polymorphic one), as deploy checks: the attribute refuses one without at compile time, naming the index to add. The option `export` lets other modules read the collection, and `access = policy` (a `fn() -> access::Policy`) guards callers' operations on it. A hidden `TASKS_COLLECTION` static carries the raw descriptor. Index and reference `fields` name wire fields directly. References use `fields(...)` (or `key` / `key_prefix` instead), `target` or poly `targets(...)` with `discriminator`, and `on_delete` (`restrict`, `cascade` or `set_null`, defaulting to `restrict`). Only field references can be polymorphic. Reference targets name marker structs and resolve to the sibling `*_COLLECTION` static, so renamed imports do not resolve. Markers cannot be generic.
 
-Keys are values: typed handles take `&K`, the raw context `&Value`, and the SDK renders the canonical text the host compares (canonical JSON, quotes around string keys and Rust `Display` number formatting included) at the call, so no guest ever builds key text. Hosts treat key bytes opaquely and never re-render them. Scan and range responses carry keys back as decoded values so guests never parse canonical text. Low-level unkeyed raw string storage has a different encoding: writes go through `set`/`delete` addressed at `$raw/<namespace>` with verbatim key text and string values, while `raw_get`/`raw_scan` accept either the `$raw/<namespace>` or the bare `<namespace>` spelling; both fold to one namespace under the shared `$raw` collection with verbatim stored strings, no schemas and no triggers. Preserving an existing collection requires preserving its raw descriptor, not merely choosing the same Rust key type. Typed stored records cannot be null; a missing row reads as `None`.
+Typed handles take keys by `&K` and the raw context takes `&Value`. All primary keys, index prefix components and range bounds cross the `host_call_v2` import as binary `Value`s. String keys carry their application text. An omitted bound has no field, and a present null is a literal bound. The host derives storage identity directly from the value. The binary host-call message and the rendered canonical key each have a 64 MiB ceiling. For an index range, the latter ceiling covers the prefix and all present bounds together, including four bytes of framing per component. The Wasm linker rejects incompatible host-call imports before deployment. Scan and range responses carry keys back as decoded values so guests never parse canonical text. Low-level unkeyed raw string storage has a different encoding: writes go through `set`/`delete` addressed at `$raw/<namespace>` with verbatim key text and string values, while `raw_get`/`raw_scan` accept either the `$raw/<namespace>` or the bare `<namespace>` spelling; both fold to one namespace under the shared `$raw` collection with verbatim stored strings, no schemas and no triggers. Preserving an existing collection requires preserving its raw descriptor, not merely choosing the same Rust key type. Typed stored records cannot be null; a missing row reads as `None`.
 
 Core handle operations, with `Result` abbreviating `flower_sdk::Result`:
 
@@ -745,19 +745,18 @@ bucket, right keys probed even when absent, and policy lookups. A watch can
 therefore refresh when only the parent or its visibility changes.
 `explain(ctx)` and offline `cargo flower sql-explain --manifest FILE --plan NAME`
 report the accesses and their ceilings. A String primary-key lookup has a
-one-row bound. Numeric keys can have several physical matches, and equality
-buckets have no proven cardinality.
+one-row bound. Each nonzero numeric key also takes one probe. A zero in a scalar or tuple
+requires one probe per combination of signs. Equality buckets have no proven cardinality.
 
-Named reads use host operation 35. The member and
-backup value format identifies the JSON number decoder used for stored indexes
-(4 for default, 5 for float_roundtrip).
+Named reads use host operation 35. Member and backup value format 7 requires
+stable binary64 round trips and exact validation of decimal input under integer
+schemas. Incompatible and unmarked backup images are refused.
 
 Named `SqlWrite<Params>` plans use host operation `0x57`. A mutation can
 UPDATE or DELETE rows selected by exact primary-key or complete index equality.
 The host freezes visible targets before staging changes. A successful statement
 returns the number of direct targets, and a recoverable failure rolls back the
-statement's writes. The standalone write contract is `0x5706`, and the
-standalone JOIN contract is 17. The combined build requires `0x5713`.
+statement's writes. The state-machine contract for these writes, joins and typed keys is `0x5715`.
 
 See [SQL.md](SQL.md) for exact semantics, compatibility and deferred features.
 
@@ -1102,6 +1101,8 @@ for claim in Queue::claim(ctx, "mail", &claim)? {
 
 **Kept results.** `complete` with a result (`Queue::complete` in guests; a `result` on `POST /v1/queue/complete`, `FlowerClient::complete_queue_with`) keeps the job as `completed` with its result, which `get` returns (`TypedQueue::result` decodes it); `finish` (and a completion without a result, as workers send it) deletes the job. Completed jobs stay until cancelled, replaced or purged: `purge` deletes dead and completed jobs enqueued before a cutoff, from operators (`POST /v1/queue/purge`) and guests (`Queue::purge`) alike, so retention is the application's to bound.
 
+The HTTP completion endpoint treats an absent or null result as a request to delete the job. For a kept result, it validates the original JSON number against every declared integer contract before settling the lease. A rejected chained completion leaves the job claimed and takes no further jobs.
+
 **Declared contracts.** A module declares a queue with a `TypedQueue<P, R>` (contracts from its payload and result types; `TypedQueue::new("mail")`, also the handle its operations go through) or a raw `QueueDef`, listed among its components (the manifest's `queues`): its payload and result contracts and its line turn (default 1 s). Guest code uses only the queues its own module declares: any other name fails `queue_undeclared`. A queue's jobs are thus its declarers' work, and a purge deletes a queue only once no other module declares it (see removal). Native workers and node-local calls name any queue; workers never enqueue. The host checks every enqueued payload (guest or native) and every kept result (guest or worker) against every declaration of that queue in the database, failing `SCHEMA_MISMATCH`; a queue no module declares takes any JSON.
 
 **The waiter line and admission.** A claim with `wait_ms` that comes back short puts (or keeps) its owner in the scope's line, asking for the room it has left, for `wait_ms`; a claim that gets what it wanted, or a `wait_ms` of 0, leaves the line. The first owner in line has new work to itself for the queue's turn: `Queue::ready(ctx, queue, scope, owner)` (`Queue::stats_for`, `FlowerClient::queue_readiness`, `GET /v1/queue/ready?owner=` and `GET /v1/queue/stats?owner=`) answers true for it and false for the others until the turn has passed since the next job became claimable, and a query reading it re-runs when that changes, so one process wakes per job. A first owner that lets work wait a whole turn loses its place to whoever claims instead; places that ran out are dropped as claims pass them. `Queue::claim_admitting(ctx, queue, &options, admit)` claims one job at a time and runs `admit` (the calling mutation's own code) on each: a refused job is deleted and the next one taken, until `limit` are admitted or none is left, then waits in line when short (`Queue::wait`, host op 33) — refused jobs are discarded rather than left for others.
@@ -1401,7 +1402,7 @@ The *move driver* runs on the root leader (`flower_cluster::moves`). It reads ea
 
 **Interaction with moves.** Participants are resolved to (group, epoch) at `begin`; a prepare whose database has moved, frozen or changed epoch is refused and the transaction aborts (the caller retries and resolves again). A database holding a lock refuses `freeze`. Finish and status requests address a participant's *group*, not its partition's current owner, and a group accepts them whatever its databases' placement, so an abort reaches a participant that froze or moved before it prepared.
 
-**History.** The coordinator group keeps its records: unfinished ones until they finish, finished ones for 24 hours (the receipt window, on the group's replicated expiry clock), collected by the leader's maintenance a page at a time; tombstones go after an hour. Nothing needs closing or collecting by hand. A retry with the same idempotency key finds the coordinator's record while it is kept: it replays a finished transaction's outcome and waits for an unfinished one. The answer says where the transaction committed, and a replay says the same: each participant's tombstone keeps the revisions its commit left and its finish's log position, the coordinator records each group's as the finishes are delivered, and the response carries `revisions` (each database, in step order; the first step's leads as `revision`) and `positions` (each group's, in its own log; the first step's group's leads as `position`). A participant still finishing when the caller is answered shows 0. `GET /v1/admin/transactions[?group=]` lists every group's coordinator records (in flight first, then recent) and prepared participants; `POST /v1/admin/transactions {"operation":"abort","transaction":id}` aborts one that has not decided, on its coordinator group.
+**History.** The coordinator group keeps its records: unfinished ones until they finish, finished ones for 24 hours (the receipt window, on the group's replicated expiry clock), collected by the leader's maintenance a page at a time; tombstones go after an hour. Nothing needs closing or collecting by hand. A retry with the same idempotency key finds the coordinator's record while it is kept: it replays a finished transaction's outcome and waits for an unfinished one. Before returning that outcome to a caller, the participants recheck access for the submitted steps and validate their integer inputs against their current definitions. Those checks require reachable participants. Background resolution of the durable decision proceeds independently. The answer says where the transaction committed, and a replay says the same: each participant's tombstone keeps the revisions its commit left and its finish's log position, the coordinator records each group's as the finishes are delivered, and the response carries `revisions` (each database, in step order; the first step's leads as `revision`) and `positions` (each group's, in its own log; the first step's group's leads as `position`). A participant still finishing when the caller is answered shows 0. `GET /v1/admin/transactions[?group=]` lists every group's coordinator records (in flight first, then recent) and prepared participants; `POST /v1/admin/transactions {"operation":"abort","transaction":id}` aborts one that has not decided, on its coordinator group.
 
 **Recovery across groups.** Each `backup restore` selects a prefix of one group. For an application whose transaction participants or partitions span groups, use a certified vector. The coordinator's durable decision selects the outcome that offline finalization delivers to every participant. See [coordinated multi-group recovery](#coordinated-multi-group-recovery).
 
@@ -1498,10 +1499,20 @@ are part of the stored intent; `if_unchanged(token)` checks their database.
 Scoped query builders use `QueryOptions`; prepared command delivery and typed
 transactions use `CommandOptions`, which cannot contain read constraints. Legacy
 low-level options remain available, with checked conversion to command options.
-Prepared command format 2 persists structural fingerprints of arguments, result
+Prepared command format 3 persists structural fingerprints of arguments, result
 and declared errors. `restore(op, bytes)` validates the complete current contract
-before delivery. A wire fingerprint is not a claim of identical business logic;
-older snapshots without fingerprints require explicit migration or reconciliation.
+before delivery and refuses earlier snapshot formats. Fingerprints describe the wire
+contract. Application code can change while its contract stays the same.
+
+Native typed arguments use their declared schemas when serializing large exact integers.
+A binary64 integer with an inexact shortest spelling is sent as the exact decimal
+integer when its argument schema is Int. Commands and typed transactions (format 3)
+keep the original JSON tokens across storage and retry. A device retains ambiguous
+source text for preview and cloud admission, including after a schema redeployment.
+The immutable intent compares object members independent of order and retains the
+sign of zero and the integer exactness at each numeric leaf. Native typed watches
+and subscriptions preserve finite binary64 values and both zero signs in full snapshots
+and JSON Patch replacements. Watch revisions, IDs and patch bases carry exact u64 values.
 
 `CommandOutbox` persists before submission through a pluggable `CommandStore`.
 Atomic insert and exact-generation CAS preserve the immutable original command.
@@ -1509,9 +1520,9 @@ Pending, Sending, Succeeded, Rejected, Unknown and Unresolved snapshots retain
 structured causes and results across restarts. Recovery never rekeys work;
 `retry_uncertain` explicitly redelivers the same command, while lost history or
 retention requires externally established evidence through `resolve`. Uncertainty
-survives a later refusal or cancellation. File storage uses OS locking, canonical
-checksums and synced append-only records, repairing incomplete final records and
-refusing complete corruption. The built-in backend replays per operation and
+survives a later refusal or cancellation. File journal format 2 uses OS locking and synced
+append-only records. It verifies SHA-256 over the exact record bytes, repairs
+incomplete final records and refuses complete corruption. The built-in backend replays per operation and
 limits entries to 16 MiB; application database backends can implement the same
 durable CAS contract. Notifications coalesce local snapshots; explicit refresh
 reads changes from other processes.
@@ -2105,6 +2116,8 @@ A synced replica is a device deployment running the engine core without the repl
 The replica holds one sync position: the cloud applied-log position consumed so far, shared across followed databases. Sync-down is ordered and gapless: the device requests effects after its position and applies them in order, advancing the position only after durable local application. Results, receipts and revision metadata ship with effects, so local reads observe the same committed revisions the cloud published at that position. Per-database positions are future work.
 
 When the device's position has been purged from cloud logs, sync-down sends a snapshot at a newer position instead of effects. Snapshot installation follows the same generation-fenced publication as replica snapshot installation: newer local state never loses to an older snapshot, and an install is journaled before it starts, so an interrupted install finishes before any further sync-down applies; an installed database's modules reload from its installed rows alone, so a module removed since the device last synced leaves its memory too. Each synced entry commits together with the advanced sync position in one local transaction, a module removal and a removed module's purge pages included, which the device applies exactly as members do (see [Removing modules and purging their data](#removing-modules-and-purging-their-data)); a batch must be strictly increasing, past the position and no newer than the server's reported position, or it is refused before anything applies.
+
+The sync batch's `version` and the database snapshot payload tag carry value format 7. Devices reject an incompatible batch before journaling a snapshot, applying entries or advancing the local position. The HTTP API and the outer snapshot-file framing remain version 1. Standalone engines, cluster members and restoration tools claim the same full storage contract on an empty file, `state22293-snapshot1-value7`. All three refuse populated unmarked files and files with a different state-machine, snapshot or value version. An older standalone executable that never checked local file markers must not be used to reopen a current device file.
 
 Every batch carries the serving member's history incarnation, since positions restart when a cluster is restored or re-bootstrapped. The replica records the incarnation it follows beside its position: it adopts the server's at position zero or with a snapshot install, in the same transaction, or from the replicated incarnation entry when it synced before the group had one. A batch from another incarnation is refused with `HistoryChanged` before anything applies; a batch from a server that has not established one yet applies nothing while the replica follows one.
 

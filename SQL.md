@@ -67,11 +67,10 @@ A numeric secondary-index component is eligible when its literal or the
 declared parameter type excludes zero. Flower stores signed zeros separately,
 and both can match SQL zero. Collection bounds alone cannot prove an exact match because redeployment
 can narrow a field's type while retaining rows written under the earlier schema.
-For primary keys, the default JSON decoder can read a stored fractional
-key as a nonzero integer. Numeric primary-key selectors (including numeric
-tuple components) therefore require another eligible equality. An equality
-to NULL still proves an empty selection. Decimal integer strings also lack
-an exact byte-equality proof.
+Write planning remains conservative for numeric primary keys and numeric tuple
+components. These selectors require another eligible equality. An equality to
+NULL still proves an empty selection. Decimal integer strings also lack an
+exact byte-equality proof.
 Each index name on the target collection must identify a single list of
 components. Additional predicates run on the policy-visible row, with the
 same NULL semantics as SELECT. A partial composite prefix alone, a collection scan, joins
@@ -94,12 +93,10 @@ and triggers do not add to the count. DELETE uses ordinary deletion and runs
 the collection’s retention hooks during settlement. Incoming references apply
 their declared restrict, cascade or set-null policy. SET NULL preserves the
 stored bytes of other fields, including indexed numeric fields. Composite
-field references use the exact stored tuple components. For key-prefix
-references under the legacy numeric decoder, several physical numbers can
-match the same parent. The reverse lookup seeks the byte prefix before the
-first numeric token and checks candidate keys with the outgoing reference
-rule. A leading numeric token can require inspecting the whole source key
-space. This lookup consumes invocation fuel. A deferred restrict failure
+field references use the exact stored tuple components. Key-prefix
+references compare whole canonical components, including the sign of a numeric
+zero. Reverse lookups seek the tuple prefix and the exact parent key. This
+lookup consumes invocation fuel. A deferred restrict failure
 rejects the mutation even if the statement has returned a count to Rust.
 The direct target ceiling counts the matched parents. When resolving a SQL
 deletion, probes of referencing children and the bytes retained for those
@@ -398,27 +395,51 @@ after redaction, and sorting/limiting stays in logical value order.
    keep the scan path because distinct strings such as `"07"` and `"7"` compare
    equal numerically. Each physical key yields at most one candidate. A staged
    replacement or deletion takes precedence over its committed row.
-2. A legacy secondary index qualifies only when **every** component has a
+2. A secondary index qualifies only when **every** component has a
    required equality, with string/enum, boolean or numeric logical types.
    Decimal and JSON components are excluded. NULL equality parameters yield an
    empty result. This coverage proof works for optional/nullable fields too:
    missing or null components cannot satisfy their required equality. A partial
    prefix is not sufficient, even if the trailing schema fields are required.
-   With the default JSON decoder, distinct stored primary keys can decode to
-   the same nonzero number. An indexed numeric primary-key read can then omit
-   a row a full scan would match. Write plans require the stricter proof above.
 3. Point lookups take priority. When several complete equality indexes qualify,
    the index name breaks ties deterministically, independently of catalog order.
    SQL considers indexes with at most 64 components. Otherwise it selects the
    explicit bounded scan, or rejects deployment for `require_index()`.
+
+An integer argument, assignment or projected result must be mathematically
+integral, exactly representable in its numeric wire type and within its own
+declared bounds. Validation uses the original JSON number in a typed method
+argument or key, including JSON supplied to `cargo flower call` and
+`cargo flower transaction`. SQL also checks the exact source token for an
+integer equality or assignment. A comparison can select an exactly represented
+integer outside the column's current bounds, which lets it find rows written
+before a schema narrowing. For example,
+`1.9999999999999999999` fails an integer contract even though binary64 rounds
+it to 2. `DecimalI64` and `DecimalU64` carry the complete 64-bit ranges as
+decimal strings. Numeric inputs to a `Number` or untyped JSON argument round
+once to finite binary64. A dynamic parameter supplied as a guest `Value` has
+already crossed that boundary. A JavaScript number likewise carries only its
+binary64 value. The browser SDK emits the exact integer held by that value
+when its magnitude exceeds the safe integer range.
+
+A typed number's canonical key round-trips to the same bits at every magnitude.
+SQL point lookup on a nonzero scalar uses one physical probe. The text
+`1.9999999999999996170` selects the binary64 value two representable steps
+below 2 in a Number collection. Indexed reads and scans apply the same visible
+predicate and logical ordering to that value.
 
 Flower stores numeric `-0` and `0` with different bytes. SQL treats them as
 equal and probes both forms in primary keys and equality indexes. With two zero
 components it probes four combinations. The probes share the same budgets and
 record dependencies even for empty buckets or missing keys. String foreign
 keys still take one probe per distinct parent. A schema change can leave older
-records in place. Equality lookups account for zeros inside stored JSON arrays
-and objects when the selector can match historical data. EXPLAIN uses the plan
+records in place. A historical key of a different type, including a tuple with
+a different component type, compares unequal to a numeric selector. If a
+predicate needs an ordering and its stored operands cannot be compared (for
+example, an old String key against a Number bound), the comparison yields
+UNKNOWN. A malformed historical decimal also yields UNKNOWN in a decimal
+comparison. Equality lookups account for zeros inside stored JSON arrays and
+objects when the selector can match historical data. EXPLAIN uses the plan
 ceilings if the parameter contract leaves the number of zeros unbounded. If
 the current field type is NULL and the parameter is decimal, the comparison
 uses the parameter's numeric semantics. Old values such as `"07"` and `"7"`
@@ -432,6 +453,49 @@ Exhaustion fails the evaluation. The engine keeps the planned access path.
 Newly deployed indexes are backfilled before
 the new plan activates. Removing an index rebinds/revalidates plans and fails
 deployment if it would leave a required indexed plan without a safe path.
+
+### Numeric key storage and measurement
+
+The guest passes a Number in its binary value representation. A record key stores
+its canonical JSON inside the existing length prefix. This keeps collection and
+index iteration order, cursor addresses and the ability to read an older key shape
+after a schema redeployment. The row value encoding stays unchanged.
+
+The table gives mean record bytes including database and collection framing,
+and median microseconds per point read or replacement on in-memory redb
+with median absolute deviation. The measurements compare the integrated base
+with the initial exactness fix
+(`c6893d533c0f`), before all string and null operands switched to direct binary
+transport. The final ABI also removes two JSON quote bytes from an unescaped
+string key such as the text and DecimalU64 cases below.
+The release benchmark ran on Apple M4 with
+Rust 1.99.1, with 64 keys per corpus, six alternating pairs of processes
+and nine timed samples per process. Each write commits 64 replacements.
+Both revisions read back the expected values on these corpora.
+
+| Corpus | Record bytes | Get before | Get after | Set before | Set after |
+|---|---:|---:|---:|---:|---:|
+| Small integer | 15.86 | 2.12 ± 0.02 | 1.83 ± 0.01 | 5.78 ± 0.26 | 4.36 ± 0.24 |
+| Large integer | 30.00 | 2.30 ± 0.03 | 1.90 ± 0.01 | 6.03 ± 0.47 | 4.61 ± 0.28 |
+| DecimalU64 | 36.00 | 2.41 ± 0.03 | 2.09 ± 0.02 | 6.02 ± 0.16 | 4.90 ± 0.25 |
+| Number | 28.86 | 2.41 ± 0.03 | 1.96 ± 0.02 | 6.07 ± 0.31 | 4.54 ± 0.30 |
+| (integer, Number) | 33.72 | 2.82 ± 0.04 | 2.30 ± 0.06 | 7.19 ± 0.51 | 5.62 ± 0.54 |
+| String | 25.00 | 4.29 ± 1.91 | 2.04 ± 0.07 | 6.71 ± 0.63 | 5.30 ± 0.85 |
+
+A schema-specific prototype used 8 bytes for a binary64, and a signed-magnitude
+varint for small integers. Including record framing, that gave 22 bytes for
+the Number corpus, 15.02 for small integers and 23.02 for the tuple. The
+generic binary ABI would take 23, 23 and 37 bytes respectively. Those
+encodings change the bytes and lengths used for range order, and the
+specialized tuple also needs its schema to decode.
+
+The benchmark is in `crates/flower-engine/tests/numeric_key_bench.rs`. Copy it
+to the integrated base (`c7dc779cfed2`) and run it in both checkouts. Add `FLOWER_BENCH_MEMORY=1`
+to measure in-memory redb. The default measures a durable file with warm pages.
+
+```sh
+cargo test --release --locked -p flower-engine --test numeric_key_bench -- --ignored --nocapture --test-threads=1
+```
 
 ## Logical types and order
 
@@ -455,7 +519,7 @@ logical comparisons, including for `_key` and deterministic ties:
   logical ascending order, independent of storage scan order.
   When distinct stored keys compare equal, their canonical JSON bytes break
   the remaining tie. Examples include numeric `-0` and `0`, tuples containing
-  them, and legacy decimal strings `"07"` and `"7"`.
+  them, and decimal strings `"07"` and `"7"` admitted by an earlier schema.
 - JSON objects and arrays permit equality where their contracts match, but have
   no SQL order. Ordered tuple keys must have ordered element types.
 
@@ -559,22 +623,21 @@ rebinds named plans at deployment.
 
 ## Compatibility and deployment
 
-Read plans use host operation 35 and scoped endpoints use operation 36. Bounded
-writes use operation `0x57`. The standalone write contract is `0x5706` and
-the standalone JOIN contract is 17. The combined build requires state-machine
-contract `0x5713` and Raft wire version 7. Peers must agree on their contract. To upgrade a store
-with a different contract, back it up and restore into a fresh directory.
+Read plans use host operation 35, scoped endpoints use operation 36 and bounded
+writes use operation `0x57`. All members require state machine `0x5715`, Raft
+wire 8 and value format 7. The engine requires correctly rounded binary64
+decoding in both standalone and workspace builds. Backups and recovery bases
+must identify format 7. Old stores and unmarked backups require their original
+build. Start a fresh store for this contract.
 
-The member and backup `value_format` identifies the JSON decoder that produced
-the numeric index keys. Format 4 uses the default decoder. Format 5 uses
-serde_json's `float_roundtrip` feature, which Cargo can enable through another
-dependency. Restore with a matching decoder, including for backups whose
-manifest predates the format marker. The snapshot layout is unchanged.
+Schema redeployment within this format keeps existing keys and rows. Physical
+identity depends on the typed value across deployments. A new write must
+satisfy the active key and value schemas.
 
 ## Next increments and acceptance conditions
 
 1. **Value-ordered indexes and native typed bounds.** Add opt-in index order;
-   preserve every existing legacy definition and ID. Define escaped variable
+   preserve existing index definitions and IDs. Define escaped variable
    components, exact decimal codecs, nullable coverage, tuple/key behavior,
    dependency comparisons and staged maintenance together. Require a new index
    name and bounded backfill. Specify member compatibility, snapshot transfer,

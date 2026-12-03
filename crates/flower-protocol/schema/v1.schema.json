@@ -332,7 +332,7 @@
       "type": "object",
       "properties": {
         "version": {
-          "const": 1
+          "const": 7
         },
         "since": {
           "type": "integer",

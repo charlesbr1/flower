@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs::{File, OpenOptions},
-    io::{BufRead, BufReader, Seek, SeekFrom, Write},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
 };
@@ -65,7 +65,7 @@ fn insert(
     record.validate()?;
     let id = record.request_id()?.to_owned();
     if let Some(previous) = records.get(&id) {
-        if previous.command != record.command {
+        if !super::same_command(&previous.command, &record.command)? {
             return Err(StoreError::message(
                 "command identity reused for different work",
             ));
@@ -91,7 +91,9 @@ fn compare_exchange(
     if previous.generation != expected {
         return Ok(false);
     }
-    if expected.checked_add(1) != Some(record.generation) || previous.command != record.command {
+    if expected.checked_add(1) != Some(record.generation)
+        || !super::same_command(&previous.command, &record.command)?
+    {
         return Err(StoreError::message(
             "CAS must increment generation and preserve the original command",
         ));
@@ -149,16 +151,15 @@ pub struct FileCommandStore {
 const MAX_ENTRY_BYTES: usize = 16 * 1024 * 1024;
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Entry {
+struct Entry<'a> {
+    #[serde(default)]
+    version: u8,
     checksum: String,
-    record: CommandRecord,
+    #[serde(borrow)]
+    record: &'a serde_json::value::RawValue,
 }
-fn checksum(record: &CommandRecord) -> Result<String, StoreError> {
-    let mut value = serde_json::to_value(record)?;
-    value.sort_all_objects();
-    Ok(flower_protocol::hex(&Sha256::digest(serde_json::to_vec(
-        &value,
-    )?)))
+fn checksum(record: &serde_json::value::RawValue) -> String {
+    flower_protocol::hex(&Sha256::digest(record.get().as_bytes()))
 }
 impl FileCommandStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
@@ -193,7 +194,10 @@ impl FileCommandStore {
             let mut reader = BufReader::new(&mut file);
             loop {
                 let mut bytes = Vec::new();
-                let count = reader.read_until(b'\n', &mut bytes)?;
+                let count = reader
+                    .by_ref()
+                    .take(MAX_ENTRY_BYTES as u64 + 1)
+                    .read_until(b'\n', &mut bytes)?;
                 if count == 0 {
                     break;
                 }
@@ -205,18 +209,22 @@ impl FileCommandStore {
                     break;
                 }
                 let entry: Entry = serde_json::from_slice(&bytes)?;
-                if checksum(&entry.record)? != entry.checksum {
+                if entry.version != 2 {
+                    return Err(StoreError::message("unsupported command journal format"));
+                }
+                if checksum(entry.record) != entry.checksum {
                     return Err(StoreError::message(
                         "journal checksum mismatch; refusing to discard a complete entry",
                     ));
                 }
-                let id = entry.record.request_id()?.to_owned();
+                let record: CommandRecord = serde_json::from_str(entry.record.get())?;
+                let id = record.request_id()?.to_owned();
                 if let Some(generation) = records.get(&id).map(|record| record.generation) {
-                    if !compare_exchange(&mut records, generation, entry.record)? {
+                    if !compare_exchange(&mut records, generation, record)? {
                         return Err(StoreError::message("invalid journal generation"));
                     }
                 } else {
-                    insert(&mut records, entry.record)?;
+                    insert(&mut records, record)?;
                 }
                 offset += count as u64;
             }
@@ -245,9 +253,11 @@ impl FileCommandStore {
     }
 }
 fn append(file: &mut File, record: CommandRecord) -> Result<(), StoreError> {
+    let record = serde_json::value::to_raw_value(&record)?;
     let entry = Entry {
-        checksum: checksum(&record)?,
-        record,
+        version: 2,
+        checksum: checksum(&record),
+        record: &record,
     };
     let mut bytes = serde_json::to_vec(&entry)?;
     bytes.push(b'\n');

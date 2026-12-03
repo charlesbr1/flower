@@ -188,14 +188,14 @@ fn contract_diff_flags_changes() {
     assert!(text.contains("! collection posts removed"));
 }
 
-/// Minimal valid Wasm importing `host_call` exactly once: deploys
+/// Minimal valid Wasm importing `host_call_v2` exactly once: deploys
 /// through the real wasmtime backend but cannot execute calls.
 const STUB_WASM: &[u8] = &[
     0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // magic + version
     0x01, 0x04, 0x01, 0x60, 0x00, 0x00, // one () -> () type
-    0x02, 0x11, 0x01, 0x03, 0x65, 0x6e, 0x76, // import "env".
-    0x09, 0x68, 0x6f, 0x73, 0x74, 0x5f, 0x63, 0x61, 0x6c, 0x6c, 0x00,
-    0x00, // "host_call", func 0
+    0x02, 0x14, 0x01, 0x03, 0x65, 0x6e, 0x76, // import "env".
+    0x0c, 0x68, 0x6f, 0x73, 0x74, 0x5f, 0x63, 0x61, 0x6c, 0x6c, 0x5f, 0x76, 0x32, 0x00,
+    0x00, // "host_call_v2", func 0
 ];
 
 fn cargo() -> String {
@@ -1074,6 +1074,97 @@ async fn timer_inspect_maintain() {
     assert!(!output.status.success());
 
     booted.child.kill().await.unwrap();
+}
+
+#[tokio::test]
+async fn call_checks_exact_json_numbers_from_the_cli() {
+    let _turn = SERVER_TEST.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let node = serve_node(&dir.path().join("node"), &[]).await;
+    let number_args = serde_json::json!({"type": "object", "fields": [
+        {"name":"whole","schema":{"type":"int","min":-2147483648_i64,"max":2147483647},"optional":false},
+        {"name":"number","schema":{"type":"number"},"optional":false}
+    ]});
+    let mut contract = manifest_v1();
+    let definitions = contract["definitions"].as_array_mut().unwrap();
+    definitions.push(serde_json::json!({"name":"numeric_echo","kind":"query","args":number_args}));
+    // A strict host contract for a declared mutation also exercises transaction steps.
+    definitions[0]["args"] = number_args;
+    let manifest = write(dir.path(), "numeric.json", &exposed(contract));
+    let wasm = dir.path().join("guest.wasm");
+    std::fs::write(&wasm, guest_wasm()).unwrap();
+    let run = |op: &str, flags: &[&str]| {
+        common::authenticated_command()
+            .args([op, "--endpoint", &node.endpoint])
+            .args(flags)
+            .output()
+            .unwrap()
+    };
+    let deployed = run(
+        "deploy",
+        &[
+            "--db",
+            "db",
+            "--module",
+            "app",
+            "--manifest",
+            &manifest,
+            "--wasm",
+            wasm.to_str().unwrap(),
+        ],
+    );
+    assert!(deployed.status.success(), "{deployed:?}");
+
+    let file = dir.path().join("numbers.json");
+    std::fs::write(&file, r#"{"whole":1.9999999999999999999,"number":-0}"#).unwrap();
+    let call = |method: &str, extra: &[&str]| {
+        let mut flags = vec!["--db", "db", "--module", "app", "--name", method];
+        flags.extend_from_slice(extra);
+        run("call", &flags)
+    };
+    for extra in [vec![], vec!["--contract", &manifest]] {
+        let mut flags = vec!["--args-file", file.to_str().unwrap()];
+        flags.extend(extra);
+        let invalid = call("numeric_echo", &flags);
+        assert!(!invalid.status.success(), "{invalid:?}");
+        assert!(
+            String::from_utf8_lossy(&invalid.stderr).contains("integer"),
+            "{invalid:?}"
+        );
+    }
+    for (number, expected) in [
+        ("-0", -0.0_f64),
+        (
+            "1.9999999999999996170",
+            f64::from_bits(2.0_f64.to_bits() - 2),
+        ),
+    ] {
+        let args = format!(r#"{{"whole":2,"number":{number}}}"#);
+        let result = call("numeric_echo", &["--contract", &manifest, "--args", &args]);
+        assert!(result.status.success(), "{result:?}");
+        let (whole, n): (i32, f64) = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!((whole, n.to_bits()), (2, expected.to_bits()));
+    }
+
+    let invalid = call(
+        "put",
+        &["--mutation", "--args-file", file.to_str().unwrap()],
+    );
+    assert!(!invalid.status.success(), "{invalid:?}");
+    assert!(
+        String::from_utf8_lossy(&invalid.stderr).contains("integer"),
+        "{invalid:?}"
+    );
+    let steps = format!(
+        r#"[{{"db":"db","module":"app","method":"put","args":{}}}]"#,
+        std::fs::read_to_string(file).unwrap()
+    );
+    let invalid = run("transaction", &["--steps", &steps]);
+    assert!(!invalid.status.success(), "{invalid:?}");
+    assert!(
+        String::from_utf8_lossy(&invalid.stderr).contains("integer"),
+        "{invalid:?}"
+    );
 }
 
 #[tokio::test]

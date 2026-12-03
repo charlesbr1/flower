@@ -254,7 +254,7 @@ async fn s3_large_objects_go_up_in_parts() {
                 "app",
                 "put",
                 &obj(vec![
-                    ("key", s(&k(&format!("big{index}")))),
+                    ("key", s(&format!("big{index}"))),
                     ("title", s(&noise(1 << 20, index))),
                 ]),
                 &MutationOptions::default(),
@@ -468,7 +468,7 @@ async fn s3_distributed_point_survives_source_loss_and_wrong_key() {
             b"db",
             "app",
             "put",
-            &obj(vec![("key", s(&k("after-base"))), ("title", s("keep"))]),
+            &obj(vec![("key", s("after-base")), ("title", s("keep"))]),
             &Default::default(),
         )
         .await

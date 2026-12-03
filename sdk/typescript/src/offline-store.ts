@@ -6,7 +6,6 @@ import {
   rememberErasure,
   seenErasureKey,
 } from "./offline-erasure.js";
-import { isLegacyNumericView, isLegacyOriginScope } from "./offline-key.js";
 import { decimalCounter } from "./protocol.js";
 import type { WatchSnapshot } from "./watch.js";
 
@@ -29,10 +28,9 @@ export class StaleView extends Error {
 
 const DB_NAME = "flower.offline-views";
 const LEASES = "leases";
-// This store holds compact revocation proofs. Migrated leases use compound
-// [scope, generation] keys. String keys track the latest erase and the last
-// erase whose writer could not publish a stamp in Web Storage.
-const GUARDS = "migratedGuards";
+// The latest erasure and the latest one whose Web Storage stamp failed.
+const GUARDS = "erasures";
+const VIEW_FORMAT = 5;
 const UNPUBLISHED_ERASURE = "unpublished";
 const LATEST_ERASURE = "latest";
 const VIEWS = "views";
@@ -42,7 +40,6 @@ const MAX_LEASES = 512;
 const TIMEOUT_MS = 5_000;
 
 let connection: Promise<IDBDatabase> | undefined;
-let openedCurrentSchema = false;
 
 // A pending caller captures its last observed durable fence before it waits
 // for a lock. A new caller may acknowledge a previously unseen erase and
@@ -68,40 +65,10 @@ function acknowledgeErasure(fence: string | undefined) {
   }
 }
 
-function discardAmbiguousViews(store: IDBObjectStore, witnesses: IDBObjectStore) {
-  // Examine only primary keys. Full snapshots may be several megabytes each.
-  const scan = store.openKeyCursor();
-  scan.onsuccess = () => {
-    const cursor = scan.result;
-    if (!cursor) return;
-    const key = cursor.primaryKey;
-    if (Array.isArray(key) && typeof key[0] === "string" && typeof key[1] === "string") {
-      const [scope, view] = key;
-      if (isLegacyOriginScope(scope)) {
-        store.delete(key);
-      } else if (isLegacyNumericView(view)) {
-        if (store.name === LEASES) {
-          const lease = store.get(key);
-          lease.onsuccess = () => {
-            const generation = lease.result?.generation;
-            if (typeof generation === "string" && generation) {
-              // v2 tabs can queue a scope denial after this upgrade. Retain
-              // only the generation, bounded by the old 512-lease limit.
-              witnesses.put(true, [scope, generation]);
-            }
-          };
-        }
-        store.delete(key);
-      }
-    }
-    cursor.continue();
-  };
-}
-
 function open(): Promise<IDBDatabase> {
   if (connection) return connection;
   const opening = new Promise<IDBDatabase>((resolve, reject) => {
-    const request = indexedDB.open(DB_NAME, 4);
+    const request = indexedDB.open(DB_NAME, VIEW_FORMAT);
     let abandoned = false;
     function fail(error: unknown) {
       abandoned = true;
@@ -119,20 +86,15 @@ function open(): Promise<IDBDatabase> {
         request.transaction?.abort();
         return;
       }
-      // v3 already has the required stores. A version boundary keeps old
-      // writers from stripping the birth order when updating lease metadata.
-      if (oldVersion === 3) return;
-      const db = request.result;
-      const witnesses = db.createObjectStore(GUARDS);
-      if (oldVersion === 0) {
-        // Both stores are keyed by [scope, view]. Only the views store holds payloads.
-        db.createObjectStore(LEASES);
-        db.createObjectStore(VIEWS).createIndex(CONFIRMATIONS, "confirmedAt");
-      } else if (request.transaction) {
-        // Upgrading directly from v1 must perform both scoped migrations.
-        discardAmbiguousViews(request.transaction.objectStore(LEASES), witnesses);
-        discardAmbiguousViews(request.transaction.objectStore(VIEWS), witnesses);
+      if (oldVersion !== 0) {
+        fail(new Error(`Unsupported offline view format ${oldVersion}, expected ${VIEW_FORMAT}`));
+        request.transaction?.abort();
+        return;
       }
+      const db = request.result;
+      db.createObjectStore(GUARDS);
+      db.createObjectStore(LEASES);
+      db.createObjectStore(VIEWS).createIndex(CONFIRMATIONS, "confirmedAt");
     };
     request.onsuccess = () => {
       clearTimeout(timer);
@@ -141,12 +103,10 @@ function open(): Promise<IDBDatabase> {
         db.close();
         return;
       }
-      openedCurrentSchema = true;
       function disconnect() {
         db.close();
         if (connection === opening) {
           connection = undefined;
-          openedCurrentSchema = false;
         }
       }
       db.onversionchange = disconnect;
@@ -176,7 +136,7 @@ async function transaction<T>(
   work: (tx: IDBTransaction) => Promise<T>,
 ): Promise<T> {
   const db = await open();
-  // Every transaction can check durable erasure guards, including migrated leases.
+  // Reads and writes check durable erasure guards in the same transaction.
   const tx = db.transaction([...stores, GUARDS], mode);
   let timer: ReturnType<typeof setTimeout> | undefined;
   const done = new Promise<void>((resolve, reject) => {
@@ -216,7 +176,7 @@ function address({ scope, key }: Address) {
 
 interface LeaseRecord {
   generation: string;
-  // Pre-v4 generations, and leases created before the first private erase, start at zero.
+  // Leases created before the first private erase start at zero.
   born?: { latest: bigint; unpublished: bigint };
   // A denied view with an unreadable journal keeps only a witness for an
   // already-queued, conditional scope erase. It cannot authorize reads/writes.
@@ -235,12 +195,7 @@ async function leaseRecord(tx: IDBTransaction, view: Address): Promise<LeaseReco
 async function targetsCurrent(tx: IDBTransaction, target: EraseTarget) {
   if (!target.guard) return true;
   const record = await leaseRecord(tx, { scope: target.scope, key: target.guard.key });
-  if (record?.generation === target.guard.generation) return true;
-  if (target.key !== undefined || !isLegacyNumericView(target.guard.key)) return false;
-  return (
-    (await result(tx.objectStore(GUARDS).getKey([target.scope, target.guard.generation]))) !==
-    undefined
-  );
+  return record?.generation === target.guard.generation;
 }
 
 // A scope can contain views from different admission epochs. A refusal
@@ -323,8 +278,6 @@ function erase(tx: IDBTransaction, { scope, key }: EraseTarget, selected?: IDBVa
     tx.objectStore(LEASES).delete(address);
     tx.objectStore(VIEWS).delete(address);
   }
-  // All migrated numeric witnesses predate v4 and every restricted erase.
-  if (key === undefined) tx.objectStore(GUARDS).delete(range);
 }
 
 // undefined skips the erase. "all" retains the fast indexed range deletion.
@@ -347,12 +300,7 @@ async function select(
   const selected = keys.filter((_, i) => coversGeneration(through, records[i]));
   // A payload without a generation cannot belong to a newer authorized view.
   selected.push(...views.filter((view) => !keys.some((key) => indexedDB.cmp(view, key) === 0)));
-  if (
-    selected.length ||
-    (target.key === undefined && (await result(tx.objectStore(GUARDS).getKey(range))) !== undefined)
-  )
-    return selected;
-  return undefined;
+  return selected.length ? selected : undefined;
 }
 
 async function replay(tx: IDBTransaction, pending: EraseTarget[], current: Erasures) {
@@ -463,7 +411,7 @@ async function invalidate(
     if (!stillCurrent()) return { removed: false, pending: [] };
     try {
       notify();
-      await rememberErasure(target, stillCurrent, openedCurrentSchema);
+      await rememberErasure(target, stillCurrent);
     } catch (journalError) {
       throw new AggregateError(
         [error, journalError],

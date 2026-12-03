@@ -38,11 +38,10 @@ Without the acknowledgement, a snapshot-only browser watch accepts older v1
 frames with optional ID and history and a terminal code/message refusal. Delta
 requests retain their strict frame checks, including on earlier delta peers.
 
-The Rust protocol crate enables `serde_json/float_roundtrip`. The native watch
-reader therefore decodes Flower’s canonical finite binary64 values bit for bit,
-including both signs of zero and the 309-digit rendering of the largest finite
-value. Cargo unifies this feature in the node build. The node’s existing
-compatibility fingerprint reports `value_format: 5` for this decoder.
+The native watch reader decodes application values from their original JSON
+tokens, including both signs of zero and the 309-digit rendering of the largest
+finite binary64 value. Frame IDs and revisions retain their full unsigned
+64-bit range. The node reports `value_format: 7` for the numeric key format.
 
 The same files are served from the documentation site's `assets/protocol/`:
 

@@ -4,7 +4,7 @@
 
 mod fixtures;
 
-use fixtures::{arr, hc, k, obj, s};
+use fixtures::{arr, hc, obj, s};
 
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -92,7 +92,7 @@ fn setup(test: &str, runs: Arc<Mutex<u32>>) -> (Engine, std::path::PathBuf) {
                         hc(
                             host,
                             HostOp::Set,
-                            vec![s(""), s("log"), s(&k(&key)), arg("value")],
+                            vec![s(""), s("log"), s(&key), arg("value")],
                         )?;
                         Ok(arg("value"))
                     }
@@ -101,7 +101,7 @@ fn setup(test: &str, runs: Arc<Mutex<u32>>) -> (Engine, std::path::PathBuf) {
                         let Value::String(key) = arg("key") else {
                             return Err(fail("BAD_KEY", "key must be a string"));
                         };
-                        hc(host, HostOp::Get, vec![s(""), s("log"), s(&k(&key))])
+                        hc(host, HostOp::Get, vec![s(""), s("log"), s(&key)])
                     }
                     _ => Err(fail("UNKNOWN_METHOD", name.to_string())),
                 }

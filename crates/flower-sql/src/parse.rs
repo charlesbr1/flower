@@ -13,9 +13,30 @@ pub(crate) enum Expr {
     Path(Vec<Part>),
     RightPath(Vec<Part>),
     Param(String),
-    Literal(Value),
+    Literal {
+        value: Value,
+        /// True if the source token denotes exactly this binary64 integer.
+        exact_integer: bool,
+    },
 }
 impl Expr {
+    pub(crate) fn literal(value: Value) -> Self {
+        Self::Literal {
+            value,
+            exact_integer: true,
+        }
+    }
+
+    pub(crate) fn exact_for(&self, schema: flower_sdk::schema::Schema) -> bool {
+        !matches!(
+            self,
+            Self::Literal {
+                value: Value::Number(_),
+                exact_integer: false
+            }
+        ) || !matches!(crate::inner(schema), flower_sdk::schema::Schema::Int { .. })
+    }
+
     pub fn reads_value(&self) -> bool {
         matches!(self, Self::Path(p) | Self::RightPath(p) if !matches!(p.first(), Some(Part::Field(name)) if name == "_key"))
     }
@@ -278,18 +299,18 @@ impl Parser {
             return Ok(Expr::Param(self.ident()?));
         }
         if self.word("NULL") {
-            return Ok(Expr::Literal(Value::Null));
+            return Ok(Expr::literal(Value::Null));
         }
         if self.word("TRUE") {
-            return Ok(Expr::Literal(Value::Bool(true)));
+            return Ok(Expr::literal(Value::Bool(true)));
         }
         if self.word("FALSE") {
-            return Ok(Expr::Literal(Value::Bool(false)));
+            return Ok(Expr::literal(Value::Bool(false)));
         }
-        match self.tokens.get(self.at).cloned() {
+        match self.tokens.get(self.at) {
             Some(Token::Text(text)) => {
                 self.at += 1;
-                return Ok(Expr::Literal(Value::String(text)));
+                return Ok(Expr::literal(Value::String(text.clone())));
             }
             Some(Token::Number(text)) => {
                 self.at += 1;
@@ -297,7 +318,10 @@ impl Parser {
                 if !n.is_finite() {
                     return Err(invalid("SQL numbers must be finite"));
                 }
-                return Ok(Expr::Literal(Value::Number(n)));
+                return Ok(Expr::Literal {
+                    value: Value::Number(n),
+                    exact_integer: flower_sdk::typed::exact_integer_token(text, n),
+                });
             }
             _ => {}
         }
@@ -601,7 +625,7 @@ impl Parser {
             }
             self.at += 1;
             let rhs = self.expr(None)?;
-            if !matches!(rhs, Expr::Param(_) | Expr::Literal(_)) {
+            if !matches!(rhs, Expr::Param(_) | Expr::Literal { .. }) {
                 return Err(invalid("SET requires a named parameter or a literal"));
             }
             assignments.push((name, rhs));

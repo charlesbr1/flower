@@ -3,7 +3,7 @@
 
 mod fixtures;
 
-use fixtures::{arr, hc, index, json_schema, k, obj, s, str_schema};
+use fixtures::{arr, hc, index, json_schema, obj, s, str_schema};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -169,7 +169,7 @@ fn app_handler() -> Handler {
                     set(
                         host,
                         "tasks",
-                        &k(&format!("f{row}")),
+                        &format!("f{row}"),
                         obj(vec![("title", title)]),
                     )?;
                 }
@@ -298,34 +298,46 @@ async fn files_written_under_another_contract_never_open() {
     let node = open("own").await.unwrap();
     node.initialize(BTreeSet::from([1])).await.unwrap();
     node.shutdown().await.unwrap();
+    drop(GroupStore::open(dir.path().join("own/group.redb")).unwrap());
     open("own").await.unwrap().shutdown().await.unwrap();
 
     for (name, file) in [("group", "group.redb"), ("raft", "raft.redb")] {
         let path = dir.path().join(name);
         std::fs::create_dir_all(&path).unwrap();
-        let other = "state0-snapshot0-value0";
-        let claimed = if file == "group.redb" {
-            GroupStore::create(path.join(file))
+        let other = "state22292-snapshot1-value6";
+        if file == "group.redb" {
+            let db = redb::Database::create(path.join(file)).unwrap();
+            let write = db.begin_write().unwrap();
+            let table = redb::TableDefinition::<&[u8], &[u8]>::new("store");
+            write
+                .open_table(table)
                 .unwrap()
-                .claim_contract(other)
-                .unwrap()
+                .insert(b"contract".as_slice(), other.as_bytes())
+                .unwrap();
+            write.commit().unwrap();
         } else {
             LogStore::open(&path.join(file))
                 .unwrap()
                 .claim_contract(other)
                 .unwrap()
-        };
-        claimed.unwrap();
+                .unwrap();
+        }
         refused(open(name).await.err().unwrap(), other);
     }
 
     let legacy = dir.path().join("legacy");
     std::fs::create_dir_all(&legacy).unwrap();
-    let store = GroupStore::create(legacy.join("group.redb")).unwrap();
-    let write = store.begin_write().unwrap();
-    write.set_meta_u64(b"db", b"revision", 1).unwrap();
+    // A pre-contract member wrote metadata but no file marker.
+    let db = redb::Database::create(legacy.join("group.redb")).unwrap();
+    let write = db.begin_write().unwrap();
+    let table = redb::TableDefinition::<&[u8], &[u8]>::new("meta");
+    write
+        .open_table(table)
+        .unwrap()
+        .insert(b"legacy".as_slice(), b"row".as_slice())
+        .unwrap();
     write.commit().unwrap();
-    drop(store);
+    drop(db);
     refused(
         open("legacy").await.err().unwrap(),
         "recorded no storage contract",
@@ -375,11 +387,11 @@ async fn wait_identity(node: &Node, db: &[u8], module: &str, identity: &[u8; 32]
 }
 
 fn put_args(key: &str, title: &str) -> Value {
-    obj(vec![("key", s(&k(key))), ("title", s(title))])
+    obj(vec![("key", s(key)), ("title", s(title))])
 }
 
 fn get_args(key: &str) -> Value {
-    obj(vec![("key", s(&k(key)))])
+    obj(vec![("key", s(key))])
 }
 
 #[tokio::test(flavor = "multi_thread")]

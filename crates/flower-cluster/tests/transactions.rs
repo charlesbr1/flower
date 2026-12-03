@@ -8,8 +8,6 @@ mod hosts;
 use std::time::{Duration, Instant};
 
 use counters::{key, obj, s, value};
-use flower_cluster::group::GroupId;
-use flower_cluster::node::NodeError;
 use flower_cluster::txn::{CallWire, PrepareRequest, StepWire};
 use flower_engine::engine::{CallOptions, MultiStep, MutationOptions};
 use flower_engine::txn::{
@@ -144,9 +142,90 @@ async fn a_transaction_across_groups_commits_everywhere_or_nowhere() {
 /// principal it asserts, though the coordinator's own hook admits it; one
 /// every hook admits commits everywhere.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_coordinator_receipt_checks_numeric_tokens_at_the_participant() {
+    use flower_sdk::schema::{Schema, v};
+    const ARGS: Schema = v::object(&[
+        v::field("key", v::string().build()),
+        v::field("amount", v::int().build()),
+    ]);
+
+    let hosts = two_groups().await;
+    // Only the east participant knows that its argument promises an integer.
+    let mut manifest = flower_protocol::json::to_json(&counters::manifest()).unwrap();
+    let incr = manifest["definitions"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|def| def["name"] == "incr")
+        .unwrap();
+    incr["args"] = flower_protocol::json::to_json(&ARGS.to_value().unwrap()).unwrap();
+    hosts
+        .deploy_with(
+            "b",
+            [8; 32],
+            &flower_protocol::json::from_json(&manifest).unwrap(),
+        )
+        .await;
+    let host = hosts.host(1);
+    let mut steps = [step("a", "incr"), step("b", "incr")];
+    steps[1].args = obj(vec![("key", s("k")), ("amount", Value::Number(2.0))]);
+    let keyed = MutationOptions {
+        idempotency_key: Some(b"integer-step".to_vec()),
+        ..MutationOptions::default()
+    };
+    let first = host.distributed_transaction(&steps, &keyed).await.unwrap();
+    assert_eq!(
+        value(&first.outcome),
+        Value::Array(vec![Value::Number(1.0); 2])
+    );
+
+    // The binary arguments are identical. The retry's original decimal was
+    // fractional. Verify it against b's schema before answering the receipt.
+    let mut ambiguous = keyed.clone();
+    ambiguous.call.numeric_inputs.insert(
+        b"b".to_vec(),
+        r#"{"key":"k","amount":1.999999999999999999}"#.into(),
+    );
+    let refused = host
+        .distributed_transaction(&steps, &ambiguous)
+        .await
+        .unwrap_err();
+    let failure = refused
+        .call_failure()
+        .expect("participant must return argument details");
+    assert_eq!(failure.code, "INVALID_ARGUMENT");
+    let details = failure.details.unwrap();
+    assert_eq!(
+        details.as_object().unwrap()["path"],
+        Value::Array(vec![s("amount")])
+    );
+    assert!(
+        host.distributed_transaction(&steps, &keyed)
+            .await
+            .unwrap()
+            .duplicate
+    );
+
+    // A fresh prepare with the same fractional argument aborts the whole
+    // transaction, including the first group's staged increment.
+    ambiguous.idempotency_key = None;
+    let fresh = host
+        .distributed_transaction(&steps, &ambiguous)
+        .await
+        .unwrap();
+    assert_eq!(failure_code(&fresh).as_deref(), Some(TXN_ABORTED));
+    assert_eq!(read(&hosts.owner("a").await, "a").await, 1.0);
+    assert_eq!(read(&hosts.owner("b").await, "b").await, 1.0);
+    drop(host);
+    hosts.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_participant_authenticates_the_caller_itself() {
     let hosts = two_groups().await;
-    let authorized = counters::manifest_authorized();
+    let mut authorized = flower_protocol::json::to_json(&counters::manifest_authorized()).unwrap();
+    authorized["http"] = serde_json::json!([{"alias": "change", "definition": "incr"}]);
+    let authorized = flower_protocol::json::from_json(&authorized).unwrap();
     for db in ["a", "b"] {
         hosts.deploy_with(db, [8; 32], &authorized).await;
     }
@@ -169,6 +248,7 @@ async fn every_participant_authenticates_the_caller_itself() {
     }
     let presenting = |token: &str, asserted: Option<&str>| MutationOptions {
         call: CallOptions {
+            external: true,
             credentials: Some(obj(vec![("token", s(token))])),
             principal: asserted.map(|subject| Principal::new(subject.into(), None, None).unwrap()),
             ..CallOptions::default()
@@ -176,7 +256,8 @@ async fn every_participant_authenticates_the_caller_itself() {
         ..MutationOptions::default()
     };
     let host = hosts.host(1);
-    let steps = [step("a", "incr"), step("b", "incr")];
+    let mut steps = [step("a", "change"), step("b", "change")];
+    steps[0].args = obj(vec![("key", s("k")), ("amount", Value::Number(2.0))]);
     for asserted in [None, Some("alice")] {
         let response = host
             .distributed_transaction(&steps, &presenting("mallory", asserted))
@@ -190,13 +271,38 @@ async fn every_participant_authenticates_the_caller_itself() {
     }
     assert_eq!(read(&hosts.owner("a").await, "a").await, 0.0);
     assert_eq!(read(&hosts.owner("b").await, "b").await, 0.0);
+    let mut allowed = presenting("alice", None);
+    allowed.idempotency_key = Some(b"retained".to_vec());
     let response = host
-        .distributed_transaction(&steps, &presenting("alice", None))
+        .distributed_transaction(&steps, &allowed)
         .await
         .unwrap();
     assert_eq!(
         value(&response.outcome),
         Value::Array(vec![Value::Number(1.0), Value::Number(1.0)])
+    );
+    let mut denied = presenting("mallory", None);
+    denied.idempotency_key = allowed.idempotency_key.clone();
+    for raw in [None, Some(r#"{"key":"k","amount":1.9999999999999999999}"#)] {
+        if let Some(raw) = raw {
+            denied.call.numeric_inputs.insert(b"a".to_vec(), raw.into());
+        }
+        let refusal = host
+            .distributed_transaction(&steps, &denied)
+            .await
+            .unwrap_err();
+        assert!(
+            refusal
+                .to_string()
+                .contains(flower_engine::auth::UNAUTHORIZED),
+            "{refusal}"
+        );
+    }
+    assert!(
+        host.distributed_transaction(&steps, &allowed)
+            .await
+            .unwrap()
+            .duplicate
     );
     drop(host);
     hosts.stop().await;
@@ -214,6 +320,7 @@ fn prepare_request(id: &str, db: &str, index: usize) -> PrepareRequest {
             steps: vec![index],
         }],
         steps: vec![StepWire {
+            check_integer_input: false,
             index,
             db: db.into(),
             module: "app".into(),
@@ -550,8 +657,6 @@ async fn a_prepare_at_a_stale_epoch_is_refused() {
     assert_eq!(refused.code, flower_engine::txn::TXN_PLACEMENT);
     // And nothing was locked.
     assert_eq!(incr(&east, "b").await.unwrap(), 1.0);
-    let _ = GroupId::root();
-    let _: Option<NodeError> = None;
     hosts.stop().await;
 }
 

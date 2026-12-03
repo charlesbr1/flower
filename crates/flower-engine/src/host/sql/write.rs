@@ -65,14 +65,6 @@ impl Host<'_> {
         self.session.push_savepoint();
         let outcome = (|| {
             let assignments = plan.assignments(params)?;
-            let preserve_wire = plan.operation() == WriteOperation::Update
-                && match def.value_schema {
-                    Schema::Object { fields } => fields.iter().any(|field| {
-                        can_contain_number(field.schema)
-                            && !assignments.iter().any(|(name, _)| *name == field.name)
-                    }),
-                    _ => false,
-                };
             let mut targets = Vec::new();
             // Select against one overlay, in canonical primary-key order.
             for (key, stored) in input.rows {
@@ -104,7 +96,7 @@ impl Host<'_> {
                 self.session.spend(FUEL_OP)?;
                 selector.limit_work(self.session.fuel_left());
                 let previous = parse_value(&target.stored)?;
-                let json = match plan.operation() {
+                let (json, next) = match plan.operation() {
                     WriteOperation::Update => {
                         // Indexed keys may predate the active schema. A decoded
                         // string already satisfies an unconstrained string key.
@@ -136,13 +128,10 @@ impl Host<'_> {
                         }
                         plan.validate_update_patterns(&target.parsed_key, &next)?;
                         Self::validate_record(def, &next)?;
-                        Some(encode_update(
-                            &next,
-                            &assignments,
-                            preserve_wire.then_some(&target.stored[..]),
-                            credit,
-                            &mut selector,
-                        )?)
+                        (
+                            Some(encode_update(&next, credit, &mut selector)?),
+                            Some(next),
+                        )
                     }
                     WriteOperation::Delete => {
                         selector.charge_delete(&previous)?;
@@ -162,19 +151,16 @@ impl Host<'_> {
                             )
                             .into());
                         }
-                        None
+                        (None, None)
                     }
                 };
                 if !def.indexes.is_empty() {
-                    // Derive index keys from stored JSON. Decoding it can
-                    // round a float differently from the value in the ABI.
-                    let indexed = json.as_deref().map(parse_value).transpose()?;
                     self.maintain_indexes_from(
                         &module,
                         def,
                         &target.key,
                         Some(&previous),
-                        indexed.as_ref(),
+                        next.as_ref(),
                         |image, fields| {
                             selector.charge_staged_bytes(target.key.len().saturating_add(128))?;
                             index_parts(image, fields, fields.len().min(8), |value| {
@@ -229,8 +215,6 @@ fn assigned_value(mut previous: Value, assignments: &[(&str, &Value)]) -> OpResu
 /// each fragment. Escaping a string or formatting a float can expand it.
 fn encode_update(
     next: &Value,
-    assignments: &[(&str, &Value)],
-    original: Option<&[u8]>,
     mut credit: usize,
     selector: &mut flower_sql::WriteSelector<'_>,
 ) -> OpResult<Vec<u8>> {
@@ -245,16 +229,12 @@ fn encode_update(
         append_json_fragment(&mut out, part, limit);
         Ok(())
     };
-    if let Some(stored) = original {
-        patch_wire_fields(stored, assignments.iter().copied(), &mut write)?;
-    } else {
-        next.write_canonical_json(&mut write).map_err(|failure| {
-            if failure.code == flower_sql::SQL_BUDGET {
-                failure
-            } else {
-                fail(codes::INVALID_VALUE, "value is not storable")
-            }
-        })?;
-    }
+    next.write_canonical_json(&mut write).map_err(|failure| {
+        if failure.code == flower_sql::SQL_BUDGET {
+            failure
+        } else {
+            fail(codes::INVALID_VALUE, "value is not storable")
+        }
+    })?;
     Ok(out)
 }

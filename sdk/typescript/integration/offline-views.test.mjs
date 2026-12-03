@@ -844,7 +844,7 @@ test(
           await headersErased.promise;
           if (delayed) await finished.promise;
           return (
-            !restrictReader && localStorage.getItem("flower.offline-pending-erasures.v1") !== null
+            !restrictReader && localStorage.getItem("flower.offline-pending-erasures.v2") !== null
           );
         },
         { scope: alice, queued, readBlocked, restrictReader, delayed },

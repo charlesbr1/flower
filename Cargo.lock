@@ -478,6 +478,7 @@ dependencies = [
  "flower-crypto",
  "flower-engine",
  "flower-openraft",
+ "flower-protocol",
  "flower-redb",
  "flower-sdk",
  "flower-server",

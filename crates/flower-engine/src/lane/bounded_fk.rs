@@ -192,16 +192,27 @@ pub(super) fn key_prefix(
     host: &Host<'_>,
     work: &mut Work,
     collection: u32,
-    prefix: &[u8],
-    deleted: &[u8],
+    parent: &[u8],
 ) -> OpResult<BTreeMap<Vec<u8>, bool>> {
+    // Budget the comma-delimited prefix and, for a scalar, its singleton
+    // tuple before either buffer is formed.
+    let tuple_len = parent.len().saturating_add(2);
+    work.charge(tuple_len)?;
+    if !parent.starts_with(b"[") {
+        work.charge(tuple_len)?;
+    }
+    let children = super::ChildKeys::new(parent);
+    let prefix = children.prefix.as_slice();
     let db = &host.session.db;
     let base = record_prefix(db, collection)?;
     let end = prefix_end(&base);
     let mut found = BTreeMap::new();
     let mut len = prefix.len();
+    let frame_len = base.len() + 4;
     loop {
-        work.charge(1)?;
+        // Both interval ends contain the whole prefix in this length class.
+        // Recording a miss can also retain an interval of this size.
+        work.charge(frame_len.saturating_add(prefix.len()).saturating_mul(2))?;
         let start = record_key_class(db, collection, len, prefix)?;
         host.read.visit_fk_keys(
             SnapshotTable::Records,
@@ -217,8 +228,8 @@ pub(super) fn key_prefix(
         let Some(next) = len.checked_add(1) else {
             break;
         };
+        work.charge(frame_len)?;
         let next = record_key_class(db, collection, next, b"")?;
-        work.charge(1)?;
         let Some(next) =
             host.read
                 .next_fk_record_length(base.len(), &next, end.as_deref(), work.limit())?
@@ -227,20 +238,8 @@ pub(super) fn key_prefix(
         };
         len = next;
     }
-    let exact = encode_record_key(db, collection, deleted)?;
-    let mut upper = exact.clone();
-    upper.push(0);
-    host.read.visit_fk_keys(
-        SnapshotTable::Records,
-        &exact,
-        Some(&upper),
-        work.limit(),
-        |_| {
-            work.charge(deleted.len().saturating_add(128))?;
-            found.insert(deleted.to_vec(), true);
-            Ok(false)
-        },
-    )?;
+    // The staged range owns its lower bound even when it yields no rows.
+    work.charge(prefix.len())?;
     for (key, present) in host
         .session
         .staged
@@ -249,9 +248,34 @@ pub(super) fn key_prefix(
         work.charge(key.len().saturating_add(128))?;
         found.insert(key.clone(), present);
     }
-    if let Some(value) = host.session.staged.staged_record_view(collection, deleted) {
-        work.charge(deleted.len().saturating_add(128))?;
-        found.insert(deleted.to_vec(), value.is_some());
+    for key in children.exact() {
+        work.charge(key.len().saturating_add(1))?;
+        if let Some(value) = host.session.staged.staged_record_view(collection, key) {
+            work.charge(key.len().saturating_add(128))?;
+            found.insert(key.to_vec(), value.is_some());
+            continue;
+        }
+        work.charge(
+            frame_len
+                .saturating_add(key.len())
+                .saturating_mul(2)
+                .saturating_add(1),
+        )?;
+        let exact = encode_record_key(db, collection, key)?;
+        let mut upper = Vec::with_capacity(exact.len() + 1);
+        upper.extend_from_slice(&exact);
+        upper.push(0);
+        host.read.visit_fk_keys(
+            SnapshotTable::Records,
+            &exact,
+            Some(&upper),
+            work.limit(),
+            |_| {
+                work.charge(key.len().saturating_add(128))?;
+                found.insert(key.to_vec(), true);
+                Ok(false)
+            },
+        )?;
     }
     Ok(found)
 }

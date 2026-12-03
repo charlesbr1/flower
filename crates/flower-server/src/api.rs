@@ -1409,8 +1409,8 @@ type WatchRequest = flower_protocol::request::WatchRequest;
 /// Stream query snapshots as server-sent events: one `snapshot`
 /// immediately, then one per change to the result, plus keepalive
 /// comments. The body is a query's (`{db, module, name, args,
-/// credentials?, principal?}`) plus `deltas`. Every value carries an
-/// `id`; with `deltas: true` a change may arrive as a `patch` event
+/// credentials?, principal?}`) plus an optional `deltas` boolean. Every value
+/// carries an `id`. When enabled a change may arrive as a `patch` event
 /// instead, an RFC 6902 patch to the value whose `id` it names as
 /// `base`. A failed refresh sends one `error` event (`{code, message,
 /// details?}`, the details of a call's own failure as a query answers
@@ -1420,12 +1420,11 @@ async fn post_watch(
     State(state): State<AppState>,
     headers: HeaderMap,
     TimedJson(body): TimedJson<WatchRequest>,
-) -> Result<Sse<impl futures_util::Stream<Item = Result<Event, std::convert::Infallible>>>, ApiError>
-{
+) -> Result<Response, ApiError> {
     let args = args_from_json(&body.call.args)?.unwrap_or(Value::Null);
     let options = body.call.call_options(&state.trust(&headers))?;
     let call = &body.call;
-    let (initial, rx) = state
+    let opened = state
         .hub
         .subscribe_with(
             call.db.as_bytes(),
@@ -1435,20 +1434,37 @@ async fn post_watch(
             &options,
             body.deltas,
         )
-        .await
-        .map_err(ApiError::node)?;
-    let history = state
-        .node
-        .read_token(call.db.as_bytes(), initial.revision, 0)
-        .await
-        .map_err(ApiError::node)?
-        .map(|token| flower_protocol::WatchHistory {
-            group: token.group,
-            incarnation: token.incarnation,
-        });
+        .await;
+    let (initial, rx) = match opened {
+        Ok(stream) => stream,
+        Err(ref error @ NodeError::Call { ref code, .. })
+            if crate::groups::placement_status(code).is_none() =>
+        {
+            use crate::watch::error::{EncodedProblem, HTTP_LIMIT, body};
+            let HubMessage::Error {
+                status,
+                code,
+                message,
+                details,
+            } = HubMessage::from_error_bounded(error, HTTP_LIMIT)
+            else {
+                unreachable!()
+            };
+            let json = body(status, &code, &message, details.as_deref(), HTTP_LIMIT);
+            let mut response = (
+                StatusCode::from_u16(status).expect("valid watch status"),
+                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                json,
+            )
+                .into_response();
+            response.extensions_mut().insert(EncodedProblem);
+            return Ok(response);
+        }
+        Err(error) => return Err(ApiError::node(error)),
+    };
+    let group = state.node.group().to_string();
     let first = tokio_stream::once(Ok::<_, std::convert::Infallible>(snapshot_event(
-        &initial,
-        history.as_ref(),
+        &initial, &group,
     )));
     // Counted as a live watch from its first snapshot until the stream
     // drops, however it ends.
@@ -1456,61 +1472,78 @@ async fn post_watch(
         .activity
         .watch(&call.db, &call.module, &call.name, initial.revision);
     let rest = tokio_stream::wrappers::ReceiverStream::new(rx).map(move |message| {
-        if let HubMessage::Snapshot(event) = &message {
-            watched.update(event.revision);
+        match &message {
+            HubMessage::Snapshot(event) => watched.update(event.revision),
+            HubMessage::Delta(delta) => watched.update(delta.revision),
+            HubMessage::Error { .. } => {}
         }
-        hub_event(message, history.as_ref())
+        hub_event(message, &group)
     });
-    Ok(Sse::new(first.chain(rest)).keep_alive(
-        KeepAlive::new()
-            .interval(Duration::from_secs(15))
-            .text("watching"),
-    ))
+    Ok(Sse::new(first.chain(rest))
+        .keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(15))
+                .text("watching"),
+        )
+        .into_response())
+}
+
+/// Write directly into axum's SSE buffer, without an intermediate copy of
+/// the complete value or patch for each subscriber.
+fn value_event(kind: &str, data: std::fmt::Arguments<'_>) -> Event {
+    use std::fmt::Write as _;
+
+    let mut writer = Event::default().event(kind).into_data_writer();
+    writer.write_fmt(data).expect("SSE buffer is infallible");
+    writer.into_event()
 }
 
 /// Render a hub event as a snapshot SSE event.
-fn snapshot_event(
-    event: &crate::watch::HubEvent,
-    history: Option<&flower_protocol::WatchHistory>,
-) -> Event {
-    let data = format!(
-        "{{\"revision\":{},\"id\":{},\"history\":{},\"value\":{}}}",
-        event.revision,
-        event.id,
-        serde_json::to_string(&history).expect("history serializes"),
-        String::from_utf8_lossy(&event.value)
-    );
-    Event::default().event("snapshot").data(data)
+fn snapshot_event(event: &crate::watch::HubEvent, group: &str) -> Event {
+    let history = (event.incarnation != 0).then(|| flower_protocol::WatchHistory {
+        group: group.to_owned(),
+        incarnation: flower_protocol::Incarnation(event.incarnation),
+    });
+    value_event(
+        "snapshot",
+        format_args!(
+            "{{\"revision\":{},\"id\":{},\"history\":{},\"value\":{}}}",
+            event.revision,
+            event.id,
+            serde_json::to_string(&history).expect("history serializes"),
+            String::from_utf8_lossy(&event.value)
+        ),
+    )
 }
 
 /// Map a hub message into an infallible SSE result.
-fn hub_event(
+pub(super) fn hub_event(
     message: HubMessage,
-    history: Option<&flower_protocol::WatchHistory>,
+    group: &str,
 ) -> Result<Event, std::convert::Infallible> {
     Ok(match message {
-        HubMessage::Snapshot(event) => snapshot_event(&event, history),
-        HubMessage::Delta(delta) => Event::default().event("patch").data(format!(
-            "{{\"revision\":{},\"id\":{},\"base\":{},\"patch\":{}}}",
-            delta.revision, delta.id, delta.base, delta.patch
-        )),
+        HubMessage::Snapshot(event) => snapshot_event(&event, group),
+        HubMessage::Delta(delta) => value_event(
+            "patch",
+            format_args!(
+                "{{\"revision\":{},\"id\":{},\"base\":{},\"patch\":{}}}",
+                delta.revision, delta.id, delta.base, delta.patch
+            ),
+        ),
         HubMessage::Error {
             status,
             code,
             message,
             details,
         } => {
-            let mut body = serde_json::json!({"ok": false, "code": code, "message": message});
-            if let Some(details) = details.and_then(|json| serde_json::from_str(&json).ok()) {
-                body["details"] = details;
-            }
-            let problem = flower_protocol::Problem::from_body(
+            let json = crate::watch::error::body(
                 status,
-                &serde_json::to_vec(&body).expect("error serializes"),
-                None,
+                &code,
+                &message,
+                details.as_deref(),
+                crate::watch::error::SSE_LIMIT,
             );
-            body["problem"] = serde_json::to_value(problem).expect("problem serializes");
-            Event::default().event("error").data(body.to_string())
+            Event::default().event("error").data(json)
         }
     })
 }
@@ -2325,7 +2358,7 @@ mod tests {
                 message: "task is locked".into(),
                 details: Some(r#"{"owner":"ada"}"#.into()),
             },
-            None,
+            "root",
         );
         let response = Sse::new(tokio_stream::once(event)).into_response();
         let bytes = axum::body::to_bytes(response.into_body(), 16 * 1024)

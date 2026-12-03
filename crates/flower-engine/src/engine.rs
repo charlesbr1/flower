@@ -1447,6 +1447,13 @@ impl ReadView {
             .map_err(Failure::from)
     }
 
+    /// The database's history incarnation on this same snapshot, zero until established.
+    pub fn incarnation(&self, db: &[u8]) -> HostResult<u64> {
+        self.read
+            .meta_u64(db, meta::HISTORY_INCARNATION)
+            .map_err(Failure::from)
+    }
+
     /// The declared read consistency of the query a call names, in the
     /// catalog this view captured (see [`EngineReader::call_consistency`]).
     pub fn call_consistency(

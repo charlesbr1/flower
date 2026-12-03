@@ -53,6 +53,7 @@ pub struct MutationRequest {
 pub struct WatchRequest {
     #[serde(flatten)]
     pub call: QueryRequest,
+    /// Accept patches against the last delivered frame on this connection.
     #[serde(default)]
     pub deltas: bool,
 }

@@ -56,3 +56,28 @@ fn discovery_and_typed_capabilities_share_the_advertised_vocabulary() {
         );
     }
 }
+
+#[test]
+fn watches_default_to_snapshots_and_use_one_delta_flag() {
+    let call = request::QueryRequest::new("db", "app", "list", Value::Null);
+    let bare = serde_json::to_value(&call).unwrap();
+    assert!(
+        !serde_json::from_value::<request::WatchRequest>(bare)
+            .unwrap()
+            .deltas
+    );
+    for deltas in [false, true] {
+        let wire = serde_json::to_value(request::WatchRequest {
+            call: call.clone(),
+            deltas,
+        })
+        .unwrap();
+        assert_eq!(wire["deltas"], deltas);
+        assert_eq!(
+            serde_json::from_value::<request::WatchRequest>(wire)
+                .unwrap()
+                .deltas,
+            deltas
+        );
+    }
+}

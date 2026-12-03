@@ -375,20 +375,22 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
     request: ReturnType<typeof body>,
     options: WatchOptions<T, E>,
     onAccessRefused?: () => void,
+    source: AbortSignal | null = options.signal ?? null,
   ) {
     // An offline watch can spend time opening local storage before dispatch.
     // Revalidate its captured credentials on that first request as well.
     let checkCredentials = onAccessRefused !== undefined;
     return startWatch(
-      (signal) => {
+      (signal, deltas) => {
         if (checkCredentials) currentCredentials();
         checkCredentials = true;
         signal.throwIfAborted();
-        return post("watch", request.payload, signal);
+        return post("watch", `${request.payload.slice(0, -1)},"deltas":${deltas}}`, signal);
       },
       request.owner,
       options,
       onAccessRefused,
+      source,
     );
   }
 
@@ -402,12 +404,13 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
       const owner = identity.signal;
       const signal = options.signal;
       if (signal?.aborted || owner.aborted) return { latest: undefined, cancel() {} };
-      const request = body(name, args, { deltas: false });
-      return watchPayload<Q[K]["result"], Q[K]["errors"]>(request, {
-        ...(signal && { signal }),
-        onSnapshot: (snapshot) => options.onSnapshot(snapshot),
-        onError: (error, reconnecting) => options.onError?.(error, reconnecting),
-      });
+      const request = body(name, args);
+      return watchPayload<Q[K]["result"], Q[K]["errors"]>(
+        request,
+        options,
+        undefined,
+        signal ?? null,
+      );
     },
     watchOffline<K extends Alias<Q>>(
       name: K,
@@ -417,16 +420,18 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
       const owner = identity.signal;
       const signal = options.signal;
       if (signal?.aborted) return { latest: undefined, cancel() {} };
+      const deltas = options.deltas === true;
       const scope = scopeKey(endpoint, db, module, options.scope);
       // A scope accessor can sign out or close the view while supplying its address.
       if (owner.aborted || signal?.aborted) return { latest: undefined, cancel() {} };
-      const request = body(name, args, { deltas: false });
+      const request = body(name, args);
       const key = viewKey(options.version, name, request.payload);
       return startOfflineWatch<Q[K]["result"], Q[K]["errors"]>(
         scope,
         key,
         request.owner,
-        (observer, onAccessRefused) => watchPayload(request, observer, onAccessRefused),
+        (observer, onAccessRefused) =>
+          watchPayload(request, { ...observer, deltas }, onAccessRefused),
         options,
         signal,
       );

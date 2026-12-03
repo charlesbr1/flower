@@ -427,6 +427,8 @@
       },
       "required": [
         "revision",
+        "id",
+        "history",
         "value"
       ]
     },
@@ -451,8 +453,55 @@
         "patch": {
           "type": "array",
           "items": {
-            "type": "object"
-          }
+            "type": "object",
+            "required": [
+              "op",
+              "path"
+            ],
+            "properties": {
+              "op": {
+                "enum": [
+                  "add",
+                  "remove",
+                  "replace"
+                ]
+              },
+              "path": {
+                "type": "string",
+                "anyOf": [
+                  {
+                    "const": ""
+                  },
+                  {
+                    "pattern": "^/"
+                  }
+                ],
+                "not": {
+                  "pattern": "~(?![01])"
+                }
+              }
+            },
+            "if": {
+              "properties": {
+                "op": {
+                  "const": "remove"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "path": {
+                  "minLength": 1
+                }
+              }
+            },
+            "else": {
+              "required": [
+                "value"
+              ]
+            }
+          },
+          "maxItems": 256
         }
       },
       "required": [
@@ -480,8 +529,10 @@
         }
       },
       "required": [
+        "ok",
         "code",
-        "message"
+        "message",
+        "problem"
       ]
     },
     "CommandContract": {
@@ -673,10 +724,11 @@
           "type": "object",
           "properties": {
             "deltas": {
-              "type": "boolean"
+              "type": "boolean",
+              "default": false,
+              "description": "Allow a patch against the last delivered frame on this connection."
             }
-          },
-          "required": []
+          }
         }
       ]
     },

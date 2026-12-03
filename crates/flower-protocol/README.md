@@ -25,6 +25,17 @@ these cases through the shared DTO validators. They include explicit null versus
 missing request fields, typed request parameters, mutation ordering metadata, maximum-width counters, unknown
 versions, malformed histories and empty sync batches.
 
+The optional boolean `deltas` defaults to false. With `deltas: true`, the server may
+send `add`, `remove` and `replace` operations against the last delivered frame.
+Each full snapshot carries `revision`, `id`, `history` and `value`. An uninitialized
+database has a null history. Patches inherit history from their snapshot.
+
+The Rust protocol crate enables `serde_json/float_roundtrip`. The native watch
+reader therefore decodes Flower’s canonical finite binary64 values bit for bit,
+including both signs of zero and the 309-digit rendering of the largest finite
+value. Cargo unifies this feature in the node build. The node’s existing
+compatibility fingerprint reports `value_format: 5` for this decoder.
+
 The same files are served from the documentation site's `assets/protocol/`:
 
 ```text

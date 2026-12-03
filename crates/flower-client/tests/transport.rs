@@ -93,8 +93,9 @@ async fn handle(
     });
     let _ = request.into_body().collect().await;
     if path == "/v1/watch" {
-        let first =
-            format!("event: snapshot\ndata: {{\"revision\":1,\"value\":\"{version:?}\"}}\n\n");
+        let first = format!(
+            "event: snapshot\ndata: {{\"revision\":1,\"id\":1,\"history\":null,\"value\":\"{version:?}\"}}\n\n"
+        );
         let stream = futures_util::stream::once(async move {
             Ok::<_, Infallible>(Frame::data(Bytes::from(first)))
         })

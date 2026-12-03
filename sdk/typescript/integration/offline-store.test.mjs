@@ -85,7 +85,7 @@ test(
       for (let i = 0; i < 65; i++) {
         const lease = await offlineStore.claim("karim", String(i));
         await offlineStore.save(lease, {
-          snapshot: { value: i, revision: BigInt(i), reset: true },
+          snapshot: { id: 1n, history: null, value: i, revision: BigInt(i), reset: true },
           confirmedAt: i,
         });
         created.push(lease);
@@ -110,7 +110,7 @@ test(
       const oldest = await offlineStore.read(held);
       // The newly written key sorts first among confirmations tied at 1.
       await offlineStore.save(held, {
-        snapshot: { value: "returned", revision: 1n, reset: true },
+        snapshot: { id: 1n, history: null, value: "returned", revision: 1n, reset: true },
         confirmedAt: 1,
       });
       return {
@@ -147,10 +147,9 @@ test(
               snapshot: {
                 value: revision.toString(),
                 revision,
+                id: revision,
                 reset,
-                ...(incarnation === undefined
-                  ? {}
-                  : { history: incarnation && { group: "group", incarnation } }),
+                history: incarnation === null ? null : { group: "group", incarnation },
               },
               confirmedAt: Date.now(),
             },
@@ -172,13 +171,12 @@ test(
     // ordinary frame from the retired history cannot restore its rows.
     assert.deepEqual(await save(a, high, "7", false), [false, 1n]);
     assert.deepEqual(await save(b, 0n, "9", false, true), [true, 0n]);
-    // Older servers omit history or send null. A delayed ordinary frame
-    // cannot cross a reset between identified and unidentified subscriptions.
-    assert.deepEqual(await save(a, high, undefined, false), [false, 0n]);
+    // An uninitialized database carries a null history. Its updates cannot
+    // overwrite a confirmation from an initialized database.
     assert.deepEqual(await save(a, high, null, false), [false, 0n]);
     assert.deepEqual(await save(a, 2n, null, true), [true, 2n]);
     assert.deepEqual(await save(b, 3n, "9", false), [false, 2n]);
-    assert.deepEqual(await save(a, 1n, undefined, false), [true, 1n]);
+    assert.deepEqual(await save(a, 1n, null, false), [true, 1n]);
     assert.deepEqual(await save(b, 3n, "9", false, true), [true, 3n]);
 
     const validation = await b.evaluate(async (lease) => {
@@ -194,6 +192,7 @@ test(
           snapshot: {
             value: null,
             revision: 0n,
+            id: 1n,
             reset: true,
             history: { group: "g", incarnation: "1" },
           },
@@ -214,6 +213,11 @@ test(
           { ...good, snapshot: { ...good.snapshot, history: { group: "", incarnation: "1" } } },
           { ...good, snapshot: { ...good.snapshot, history: { group: "g", incarnation: "01" } } },
         ];
+        for (const key of ["id", "history"]) {
+          const snapshot = { ...good.snapshot };
+          delete snapshot[key];
+          invalid.push({ ...good, snapshot });
+        }
         for (const entry of invalid) {
           if ((await replace(entry)) !== undefined) return false;
         }
@@ -304,7 +308,7 @@ test(
       const otherAccount = await store.claim("b", "route-v1");
       for (const lease of [alice, sibling, otherAccount]) {
         await store.save(lease, {
-          snapshot: { value: "previous", revision: 1n, reset: true },
+          snapshot: { id: 1n, history: null, value: "previous", revision: 1n, reset: true },
           confirmedAt: 12,
         });
       }
@@ -343,7 +347,7 @@ test(
         blockedRead: await stale(() => store.read(alice)),
         blockedWrite: await stale(() =>
           store.save(alice, {
-            snapshot: { value: "late", revision: 2n, reset: false },
+            snapshot: { id: 1n, history: null, value: "late", revision: 2n, reset: false },
             confirmedAt: 13,
           }),
         ),
@@ -431,7 +435,7 @@ test(
       const { offlineStore: store, StaleView } = await import("/sdk/offline-store.js");
       const lease = await store.claim("a", "route");
       const entry = (value) => ({
-        snapshot: { value, revision: 1n, reset: true },
+        snapshot: { id: 1n, history: null, value, revision: 1n, reset: true },
         confirmedAt: 12,
       });
       await store.save(lease, entry("previous"));
@@ -531,6 +535,7 @@ test(
           snapshot: {
             value: key,
             revision,
+            id: revision,
             reset: true,
             history: { group: "r", incarnation: "1" },
           },
@@ -637,7 +642,7 @@ test(
       await invalidateOfflineScope("x");
       const lease = await store.claim("x", "route");
       await store.save(lease, {
-        snapshot: { value: "new session", revision: 2n, reset: true },
+        snapshot: { id: 1n, history: null, value: "new session", revision: 2n, reset: true },
         confirmedAt: 12,
       });
       return lease;
@@ -671,7 +676,7 @@ test("a failed logout can replace a full journal of narrower denials", async (t)
     const other = await store.claim("b", "unaffected");
     for (const lease of [sibling, other]) {
       await store.save(lease, {
-        snapshot: { value: "private", revision: 1n, reset: true },
+        snapshot: { id: 1n, history: null, value: "private", revision: 1n, reset: true },
         confirmedAt: 12,
       });
     }
@@ -759,7 +764,7 @@ test(
       const ambiguousNumber = lease("/a", JSON.stringify(["v", "tasks", { id: 42 }]));
       const saved = (value) => ({
         confirmedAt: 12,
-        snapshot: { revision: 1n, reset: true, value },
+        snapshot: { id: 1n, history: null, revision: 1n, reset: true, value },
       });
       function request(req) {
         return new Promise((resolve, reject) => {
@@ -936,7 +941,13 @@ test(
         views.createIndex("confirmations", "confirmedAt");
         views.put(
           {
-            snapshot: { value: "previously confirmed", revision: 9n, reset: true },
+            snapshot: {
+              id: 1n,
+              history: null,
+              value: "previously confirmed",
+              revision: 9n,
+              reset: true,
+            },
             confirmedAt: 12,
           },
           [scope, key],
@@ -982,7 +993,13 @@ test(
     assert.deepEqual(result, {
       cached: {
         kind: "cached",
-        snapshot: { value: "previously confirmed", revision: 9n, reset: true },
+        snapshot: {
+          id: 1n,
+          history: null,
+          value: "previously confirmed",
+          revision: 9n,
+          reset: true,
+        },
         confirmedAt: 12,
       },
       erased: true,
@@ -1020,7 +1037,7 @@ test("numeric migration frees v2 leases and fences late scope denials by generat
     const tx = db.transaction(["views", "leases"], "readwrite");
     const numeric = (id) => JSON.stringify(["1", "task", { id }]);
     const entry = {
-      snapshot: { value: "private", reset: true, revision: 1n },
+      snapshot: { id: 1n, history: null, value: "private", reset: true, revision: 1n },
       confirmedAt: 12,
     };
     for (let i = 0; i < 510; i++) {
@@ -1104,7 +1121,13 @@ test(
       const other = await store.claim("b", "route");
       const entry = {
         confirmedAt: 12,
-        snapshot: { value: "previously authorized", revision: 1n, reset: true },
+        snapshot: {
+          id: 1n,
+          history: null,
+          value: "previously authorized",
+          revision: 1n,
+          reset: true,
+        },
       };
       for (const lease of [denied, sibling, other]) await store.save(lease, entry);
       const original = IDBDatabase.prototype.transaction;
@@ -1265,7 +1288,13 @@ test(
       const lease = await offlineStore.claim("Alice", "routes");
       await offlineStore.save(lease, {
         confirmedAt: 1,
-        snapshot: { value: "private cached route", revision: 1n, reset: true },
+        snapshot: {
+          id: 1n,
+          history: null,
+          value: "private cached route",
+          revision: 1n,
+          reset: true,
+        },
       });
       const journal = "flower.offline-pending-erasures.v1";
       const unknown = JSON.stringify([{ scope: "Alice", id: "1", guard: { key: "routes" } }]);
@@ -1293,7 +1322,13 @@ test(
         },
       );
       await initial.promise;
-      stream.onSnapshot({ value: "fresh online route", revision: 2n, reset: true });
+      stream.onSnapshot({
+        id: 1n,
+        history: null,
+        value: "fresh online route",
+        revision: 2n,
+        reset: true,
+      });
       await confirmed.promise;
       watch.cancel();
       return { states, preserved: localStorage.getItem(journal) === unknown };

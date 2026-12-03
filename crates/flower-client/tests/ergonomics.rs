@@ -212,8 +212,8 @@ async fn causal_queries_require_an_acknowledged_token_and_preserve_it() {
 
 #[tokio::test]
 async fn monotonic_watches_reset_when_history_changes_and_surface_terminal_errors() {
-    let first = "event: snapshot\ndata: {\"revision\":100,\"history\":{\"group\":\"root\",\"incarnation\":\"9\"},\"value\":\"old\"}\n\n";
-    let second = "event: snapshot\ndata: {\"revision\":1,\"history\":{\"group\":\"root\",\"incarnation\":\"10\"},\"value\":\"new\"}\n\nevent: error\ndata: {\"ok\":false,\"code\":\"denied\",\"message\":\"revoked\",\"problem\":{\"status\":403,\"code\":\"denied\",\"message\":\"revoked\",\"origin\":\"authorization\",\"execution\":\"not_started\",\"retryable\":false}}\n\n";
+    let first = "event: snapshot\ndata: {\"revision\":100,\"id\":100,\"history\":{\"group\":\"root\",\"incarnation\":\"9\"},\"value\":\"old\"}\n\n";
+    let second = "event: snapshot\ndata: {\"revision\":1,\"id\":1,\"history\":{\"group\":\"root\",\"incarnation\":\"10\"},\"value\":\"new\"}\n\nevent: error\ndata: {\"ok\":false,\"code\":\"denied\",\"message\":\"revoked\",\"problem\":{\"status\":403,\"code\":\"denied\",\"message\":\"revoked\",\"origin\":\"authorization\",\"execution\":\"not_started\",\"retryable\":false}}\n\n";
     let mock = MockTransport::scripted([MockReply::events(first), MockReply::events(second)]);
     let options = SubscribeOptions {
         monotonic: true,
@@ -366,8 +366,9 @@ async fn typed_lease_operations_keep_the_queue_and_secret_bound_to_the_claim() {
 
 #[tokio::test]
 async fn cancelling_a_watch_closes_its_stream_and_ends_after_one_error() {
-    let (reply, handle) =
-        MockReply::event_stream("event: snapshot\ndata: {\"revision\":1,\"value\":\"one\"}\n\n");
+    let (reply, handle) = MockReply::event_stream(
+        "event: snapshot\ndata: {\"revision\":1,\"id\":1,\"history\":null,\"value\":\"one\"}\n\n",
+    );
     let mock = MockTransport::scripted([reply]);
     let cancel = CancellationToken::new();
     let options = watch::WatchOptions {

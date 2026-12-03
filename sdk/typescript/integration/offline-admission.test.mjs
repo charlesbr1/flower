@@ -39,7 +39,7 @@ for (const [configuration, restrictedWriter, restrictedReader] of [
                   start(out) {
                     out.enqueue(
                       new TextEncoder().encode(
-                        'event: snapshot\ndata: {"value":["parcel"],"revision":1}\n\n',
+                        'event: snapshot\ndata: {"id":1,"history":null,"value":["parcel"],"revision":1}\n\n',
                       ),
                     );
                   },

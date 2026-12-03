@@ -1774,7 +1774,9 @@ async fn subscription_heartbeats_keep_idle_watch_alive() {
     // One snapshot, 1.2 s of heartbeat comments, then a second
     // snapshot: far past the 400 ms stall timeout, but never silent.
     let transport = scripted(no_post, |connect| {
-        let first = format!("event: snapshot\ndata: {{\"revision\":1,\"value\":{connect}}}\n\n");
+        let first = format!(
+            "event: snapshot\ndata: {{\"revision\":1,\"id\":1,\"history\":null,\"value\":{connect}}}\n\n"
+        );
         Box::pin(futures_util::stream::unfold(0u32, move |step| {
             let first = first.clone();
             async move {
@@ -1785,7 +1787,9 @@ async fn subscription_heartbeats_keep_idle_watch_alive() {
                         Some((sse(":keepalive\n\n"), step + 1))
                     }
                     61 => Some((
-                        sse("event: snapshot\ndata: {\"revision\":2,\"value\":99}\n\n"),
+                        sse(
+                            "event: snapshot\ndata: {\"revision\":2,\"id\":2,\"history\":null,\"value\":99}\n\n",
+                        ),
                         62,
                     )),
                     _ => std::future::pending().await,
@@ -1822,8 +1826,9 @@ async fn subscription_reconnect_budget_restarts_after_data() {
     use flower_client::watch::SubscribeOptions;
     // Every connection delivers one snapshot, then closes.
     let transport = scripted(no_post, |connect| {
-        let event =
-            format!("event: snapshot\ndata: {{\"revision\":{connect},\"value\":{connect}}}\n\n");
+        let event = format!(
+            "event: snapshot\ndata: {{\"revision\":{connect},\"id\":{connect},\"history\":null,\"value\":{connect}}}\n\n"
+        );
         Box::pin(futures_util::stream::iter(vec![sse(&event)]))
     });
     let client = scripted_client(transport);
@@ -1852,8 +1857,12 @@ async fn watch_dispatches_crlf_and_cr_framed_events() {
     let transport = scripted(no_post, |_| {
         Box::pin(futures_util::StreamExt::chain(
             futures_util::stream::iter(vec![
-                sse("event: snapshot\r\ndata: {\"revision\":1,\"value\":\"one\"}\r\n\r\n"),
-                sse("event: snapshot\rdata: {\"revision\":2,\"value\":\"two\"}\r\r"),
+                sse(
+                    "event: snapshot\r\ndata: {\"revision\":1,\"id\":1,\"history\":null,\"value\":\"one\"}\r\n\r\n",
+                ),
+                sse(
+                    "event: snapshot\rdata: {\"revision\":2,\"id\":2,\"history\":null,\"value\":\"two\"}\r\r",
+                ),
             ]),
             futures_util::stream::pending(),
         ))

@@ -183,6 +183,49 @@ pub fn my_route(ctx: &mut QueryCtx<'_, '_>) -> Result<Vec<String>> {
     Ok(page.rows.into_iter().map(|row| row.key).collect())
 }
 
+/// A complete Wasm query result for the live-watch browser benchmark. Changing
+/// one assignment flips a sparse value, the order, or every value in one commit.
+#[derive(FlowerType)]
+pub struct WatchRow {
+    pub id: u32,
+    pub label: String,
+    pub delivered: bool,
+}
+
+#[query(http, access = dispatch)]
+pub fn watch_rows(ctx: &mut QueryCtx<'_, '_>, parcel: String) -> Result<Vec<WatchRow>> {
+    let scenario = Assignments::get(ctx, &parcel)?.map(|row| row.driver);
+    let scenario = scenario.as_deref();
+    const ROWS: u32 = 1_024;
+    Ok((0..ROWS)
+        .map(|index| {
+            let id = if scenario == Some("reorder") {
+                ROWS - 1 - index
+            } else {
+                index
+            };
+            WatchRow {
+                id,
+                label: alloc::format!("Parcel {id:04} awaiting delivery at the sorting depot"),
+                delivered: scenario == Some("dense")
+                    || (scenario == Some("sparse") && id == ROWS / 2),
+            }
+        })
+        .collect())
+}
+
+/// Sparse numeric edits whose exact binary64 values are visible to a snapshot reader.
+#[query(http, access = dispatch)]
+pub fn watch_numbers(ctx: &mut QueryCtx<'_, '_>, parcel: String) -> Result<Vec<f64>> {
+    let changed = Assignments::get(ctx, &parcel)?.is_some();
+    let mut values = alloc::vec![0.0; 128];
+    if changed {
+        values[0] = -0.0;
+        values[1] = 1.9999999999999998;
+    }
+    Ok(values)
+}
+
 static AUTH: Authorization = Authorization {
     authenticate: Authentication::Callback(authenticate),
     default: Access::Authenticated,
@@ -206,6 +249,8 @@ static APP: App = App::new(&[
     &DELIVERY_COUNT,
     &DRIVER_COUNT,
     &MY_ROUTE,
+    &WATCH_ROWS,
+    &WATCH_NUMBERS,
 ]);
 
 export!(APP);

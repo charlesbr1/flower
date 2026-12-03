@@ -124,7 +124,7 @@ try {
           .filter((r) => r.name.endsWith(".js"));
         const loadBytes = modules.reduce((n, r) => n + r.encodedBodySize, 0);
         const payload = new TextEncoder().encode(
-          'event: snapshot\ndata: {"revision":1,"id":1,"value":{"parcel":23}}\n\n',
+          'event: snapshot\ndata: {"revision":1,"id":1,"history":null,"value":{"parcel":23}}\n\n',
         );
         const client = createClient({
           endpoint: location.origin,

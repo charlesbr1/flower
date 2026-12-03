@@ -161,18 +161,18 @@ revision=3 position=7 duplicate=false</code></pre>
 <p>Leave it running and, in another terminal, add a task and complete one. Each change that alters the query's result produces a new snapshot:</p>
 
 <pre><code class="language-sse">event: snapshot
-data: {"revision":3,"id":1,"value":[{"id":"bread","title":"Bake bread"}]}
+data: {"revision":3,"id":1,"history":{"group":"root","incarnation":"1"},"value":[{"id":"bread","title":"Bake bread"}]}
 
 event: snapshot
-data: {"revision":4,"id":3,"value":[{"id":"eggs","title":"Buy eggs"},{"id":"bread","title":"Bake bread"}]}
+data: {"revision":4,"id":3,"history":{"group":"root","incarnation":"1"},"value":[{"id":"eggs","title":"Buy eggs"},{"id":"bread","title":"Bake bread"}]}
 
 event: snapshot
-data: {"revision":5,"id":4,"value":[{"id":"eggs","title":"Buy eggs"}]}</code></pre>
+data: {"revision":5,"id":4,"history":{"group":"root","incarnation":"1"},"value":[{"id":"eggs","title":"Buy eggs"}]}</code></pre>
 
-<p>Add <code>"exact_deltas":true</code> to the body to receive JSON Patch events instead, whenever a patch is smaller than the value:</p>
+<p>Add <code>"deltas":true</code> to the body to receive JSON Patch events instead, whenever a patch is smaller than the value:</p>
 
 <pre><code class="language-sse">event: patch
-data: {"revision":4,"id":3,"base":2,"patch":[{"op":"add","path":"/0","value":{"id":"eggs","title":"Buy eggs"}}]}</code></pre>
+data: {"revision":4,"id":3,"base":1,"patch":[{"op":"add","path":"/0","value":{"id":"eggs","title":"Buy eggs"}}]}</code></pre>
 
 <p>The engine knows which index range <code>open_tasks</code> read, so writes that cannot change its result never wake the watch. See <a href="concepts/watches.html">Watches</a>.</p>
 

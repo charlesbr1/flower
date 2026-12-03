@@ -1132,7 +1132,7 @@ test("offline watches clear private data together and report only the local prov
           start(controller) {
             controller.enqueue(
               new TextEncoder().encode(
-                'event: snapshot\ndata: {"value":"private route","revision":1}\n\n',
+                'event: snapshot\ndata: {"id":1,"history":null,"value":"private route","revision":1}\n\n',
               ),
             );
           },
@@ -1210,7 +1210,7 @@ test("rotating a credential reuses the same local view and the exact serialized 
       watched.push(payload);
       if (watched.length > 1) throw new TypeError("disconnected");
       const data = new TextEncoder().encode(
-        'event: snapshot\ndata: {"value":["stop"],"revision":1}\n\n',
+        'event: snapshot\ndata: {"id":1,"history":null,"value":["stop"],"revision":1}\n\n',
       );
       return new Response(
         new ReadableStream({
@@ -1256,11 +1256,8 @@ test("rotating a credential reuses the same local view and the exact serialized 
   await settled();
   assert.deepEqual(watched[1].credentials, { bearer });
   assert.deepEqual(
-    watched.map(({ deltas, exact_deltas }) => [deltas, exact_deltas]),
-    [
-      [undefined, true],
-      [false, undefined],
-    ],
+    watched.map(({ deltas }) => deltas),
+    [true, false],
   );
   assert.equal(firstStates.at(-1)?.kind, "empty");
   assert.deepEqual(reopened.at(-1)?.snapshot.value, ["stop"]);
@@ -1288,8 +1285,7 @@ test("an opted-in offline watch persists complete views and never uses a disk ID
     db: "db",
     module: "test",
     fetch: async (_url, init) => {
-      const { deltas, exact_deltas } = JSON.parse(init.body);
-      modes.push([deltas, exact_deltas]);
+      modes.push(JSON.parse(init.body).deltas);
       return new Response(
         new ReadableStream({
           start(controller) {
@@ -1322,7 +1318,7 @@ test("an opted-in offline watch persists complete views and never uses a disk ID
   );
   await settled();
   assert.deepEqual(errors, [["invalid-response", true]]);
-  assert.deepEqual(modes, Array(2).fill([undefined, true]));
+  assert.deepEqual(modes, [true, true]);
   assert.equal(sub.latest.kind, "cached");
   assert.deepEqual(store.entry, cached);
   sources[1](

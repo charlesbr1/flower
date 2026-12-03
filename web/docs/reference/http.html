@@ -161,21 +161,21 @@
 
 <h3 id="watch"><span class="method">POST</span> /v1/watch</h3>
 
-<p>The body is exactly a query's — <code>db</code>, <code>module</code>, <code>name</code>, <code>args</code>, <code>credentials</code>?, <code>principal</code>? (trusted gateway) — plus <code>"exact_deltas": true</code> to accept snapshot-equivalent <code>patch</code> events. Current servers also accept the legacy <code>deltas</code> boolean. Supply at most one of these fields. Older servers ignore <code>exact_deltas</code> and send snapshots:</p>
+<p>The body accepts the query fields <code>db</code>, <code>module</code>, <code>name</code>, <code>args</code>, optional <code>credentials</code> and a trusted gateway’s optional <code>principal</code>. The optional boolean <code>deltas</code> defaults to false. Set it to true to allow a smaller patch after the first snapshot.</p>
 
 <pre><code class="language-bash">curl -sN http://127.0.0.1:8080/v1/watch -H 'content-type: application/json' \
-  -d '{"db":"demo","module":"tasks","name":"open_tasks","args":{},"exact_deltas":true}'</code></pre>
+  -d '{"db":"demo","module":"tasks","name":"open_tasks","args":{},"deltas":true}'</code></pre>
 
 <p>A failure before the first snapshot answers an ordinary JSON error, with the query's status (<code>422</code> for its own failure). Then <code>text/event-stream</code>:</p>
 
 <pre><code class="language-sse">event: snapshot
-data: {"revision":3,"id":1,"value":[{"id":"bread","title":"Bake bread"}]}
+data: {"revision":3,"id":1,"history":{"group":"root","incarnation":"1"},"value":[{"id":"bread","title":"Bake bread"}]}
 
 event: patch
-data: {"revision":4,"id":3,"base":2,"patch":[{"op":"add","path":"/0","value":{"id":"eggs","title":"Buy eggs"}}]}
+data: {"revision":4,"id":3,"base":1,"patch":[{"op":"add","path":"/0","value":{"id":"eggs","title":"Buy eggs"}}]}
 
 event: error
-data: {"code":"unauthorized","message":"…"}
+data: {"ok":false,"code":"unauthorized","message":"Access denied","problem":{"status":403,"code":"unauthorized","message":"Access denied","origin":"authorization","execution":"not_started","retryable":false}}
 
 : watching</code></pre>
 

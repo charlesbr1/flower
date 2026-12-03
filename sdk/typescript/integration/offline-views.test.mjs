@@ -780,9 +780,12 @@ test(
             async fetch() {
               if (needsSnapshot) {
                 needsSnapshot = false;
-                return new Response('event: snapshot\ndata: {"revision":1,"value":[]}\n\n', {
-                  headers: { "content-type": "text/event-stream" },
-                });
+                return new Response(
+                  'event: snapshot\ndata: {"id":1,"history":null,"revision":1,"value":[]}\n\n',
+                  {
+                    headers: { "content-type": "text/event-stream" },
+                  },
+                );
               }
               if (delayed === "current")
                 window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
@@ -934,7 +937,7 @@ test(
                     start(controller) {
                       controller.enqueue(
                         new TextEncoder().encode(
-                          'event: snapshot\ndata: {"revision":1,"value":"private value"}\n\n',
+                          'event: snapshot\ndata: {"id":1,"history":null,"revision":1,"value":"private value"}\n\n',
                         ),
                       );
                     },

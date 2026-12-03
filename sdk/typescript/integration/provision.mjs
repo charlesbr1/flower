@@ -37,7 +37,7 @@ const claims = {
   iss: "goblin-pizza",
   aud: "goblin-pizza",
   iat,
-  exp: iat + Number(process.env.FLOWER_TEST_TOKEN_TTL_SECONDS ?? 3600),
+  exp: iat + 3600,
 };
 const input = `${encode({ alg: "EdDSA", typ: "JWT" })}.${encode(claims)}`;
 process.stdout.write(

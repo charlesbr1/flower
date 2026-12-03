@@ -125,7 +125,7 @@ test("a credential change while acquiring an offline view prevents the first req
   const states = [];
   t.mock.method(offlineStore, "claim", () => opening.promise);
   t.mock.method(offlineStore, "read", async () => ({
-    snapshot: { value: ["old"], revision: 1n, reset: true },
+    snapshot: { id: 1n, history: null, value: ["old"], revision: 1n, reset: true },
     confirmedAt: 123,
   }));
   t.mock.method(offlineStore, "ifCurrent", async (_lease, effect) => {
@@ -144,7 +144,10 @@ test("a credential change while acquiring an offline view prevents the first req
 
 test("a credential provider unavailable on reconnect clears the screen and preserves the saved view", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
-  const entry = { snapshot: { value: ["saved"], revision: 1n, reset: true }, confirmedAt: 123 };
+  const entry = {
+    snapshot: { id: 1n, history: null, value: ["saved"], revision: 1n, reset: true },
+    confirmedAt: 123,
+  };
   let saved = entry;
   t.mock.method(offlineStore, "claim", async (scope, key) => ({ scope, key, generation: "one" }));
   t.mock.method(offlineStore, "read", async () => saved);
@@ -259,7 +262,10 @@ test("HTTP denial fences a pending cache read before the error body arrives", as
   await settled();
   assert.equal(erase.mock.callCount(), 1);
   assert.equal(erase.mock.calls[0].arguments[0], lease);
-  disk.resolve({ snapshot: { value: ["old"], revision: 1n, reset: true }, confirmedAt: 123 });
+  disk.resolve({
+    snapshot: { id: 1n, history: null, value: ["old"], revision: 1n, reset: true },
+    confirmedAt: 123,
+  });
   await settled();
   assert.deepEqual(states, [{ kind: "empty" }]);
   assert.equal(errors.length, 0);

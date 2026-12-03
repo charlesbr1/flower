@@ -129,7 +129,8 @@ pub fn compatibility() -> &'static Compatibility {
         // is left of its caller's deadline instead of a fuel override. 7:
         // resize and preferred-leader catalog control requests.
         // 8: cross-group transaction steps identify original integer input.
-        raft_wire: 8,
+        // 9: salted history establishment is an explicit Raft variant.
+        raft_wire: 9,
         // 2: `ClusterWrite::Batch` entries, and every data entry records
         // the group head batches check (`flower_engine::batch`);
         // `ClusterWrite::Keys` catalog entries; manifests with exports,
@@ -210,8 +211,9 @@ pub fn compatibility() -> &'static Compatibility {
         // statement rollback, foreign-key actions and INNER/LEFT JOIN semantics.
         // 0x5714: exact decimal admission and typed descriptor key operands.
         // 0x5715: modules use only the typed host-call ABI.
-        // 0x5716: replicated counted SQL index pages.
-        // 0x5717: strict backfill limits with replay of older inclusive steps.
+        // The ranked and guarded branches independently assigned 0x5716 and
+        // 0x5717. 0x5718 supports both index journals, inclusive and bounded
+        // staging steps, guarded writes and independently salted histories.
         state_machine: flower_engine::storage::STATE_MACHINE_VERSION,
         snapshot_format: SYNC_SNAPSHOT_VERSION,
         // 2: `$queue` rows split into ready (scope, priority, turn,
@@ -227,6 +229,11 @@ pub fn compatibility() -> &'static Compatibility {
         // 6: all admitted numeric keys round trip exactly from the typed
         // value. Legacy stores may contain unreachable keys or stale indexes.
         // 7: persisted modules import that typed-only ABI.
+        // 8: ranked previews kept plain LZ4 records; guarded previews used
+        // fixed stamped envelopes. Restores disambiguate their source.
+        // 9: group snapshots preserve the salt of a forked entity history.
+        // 10: compact raw or compressed user records carry the same logical write stamps.
+        // 11: snapshots and patches can carry both guarded records and counted SQL indexes.
         value_format: u32::from(flower_engine::storage::VALUE_FORMAT),
         // flower-engine pins wasmtime exactly: bump with it.
         guest_runtime: "wasmtime-49.0.0".to_string(),
@@ -295,9 +302,9 @@ mod tests {
     fn join_manifests_require_homogeneous_members_and_a_fresh_store() {
         let current = compatibility();
         assert_eq!(current.stored(), storage_contract());
-        assert_eq!(current.state_machine, 0x5717);
+        assert_eq!(current.state_machine, 0x5718);
         for older in [
-            12, 13, 14, 15, 16, 17, 0x5706, 0x5711, 0x5712, 0x5713, 0x5714, 0x5715, 0x5716,
+            12, 13, 14, 15, 16, 17, 0x5706, 0x5711, 0x5712, 0x5713, 0x5714, 0x5715, 0x5716, 0x5717,
         ] {
             let previous = Compatibility {
                 state_machine: older,
@@ -306,8 +313,32 @@ mod tests {
             assert!(!current.compatible_with(&previous));
             assert_ne!(current.stored(), previous.stored());
         }
-        assert_eq!(current.raft_wire, 8);
-        assert_eq!(current.value_format, 8);
+        assert_eq!(current.raft_wire, 9);
+        assert_eq!(current.value_format, 11);
+    }
+
+    #[test]
+    fn supported_ranked_and_guarded_files_do_not_admit_mixed_raft_peers() {
+        let current = compatibility();
+        for (wire, state, value) in [
+            (8, 0x5715, 7),  // common predecessor
+            (8, 0x5716, 8),  // shared preview marker
+            (8, 0x5717, 8),  // ranked head
+            (9, 0x5717, 9),  // salted guard
+            (9, 0x5717, 10), // compact guard
+        ] {
+            let previous = Compatibility {
+                raft_wire: wire,
+                state_machine: state,
+                value_format: value,
+                ..current.clone()
+            };
+            assert!(!current.compatible_with(&previous));
+            assert!(flower_engine::storage::upgrades_storage_contract(
+                &previous.stored(),
+                &current.stored()
+            ));
+        }
     }
 
     #[test]
@@ -317,7 +348,7 @@ mod tests {
             flower_engine::json::canonicalize(b"1.9999999999999998").unwrap(),
             b"1.9999999999999998"
         );
-        for value_format in [4, 5, 6, 7] {
+        for value_format in 4..=10 {
             let previous = Compatibility {
                 value_format,
                 ..current.clone()
@@ -346,7 +377,7 @@ mod tests {
         layout.push(0x02);
         layout.extend_from_slice(&5u64.to_be_bytes());
         layout.extend_from_slice(b"v");
-        assert_eq!(compatibility().value_format, 8);
+        assert_eq!(compatibility().value_format, 11);
         assert_eq!(encode_outcome(&outcome), layout);
     }
 

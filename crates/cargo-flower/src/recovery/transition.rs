@@ -97,7 +97,8 @@ pub(super) fn requires_joint_projection(w: &ClusterWrite) -> bool {
         | ClusterWrite::Deploy { .. }
         | ClusterWrite::Remove { .. }
         | ClusterWrite::Keys { .. }
-        | ClusterWrite::Incarnation { .. } => false,
+        | ClusterWrite::Incarnation { .. }
+        | ClusterWrite::SaltedIncarnation { .. } => false,
     }
 }
 

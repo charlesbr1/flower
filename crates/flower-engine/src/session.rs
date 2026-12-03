@@ -862,6 +862,10 @@ pub struct Invocation {
     pub(crate) page_proof: PageProof,
     pub(crate) page_request: Option<crate::pagination::SqlPageRequest>,
     pub(crate) page_result: Option<crate::error::HostResult<crate::pagination::SqlPage>>,
+    pub(crate) entity_request_proof: Option<[u8; 32]>,
+    pub(crate) entity_redaction: Option<[u8; 32]>,
+    pub(crate) expected_entity_version: Option<flower_protocol::EntityVersion>,
+    pub(crate) entity_guard: Option<crate::entity::Guard>,
     /// Current module identity.
     pub module: String,
     /// Database identifier bytes.
@@ -920,6 +924,10 @@ impl Invocation {
             page_proof: PageProof::Ordinary,
             page_request: None,
             page_result: None,
+            entity_request_proof: None,
+            entity_redaction: None,
+            expected_entity_version: None,
+            entity_guard: None,
             module,
             db,
             kind,
@@ -943,6 +951,16 @@ impl Invocation {
             graph: None,
             folds: crate::access::Folds::new(),
         }
+    }
+
+    pub(crate) fn receipt_target(&self) -> Option<Box<crate::retry::EntityTarget>> {
+        let guard = self.entity_guard.as_ref()?;
+        Some(Box::new(crate::retry::EntityTarget {
+            collection: guard.collection,
+            key: guard.key.clone(),
+            request: self.entity_request_proof?,
+            redaction: self.entity_redaction,
+        }))
     }
 
     /// Mark the session ephemeral: derived caches computed over

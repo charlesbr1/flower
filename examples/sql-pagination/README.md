@@ -112,7 +112,9 @@ last scanned row between steps still leaves a one-record step bounded to one. It
 that the plan becomes available only at activation, crosses a gap in the
 volatile journal, takes a backup and checks the restored rank and history.
 To exercise an existing PR 17 store, set `FLOWER_BASE_CLI` to that version's
-release CLI and `FLOWER_UNRANKED_WASM` to the unranked fixture. Set
-`FLOWER_STAGING_CLI` to a 0x5716 CLI to exercise an upgrade while the ranked
-backfill is open. The browser uses declarations generated from the same guest
+release CLI and `FLOWER_UNRANKED_WASM` to the unranked fixture. The published ranked release at `ee75f256c5c075308a8d1c9d6f7db52384a08eb1`
+supplies `FLOWER_STAGING_CLI` and the matching `FLOWER_RANKED_WASM`. It can
+start the backfill on the seeded data and persist its first bounded step.
+Set `FLOWER_TEST_CLI` to the current executable to resume that same staged
+deployment, verify the durable cursor and complete the backup/restore drill. The browser uses declarations generated from the same guest
 manifest. The storage test regenerates them and verifies the checked-in types.

@@ -84,6 +84,11 @@ pub fn preview_intents(
     {
         let mut host = Host::new(read, &mut session, env);
         for intent in intents {
+            // The sync overlay cannot attest the server's entity history. Stop at
+            // this command and leave its dependants behind the same ordering fence.
+            if intent.expected_entity_version.is_some() {
+                break;
+            }
             let Some((module, name)) = split_alias(&intent.alias) else {
                 break;
             };

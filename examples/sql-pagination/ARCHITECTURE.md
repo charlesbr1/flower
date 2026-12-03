@@ -135,7 +135,7 @@ together allow 512 encoded bytes.
 [Rank readiness and maintenance](../../crates/flower-engine/src/storage/rank.rs) ·
 [Key encoding](../../crates/flower-engine/src/pagination.rs)
 
-State machine `0x5717` proposes `AdvanceBounded`. Each batch resumes after the
+The ranked release introduced `AdvanceBounded`. State machine `0x5718` also proposes it. Each batch resumes after the
 durable record cursor and visits at most the requested number of records, even
 if the cursor row was deleted. A zero-record advance reads staging status
 without proposing a step. Replaying a historical `Advance` reproduces the old
@@ -143,10 +143,11 @@ inclusive read, including the extra slot it could consume after deletion.
 Admission checks for new deployments reject duplicate index names within a
 collection and NUL in index or collection names. Existing installed manifests
 and recorded commands continue to load under their original contract. All
-members must run the same state machine before resuming replication. Marked
-stores from `0x5715`/value 7 and `0x5716`/value 8 upgrade after the older
-members have stopped. The counted index uses the same value format 8 and
-snapshot format 1 as `0x5716`.
+members must run the same state machine before resuming replication. Stop the group before upgrading to value format 11. The real-node drill
+starts the unranked store on #17, stages a bounded backfill on #26, and resumes
+it on the combined executable. Row versions survive physical index work. A
+logical edit updates the row stamp and affected rank entries atomically.
+[Storage contracts and historical formats](../../ENTITY-PRECONDITIONS.md#storage-and-cutover).
 [Staging and replay](../../crates/flower-engine/src/engine/staged.rs) ·
 [Deployment admission](../../crates/flower-engine/src/descriptors.rs) ·
 [Real-node upgrade and restore](storage-test.mjs)

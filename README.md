@@ -22,6 +22,12 @@ against their opening result. The dispatch and inventory examples exercise all
 three APIs on a real node. [Run both examples](examples/sql-pagination/README.md)
 · [Pagination contract](SQL.md#page-a-declared-select)
 
+A Rust or browser client can save a draft with the version of the row it opened.
+An edit to another parcel leaves the draft valid. The parcel example keeps a
+conflicting draft for explicit reload and can recover a lost reply using its
+original offline command. [Run the editor and Rust client](ENTITY-PRECONDITIONS.md#author-application-and-transport-contract)
+· [Storage and upgrade contract](ENTITY-PRECONDITIONS.md#storage-and-cutover)
+
 A deployment with multiple Raft groups can recover from a named point, an
 exact position between full backups, or the latest certified cut after losing
 all source members. Enable `serve --multi-group-recovery` on the source

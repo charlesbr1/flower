@@ -20,7 +20,7 @@ fn policy() -> Policy {
         .write(Rule::allow())
 }
 
-#[collection(name = "readings", key = f64, value = Reading, access = policy)]
+#[collection(name = "readings", key = f64, value = Reading, access = policy, index(name = "by_label", fields(label)))]
 pub struct Readings;
 #[collection(name = "pairs", key = (f64, f64), value = Reading)]
 pub struct Pairs;
@@ -46,6 +46,26 @@ const QUERY: &str = "SELECT label AS id FROM readings WHERE _key = :key ORDER BY
 static POINT: SqlQuery<Selector, Label> = SqlQuery::new("point", QUERY, BUDGET).require_index();
 static DYNAMIC: SqlEndpoint =
     SqlEndpoint::new("scan_or_point", &[Readings::NAME, Pairs::NAME], BUDGET);
+
+static LABEL_EQUAL_ROWS: flower_sdk::SqlWrite<Selector> = flower_sdk::SqlWrite::new(
+    "label_equal_rows",
+    "UPDATE readings SET label = 'equal' WHERE label = 'old' AND _key = :key",
+    BUDGET,
+    2,
+);
+
+#[mutation]
+pub fn label_equals(ctx: &mut MutationCtx<'_, '_>, key: f64) -> Result<u32> {
+    LABEL_EQUAL_ROWS.run(ctx, &Selector { key })
+}
+
+#[query]
+pub fn reading_version(
+    ctx: &mut QueryCtx<'_, '_>,
+    key: f64,
+) -> Result<Option<flower_sdk::EntityVersion>> {
+    Ok(Readings::get_versioned(ctx, &key)?.map(|shown| shown.version))
+}
 
 #[query]
 pub fn execute(ctx: &mut QueryCtx<'_, '_>, statement: String, params: Value) -> Result<Vec<Value>> {
@@ -483,4 +503,45 @@ fn a_numeric_point_and_scan_skip_older_key_shapes_after_redeployment() {
         let rows = f.query("execute", dynamic_args(&sql, params)).unwrap();
         assert!(ids(&rows).is_empty(), "{sql}");
     }
+}
+
+#[test]
+fn sql_equality_invalidates_each_distinct_signed_zero_storage_key() {
+    // Named writes require an exact indexed selector. The label index freezes
+    // the candidates and the numeric residual matches both signed-zero rows.
+    static VERSIONED_APP: App = App::new(&[
+        &Readings,
+        &POINT,
+        &EDIT,
+        &LABEL_EQUAL_ROWS,
+        &LABEL_EQUALS,
+        &READING_VERSION,
+    ]);
+    let mut f = Fixture::with_app(
+        "entity-zero",
+        NativeRuntime::new(&VERSIONED_APP).manifest().unwrap(),
+        &VERSIONED_APP,
+    );
+    for key in [-0.0, 0.0, 0.5] {
+        edit_row(&mut f, key, Some(("old", true)));
+    }
+    let version = |f: &Fixture, spelling: &str| {
+        let (args, _) =
+            flower_protocol::json::parse_args(format!(r#"{{"key":{spelling}}}"#).as_bytes())
+                .unwrap();
+        flower_sdk::EntityVersion::decode(f.query("reading_version", args).unwrap()).unwrap()
+    };
+    let neg = version(&f, "-0.0");
+    let pos = version(&f, "0.0");
+    let unrelated = version(&f, "5e-1");
+    assert_ne!(neg, pos);
+    assert_eq!(unrelated, version(&f, "0.5000"));
+    assert_eq!(
+        f.mutate("label_equals", Selector { key: 0.0 }.encode().unwrap())
+            .unwrap(),
+        Value::Number(2.0)
+    );
+    assert_ne!(neg, version(&f, "-0.0"));
+    assert_ne!(pos, version(&f, "0.0"));
+    assert_eq!(unrelated, version(&f, "0.5"));
 }

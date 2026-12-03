@@ -411,6 +411,10 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/page", post(pagination::post_page))
         .route("/v1/watch-page", post(post_watch_page))
         .route("/v1/mutate", post(post_mutate))
+        .route(
+            flower_protocol::ENTITY_MUTATION_PATH,
+            post(post_mutate_entity),
+        )
         .route("/v1/transaction", post(post_transaction))
         .route("/v1/watch", post(post_watch))
         .merge(crate::retention::routes())
@@ -604,6 +608,23 @@ pub(crate) enum ApiError {
     },
 }
 
+impl From<flower_protocol::request::MutationRequestError> for ApiError {
+    fn from(error: flower_protocol::request::MutationRequestError) -> Self {
+        use flower_protocol::request::MutationRequestError;
+        let code = match error {
+            MutationRequestError::VersionRequired => "entity_version_required",
+            MutationRequestError::IncompatiblePreconditions => "incompatible_preconditions",
+            MutationRequestError::EntityEndpointRequired | MutationRequestError::InvalidVersion => {
+                return Self::BadRequest(error.to_string());
+            }
+        };
+        Self::Refused {
+            code: code.into(),
+            message: error.to_string(),
+        }
+    }
+}
+
 impl ApiError {
     /// One line saying what failed, as the JSON body's code and message
     /// would.
@@ -620,6 +641,16 @@ impl ApiError {
             ApiError::Unavailable(message) => format!("unavailable: {message}"),
             ApiError::Overloaded { message, .. } => format!("overloaded: {message}"),
         }
+    }
+
+    fn mutation(error: NodeError, entity_guarded: bool) -> Self {
+        if entity_guarded
+            && let NodeError::Failure { code, .. } | NodeError::Call { code, .. } = &error
+            && let Some(redacted) = entity_refusal(code)
+        {
+            return redacted;
+        }
+        Self::node(error)
     }
 
     /// Map a node error: forwards stay forwards, everything else is
@@ -922,32 +953,13 @@ impl PrincipalWire for PrincipalDto {
     }
 }
 
-// Deserialize args directly from the HTTP JSON. Serde's flattened field
-// buffer would replace numeric tokens with decoded numbers before RawValue
-// could capture their spelling.
-#[derive(serde::Deserialize)]
-struct HttpCall<Extra> {
-    db: String,
-    module: String,
-    name: String,
-    args: HttpArgs,
-    principal: Option<PrincipalDto>,
-    timestamp_ms: Option<u64>,
-    credentials: Option<serde_json::Value>,
-    #[serde(flatten)]
-    extra: Extra,
-}
+type HttpCall<Extra> = flower_protocol::request::IncomingCall<HttpArgs, Extra>;
 
 #[derive(serde::Deserialize)]
 struct QueryFields {}
 type QueryRequest = HttpCall<QueryFields>;
 
-#[derive(serde::Deserialize)]
-struct MutationFields {
-    idempotency_key: Option<String>,
-    expected_revision: Option<u64>,
-}
-type MutateRequest = HttpCall<MutationFields>;
+type MutateRequest = HttpCall<flower_protocol::request::MutationFields>;
 
 #[derive(serde::Deserialize)]
 struct WatchFields {
@@ -957,12 +969,12 @@ struct WatchFields {
 }
 type WatchRequest = HttpCall<WatchFields>;
 
-impl<Extra> HttpCall<Extra> {
-    fn options(&self, trust: &Trust) -> Result<CallOptions, ApiError> {
-        trust.call_options(
-            self.principal.as_ref(),
-            self.timestamp_ms,
-            self.credentials.as_ref(),
+impl Trust {
+    fn options<Extra>(&self, call: &HttpCall<Extra>) -> Result<CallOptions, ApiError> {
+        self.call_options(
+            call.principal.as_ref(),
+            call.timestamp_ms,
+            call.credentials.as_ref(),
         )
     }
 }
@@ -1208,7 +1220,7 @@ async fn post_query(
     headers: HeaderMap,
     TimedJson(body): TimedJson<QueryRequest>,
 ) -> Result<Response, ApiError> {
-    let mut options = body.options(&state.trust(&headers))?;
+    let mut options = state.trust(&headers).options(&body)?;
     let args = body.args.for_call(&body.db, &mut options);
     let mut read = read_options(&headers)?;
     read.at_least = headers
@@ -1280,22 +1292,77 @@ async fn post_mutate(
     headers: HeaderMap,
     TimedJson(body): TimedJson<MutateRequest>,
 ) -> Result<CallResponse, ApiError> {
-    let mut call = body.options(&state.trust(&headers))?;
+    let request = flower_protocol::request::MutationRequest::try_from(body)?;
+    mutate(
+        state,
+        headers,
+        request.call,
+        request.idempotency_key,
+        request.expected_revision,
+        None,
+    )
+    .await
+}
+
+async fn post_mutate_entity(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    TimedJson(body): TimedJson<MutateRequest>,
+) -> Result<CallResponse, ApiError> {
+    let request = flower_protocol::request::EntityMutationRequest::try_from(body)?;
+    mutate(
+        state,
+        headers,
+        request.call,
+        request.idempotency_key,
+        None,
+        Some(request.expected_entity_version),
+    )
+    .await
+}
+
+// Admission and committed outcomes take different paths through the node.
+// Both must expose the same response when access or command identity fails.
+fn entity_refusal(code: &str) -> Option<ApiError> {
+    match code {
+        codes::ACCESS_DENIED | UNAUTHORIZED => Some(ApiError::Forbidden("access denied".into())),
+        "identity_conflict" => Some(ApiError::Refused {
+            code: code.into(),
+            message: "the scoped identity belongs to a different command".into(),
+        }),
+        _ => None,
+    }
+}
+
+async fn mutate(
+    state: AppState,
+    headers: HeaderMap,
+    body: flower_protocol::request::QueryRequest<HttpArgs>,
+    idempotency_key: Option<String>,
+    expected_revision: Option<u64>,
+    expected_entity_version: Option<flower_protocol::EntityVersion>,
+) -> Result<CallResponse, ApiError> {
+    let mut call = state.trust(&headers).call_options(
+        body.principal.as_ref(),
+        body.timestamp_ms,
+        body.credentials.as_ref(),
+    )?;
     let args = body.args.for_call(&body.db, &mut call);
     // An `f1:`/`f2:` request ID is a scoped retry identity, whose
     // receipt pins the call's business intent; any other key is the
     // caller's own.
-    let (retry, idempotency_key) = match body.extra.idempotency_key {
+    let (retry, idempotency_key) = match idempotency_key {
         None => (None, None),
         Some(key) => match flower_engine::retention::parse_request_id(&key) {
             None => (None, Some(key.into_bytes())),
             Some(identity) => {
                 let identity = identity.map_err(|failure| ApiError::BadRequest(failure.message))?;
-                let fingerprint = flower_engine::retention::request_fingerprint(
+                let fingerprint = flower_engine::retention::request_fingerprint_with_entity(
                     &body.module,
                     &body.name,
                     &args,
-                    body.extra.expected_revision,
+                    expected_revision,
+                    expected_entity_version.as_ref(),
                 )
                 .map_err(|failure| ApiError::BadRequest(failure.message))?;
                 let retry = flower_engine::engine::RetryIdentity {
@@ -1310,7 +1377,8 @@ async fn post_mutate(
         call,
         retry,
         idempotency_key,
-        expected_revision: body.extra.expected_revision,
+        expected_revision,
+        expected_entity_version,
     };
     let response = state
         .node
@@ -1322,8 +1390,22 @@ async fn post_mutate(
             &options,
         )
         .await
-        .map_err(ApiError::node)?;
+        .map_err(|error| ApiError::mutation(error, options.expected_entity_version.is_some()))?;
     let mut result = response_from(&response)?;
+    if options.expected_entity_version.is_some() {
+        if let Some(refused) = result.code.as_deref().and_then(entity_refusal) {
+            return Err(refused);
+        }
+        if result.code.as_deref() == Some("stale_entity") {
+            result.revision = None;
+            result.position = None;
+            result.revisions = None;
+            result.positions = None;
+            result.details = None;
+            result.message = Some("the edit is stale".into());
+            return Ok(result);
+        }
+    }
     result.read_token = state
         .node
         .read_token(
@@ -1372,6 +1454,7 @@ async fn post_transaction(
         retry: None,
         idempotency_key: body.idempotency_key.map(String::into_bytes),
         expected_revision: None,
+        expected_entity_version: None,
     };
     // On a host, steps in several groups commit by two-phase commit
     // from this, the first step's group (see `flower_cluster::txn`).
@@ -1529,7 +1612,7 @@ async fn watch_response(
     body: WatchRequest,
     page: Option<pagination::Window>,
 ) -> Result<Response, ApiError> {
-    let mut options = body.options(&state.trust(&headers))?;
+    let mut options = state.trust(&headers).options(&body)?;
     let args = body.args.for_call(&body.db, &mut options);
     let opened = state
         .hub
@@ -2352,6 +2435,43 @@ async fn post_backup(State(state): State<AppState>) -> Result<Json<serde_json::V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn protected_admission_redacts_failures_before_decoding_details() {
+        for code in [codes::ACCESS_DENIED, UNAUTHORIZED, "identity_conflict"] {
+            for error in [
+                NodeError::Failure {
+                    code: code.into(),
+                    message: "private parcel A".into(),
+                },
+                NodeError::Call {
+                    code: code.into(),
+                    message: "private parcel A".into(),
+                    details: vec![0xff],
+                },
+            ] {
+                match (code, ApiError::mutation(error, true)) {
+                    ("identity_conflict", ApiError::Refused { code, message }) => {
+                        assert_eq!(code, "identity_conflict");
+                        assert_eq!(
+                            message,
+                            "the scoped identity belongs to a different command"
+                        );
+                    }
+                    (_, ApiError::Forbidden(message)) => assert_eq!(message, "access denied"),
+                    _ => panic!("guarded error lost its admission status"),
+                }
+            }
+        }
+        let ordinary = NodeError::Failure {
+            code: "APP_ERROR".into(),
+            message: "own explanation".into(),
+        };
+        assert_eq!(
+            ApiError::mutation(ordinary, false).describe(),
+            "APP_ERROR: own explanation"
+        );
+    }
 
     #[test]
     fn delta_watch_keeps_original_numeric_arguments_for_validation() {

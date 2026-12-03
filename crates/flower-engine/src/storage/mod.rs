@@ -21,6 +21,7 @@ pub mod overlay;
 pub(crate) mod rank;
 
 use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
@@ -78,6 +79,8 @@ pub mod meta {
     /// the same history it carried here (see
     /// [`crate::placement::lineage`]). Moves with the database.
     pub const HISTORY_LINEAGE: &[u8] = b"history_lineage";
+    /// Random key for opaque validators, copied by moves and retired by restore.
+    pub const ENTITY_SECRET: &[u8] = b"entity_version_key_v1";
     /// Retention floors, count plus `u64` entries.
     pub const RETENTION_FLOORS: &[u8] = b"retention_floors";
     /// Placement of a named partition in its group, JSON (see
@@ -288,19 +291,88 @@ impl SnapshotTable {
 pub use flower_protocol::VALUE_FORMAT;
 
 /// Replicated execution semantics shared by cluster members and standalone replicas.
-pub const STATE_MACHINE_VERSION: u32 = 0x5717;
-
-/// These stores use the same record and patch codecs. The current state
-/// machine also replays their inclusive-cursor staging commands.
-pub fn upgradeable_contract(stored: &str, requested: &str) -> bool {
-    requested == current_storage_contract()
-        && (stored == storage_contract(0x5716, 1, 8) || stored == storage_contract(0x5715, 1, 7))
-}
+pub const STATE_MACHINE_VERSION: u32 = 0x5718;
 
 /// File marker recognized by every reader of group data, including recovery tools.
 pub fn storage_contract(state_machine: u32, snapshot: u32, value: u32) -> String {
     format!("state{state_machine}-snapshot{snapshot}-value{value}")
 }
+
+const V7_STORAGE_CONTRACT: &str = "state22293-snapshot1-value7";
+const SHARED_V8_CONTRACT: &str = "state22294-snapshot1-value8";
+const RANKED_V8_CONTRACT: &str = "state22295-snapshot1-value8";
+
+/// Most groups cannot contain a legacy block expanding to u32::MAX. On a
+/// larger v7 file, inspect only record headers and copy only exceptional rows.
+fn normalize_v7_records(txn: &redb::WriteTransaction, shared_v8: bool) -> Result<()> {
+    if txn.allocated_bytes().map_err(storage)? < codec::MIN_V7_MAX_FRAME {
+        return Ok(());
+    }
+    let mut records = txn.open_table(RECORDS).map_err(storage)?;
+    let mut exceptional = Vec::new();
+    for row in ReadableTable::iter(&records).map_err(storage)? {
+        let (key, value) = row.map_err(storage)?;
+        let bytes = value.value();
+        if !codec::needs_v7_normalization(bytes) {
+            continue;
+        }
+        if shared_v8 {
+            if !codec::could_be_v7_max(bytes) {
+                continue;
+            }
+            let db = keys::Reader::new(key.value()).sized()?;
+            let metadata = txn.open_table(META).map_err(storage)?;
+            let get = |name| -> Result<Option<Vec<u8>>> {
+                let key = keys::encode_meta_key(&db, name)?;
+                Ok(ReadableTable::get(&metadata, key.as_slice())
+                    .map_err(storage)?
+                    .map(|v| v.value().to_vec()))
+            };
+            let active = get(meta::ENTITY_SECRET)?.is_some()
+                || get(crate::entity::RESTORING_KEY)?.is_some_and(|v| !v.is_empty());
+            let revision = get(meta::REVISION)?
+                .as_deref()
+                .map(codec::decode_u64)
+                .transpose()?
+                .unwrap_or(0);
+            if !codec::shared_v8_is_plain(bytes, revision, active)? {
+                continue;
+            }
+        }
+        exceptional.push(key.value().to_vec());
+    }
+    for key in exceptional {
+        let mut bytes = ReadableTable::get(&records, key.as_slice())
+            .map_err(storage)?
+            .expect("key in the same write transaction")
+            .value()
+            .to_vec();
+        codec::normalize_v7_record(&mut bytes)?;
+        records
+            .insert(key.as_slice(), bytes.as_slice())
+            .map_err(storage)?;
+    }
+    Ok(())
+}
+
+/// Upgrade known, readable predecessors. The previous #17 layout has unstamped
+/// rows, while the first guarded layout has unsalted history entries.
+pub fn upgrades_storage_contract(old: &str, new: &str) -> bool {
+    matches!(
+        (old, new),
+        (
+            V7_STORAGE_CONTRACT
+                | SHARED_V8_CONTRACT
+                | RANKED_V8_CONTRACT
+                | "state22295-snapshot1-value9"
+                | "state22295-snapshot1-value10",
+            "state22296-snapshot1-value11"
+        )
+    )
+}
+
+/// Historical name used by the ranked-index release.
+pub use upgrades_storage_contract as upgradeable_contract;
 
 /// This build's marker for standalone, restored and replicated files.
 pub fn current_storage_contract() -> &'static str {
@@ -412,10 +484,14 @@ impl GroupStore {
                 .map(|row| String::from_utf8_lossy(row.value()).into_owned());
             match stored {
                 Some(stored) if stored == contract => Ok(()),
-                Some(stored) if upgradeable_contract(&stored, contract) => {
-                    // The preceding builds use the same ten tables and record
-                    // codecs. Upgrade the marker atomically before accepting
-                    // new manifests. Older binaries then refuse this store.
+                Some(stored) if upgrades_storage_contract(&stored, contract) => {
+                    match stored.as_str() {
+                        V7_STORAGE_CONTRACT | RANKED_V8_CONTRACT => {
+                            normalize_v7_records(&txn, false)?
+                        }
+                        SHARED_V8_CONTRACT => normalize_v7_records(&txn, true)?,
+                        _ => {}
+                    }
                     table
                         .insert(STORE_CONTRACT, contract.as_bytes())
                         .map_err(storage)?;
@@ -483,6 +559,7 @@ impl GroupStore {
             deferred: DEFERRING.with(Cell::get),
             hook: self.hook.clone(),
             history_index: std::sync::atomic::AtomicU64::new(0),
+            direct_revisions: Mutex::new(BTreeMap::new()),
             log: Mutex::new(None),
         })
     }
@@ -540,15 +617,15 @@ fn table_delete(table: &mut Table<&'static [u8], &'static [u8]>, key: &[u8]) -> 
 /// narrow the scan; `limit` caps the collected rows; `reverse` iterates
 /// the scope backwards. Bounds outside the scope fail instead of
 /// scanning the wrong range; crossed bounds scan nothing.
-fn scan_prefix<T: Rows>(
+fn scan_prefix<T: Rows, U>(
     table: &T,
     scope: &[u8],
     lower: Option<&[u8]>,
     upper: Option<&[u8]>,
     limit: Option<usize>,
     reverse: bool,
-    decode: impl Fn(&[u8]) -> Result<Vec<u8>>,
-) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    decode: impl Fn(&[u8], &[u8]) -> Result<U>,
+) -> Result<Vec<U>> {
     if let Some(lower) = lower
         && !lower.starts_with(scope)
     {
@@ -581,10 +658,14 @@ fn scan_prefix<T: Rows>(
         if !key.starts_with(scope) {
             return Ok(false);
         }
-        rows.push((decode(key)?, value.to_vec()));
+        rows.push(decode(key, value)?);
         Ok(rows.len() < take)
     })?;
     Ok(rows)
+}
+
+fn copy_row(key: &[u8], value: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
+    Ok((key.to_vec(), value.to_vec()))
 }
 
 /// One collection's records in key order: `(key bytes, canonical JSON)`.
@@ -598,12 +679,20 @@ fn scan_records_in<T: Rows>(
     reverse: bool,
 ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
     let prefix = record_prefix(db, collection)?;
-    let rows = scan_prefix(table, &prefix, lower, upper, limit, reverse, |key| {
-        decode_record_suffix(key, prefix.len())
-    })?;
-    rows.into_iter()
-        .map(|(key, packed)| Ok((key, unpack_value(&packed)?)))
-        .collect()
+    scan_prefix(
+        table,
+        &prefix,
+        lower,
+        upper,
+        limit,
+        reverse,
+        |key, packed| {
+            Ok((
+                decode_record_suffix(key, prefix.len())?,
+                unpack_value(packed)?,
+            ))
+        },
+    )
 }
 
 /// One derived outcome by definition and arguments.
@@ -643,7 +732,7 @@ fn scan_derived_in<T: Rows>(
         None,
         Some(take),
         false,
-        |key| Ok(key.to_vec()),
+        copy_row,
     )?;
     let mut outcomes = Vec::with_capacity(rows.len().min(limit));
     for (key, value) in rows {
@@ -669,34 +758,22 @@ fn dependents_in<T: Rows>(
     let skip = encode_db(db)?.len();
     let mut prefix = encode_db(db)?;
     prefix.extend_from_slice(dependency_prefix);
-    let rows = scan_prefix(table, &prefix, None, None, None, false, |key| {
-        Ok(key.to_vec())
-    })?;
-    rows.into_iter()
-        .map(|(key, _)| {
-            let (_, consumed) = decode_dep_key(&key[skip..])?;
-            decode_dependent(&key[skip + consumed..])
-        })
-        .collect()
+    scan_prefix(table, &prefix, None, None, None, false, |key, _| {
+        let (_, consumed) = decode_dep_key(&key[skip..])?;
+        decode_dependent(&key[skip + consumed..])
+    })
 }
 
 /// Every dependency edge of one database: `(dependency key, (definition
 /// ID, args))` pairs.
 fn scan_dep_edges_in<T: Rows>(table: &T, db: &[u8]) -> Result<Vec<DepEdge>> {
     let prefix = encode_db(db)?;
-    let rows = scan_prefix(table, &prefix, None, None, None, false, |key| {
-        Ok(key.to_vec())
-    })?;
-    rows.into_iter()
-        .map(|(key, _)| {
-            let suffix = key
-                .get(prefix.len()..)
-                .ok_or_else(|| Error::corrupt("dep edge outside database"))?;
-            let (_, consumed) = decode_dep_key(suffix)?;
-            let dependent = decode_dependent(&suffix[consumed..])?;
-            Ok((suffix[..consumed].to_vec(), dependent))
-        })
-        .collect()
+    scan_prefix(table, &prefix, None, None, None, false, |key, _| {
+        let suffix = &key[prefix.len()..];
+        let (_, consumed) = decode_dep_key(suffix)?;
+        let dependent = decode_dependent(&suffix[consumed..])?;
+        Ok((suffix[..consumed].to_vec(), dependent))
+    })
 }
 
 /// What a [`ReadTxn`] reads: a pinned snapshot of committed state, or
@@ -820,6 +897,18 @@ impl ReadTxn {
         }
     }
 
+    /// Unrecorded patch metadata, read through one table handle. Neither the
+    /// planning revision nor a proposed first activation fences speculation:
+    /// the applier assigns its real revision and installs a key only if absent.
+    pub(crate) fn entity_patch_base(&self, db: &[u8]) -> Result<(u64, bool)> {
+        let revision = encode_meta_key(db, meta::REVISION)?;
+        let key = encode_meta_key(db, meta::ENTITY_SECRET)?;
+        with_table!(unrecorded self, SnapshotTable::Meta, |table| {
+            let revision = get_bytes(&table,&revision)?.map(|v| decode_u64(&v)).transpose()?.unwrap_or(0);
+            Ok((revision,get_bytes(&table,&key)?.is_some()))
+        })
+    }
+
     /// Resolve an interned name to its 32-bit ID.
     pub fn intern_id(&self, db: &[u8], name: &[u8]) -> Result<Option<u32>> {
         let key = encode_intern_name_key(db, name)?;
@@ -844,14 +933,19 @@ impl ReadTxn {
     /// Read one record: decompressed canonical JSON bytes.
     pub fn get_record(&self, db: &[u8], collection: u32, key: &[u8]) -> Result<Option<Vec<u8>>> {
         let full = encode_record_key(db, collection, key)?;
-        with_table!(
-            self,
-            SnapshotTable::Records,
-            |table| match get_bytes(&table, &full)? {
-                None => Ok(None),
-                Some(packed) => Ok(Some(unpack_value(&packed)?)),
+        with_table!(self, SnapshotTable::Records, |table| table
+            .read_with(&full, unpack_value))
+    }
+
+    /// Read the row and its stored commit stamp from the same exact lookup.
+    pub(crate) fn get_stamped(&self, full: &[u8]) -> Result<Option<(Vec<u8>, u64)>> {
+        with_table!(self, SnapshotTable::Records, |table| table.read_with(
+            full,
+            |bytes| {
+                let frame = codec::record_frame(bytes)?;
+                Ok((frame.unpack()?, frame.revision))
             }
-        )
+        ))
     }
 
     /// Scan one collection in key order: `(key bytes, canonical JSON)`.
@@ -894,19 +988,16 @@ impl ReadTxn {
                     exhausted = true;
                     return Ok(false);
                 }
-                let size = codec::unpacked_size(packed)?;
+                let frame = codec::record_frame(packed)?;
                 used = used
                     .saturating_add(key.len())
-                    .saturating_add(size)
+                    .saturating_add(frame.size())
                     .saturating_add(SQL_ENTRY_OVERHEAD);
                 if used > bytes {
                     exhausted = true;
                     return Ok(false);
                 }
-                rows.push((
-                    decode_record_suffix(key, scope.len())?,
-                    unpack_value(packed)?,
-                ));
+                rows.push((decode_record_suffix(key, scope.len())?, frame.unpack()?));
                 Ok(true)
             })?;
             Ok(if exhausted { None } else { Some(rows) })
@@ -930,10 +1021,11 @@ impl ReadTxn {
             let mut row = None;
             let mut exhausted = false;
             table.walk(&full, Some(&end), false, &mut |_, packed| {
-                if codec::unpacked_size(packed)? > bytes {
+                let frame = codec::record_frame(packed)?;
+                if frame.size() > bytes {
                     exhausted = true;
                 } else {
-                    row = Some(unpack_value(packed)?);
+                    row = Some(frame.unpack()?);
                 }
                 Ok(false)
             })?;
@@ -1118,18 +1210,15 @@ impl ReadTxn {
             limit,
             reverse,
         } = range;
-        let rows = with_table!(self, SnapshotTable::IndexEntries, |table| scan_prefix(
+        with_table!(self, SnapshotTable::IndexEntries, |table| scan_prefix(
             &table,
             &prefix,
             lower,
             upper,
             limit,
             reverse,
-            |key| Ok(key.to_vec())
-        ))?;
-        rows.into_iter()
-            .map(|(key, _)| decode_index_entry(&key, base, arity))
-            .collect()
+            |key, _| decode_index_entry(key, base, arity)
+        ))
     }
 
     /// Read one derived outcome.
@@ -1281,13 +1370,7 @@ impl ReadTxn {
     pub fn scan_db_raw(&self, table: SnapshotTable, db: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         let prefix = encode_db(db)?;
         with_table!(self, table, |handle| scan_prefix(
-            &handle,
-            &prefix,
-            None,
-            None,
-            None,
-            false,
-            |key| Ok(key.to_vec())
+            &handle, &prefix, None, None, None, false, copy_row
         ))
     }
 
@@ -1331,7 +1414,7 @@ impl ReadTxn {
             None,
             Some(limit),
             false,
-            |key| Ok(key.to_vec())
+            copy_row
         ))
     }
 
@@ -1359,7 +1442,7 @@ impl ReadTxn {
             None,
             Some(limit),
             false,
-            |key| Ok(key.to_vec())
+            copy_row
         ))
     }
 }
@@ -1385,7 +1468,7 @@ fn receipts_page_in<T: Rows>(
         None,
         Some(wanted),
         false,
-        |key| Ok(key.to_vec()),
+        copy_row,
     )?;
     let mut page = Vec::with_capacity(rows.len().min(limit));
     for (key, value) in rows {
@@ -1454,13 +1537,24 @@ fn scan_with_key_prefix<T: Rows>(
             break;
         };
         let probe = record_key_class(db, collection, next, b"")?;
-        let found = scan_prefix(table, &base, Some(&probe), None, Some(1), false, |key| {
-            decode_record_suffix(key, base.len())
-        })?;
-        match found.first() {
-            None => break,
-            Some((key, _)) => len = key.len(),
-        }
+        let lengths = scan_prefix(
+            table,
+            &base,
+            Some(&probe),
+            None,
+            Some(1),
+            false,
+            |key, _| {
+                let mut reader = Reader::new(&key[base.len()..]);
+                let len = reader.u32()? as usize;
+                reader.bytes(len)?;
+                Ok(len)
+            },
+        )?;
+        let Some(&next_len) = lengths.first() else {
+            break;
+        };
+        len = next_len;
     }
     Ok(rows)
 }
@@ -1475,9 +1569,7 @@ fn scan_meta_prefix_in<T: Rows>(
     prefix: &[u8],
 ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
     let scope = encode_db(db)?;
-    let rows = scan_prefix(table, &scope, None, None, None, false, |key| {
-        Ok(key.to_vec())
-    })?;
+    let rows = scan_prefix(table, &scope, None, None, None, false, copy_row)?;
     let mut matched = Vec::new();
     for (key, value) in rows {
         let mut reader = Reader::new(&key[scope.len()..]);
@@ -1560,6 +1652,9 @@ pub struct WriteTxn {
     /// The log index receipts committed in this transaction record, when
     /// it is not the position the entry applies at; 0 when it is.
     history_index: std::sync::atomic::AtomicU64,
+    /// Revisions assigned to direct record API calls in this transaction.
+    /// The writer lane supplies its own commit stamps and never enters this map.
+    direct_revisions: Mutex<BTreeMap<Vec<u8>, u64>>,
     /// Every row put or deleted, in order, once [`StagedWrite::log_writes`]
     /// asked for it.
     log: Mutex<Option<Vec<Write>>>,
@@ -1752,10 +1847,7 @@ impl WriteTxn {
     pub fn get_record(&self, db: &[u8], collection: u32, key: &[u8]) -> Result<Option<Vec<u8>>> {
         let table = self.table(RECORDS)?;
         let full = encode_record_key(db, collection, key)?;
-        match table_get(&table, &full)? {
-            None => Ok(None),
-            Some(packed) => Ok(Some(unpack_value(&packed)?)),
-        }
+        table.read_with(&full, unpack_value)
     }
 
     /// Scan one collection inside the write transaction, seeing its own
@@ -1960,6 +2052,23 @@ impl WriteTxn {
         after: Option<&[u8]>,
         budget: usize,
     ) -> Result<(usize, Option<Vec<u8>>)> {
+        if budget == 0 {
+            return Ok((0, Some(after.unwrap_or_default().to_vec())));
+        }
+        self.edit_records(db, |_| {
+            let removed = self.purge_record_prefix(db, collection, after, budget)?;
+            Ok((removed.0 != 0, removed))
+        })
+    }
+
+    /// Physical purge of staged rows. The caller owns the surrounding decision.
+    pub(crate) fn purge_record_prefix(
+        &self,
+        db: &[u8],
+        collection: u32,
+        after: Option<&[u8]>,
+        budget: usize,
+    ) -> Result<(usize, Option<Vec<u8>>)> {
         let prefix = record_prefix(db, collection)?;
         self.delete_key_prefix(RECORDS, &prefix, after, budget)
     }
@@ -2034,15 +2143,83 @@ impl WriteTxn {
     /// Upsert one record. The value must be valid UTF-8 canonical JSON;
     /// canonicalization itself is the writer lane's contract.
     pub fn put_record(&self, db: &[u8], collection: u32, key: &[u8], json: &[u8]) -> Result<()> {
+        self.edit_records(db, |stamp| {
+            self.put_record_at(db, collection, key, json, stamp)?;
+            Ok((true, ()))
+        })
+    }
+
+    // Direct record edits have no enclosing patch to advance the database
+    // revision. Give them one revision per affected database per transaction.
+    fn edit_records<T>(
+        &self,
+        db: &[u8],
+        edit: impl FnOnce(Option<u64>) -> Result<(bool, T)>,
+    ) -> Result<T> {
+        if self.meta(db, meta::ENTITY_SECRET)?.is_none() {
+            return edit(None).map(|(_, value)| value);
+        }
+        let mut revisions = self
+            .direct_revisions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let current = self.meta_u64(db, meta::REVISION)?;
+        if revisions.get(db) == Some(&current) {
+            return edit(Some(current)).map(|(_, value)| value);
+        }
+        let next = crate::lane::next_revision(current)?;
+        let (changed, value) = edit(Some(next))?;
+        if changed {
+            self.set_meta_u64(db, meta::REVISION, next)?;
+            revisions.insert(db.to_vec(), next);
+        }
+        Ok(value)
+    }
+
+    pub(crate) fn put_record_at(
+        &self,
+        db: &[u8],
+        collection: u32,
+        key: &[u8],
+        json: &[u8],
+        stamp: Option<u64>,
+    ) -> Result<()> {
         std::str::from_utf8(json).map_err(|_| Error::corrupt("record value is not UTF-8"))?;
         let mut table = self.table(RECORDS)?;
         let full = encode_record_key(db, collection, key)?;
-        let packed = pack_value(json);
+        let packed = match stamp {
+            Some(revision) => codec::pack_record(json, revision)?,
+            None => {
+                let size =
+                    u32::try_from(json.len()).map_err(|_| Error::corrupt("record too large"))?;
+                let mut packed = pack_value(json);
+                if size == u32::MAX {
+                    codec::normalize_v7_record(&mut packed)?;
+                }
+                packed
+            }
+        };
         self.put_row(&mut table, &full, &packed)
+    }
+
+    /// One authoritative compare reads only the stored header, never the JSON.
+    pub(crate) fn record_stamp(&self, full: &[u8]) -> Result<Option<u64>> {
+        let table = self.table(RECORDS)?;
+        ReadableTable::get(&table, full)
+            .map_err(storage)?
+            .map(|guard| codec::record_frame(guard.value()).map(|frame| frame.revision))
+            .transpose()
     }
 
     /// Delete one record, reporting whether it existed.
     pub fn delete_record(&self, db: &[u8], collection: u32, key: &[u8]) -> Result<bool> {
+        self.edit_records(db, |_| {
+            let removed = self.remove_record(db, collection, key)?;
+            Ok((removed, removed))
+        })
+    }
+
+    pub(crate) fn remove_record(&self, db: &[u8], collection: u32, key: &[u8]) -> Result<bool> {
         let mut table = self.table(RECORDS)?;
         let full = encode_record_key(db, collection, key)?;
         self.delete_row(&mut table, &full)
@@ -2299,6 +2476,59 @@ mod tests {
     }
 
     #[test]
+    fn direct_record_edits_assign_one_revision_per_database_and_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = GroupStore::create(dir.path().join("direct.redb")).unwrap();
+        let write = store.begin_write().unwrap();
+        for db in [b"left".as_slice(), b"right"] {
+            write.set_meta(db, meta::ENTITY_SECRET, &[1; 32]).unwrap();
+        }
+        for (db, key) in [
+            (b"left".as_slice(), b"a"),
+            (b"right", b"b"),
+            (b"left", b"c"),
+        ] {
+            write.put_record(db, 1, key, b"0").unwrap();
+            assert_eq!(
+                write
+                    .record_stamp(&encode_record_key(db, 1, key).unwrap())
+                    .unwrap(),
+                Some(1)
+            );
+        }
+        write.commit().unwrap();
+
+        let rollback = store.begin_write().unwrap();
+        assert_eq!(
+            rollback
+                .delete_record_prefix(b"left", 1, None, 4)
+                .unwrap()
+                .0,
+            2
+        );
+        drop(rollback);
+        let write = store.begin_write().unwrap();
+        assert!(!write.delete_record(b"left", 1, b"missing").unwrap());
+        assert_eq!(write.meta_u64(b"left", meta::REVISION).unwrap(), 1);
+        assert!(write.delete_record(b"left", 1, b"a").unwrap());
+        assert_eq!(
+            write.delete_record_prefix(b"left", 1, None, 4).unwrap().0,
+            1
+        );
+        write.put_record(b"left", 1, b"a", b"0").unwrap();
+        assert_eq!(
+            write
+                .record_stamp(&encode_record_key(b"left", 1, b"a").unwrap())
+                .unwrap(),
+            Some(2)
+        );
+        write.commit().unwrap();
+        let read = store.begin_read().unwrap();
+        assert_eq!(read.meta_u64(b"left", meta::REVISION).unwrap(), 2);
+        assert_eq!(read.meta_u64(b"right", meta::REVISION).unwrap(), 1);
+    }
+
+    #[test]
     fn standalone_store_refuses_unmarked_rows_and_old_member_formats() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("device.redb");
@@ -2335,9 +2565,254 @@ mod tests {
             drop(db);
             let error = GroupStore::open(&path).err().unwrap().to_string();
             assert!(
-                error.contains(old)
-                    && error.contains(&format!("expected {}", current_storage_contract())),
+                error.contains(old) && error.contains(current_storage_contract()),
                 "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn exact_previous_contract_upgrades_without_rewriting_rows_and_fences_downgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        for old in [
+            V7_STORAGE_CONTRACT,
+            RANKED_V8_CONTRACT,
+            SHARED_V8_CONTRACT,
+            "state22295-snapshot1-value9",
+            "state22295-snapshot1-value10",
+        ] {
+            let path = dir.path().join(old);
+            let db = redb::Database::create(&path).unwrap();
+            let full = encode_record_key(b"db", 1, b"k").unwrap();
+            let revision: u64 = if matches!(old, V7_STORAGE_CONTRACT | RANKED_V8_CONTRACT) {
+                0
+            } else {
+                41
+            };
+            let mut packed = Vec::new();
+            if revision != 0 {
+                packed.extend_from_slice(&[0xff; 4]);
+                packed.extend_from_slice(&revision.to_be_bytes());
+            }
+            packed.extend_from_slice(&pack_value(b"42"));
+            let write = db.begin_write().unwrap();
+            write
+                .open_table(STORE)
+                .unwrap()
+                .insert(STORE_CONTRACT, old.as_bytes())
+                .unwrap();
+            write
+                .open_table(RECORDS)
+                .unwrap()
+                .insert(full.as_slice(), packed.as_slice())
+                .unwrap();
+            write.commit().unwrap();
+            drop(db);
+            let store = GroupStore::open(&path).unwrap();
+            assert_eq!(
+                store.begin_read().unwrap().get_stamped(&full).unwrap(),
+                Some((b"42".to_vec(), revision))
+            );
+            assert_eq!(
+                store.claim_contract(old).unwrap(),
+                Err(Some(current_storage_contract().to_owned()))
+            );
+        }
+    }
+
+    #[test]
+    fn zero_budget_deletes_need_no_new_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = GroupStore::create(dir.path().join("exhausted")).unwrap();
+        let txn = db.begin_write().unwrap();
+        txn.put_record(b"db", 1, b"k", b"42").unwrap();
+        txn.set_meta(b"db", meta::ENTITY_SECRET, &[1; 32]).unwrap();
+        txn.set_meta_u64(b"db", meta::REVISION, u64::MAX).unwrap();
+        assert_eq!(
+            txn.delete_record_prefix(b"db", 1, Some(b"cursor"), 0)
+                .unwrap(),
+            (0, Some(b"cursor".to_vec()))
+        );
+        assert!(txn.delete_record(b"db", 1, b"k").is_err());
+        assert_eq!(
+            txn.get_record(b"db", 1, b"k").unwrap().as_deref(),
+            Some(b"42".as_slice())
+        );
+        assert_eq!(txn.meta_u64(b"db", meta::REVISION).unwrap(), u64::MAX);
+    }
+
+    #[test]
+    fn v7_maximum_length_preserves_its_zero_stamp_on_file_upgrade_and_snapshot_install() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v7");
+        let key = encode_record_key(b"db", 1, b"k").unwrap();
+        let packed = codec::test_v7_block(u32::MAX);
+        let db = redb::Database::create(&path).unwrap();
+        let txn = db.begin_write().unwrap();
+        txn.open_table(STORE)
+            .unwrap()
+            .insert(STORE_CONTRACT, V7_STORAGE_CONTRACT.as_bytes())
+            .unwrap();
+        txn.open_table(RECORDS)
+            .unwrap()
+            .insert(key.as_slice(), packed.as_slice())
+            .unwrap();
+        txn.commit().unwrap();
+        drop(db);
+        let upgraded = GroupStore::open(&path).unwrap();
+        let txn = upgraded.begin_write().unwrap();
+        let normalized = txn
+            .get_db_raw(SnapshotTable::Records, &key)
+            .unwrap()
+            .unwrap();
+        assert_eq!(txn.record_stamp(&key).unwrap(), Some(0));
+        assert_eq!(
+            codec::record_frame(&normalized).unwrap().size(),
+            u32::MAX as usize
+        );
+        drop(txn);
+
+        // A v7 backup carries the original bytes and tag even when installed into
+        // a current file. Header-only checks keep this test below 4 GiB of RAM.
+        let source = GroupStore::create(dir.path().join("source")).unwrap();
+        let txn = source.begin_write().unwrap();
+        txn.put_db_raw(SnapshotTable::Records, &key, &packed)
+            .unwrap();
+        txn.commit().unwrap();
+        let (header, mut payload) = crate::snapshot::encode_snapshot(&source, b"db").unwrap();
+        payload[0] = 7;
+        crate::snapshot::apply_snapshot(&source, &header, &payload).unwrap();
+        let txn = source.begin_write().unwrap();
+        assert_eq!(
+            txn.get_db_raw(SnapshotTable::Records, &key)
+                .unwrap()
+                .as_deref(),
+            Some(normalized.as_slice())
+        );
+        assert_eq!(txn.record_stamp(&key).unwrap(), Some(0));
+    }
+
+    #[test]
+    fn ambiguous_v8_archive_requires_its_producers_file_before_reexport() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = b"ranked";
+        let key = encode_record_key(db, 3, b"0").unwrap();
+        let max = codec::test_v7_block(u32::MAX);
+        let source = GroupStore::create(dir.path().join("archive")).unwrap();
+        let write = source.begin_write().unwrap();
+        write
+            .put_db_raw(SnapshotTable::Records, &key, &max)
+            .unwrap();
+        write.set_meta_u64(db, meta::REVISION, 42).unwrap();
+        write.commit().unwrap();
+
+        // The would-be stamp exceeds 42. A ranked producer wrote a plain
+        // maximum-length row, even though its database snapshot has tag 8.
+        let (header, mut bytes) = crate::snapshot::encode_snapshot(&source, db).unwrap();
+        bytes[0] = 8;
+        let target = GroupStore::create(dir.path().join("target")).unwrap();
+        crate::snapshot::apply_snapshot(&target, &header, &bytes).unwrap();
+        let w = target.begin_write().unwrap();
+        assert_eq!(w.record_stamp(&key).unwrap(), Some(0));
+        drop(w);
+
+        // At this counter both interpretations could be legal. Neither a
+        // database install nor the image preflight may guess.
+        let w = source.begin_write().unwrap();
+        w.set_meta_u64(db, meta::REVISION, u64::MAX).unwrap();
+        w.commit().unwrap();
+        let (header, mut bytes) = crate::snapshot::encode_snapshot(&source, db).unwrap();
+        bytes[0] = 8;
+        assert!(
+            crate::snapshot::check_snapshot_source(&bytes)
+                .unwrap_err()
+                .to_string()
+                .contains("ambiguous format 8")
+        );
+        assert!(crate::snapshot::apply_snapshot(&target, &header, &bytes).is_err());
+        assert_eq!(
+            target
+                .begin_read()
+                .unwrap()
+                .meta_u64(db, meta::REVISION)
+                .unwrap(),
+            42
+        );
+        drop(bytes);
+
+        let path = dir.path().join("producer-file");
+        let file = redb::Database::create(&path).unwrap();
+        let w = file.begin_write().unwrap();
+        w.open_table(STORE)
+            .unwrap()
+            .insert(STORE_CONTRACT, SHARED_V8_CONTRACT.as_bytes())
+            .unwrap();
+        w.open_table(RECORDS)
+            .unwrap()
+            .insert(key.as_slice(), max.as_slice())
+            .unwrap();
+        let rev_key = encode_meta_key(db, meta::REVISION).unwrap();
+        w.open_table(META)
+            .unwrap()
+            .insert(rev_key.as_slice(), u64::MAX.to_be_bytes().as_slice())
+            .unwrap();
+        w.commit().unwrap();
+        drop(file);
+        assert!(
+            GroupStore::open(&path)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("ambiguous format 8")
+        );
+        // The old producer can reopen the unmodified file. Its published
+        // ranked head upgrades the marker and preserves every physical row.
+        let file = redb::Database::open(&path).unwrap();
+        let w = file.begin_write().unwrap();
+        {
+            let mut store = w.open_table(STORE).unwrap();
+            assert_eq!(
+                ReadableTable::get(&store, STORE_CONTRACT)
+                    .unwrap()
+                    .unwrap()
+                    .value(),
+                SHARED_V8_CONTRACT.as_bytes()
+            );
+            store
+                .insert(STORE_CONTRACT, RANKED_V8_CONTRACT.as_bytes())
+                .unwrap();
+        }
+        w.commit().unwrap();
+        drop(file);
+        let known = GroupStore::open(&path).unwrap();
+        let (header, bytes) = crate::snapshot::encode_snapshot(&known, db).unwrap();
+        assert_eq!(bytes[0], VALUE_FORMAT);
+        crate::snapshot::apply_snapshot(&target, &header, &bytes).unwrap();
+        let w = target.begin_write().unwrap();
+        assert_eq!(w.record_stamp(&key).unwrap(), Some(0));
+        assert_eq!(w.meta_u64(db, meta::REVISION).unwrap(), u64::MAX);
+
+        // A guarded tag-8 producer carries its active or suspended key.
+        for marker in [meta::ENTITY_SECRET, crate::entity::RESTORING_KEY] {
+            let w = source.begin_write().unwrap();
+            let stamp = u64::MAX - 1;
+            let mut fixed = vec![0xff; 4];
+            fixed.extend_from_slice(&stamp.to_be_bytes());
+            fixed.extend_from_slice(&max);
+            w.put_db_raw(SnapshotTable::Records, &key, &fixed).unwrap();
+            w.delete_meta(db, meta::ENTITY_SECRET).unwrap();
+            w.set_meta(db, marker, &[4; 32]).unwrap();
+            w.commit().unwrap();
+            let (header, mut bytes) = crate::snapshot::encode_snapshot(&source, db).unwrap();
+            bytes[0] = 8;
+            let copy =
+                GroupStore::create(dir.path().join(format!("guarded-{}", marker.len()))).unwrap();
+            crate::snapshot::apply_snapshot(&copy, &header, &bytes).unwrap();
+            let w = copy.begin_write().unwrap();
+            assert_eq!(w.record_stamp(&key).unwrap(), Some(stamp));
+            assert_eq!(
+                w.get_db_raw(SnapshotTable::Records, &key).unwrap(),
+                Some(fixed)
             );
         }
     }

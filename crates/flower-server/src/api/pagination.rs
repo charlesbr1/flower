@@ -570,7 +570,7 @@ pub(super) async fn post_page(
     body.extra
         .validate()
         .map_err(|s| ApiError::BadRequest(s.into()))?;
-    let mut options = body.options(&state.trust(&headers))?;
+    let mut options = state.trust(&headers).options(&body)?;
     let args = body.args.for_call(&body.db, &mut options);
     let read = ReadPage {
         db: body.db.into_bytes(),

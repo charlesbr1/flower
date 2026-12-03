@@ -116,6 +116,13 @@ mod app {
         Tasks::get(ctx, &id)
     }
     #[query]
+    pub fn edit(
+        ctx: &mut QueryCtx<'_, '_>,
+        id: String,
+    ) -> Result<Option<flower_sdk::Versioned<Task>>> {
+        Tasks::get_versioned(ctx, &id)
+    }
+    #[query]
     pub fn marker(ctx: &mut QueryCtx<'_, '_>, id: String) -> Result<Option<String>> {
         Markers::get(ctx, &id)
     }
@@ -236,6 +243,7 @@ mod app {
         &HIDDEN,
         &PUT,
         &INSPECT,
+        &EDIT,
         &MARKER,
         &EXEC,
         &OP_FROM_QUERY,
@@ -1204,4 +1212,29 @@ mod encoded_update_budget {
             }
         }
     }
+}
+
+#[test]
+fn point_and_set_sql_writes_advance_only_affected_entity_versions() {
+    let mut f = Fixture::new("entity-sql");
+    f.put("a", "p", true, false);
+    f.put("b", "q", true, false);
+    let version = |f: &Fixture, key: &str| {
+        flower_sdk::Versioned::<Value>::decode(f.read("edit", id(key)))
+            .unwrap()
+            .version
+    };
+    let original = version(&f, "a");
+    let other = version(&f, "b");
+    f.exec("one", id("a")).unwrap();
+    let point = version(&f, "a");
+    assert_ne!(original, point);
+    f.exec("move", group(Some("p"))).unwrap();
+    let moved = version(&f, "a");
+    assert_ne!(point, moved);
+    f.exec("remove", group(Some("dest"))).unwrap();
+    assert_eq!(f.read("edit", id("a")), Value::Null);
+    f.put("a", "p", true, false);
+    assert_ne!(original, version(&f, "a"));
+    assert_eq!(other, version(&f, "b"));
 }

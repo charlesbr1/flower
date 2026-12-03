@@ -66,6 +66,7 @@ pub(crate) fn receipt_identity(identity: &[u8]) -> Result<Vec<u8>, FlowerError> 
 pub struct IntentQueue {
     client: FlowerClient,
     engine: Arc<tokio::sync::Mutex<Engine>>,
+    owner: uuid::Uuid,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -90,13 +91,15 @@ impl IntentQueue {
             .engine
             .lock()
             .await
-            .enqueue_prepared_intent(
+            .enqueue_command_with_delivery(
                 command.database.as_bytes(),
                 &command.module,
                 &command.method,
                 command.args.get(),
                 command.request_id.as_bytes(),
                 command.expected_revision,
+                command.expected_entity_version.as_ref(),
+                command.claim_journal(self.owner),
                 INTENT_BOUND,
             )
             .map_err(engine_err)?;
@@ -148,7 +151,11 @@ impl IntentQueue {
 
     /// Queue through a client into a device engine.
     pub fn new(client: FlowerClient, engine: Arc<tokio::sync::Mutex<Engine>>) -> Self {
-        IntentQueue { client, engine }
+        IntentQueue {
+            client,
+            engine,
+            owner: uuid::Uuid::new_v4(),
+        }
     }
 
     /// Enqueue an intent, returning its sequence. Duplicate
@@ -281,6 +288,22 @@ impl IntentQueue {
                 .await?;
                 break;
             }
+            if intent.expected_entity_version.is_some() && intent.expected_revision.is_some() {
+                let failure = fail(
+                    "incompatible_preconditions",
+                    "Database and entity preconditions cannot be combined",
+                );
+                if intent.status == IntentStatus::Submitted {
+                    // This historical row already reached a sender. Preserve its unknown outcome.
+                    self.mark(&intent.identity, IntentStatus::Unresolved { failure })
+                        .await?;
+                    break;
+                }
+                self.mark(&intent.identity, IntentStatus::Failed { failure })
+                    .await?;
+                failed_business += 1;
+                continue;
+            }
             if intent.status == IntentStatus::Queued {
                 self.mark(&intent.identity, IntentStatus::Submitted).await?;
             }
@@ -312,9 +335,17 @@ impl IntentQueue {
             if let Some(revision) = intent.expected_revision {
                 options = options.expected_revision(revision);
             }
+            options.expected_entity_version = intent.expected_entity_version.clone();
             match self
                 .client
-                .mutate_with_args(&db, module, name, args, &options)
+                .mutate_intent(
+                    &db,
+                    module,
+                    name,
+                    args,
+                    &options,
+                    intent.status == IntentStatus::Submitted,
+                )
                 .await
             {
                 Ok(_) => {
@@ -329,6 +360,36 @@ impl IntentQueue {
                     // Retain the original key and preserve delivery order.
                     break;
                 }
+                Err(
+                    FlowerError::UnconfirmedEntitySave
+                    | FlowerError::EntityConflict {
+                        receipt_recorded: false,
+                    },
+                ) => {
+                    self.mark(
+                        &intent.identity,
+                        IntentStatus::Unresolved {
+                            failure: fail(
+                                "outcome_unavailable",
+                                "Original save outcome unavailable",
+                            ),
+                        },
+                    )
+                    .await?;
+                    break;
+                }
+                Err(FlowerError::EntityConflict {
+                    receipt_recorded: true,
+                }) => {
+                    self.mark(
+                        &intent.identity,
+                        IntentStatus::Failed {
+                            failure: fail("stale_entity", "Entity version changed"),
+                        },
+                    )
+                    .await?;
+                    failed_business += 1;
+                }
                 Err(FlowerError::Business {
                     code,
                     message,
@@ -338,7 +399,10 @@ impl IntentQueue {
                 }) => {
                     let mut failure = fail(&code, &message);
                     failure.details = details.as_ref().map(crate::typed::json_value).transpose()?;
-                    if !receipt_recorded && flower_protocol::unresolved_outcome(&code) {
+                    if !receipt_recorded
+                        && (intent.expected_entity_version.is_some()
+                            || flower_protocol::unresolved_outcome(&code))
+                    {
                         self.mark(&intent.identity, IntentStatus::Unresolved { failure })
                             .await?;
                         break;
@@ -346,6 +410,22 @@ impl IntentQueue {
                     self.mark(&intent.identity, IntentStatus::Failed { failure })
                         .await?;
                     failed_business += 1;
+                }
+                Err(error)
+                    if intent.expected_entity_version.is_some()
+                        && error.code() == Some("identity_conflict") =>
+                {
+                    self.mark(
+                        &intent.identity,
+                        IntentStatus::Unresolved {
+                            failure: fail(
+                                "identity_conflict",
+                                "The scoped identity belongs to another command",
+                            ),
+                        },
+                    )
+                    .await?;
+                    break;
                 }
                 Err(error) => return Err(error),
             }

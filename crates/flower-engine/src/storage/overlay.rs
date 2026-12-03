@@ -45,6 +45,12 @@ pub(crate) trait Rows {
     /// One row's stored bytes.
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>>;
 
+    /// Transform a borrowed row before its redb guard or overlay borrow ends.
+    /// The callback runs once for a present key and never for a missing key.
+    fn read_with<T>(&self, key: &[u8], read: impl FnOnce(&[u8]) -> Result<T>) -> Result<Option<T>>
+    where
+        Self: Sized;
+
     /// Visit the rows with keys in `[start, end)` (`end` unbounded when
     /// `None`), ascending or, with `reverse`, descending, until `visit`
     /// answers false.
@@ -52,14 +58,16 @@ pub(crate) trait Rows {
     -> Result<()>;
 }
 
-fn readable_get<T: ReadableTable<&'static [u8], &'static [u8]>>(
-    table: &T,
+fn read_value<T, R: ReadableTable<&'static [u8], &'static [u8]>>(
+    table: &R,
     key: &[u8],
-) -> Result<Option<Vec<u8>>> {
-    Ok(table
+    read: impl FnOnce(&[u8]) -> Result<T>,
+) -> Result<Option<T>> {
+    table
         .get(key)
         .map_err(storage)?
-        .map(|guard| guard.value().to_vec()))
+        .map(|guard| read(guard.value()))
+        .transpose()
 }
 
 fn readable_walk<T: ReadableTable<&'static [u8], &'static [u8]>>(
@@ -99,7 +107,11 @@ fn readable_walk<T: ReadableTable<&'static [u8], &'static [u8]>>(
 
 impl Rows for ReadOnlyTable<&'static [u8], &'static [u8]> {
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        readable_get(self, key)
+        self.read_with(key, |value| Ok(value.to_vec()))
+    }
+
+    fn read_with<T>(&self, key: &[u8], read: impl FnOnce(&[u8]) -> Result<T>) -> Result<Option<T>> {
+        read_value(self, key, read)
     }
 
     fn walk(
@@ -115,7 +127,11 @@ impl Rows for ReadOnlyTable<&'static [u8], &'static [u8]> {
 
 impl Rows for Table<'_, &'static [u8], &'static [u8]> {
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        readable_get(self, key)
+        self.read_with(key, |value| Ok(value.to_vec()))
+    }
+
+    fn read_with<T>(&self, key: &[u8], read: impl FnOnce(&[u8]) -> Result<T>) -> Result<Option<T>> {
+        read_value(self, key, read)
     }
 
     fn walk(
@@ -167,9 +183,13 @@ pub(crate) struct Layered<'a> {
 
 impl Rows for Layered<'_> {
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.read_with(key, |value| Ok(value.to_vec()))
+    }
+
+    fn read_with<T>(&self, key: &[u8], read: impl FnOnce(&[u8]) -> Result<T>) -> Result<Option<T>> {
         match self.overlay.get(key) {
-            Some(value) => Ok(value.clone()),
-            None => Rows::get(&self.base, key),
+            Some(value) => value.as_deref().map(read).transpose(),
+            None => self.base.read_with(key, read),
         }
     }
 
@@ -460,12 +480,16 @@ pub(crate) struct Recorded<'r, R> {
 
 impl<R: Rows> Rows for Recorded<'_, R> {
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.read_with(key, |value| Ok(value.to_vec()))
+    }
+
+    fn read_with<T>(&self, key: &[u8], read: impl FnOnce(&[u8]) -> Result<T>) -> Result<Option<T>> {
         if let Some((set, table)) = self.record {
             set.lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .row(table, key);
         }
-        self.rows.get(key)
+        self.rows.read_with(key, read)
     }
 
     fn walk(
@@ -565,6 +589,43 @@ mod tests {
         assert_eq!(layered.get(b"e").unwrap(), Some(b"50".to_vec()));
         assert_eq!(layered.get(b"c").unwrap(), None);
         assert_eq!(layered.get(b"a").unwrap(), Some(b"1".to_vec()));
+    }
+
+    #[test]
+    fn borrowed_transforms_observe_exact_keys_through_every_layer() {
+        let db = store_with(&[(b"a", b"base"), (b"b", b"before"), (b"c", b"deleted")]);
+        let read = redb::ReadableDatabase::begin_read(&db).unwrap();
+        let mut overlay = Overlay::default();
+        overlay.set(
+            SnapshotTable::Records,
+            b"b".to_vec(),
+            Some(b"after".to_vec()),
+        );
+        overlay.set(SnapshotTable::Records, b"c".to_vec(), None);
+        let set = Mutex::new(ReadSet::default());
+        let rows = Recorded {
+            rows: Layered {
+                base: read.open_table(super::super::RECORDS).unwrap(),
+                overlay: overlay.table(SnapshotTable::Records),
+            },
+            record: Some((&set, SnapshotTable::Records)),
+        };
+        let mut calls = 0;
+        for (key, expected) in [(b"a", Some(4)), (b"b", Some(5)), (b"c", None), (b"d", None)] {
+            let transformed = rows
+                .read_with(key, |value| {
+                    calls += 1;
+                    Ok(value.len())
+                })
+                .unwrap();
+            assert_eq!(transformed, expected);
+        }
+        assert_eq!(calls, 2);
+        let set = set.into_inner().unwrap();
+        for key in [b"a", b"b", b"c", b"d"] {
+            assert!(set.touched_by(SnapshotTable::Records, key));
+        }
+        assert!(!set.touched_by(SnapshotTable::Records, b"e"));
     }
 
     #[test]

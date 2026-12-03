@@ -1360,6 +1360,36 @@ impl<'a> Host<'a> {
         Ok(admitted != Admitted::Skip)
     }
 
+    /// Reauthorize disclosure of a stored conditional result. Check all
+    /// declared field rules, including optional fields absent from today's
+    /// row that may have appeared in the original result. Store only a digest
+    /// of hidden field names. No field value becomes receipt metadata.
+    pub(crate) fn entity_redaction(
+        &mut self,
+        module: &str,
+        policy: &Folded,
+        key: &Value,
+        row: &Value,
+    ) -> OpResult<Option<[u8; 32]>> {
+        use sha2::{Digest, Sha256};
+        self.checking(module, |rows, timed| {
+            if !policy.visible(key, row, &[], rows, timed)? {
+                return Err(fail(codes::ACCESS_DENIED, "entity edit is not authorized").into());
+            }
+            let mut hidden = None;
+            if policy.redacts {
+                for field in &policy.fields {
+                    if !Folded::field_readable(field, key, row, rows, timed)? {
+                        let digest = hidden.get_or_insert_with(Sha256::new);
+                        digest.update((field.name.len() as u64).to_be_bytes());
+                        digest.update(field.name.as_bytes());
+                    }
+                }
+            }
+            Ok(hidden.map(|digest| digest.finalize().into()))
+        })
+    }
+
     /// Admit a caller's write of `next` over `previous`, returning the
     /// value to store (see [`Folded::admit_put`]).
     #[allow(clippy::too_many_arguments)]

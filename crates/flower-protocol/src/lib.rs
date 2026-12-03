@@ -4,13 +4,17 @@ pub mod json;
 pub mod pagination;
 pub mod request;
 
+pub use flower_sdk::{EntityVersion, Versioned};
+/// Older servers have no handler at this path. Never fall back to ordinary mutation.
+pub const ENTITY_MUTATION_PATH: &str = "/v1/mutate-entity";
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub const VERSION: u32 = 1;
 /// Stored value contract carried by sync batches and engine snapshots.
-/// Version 8 adds counted pages to the index_entries table.
-pub const VALUE_FORMAT: u8 = 8;
+/// Version 11 combines ranked index pages with compact, revision-stamped records.
+pub const VALUE_FORMAT: u8 = 11;
 /// Framing of the group's sync snapshot, which contains per-database snapshots.
 pub const SYNC_SNAPSHOT_VERSION: u32 = 1;
 pub const TOKEN_HEADER: &str = "x-flower-read-token";
@@ -114,6 +118,31 @@ fn present_value<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Value>
     Value::deserialize(d).map(Some)
 }
 impl CallEnvelope {
+    /// The guarded endpoint redacts ordering metadata on a stale edit. A recorded
+    /// refusal can still prove the decision for an authenticated scoped replay.
+    pub fn validate_entity(&self) -> Result<(), String> {
+        if (self.ok && self.position == Some(0) && !self.duplicate)
+            || (!self.ok && self.duplicate && !self.receipt_recorded)
+        {
+            return Err("guarded response has no receipt proof".into());
+        }
+        if self.code.as_deref() == Some("stale_entity") && !self.ok {
+            if self.message.is_none()
+                || self.value.is_some()
+                || self.details.is_some()
+                || self.revision.is_some()
+                || self.position.is_some()
+                || self.read_token.is_some()
+                || self.revisions.is_some()
+                || self.positions.is_some()
+            {
+                return Err("invalid entity conflict envelope".into());
+            }
+            return Ok(());
+        }
+        self.validate(true)
+    }
+
     pub fn validate(&self, write: bool) -> Result<(), String> {
         if self.ok && self.value.is_none() {
             return Err("successful call has no value".into());

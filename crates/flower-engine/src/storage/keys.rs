@@ -90,6 +90,16 @@ pub fn encode_intern_name_key(db: &[u8], name: &[u8]) -> Result<Vec<u8>> {
 
 /// `records`: database, collection ID, key bytes.
 pub fn encode_record_key(db: &[u8], collection: u32, key: &[u8]) -> Result<Vec<u8>> {
+    encode_record_key_with_tail(db, collection, key, 0)
+}
+
+/// Reserve a suffix when the caller will also authenticate this address.
+pub(crate) fn encode_record_key_with_tail(
+    db: &[u8],
+    collection: u32,
+    key: &[u8],
+    tail: usize,
+) -> Result<Vec<u8>> {
     let checked_len = |n| u32::try_from(n).map_err(|_| Error::corrupt("component too long"));
     let db_len = checked_len(db.len())?;
     let key_len = checked_len(key.len())?;
@@ -97,6 +107,7 @@ pub fn encode_record_key(db: &[u8], collection: u32, key: &[u8]) -> Result<Vec<u
         .len()
         .checked_add(key.len())
         .and_then(|n| n.checked_add(12))
+        .and_then(|n| n.checked_add(tail))
         .filter(|&n| n <= isize::MAX as usize)
         .ok_or_else(|| Error::corrupt("record key too long"))?;
     let mut full = Vec::with_capacity(capacity);

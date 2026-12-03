@@ -409,7 +409,8 @@ pub struct FileHeader {
 }
 
 /// A view's metadata. Read its format tag before installation can journal
-/// the image or clear local databases. The payload remains on disk.
+/// the image or clear local databases. Shared historical format 8 may need
+/// the metadata of one database to disambiguate its rows.
 #[derive(serde::Deserialize)]
 struct ViewMeta {
     meta: SyncDbMeta,
@@ -427,9 +428,20 @@ fn check_view_format<'de, D: serde::Deserializer<'de>>(de: D) -> Result<(), D::E
         }
 
         fn visit_seq<A: SeqAccess<'de>>(self, mut bytes: A) -> Result<(), A::Error> {
-            flower_engine::snapshot::check_snapshot_format(bytes.next_element()?)
-                .map_err(de::Error::custom)?;
-            while bytes.next_element::<IgnoredAny>()?.is_some() {}
+            let tag = bytes.next_element()?;
+            flower_engine::snapshot::check_snapshot_format(tag).map_err(de::Error::custom)?;
+            if tag == Some(8) {
+                // Both historical branches used tag 8. Resolve any ambiguous
+                // physical rows before the image can be published or installed.
+                let mut payload = vec![8];
+                while let Some(byte) = bytes.next_element()? {
+                    payload.push(byte);
+                }
+                flower_engine::snapshot::check_snapshot_source(&payload)
+                    .map_err(de::Error::custom)?;
+            } else {
+                while bytes.next_element::<IgnoredAny>()?.is_some() {}
+            }
             Ok(())
         }
     }

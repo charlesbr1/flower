@@ -7,7 +7,7 @@ import {
   retryIdentityRegressed,
   usableIdentity,
 } from "./action-protocol.js";
-import { parseSortedJson } from "./json.js";
+import { checkedEntityVersion, type EntityVersion, parseSortedJson } from "./json.js";
 import { decimalCounter } from "./protocol.js";
 
 /** Only data crossing this boundary may be written to the journal. */
@@ -19,6 +19,7 @@ interface ActionInput {
   argsJson: string;
   digest: string;
   precondition?: string;
+  expectedEntityVersion?: EntityVersion;
   intentId?: string;
   orderKey?: string;
 }
@@ -66,7 +67,7 @@ export const actionLimits = {
 } as const;
 
 const DATABASE = "flower.offline-actions";
-const SCHEMA_VERSION = 3;
+const SCHEMA_VERSION = 4;
 const BINDINGS = "bindings";
 const RECORDS = "records";
 const META = "scopes";
@@ -160,6 +161,9 @@ function open(): Promise<IDBDatabase> {
       }
       // The connection timeout bounds lock acquisition. Migration ends at commit or abort.
       clearTimeout(timer);
+      // Version 4 fences workers which do not understand guarded commands.
+      // Version 3 already has the bindings, indices and exact immutable envelopes.
+      if (oldVersion === 3) return;
       const db = req.result;
       const bindings = db.createObjectStore(BINDINGS);
       if (oldVersion !== 0) {
@@ -358,6 +362,7 @@ function validInput(r: ActionInput) {
     return false;
   try {
     if (r.precondition !== undefined) decimalCounter(r.precondition);
+    checkedEntityVersion(r.expectedEntityVersion);
     JSON.parse(r.argsJson);
     return true;
   } catch {
@@ -704,7 +709,8 @@ function sameContent(a: ActionInput, b: ActionInput, compareObjects = false) {
     (a.argsJson === b.argsJson ||
       (compareObjects && canonicalArgs(a.argsJson) === canonicalArgs(b.argsJson))) &&
     a.orderKey === b.orderKey &&
-    a.precondition === b.precondition
+    a.precondition === b.precondition &&
+    a.expectedEntityVersion === b.expectedEntityVersion
   );
 }
 

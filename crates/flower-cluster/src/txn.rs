@@ -771,6 +771,12 @@ impl Host {
         steps: &[MultiStep],
         options: &MutationOptions,
     ) -> Result<WriteResponse, NodeError> {
+        if options.expected_entity_version.is_some() {
+            return Err(NodeError::coded(
+                "invalid_precondition",
+                "entity preconditions require a single mutation",
+            ));
+        }
         // Linear, before any writer or hook sees the list.
         flower_engine::engine::check_transaction_steps(steps).map_err(NodeError::failure)?;
         if self.has_restored_receipts

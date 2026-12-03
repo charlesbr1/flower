@@ -118,6 +118,41 @@ mod guest {
     pub fn reference(ctx: &mut QueryCtx<'_, '_>) -> Result<Vec<Row>> {
         REFERENCE_PLAN.run(ctx, &())
     }
+    #[derive(FlowerType)]
+    pub struct ParcelKey {
+        pub key: String,
+    }
+
+    static PROMOTE: flower_sdk::SqlWrite<ParcelKey> = flower_sdk::SqlWrite::new(
+        "promote",
+        "UPDATE parcels SET priority = 100 WHERE _key = :key",
+        BUDGET,
+        1,
+    );
+
+    #[query]
+    pub fn edit_version(
+        ctx: &mut QueryCtx<'_, '_>,
+        key: String,
+    ) -> Result<Option<flower_sdk::EntityVersion>> {
+        let row = ctx.get_versioned::<Value>(
+            flower_sdk::CollectionRef::local("parcels"),
+            &Value::String(key),
+        )?;
+        Ok(row.map(|row| row.version))
+    }
+
+    #[mutation]
+    pub fn promote_parcel(ctx: &mut MutationCtx<'_, '_>, key: String) -> Result<u32> {
+        PROMOTE.run(ctx, &ParcelKey { key })
+    }
+
+    #[mutation]
+    pub fn save_priority(ctx: &mut MutationCtx<'_, '_>, key: String) -> Result<u32> {
+        Parcels::require_version(ctx, &key)?;
+        promote_parcel(ctx, key)
+    }
+
     #[mutation]
     pub fn relabel(ctx: &mut MutationCtx<'_, '_>) -> Result<()> {
         Parcels::set(
@@ -248,6 +283,10 @@ mod guest {
         &EXPLAIN,
         &INVALID_WRITE,
         &RELABEL,
+        &EDIT_VERSION,
+        &PROMOTE,
+        &PROMOTE_PARCEL,
+        &SAVE_PRIORITY,
         &ROUTE,
         &CANDIDATES,
         &SEED,
@@ -302,6 +341,105 @@ fn typed_explain_keeps_the_ordinary_guest_contract() {
         info.raw.as_object().unwrap()["pagination"],
         Value::Bool(false)
     );
+}
+
+#[test]
+fn guarded_sql_edit_updates_the_ranked_page_and_keeps_other_drafts_valid() {
+    use flower_engine::engine::PrepareOutcome;
+    use flower_sdk::typed::FlowerType;
+
+    let (_dir, mut engine, args, call) = seeded_engine();
+    let reader = engine.reader();
+    let page = || {
+        let view = reader.view().unwrap();
+        let allowed = view
+            .authorize(b"db", "routes", "route", &args, &call)
+            .unwrap();
+        let (page, certificate) = view
+            .sql_page(
+                b"db",
+                &allowed,
+                &args,
+                &call,
+                SqlPageRequest {
+                    size: 2,
+                    position: SqlPagePosition::Numbered(1),
+                    expected_binding: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(page.total, Some(68));
+        assert!(
+            page.rows
+                .iter()
+                .all(|row| !row.as_object().unwrap().contains_key("label"))
+        );
+        let keys = page
+            .rows
+            .into_iter()
+            .map(|row| row.as_object().unwrap()["id"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        (keys, view.anchor(b"db").unwrap(), certificate)
+    };
+    let key = |id: &str| guest::ParcelKey { key: id.to_owned() }.encode().unwrap();
+    let token = |args: &Value| {
+        flower_sdk::EntityVersion::decode(
+            reader
+                .invoke_query(b"db", "routes", "edit_version", args, &call)
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    let alice_a = key("id-001");
+    let alice_b = key("id-002");
+    let a = token(&alice_a);
+    let b = token(&alice_b);
+    assert_eq!(
+        reader
+            .invoke_query(b"db", "routes", "edit_version", &key("id-003"), &call)
+            .unwrap(),
+        Value::Null
+    );
+    let (opening, _, _) = page();
+    assert_eq!(opening, ["id-004", "id-014"]);
+    let plain = MutationOptions {
+        call: call.clone(),
+        ..Default::default()
+    };
+    let mut commit = |name, args: &Value, options: &MutationOptions, position| {
+        let PrepareOutcome::Patch(prepared) = engine
+            .prepare_mutation(b"db", "routes", name, args, options)
+            .unwrap()
+        else {
+            panic!("expected a prepared SQL edit");
+        };
+        engine
+            .apply_patch(&prepared.patch, position)
+            .unwrap()
+            .result
+            .unwrap();
+    };
+    commit("promote_parcel", &alice_b, &plain, 1);
+    assert_ne!(token(&alice_b), b);
+    assert_eq!(token(&alice_a), a);
+    let (middle, anchor, cert) = page();
+    assert_eq!(middle, ["id-002", "id-004"]);
+    let guarded = MutationOptions {
+        expected_entity_version: Some(a),
+        ..plain
+    };
+    let anchor = anchor.unwrap();
+    assert!(reader.unchanged(b"db", anchor, reader.revision(b"db").unwrap(), &cert));
+    commit("save_priority", &alice_a, &guarded, 2);
+    assert!(!reader.unchanged(b"db", anchor, reader.revision(b"db").unwrap(), &cert));
+    assert_eq!(page().0, ["id-001", "id-002"]);
+    let after_save = token(&alice_a);
+    let refusal = engine
+        .invoke_mutation(b"db", "routes", "save_priority", &alice_a, &guarded)
+        .unwrap_err();
+    assert_eq!(refusal.code, "stale_entity");
+    assert_eq!(token(&alice_a), after_save);
+    assert_eq!(page().0, ["id-001", "id-002"]);
 }
 
 #[test]

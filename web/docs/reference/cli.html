@@ -179,7 +179,7 @@ cargo flower backup restore --backup-url s3://BUCKET/PREFIX --keystore KS --kek-
 <pre><code class="language-bash">cargo flower serve --dir data --id 1 --bootstrap 1 --admin-token secret</code></pre>
 
 <div class="callout warning">
-<p><span class="callout-title">Upgrades across a compatibility contract</span> Members check the storage contract when opening files and the peer contract before joining a group. For ranked SQL, stop every old member before opening its files with state machine <code>0x5717</code>. Marked stores from <code>0x5715</code>/format 7 and <code>0x5716</code>/format 8 upgrade on open. Other incompatible stores report <code>incompatible_store</code>. See the <a href="../guides/operations.html#upgrades">upgrade and restore procedure</a>.</p>
+<p><span class="callout-title">Upgrades across a compatibility contract</span> Members check the storage contract when opening files and the peer contract before joining a group. Stop every old member before opening its files with state machine <code>0x5718</code> and value format 11. The precise source marker selects the upgrade path for ranked SQL indexes and guarded entity records. Other incompatible stores report <code>incompatible_store</code>. See the <a href="../guides/operations.html#upgrades">upgrade and restore procedure</a>.</p>
 </div>
 
 <h3 id="serve-node">Node, listeners and TLS</h3>

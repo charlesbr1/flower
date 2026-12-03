@@ -819,20 +819,27 @@ one. Bound attempts and back off with cancellation. [Rust and browser usage](exa
 ## Compatibility and deployment
 
 Read plans use host operation 35, scoped endpoints use operation 36 and bounded
-writes use operation `0x57`. All serving group members require state machine
-`0x5717`, Raft wire 8, snapshot format 1 and value format 8. The engine requires
-correctly rounded binary64 decoding in both standalone and workspace builds.
-Stop every old member before upgrading. Marked local stores from
-`0x5715`/format 7 and `0x5716`/format 8 upgrade on open. Format 8 retains the
-counted index representation introduced in `0x5716`. To recover a format 7
-backup, restore it with its matching binary, then open the resulting store
-with the new version. Opening an upgraded store with an old member is
-unsupported.
+writes use operation `0x57`. Ranked SQL indexes and entity write stamps share
+state machine `0x5718`, Raft wire 9, snapshot framing 1 and value format 11.
+An ordinary or set-based SQL statement advances the validator of each record
+it writes. Both standalone and workspace builds require correctly rounded
+binary64 decoding.
+
+Stop every old member before upgrading. The combined format retains the
+counted index representation introduced in the ranked `0x5716` preview. The
+full file marker distinguishes the published ranked head from the guarded head.
+Two earlier previews shared a file marker, and their snapshots both used tag 8.
+If an exceptional row leaves its provenance ambiguous, restore with the producing
+release, obtain an identifiable ranked or guarded file, open that file with the
+combined release and take a format-11 backup. Keep the original backup and
+executable for rollback. See the [entity write contract](ENTITY-PRECONDITIONS.md)
+for accepted predecessors and activation.
 
 New deployments reject duplicate index names within a collection and NUL in
-a collection or index name. Existing durable manifests and log entries keep
-their replay semantics. Newly proposed build steps process at most the
-requested record count, even if the record at the saved cursor was deleted.
+a collection or index name. Existing durable manifests and Raft backfill entries
+retain their original replay semantics. An interrupted staged index resumes from
+its durable cursor. Newly proposed build steps process at most the requested
+record count, even if the record at the saved cursor was deleted.
 [Staging and replay](examples/sql-pagination/ARCHITECTURE.md#backfill-and-compatibility)
 
 Schema redeployment within this format keeps existing keys and rows. Physical

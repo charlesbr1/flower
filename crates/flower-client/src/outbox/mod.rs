@@ -56,12 +56,20 @@ fn same_command<T, E>(
         && a.method == b.method
         && a.request_id == b.request_id
         && a.expected_revision == b.expected_revision
+        && a.expected_entity_version == b.expected_entity_version
         && a.contract == b.contract
         && flower_protocol::json::same_arguments(a.args.get(), b.args.get())
             .map_err(StoreError::message)?)
 }
 
 impl CommandRecord {
+    fn import_possible_delivery(&mut self) {
+        self.status = CommandStatus::Unknown;
+        self.failure = Some(StoredFailure {
+            execution: Execution::Unknown,
+            source: FlowerError::UnconfirmedEntitySave,
+        });
+    }
     pub fn request_id(&self) -> Result<&str, StoreError> {
         let id = self.command.request_id();
         if id.is_empty() {
@@ -71,8 +79,24 @@ impl CommandRecord {
     }
     pub fn validate(&self) -> Result<(), StoreError> {
         self.request_id()?;
+        // Imported delivery does not count as a send by this outbox. Its outcome
+        // may also be resolved by application evidence before any local retry.
+        let external_delivery = self.command.expected_entity_version.is_some()
+            && match self.status {
+                CommandStatus::Unknown => matches!(
+                    self.failure.as_ref(),
+                    Some(StoredFailure {
+                        execution: Execution::Unknown,
+                        source: FlowerError::UnconfirmedEntitySave,
+                    })
+                ),
+                CommandStatus::Succeeded | CommandStatus::Rejected => {
+                    self.evidence.as_ref().is_some_and(|s| !s.trim().is_empty())
+                }
+                _ => false,
+            };
         if self.version != 1
-            || (self.status != CommandStatus::Pending && self.attempts == 0)
+            || (self.status != CommandStatus::Pending && self.attempts == 0 && !external_delivery)
             || (self.status == CommandStatus::Succeeded) != self.outcome.is_some()
             || (matches!(
                 self.status,
@@ -136,6 +160,7 @@ pub struct CommandOutbox {
     inner: Arc<Inner>,
 }
 struct Inner {
+    owner: uuid::Uuid,
     store: Arc<dyn CommandStore>,
     updates: Mutex<BTreeMap<String, tokio::sync::watch::Sender<CommandRecord>>>,
 }
@@ -143,6 +168,7 @@ impl CommandOutbox {
     pub fn new(store: Arc<dyn CommandStore>) -> Self {
         Self {
             inner: Arc::new(Inner {
+                owner: uuid::Uuid::new_v4(),
                 store,
                 updates: Mutex::default(),
             }),
@@ -160,10 +186,10 @@ impl CommandOutbox {
         command: &PreparedCommand<T, E>,
     ) -> Result<CommandHandle<T, E>, OutboxError<E>> {
         let raw = serde_json::value::to_raw_value(command).map_err(StoreError::from)?;
-        let command = scope
-            .restore(op, raw.get().as_bytes())
-            .map_err(|error| local_error(command.request_id(), Execution::NotStarted, error))?;
-        let record = CommandRecord {
+        let validated = scope.restore(op, raw.get().as_bytes()).map_err(|error| {
+            restoration_error(command.request_id(), command.possibly_delivered(), error)
+        })?;
+        let mut record = CommandRecord {
             version: 1,
             generation: 0,
             attempts: 0,
@@ -173,13 +199,28 @@ impl CommandOutbox {
             failure: None,
             evidence: None,
         };
-        let stored = self.inner.store.insert(record).await?;
+        let uncertain = command.claim_journal(self.inner.owner);
+        if uncertain {
+            record.import_possible_delivery();
+        }
+        let mut stored = self.inner.store.insert(record).await?;
         let handle = CommandHandle {
             outbox: self.clone(),
             scope: scope.clone(),
-            command,
+            command: validated,
         };
         handle.check_record(&stored)?;
+        // Merge evidence from a sender outside this journal without replacing
+        // a concurrent delivery's claim or an already recorded decision.
+        let uncertain = uncertain || command.claim_journal(self.inner.owner);
+        while uncertain && stored.status == CommandStatus::Pending {
+            stored.import_possible_delivery();
+            match handle.transition(stored.generation, stored).await {
+                Ok(()) => return Ok(handle),
+                Err(OutboxError::Conflict) => stored = handle.status().await?,
+                Err(error) => return Err(error),
+            }
+        }
         self.publish(stored);
         Ok(handle)
     }
@@ -201,7 +242,14 @@ impl CommandOutbox {
                 op,
                 &serde_json::to_vec(&record.command).map_err(StoreError::from)?,
             )
-            .map_err(|error| local_error(id, Execution::NotStarted, error))?;
+            .map_err(|error| {
+                restoration_error(
+                    id,
+                    record.command.expected_entity_version.is_some()
+                        && record.status != CommandStatus::Pending,
+                    error,
+                )
+            })?;
         if command.request_id() != id {
             return Err(StoreError::message("store returned another command identity").into());
         }
@@ -234,6 +282,18 @@ impl CommandOutbox {
             });
         }
     }
+}
+fn restoration_error<E: BusinessError>(
+    id: &str,
+    possibly_delivered: bool,
+    source: FlowerError,
+) -> OutboxError<E> {
+    let execution = if possibly_delivered {
+        Execution::Unknown
+    } else {
+        Execution::NotStarted
+    };
+    local_error(id, execution, source)
 }
 fn local_error<E: BusinessError>(
     id: &str,
@@ -358,7 +418,10 @@ impl<T: FlowerType, E: BusinessError> CommandHandle<T, E> {
         if sent.generation != generation + 1 {
             return Err(OutboxError::Conflict);
         }
-        let result = self.scope.execute_raw(&self.command, options).await;
+        let result = self
+            .scope
+            .execute_raw(&self.command, options, prior_uncertainty)
+            .await;
         match result {
             Ok(result) => {
                 sent.status = CommandStatus::Succeeded;
@@ -367,10 +430,22 @@ impl<T: FlowerType, E: BusinessError> CommandHandle<T, E> {
             }
             Err(error) => {
                 let source = error.source.source().clone();
-                sent.status = if error.execution == Execution::Unknown
-                    && source
-                        .code()
-                        .is_some_and(flower_protocol::unresolved_outcome)
+                let guarded_identity_conflict = self.command.expected_entity_version.is_some()
+                    && source.code() == Some("identity_conflict");
+                let guarded_unrecorded = self.command.expected_entity_version.is_some()
+                    && matches!(
+                        source,
+                        FlowerError::Business {
+                            receipt_recorded: false,
+                            ..
+                        }
+                    );
+                sent.status = if guarded_identity_conflict
+                    || (guarded_unrecorded && error.execution == Execution::Decided)
+                    || (error.execution == Execution::Unknown
+                        && source
+                            .code()
+                            .is_some_and(flower_protocol::unresolved_outcome))
                 {
                     CommandStatus::Unresolved
                 } else {
@@ -378,7 +453,15 @@ impl<T: FlowerType, E: BusinessError> CommandHandle<T, E> {
                         Execution::NotStarted if prior_uncertainty => CommandStatus::Unknown,
                         Execution::NotStarted => CommandStatus::Pending,
                         Execution::Unknown => CommandStatus::Unknown,
-                        Execution::Decided if crate::typed::call_failure(&source).is_some() => {
+                        Execution::Decided
+                            if crate::typed::call_failure(&source).is_some()
+                                || matches!(
+                                    source,
+                                    FlowerError::EntityConflict {
+                                        receipt_recorded: true
+                                    }
+                                ) =>
+                        {
                             CommandStatus::Rejected
                         }
                         Execution::Decided => CommandStatus::Unresolved,

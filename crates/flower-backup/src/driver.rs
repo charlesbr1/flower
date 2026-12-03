@@ -672,6 +672,8 @@ impl Driver {
         let covered = StateMachine::group_applied_in(&read)
             .map_err(BackupError::engine)?
             .map_or(0, |id| id.index);
+        let history_salt =
+            flower_engine::replication::history_salt(&read).map_err(BackupError::engine)?;
         let expiry_clock = StateMachine::expiry_clock_in(&read).map_err(BackupError::engine)?;
         let incarnation = StateMachine::incarnation_in(&read).map_err(BackupError::engine)?;
         let head = StateMachine::head_in(&read).map_err(BackupError::engine)?;
@@ -682,6 +684,7 @@ impl Driver {
             .await?;
         let views = objects.len();
         let manifest = BackupManifest {
+            history_salt,
             version: MANIFEST_VERSION,
             value_format: Some(flower_cluster::compat::compatibility().value_format),
             backup_id: backup_id.clone(),
@@ -962,7 +965,7 @@ impl Driver {
             views,
             base.expiry_clock,
             base.head,
-            Some(base.incarnation),
+            Some((base.incarnation, base.history_salt)),
             |engine| self.replay_segments(engine, &segments, &base, |entry| entry.index > index),
         )?;
         Ok(IndexRestoreSummary {
@@ -1131,7 +1134,7 @@ impl Driver {
             views,
             base.expiry_clock,
             base.head,
-            Some(base.incarnation),
+            Some((base.incarnation, base.history_salt)),
             |engine| {
                 self.replay_segments(engine, &segments, &base, |entry| {
                     entry.proposed_ms > target_ms
@@ -1331,8 +1334,18 @@ impl Driver {
                         .map_err(BackupError::engine)?;
                 }
             }
-            ClusterWrite::Incarnation { proposed_ms, .. } => {
-                advance_clock(engine, *proposed_ms, index)?;
+            ClusterWrite::Incarnation {
+                incarnation,
+                proposed_ms,
+            } => {
+                replay_establishment(engine, *proposed_ms, index, *incarnation, None)?;
+            }
+            ClusterWrite::SaltedIncarnation {
+                incarnation,
+                salt,
+                proposed_ms,
+            } => {
+                replay_establishment(engine, *proposed_ms, index, *incarnation, Some(salt))?;
             }
             ClusterWrite::Batch {
                 items,
@@ -2379,7 +2392,7 @@ impl Driver {
         views: Vec<SpooledView>,
         expiry_clock: u64,
         head: Option<Head>,
-        replay: Option<u64>,
+        replay: Option<(u64, Option<[u8; 32]>)>,
         finish: impl FnOnce(&mut Engine) -> Result<T, BackupError>,
     ) -> Result<T, BackupError> {
         let staging = tempfile::Builder::new()
@@ -2612,12 +2625,13 @@ impl Driver {
         views: Vec<SpooledView>,
         expiry_clock: u64,
         head: Option<Head>,
-        replay: Option<u64>,
+        replay: Option<(u64, Option<[u8; 32]>)>,
     ) -> Result<Vec<Vec<u8>>, BackupError> {
-        if let Some(incarnation) = replay {
+        if let Some((incarnation, salt)) = replay {
             // Registering labels each database with it.
             let txn = store.begin_write().map_err(BackupError::engine)?;
-            StateMachine::adopt_history(&txn, incarnation).map_err(BackupError::engine)?;
+            flower_engine::replication::establish_history(&txn, incarnation, salt.as_ref())
+                .map_err(BackupError::engine)?;
             txn.commit().map_err(BackupError::engine)?;
         }
         let mut dbs = Vec::with_capacity(views.len());
@@ -3056,13 +3070,33 @@ fn record_head(engine: &Engine, head: Head) -> Result<(), BackupError> {
 
 /// Advance a restoring engine's expiry clock past an entry's stamp and
 /// record the entry, at `index` in its history, as the group head.
+fn replay_establishment(
+    engine: &Engine,
+    proposed_ms: u64,
+    index: u64,
+    incarnation: u64,
+    salt: Option<&[u8; 32]>,
+) -> Result<(), BackupError> {
+    let txn = engine.store().begin_write().map_err(BackupError::engine)?;
+    flower_engine::replication::establish_history(&txn, incarnation, salt)
+        .map_err(BackupError::engine)?;
+    record_clock(&txn, proposed_ms, index)?;
+    txn.commit().map_err(BackupError::engine)
+}
+
 fn advance_clock(engine: &Engine, proposed_ms: u64, index: u64) -> Result<(), BackupError> {
     let txn = engine.store().begin_write().map_err(BackupError::engine)?;
-    StateMachine::advance_expiry_clock(&txn, proposed_ms).map_err(BackupError::engine)?;
-    Head::Entry(index)
-        .record(&txn)
-        .map_err(BackupError::engine)?;
+    record_clock(&txn, proposed_ms, index)?;
     txn.commit().map_err(BackupError::engine)
+}
+
+fn record_clock(
+    txn: &flower_engine::storage::WriteTxn,
+    proposed_ms: u64,
+    index: u64,
+) -> Result<(), BackupError> {
+    StateMachine::advance_expiry_clock(txn, proposed_ms).map_err(BackupError::engine)?;
+    Head::Entry(index).record(txn).map_err(BackupError::engine)
 }
 
 /// One opaque successor locator per historical parent, independent of the worker.
@@ -3090,4 +3124,34 @@ fn now_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::*;
+
+    #[test]
+    fn archived_establishment_after_an_unlabelled_cut_installs_only_its_first_salt() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = GroupStore::create(dir.path().join("group.redb")).unwrap();
+        let mut engine = Engine::new(store);
+        let runtime: RuntimeBuilder = Arc::new(|_, _, _, _| Err("no modules".into()));
+        let incarnation = 42;
+        for (index, salt) in [(1, [7; 32]), (2, [8; 32])] {
+            let entry = ClusterWrite::SaltedIncarnation {
+                incarnation,
+                salt,
+                proposed_ms: index + 10,
+            };
+            Driver::replay_entry(&runtime, &mut engine, &entry, index, index).unwrap();
+            let read = engine.store().begin_read().unwrap();
+            assert_eq!(StateMachine::incarnation_in(&read).unwrap(), incarnation);
+            assert_eq!(
+                flower_engine::replication::history_salt(&read).unwrap(),
+                Some([7; 32])
+            );
+            assert_eq!(StateMachine::head_in(&read).unwrap(), Head::Entry(index));
+            assert_eq!(StateMachine::expiry_clock_in(&read).unwrap(), index + 10);
+        }
+    }
 }

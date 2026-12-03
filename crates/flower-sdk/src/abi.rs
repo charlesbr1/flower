@@ -109,6 +109,10 @@ pub enum HostOp {
     SqlDynamic = 36,
     /// Execute or explain a named, deployment-bound SQL write.
     SqlWrite = 0x57,
+    /// Read a visible row with its opaque write version.
+    GetVersioned = 0x58,
+    /// Bind the supplied precondition to this mutation's actual target key.
+    RequireEntityVersion = 0x59,
 }
 
 impl HostOp {
@@ -119,6 +123,8 @@ impl HostOp {
             35 => Some(HostOp::Sql),
             36 => Some(HostOp::SqlDynamic),
             0x57 => Some(HostOp::SqlWrite),
+            0x58 => Some(HostOp::GetVersioned),
+            0x59 => Some(HostOp::RequireEntityVersion),
             2 => Some(HostOp::RawGet),
             3 => Some(HostOp::GetDerived),
             4 => Some(HostOp::Scan),

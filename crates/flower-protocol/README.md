@@ -41,7 +41,9 @@ requests retain their strict frame checks, including on earlier delta peers.
 The native watch reader decodes application values from their original JSON
 tokens, including both signs of zero and the 309-digit rendering of the largest
 finite binary64 value. Frame IDs and revisions retain their full unsigned
-64-bit range. The node reports `value_format: 8` for counted SQL indexes and typed numeric keys.
+64-bit range. Value format 11 preserves exact numeric keys, counted SQL indexes,
+and compact record write stamps. Guarded writes use a dedicated HTTP route.
+Live sync and Raft peers require compatible formats before serving changes.
 
 The same files are served from the documentation site's `assets/protocol/`:
 
@@ -147,6 +149,7 @@ The optional `diagnostics` object reports `plan`, `exact_numbered`,
 `candidates_examined`, `nodes_read` and `node_bytes_read`. Ordinary tenant
 responses omit these counters.
 
-The HTTP capability uses protocol version 1. Ranked indexes require Raft wire
-8, state machine `0x5717` and value format 8. The local store upgrade and backup
-restore sequence is documented in [SQL compatibility](../../SQL.md#compatibility-and-deployment).
+The HTTP capability uses protocol version 1. Ranked indexes and entity guards
+share Raft wire 9, state machine `0x5718` and value format 11. Live sync
+batches require format 11. See the supported file markers and the recovery
+procedure for an ambiguous format-8 backup. [SQL compatibility](../../SQL.md#compatibility-and-deployment)

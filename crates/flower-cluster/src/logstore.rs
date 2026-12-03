@@ -1251,7 +1251,9 @@ impl LogStore {
                 .map(|row| String::from_utf8_lossy(row.value()).into_owned());
             match stored {
                 Some(stored) if stored == contract => Ok(()),
-                Some(stored) if flower_engine::storage::upgradeable_contract(&stored, contract) => {
+                Some(stored)
+                    if flower_engine::storage::upgrades_storage_contract(&stored, contract) =>
+                {
                     meta.insert(CONTRACT_KEY, contract.as_bytes())
                         .map_err(write_logs)?;
                     Ok(())
@@ -2103,6 +2105,41 @@ mod tests {
     fn retained(read: &redb::ReadTransaction) -> u64 {
         use redb::ReadableTableMetadata;
         read.open_table(LOG).unwrap().len().unwrap()
+    }
+
+    #[test]
+    fn both_storage_families_upgrade_their_raft_log_without_changing_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let current = crate::compat::storage_contract();
+        for old in [
+            "state22293-snapshot1-value7",
+            "state22294-snapshot1-value8",
+            "state22295-snapshot1-value8",
+            "state22295-snapshot1-value9",
+            "state22295-snapshot1-value10",
+        ] {
+            let path = dir.path().join(old);
+            let log = LogStore::open(&path).unwrap();
+            assert_eq!(log.claim_contract(old).unwrap(), Ok(()));
+            write_rows(&log, 7..=7);
+            drop(log);
+            let upgraded = LogStore::open(&path).unwrap();
+            assert_eq!(upgraded.claim_contract(current).unwrap(), Ok(()));
+            assert_eq!(
+                upgraded.claim_contract(old).unwrap(),
+                Err(Some(current.to_owned()))
+            );
+            let read = upgraded.inner.db.begin_read().unwrap();
+            assert_eq!(
+                read.open_table(LOG)
+                    .unwrap()
+                    .get(7u64.to_be_bytes().as_slice())
+                    .unwrap()
+                    .unwrap()
+                    .value(),
+                &[7u8; 1000]
+            );
+        }
     }
 
     #[test]

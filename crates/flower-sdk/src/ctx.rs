@@ -639,6 +639,33 @@ pub struct MutationCtx<'c, 'r>(Ctx<'c, 'r>);
 #[repr(transparent)]
 pub struct DerivedCtx<'c, 'r>(Ctx<'c, 'r>);
 
+impl QueryCtx<'_, '_> {
+    /// Read one visible entity and its strong validator from the same snapshot.
+    pub fn get_versioned<T: FlowerType>(
+        &mut self,
+        collection: CollectionRef<'_>,
+        key: &Value,
+    ) -> Result<Option<crate::Versioned<T>>> {
+        Option::<crate::Versioned<T>>::decode(self.0.call_key(
+            HostOp::GetVersioned,
+            collection,
+            key,
+            &[],
+        )?)
+    }
+}
+
+impl MutationCtx<'_, '_> {
+    /// Bind the outer mutation to this entity before staging a write. A Rust
+    /// helper may share its context. The host compares the version at commit.
+    pub fn require_version(&mut self, collection: CollectionRef<'_>, key: &Value) -> Result<()> {
+        <()>::decode(
+            self.0
+                .call_key(HostOp::RequireEntityVersion, collection, key, &[])?,
+        )
+    }
+}
+
 macro_rules! impl_raw_ctx {
     ($($t:ident),*) => {
         $(

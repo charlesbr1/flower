@@ -264,6 +264,84 @@ fn ranked_pages_match_sql_after_commits_rollbacks_and_restore() {
 }
 
 #[test]
+fn ranked_patch_replay_and_snapshot_preserve_guarded_record_decisions() {
+    use crate::{
+        engine::Engine,
+        entity, patch,
+        storage::{keys::encode_record_key, meta},
+    };
+
+    let mut leader = Engine::new(memory_store());
+    let mut restored = Engine::new(memory_store());
+    let key = br#""delivery""#;
+    let address = encode_record_key(DB, COLLECTION, key).unwrap();
+    let index = |sort, present| patch::IndexWrite {
+        index: INDEX,
+        components: components(&Value::Number(sort), "number"),
+        primary: key.to_vec(),
+        present,
+    };
+    // This is the original success journal with the ranked index marker.
+    let mut change = patch::Patch {
+        failed: false,
+        db: DB.into(),
+        versions: vec![],
+        records: vec![patch::RecordWrite {
+            collection: COLLECTION,
+            key: key.to_vec(),
+            value: Some(br#"{"sort":1}"#.to_vec()),
+        }],
+        indexes: vec![index(1., true)],
+        derived: vec![],
+        drops: vec![],
+        receipts: vec![],
+        result: b"null".to_vec(),
+        expected_revision: None,
+        base_revision: 0,
+        entity: Default::default(),
+    };
+    let original = patch::encode_patch(&change).unwrap();
+    assert_eq!(original[0], 1);
+    leader.apply_patch(&original, 1).unwrap().result.unwrap();
+    let w = leader.store().begin_write().unwrap();
+    assert_eq!(w.record_stamp(&address).unwrap(), Some(0));
+    w.finish_rank(DB, INDEX).unwrap();
+    w.commit().unwrap();
+    // A real ranked view uses the same tables and unversioned record frame;
+    // only its historical payload version differs from this build.
+    let (meta, mut image) = crate::snapshot::encode_snapshot(leader.store(), DB).unwrap();
+    image[0] = 8;
+    crate::snapshot::apply_snapshot(restored.store(), &meta, &image).unwrap();
+    let secret = [42; 32];
+    let version = entity::validator(&secret, address.clone(), 0).unwrap();
+    change.entity =
+        entity::EntityPatch::prepare(true, entity::Guard::new(COLLECTION, key.to_vec(), &version));
+    change.records[0].value = Some(br#"{"sort":2}"#.to_vec());
+    change.indexes = vec![index(1., false), index(2., true)];
+    let guarded = patch::encode_patch(&change).unwrap();
+    assert_eq!(guarded[0], 4);
+    for engine in [&mut leader, &mut restored] {
+        let w = engine.store().begin_write().unwrap();
+        w.set_meta(DB, meta::ENTITY_SECRET, &secret).unwrap();
+        w.commit().unwrap();
+        let accepted = engine.apply_patch(&guarded, 2).unwrap();
+        accepted.result.unwrap();
+        let rejected = engine.apply_patch(&guarded, 3).unwrap();
+        assert_eq!(rejected.result.unwrap_err().code, "stale_entity");
+        let read = engine.store().begin_read().unwrap();
+        assert_eq!(
+            read.get_stamped(&address).unwrap(),
+            Some((br#"{"sort":2}"#.to_vec(), accepted.revision))
+        );
+        assert!(read.rank_ready(DB, INDEX).unwrap());
+        let mut tree = RankedRead::new(&read, DB, INDEX, &[MARKER.to_vec()], 4096).unwrap();
+        let new_key =
+            pagination::total_key(&components(&Value::Number(2.), "number")[1], key).unwrap();
+        assert_eq!(tree.window(0, 5).unwrap(), vec![(new_key, key.to_vec())]);
+    }
+}
+
+#[test]
 fn count_and_seek_beyond_ten_thousand_rows() {
     let store = memory_store();
     let w = store.begin_write().unwrap();

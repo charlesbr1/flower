@@ -25,7 +25,7 @@ permissions:
 jobs:
   browser-client:
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 120
     env:
       CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_INCREMENTAL: 0
@@ -51,6 +51,43 @@ jobs:
           rustup toolchain install 1.99.1 --profile minimal --target wasm32-unknown-unknown
           rustup default 1.99.1
       - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+      - name: Check out the previous public writer and journal format
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: charlesbr1/flower
+          ref: 978a5045a5da6bf218e42e1293faeace8bbc689b
+          path: .legacy-entity
+          persist-credentials: false
+      - name: Build the previous node and browser SDK for compatibility tests
+        working-directory: .legacy-entity
+        run: |
+          # Keep the older checkout's workspace crates and procedural macros isolated.
+          legacy_target=$(mktemp -d "$RUNNER_TEMP/flower-legacy-target.XXXXXXXX")
+          cargo build --locked -p cargo-flower --target-dir "$legacy_target"
+          mv "$legacy_target/debug/cargo-flower" "$RUNNER_TEMP/cargo-flower-v7"
+          rm -rf "$legacy_target"
+          npm ci --prefix sdk/typescript
+          npm run --prefix sdk/typescript build
+          echo "FLOWER_LEGACY_CLI=$RUNNER_TEMP/cargo-flower-v7" >> "$GITHUB_ENV"
+          echo "FLOWER_LEGACY_BROWSER_DIST=$PWD/sdk/typescript/dist" >> "$GITHUB_ENV"
+      - name: Check out the published ranked SQL release
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: charlesbr1/flower
+          ref: ee75f256c5c075308a8d1c9d6f7db52384a08eb1
+          path: .legacy-pagination
+          persist-credentials: false
+      - name: Build the ranked node and its guests for the upgrade drill
+        working-directory: .legacy-pagination
+        run: |
+          export CARGO_TARGET_DIR
+          CARGO_TARGET_DIR=$(mktemp -d "$RUNNER_TEMP/flower-pagination-target.XXXXXXXX")
+          cargo build --locked -p cargo-flower
+          cli="$CARGO_TARGET_DIR/debug/cargo-flower"
+          "$cli" build --locked -p pagination-parcels --no-default-features --out-dir "$RUNNER_TEMP/flower-page-unranked"
+          "$cli" build --locked -p pagination-parcels --out-dir "$RUNNER_TEMP/flower-page-ranked"
+          mv "$cli" "$RUNNER_TEMP/cargo-flower-ranked"
+          rm -rf "$CARGO_TARGET_DIR"
       - name: Verify Flower server and watch hub behavior
         run: |
           cargo test --locked -p flower-server --lib
@@ -66,6 +103,7 @@ jobs:
           export FLOWER_TEST_ARCHIVE="$RUNNER_TEMP/$archive"
           npm run test:integration
           npm run test:browsers
+          npm run test:entity-editor
       - name: Verify live SQL pages, crash recovery and restored ranks
         env:
           CHROME_BIN: /usr/bin/google-chrome
@@ -78,4 +116,8 @@ jobs:
           node --test sdk/typescript/integration/pagination-node.test.mjs
           node examples/sql-pagination/native-test.mjs
           node examples/sql-pagination/export-crash.test.mjs
-          node examples/sql-pagination/storage-test.mjs
+          FLOWER_BASE_CLI="$FLOWER_LEGACY_CLI" \
+            FLOWER_STAGING_CLI="$RUNNER_TEMP/cargo-flower-ranked" \
+            FLOWER_UNRANKED_WASM="$RUNNER_TEMP/flower-page-unranked/pagination-parcels.wasm" \
+            FLOWER_RANKED_WASM="$RUNNER_TEMP/flower-page-ranked/pagination-parcels.wasm" \
+            node examples/sql-pagination/storage-test.mjs

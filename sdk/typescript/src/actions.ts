@@ -20,7 +20,14 @@ import {
 } from "./action-store.js";
 import type { Alias, Args, Contract } from "./client.js";
 import { normalizeEndpoint } from "./endpoint.js";
-import { encodeExpectedRevision, freezeArgs, type Json } from "./json.js";
+import {
+  checkedEntityVersion,
+  checkPreparedGuards,
+  type EntityVersion,
+  encodeExpectedRevision,
+  freezeArgs,
+  type Json,
+} from "./json.js";
 import { type OfflineScope, scopeKey } from "./offline-key.js";
 import { type CallMetadata, httpInfo } from "./protocol.js";
 
@@ -47,6 +54,7 @@ export interface EnqueueOptions {
   intentId?: string;
   orderKey?: string;
   expectedRevision?: bigint;
+  expectedEntityVersion?: EntityVersion;
 }
 
 type DeclaredCode<E> = E extends { code: infer Code extends string } ? Code : string;
@@ -70,6 +78,7 @@ export interface ActionSnapshot<K extends string, T, E> {
   readonly argsJson?: string;
   readonly requestId?: string;
   readonly expectedRevision?: bigint;
+  readonly expectedEntityVersion?: EntityVersion;
   readonly generation: number;
   readonly sequence: number;
   readonly status: StoredAction["status"];
@@ -127,6 +136,8 @@ export interface ActionQueue<M extends Contract<M>> {
   ): () => void;
   waiting(): Promise<ActionGate | undefined>;
   observeWaiting(callback: (gate: ActionGate | undefined) => void): () => void;
+  /** First pending command in this ordering lane, using the journal's lane index. */
+  head(orderKey: string): Promise<Listed<M> | undefined>;
   observeHead(orderKey: string, callback: (action: Listed<M> | undefined) => void): () => void;
   observePage(options: ActionPageOptions, callback: (page: ActionPage<M>) => void): () => void;
   cancel<K extends Alias<M>>(alias: K, id: string): Promise<void>;
@@ -182,6 +193,7 @@ function frame(row: {
   argsJson: string;
   contract: string;
   precondition?: string;
+  expectedEntityVersion?: EntityVersion;
   orderKey?: string;
   intentId?: string;
 }) {
@@ -195,6 +207,7 @@ function frame(row: {
     row.precondition ?? null,
     row.orderKey ?? null,
     row.intentId ?? null,
+    ...(row.expectedEntityVersion === undefined ? [] : [row.expectedEntityVersion]),
   ]);
 }
 
@@ -227,6 +240,7 @@ export function createActionQueue<M extends Contract<M>>(
   const retryUrl = new URL("v1/retry", endpoint);
   retryUrl.searchParams.set("db", db);
   const mutateUrl = new URL("v1/mutate", endpoint);
+  const entityUrl = new URL("v1/mutate-entity", endpoint);
 
   function readSession() {
     if (signal?.aborted) lock();
@@ -322,6 +336,9 @@ export function createActionQueue<M extends Contract<M>>(
       contract: row.contract,
       ...(row.version === 1 && { argsJson: row.argsJson }),
       ...(row.key !== undefined && { requestId: row.key }),
+      ...(row.expectedEntityVersion !== undefined && {
+        expectedEntityVersion: row.expectedEntityVersion,
+      }),
       ...(row.precondition !== undefined && { expectedRevision: BigInt(row.precondition) }),
       alias: row.alias as K,
       generation: row.generation,
@@ -474,6 +491,8 @@ export function createActionQueue<M extends Contract<M>>(
       const argsJson = freezeArgs(args);
       const { intentId, expectedRevision } = opts;
       const precondition = encodeExpectedRevision(expectedRevision);
+      const version = checkedEntityVersion(opts.expectedEntityVersion);
+      checkPreparedGuards(precondition, version);
       const input = {
         scope,
         id: crypto.randomUUID(),
@@ -483,6 +502,7 @@ export function createActionQueue<M extends Contract<M>>(
         ...(intentId !== undefined && { intentId }),
         ...(orderKey !== undefined && { orderKey }),
         ...(precondition !== null && { precondition }),
+        ...(version !== undefined && { expectedEntityVersion: version }),
       };
       const [probe, digest] = await Promise.all([
         actionStore.probeScope(scope, owner),
@@ -617,7 +637,16 @@ export function createActionQueue<M extends Contract<M>>(
       const creds = credentials();
       if (creds === undefined) throw new Error("credentials_unavailable");
       const encode = (value: Json) =>
-        actionBody(db, module, row.alias, row.argsJson, key, row.precondition ?? null, value);
+        actionBody(
+          db,
+          module,
+          row.alias,
+          row.argsJson,
+          key,
+          row.precondition ?? null,
+          value,
+          row.expectedEntityVersion,
+        );
       const body = encode(creds);
       worker.throwIfAborted();
       // Application JSON accessors can synchronously revoke this login while encoding.
@@ -632,7 +661,7 @@ export function createActionQueue<M extends Contract<M>>(
       readSession();
       worker.throwIfAborted();
       const { response, raw } = await exchange(
-        mutateUrl,
+        row.expectedEntityVersion === undefined ? mutateUrl : entityUrl,
         {
           method: "POST",
           headers: { "content-type": "application/json", accept: "application/json" },
@@ -643,7 +672,7 @@ export function createActionQueue<M extends Contract<M>>(
           started = true;
         },
       );
-      decision = classifyReply(raw, response, db, prior);
+      decision = classifyReply(raw, response, db, prior, row.expectedEntityVersion !== undefined);
     } catch {
       decision = started
         ? networkFailure()
@@ -817,6 +846,14 @@ export function createActionQueue<M extends Contract<M>>(
       });
     return running;
   }
+  async function head(orderKey: string) {
+    readSession();
+    const row = await actionStore.head(scope, orderKey);
+    readSession();
+    const value = row && (snapshot(row) as Listed<M>);
+    readSession();
+    return value;
+  }
   async function waiting() {
     readSession();
     const gate = await actionStore.gate(scope);
@@ -894,16 +931,10 @@ export function createActionQueue<M extends Contract<M>>(
       ),
     waiting,
     observeWaiting: (cb) => observe(waiting, (g) => JSON.stringify(g) ?? "ready", cb),
+    head,
     observeHead: (orderKey, cb) =>
       observe(
-        async () => {
-          readSession();
-          const head = await actionStore.head(scope, orderKey);
-          readSession();
-          const value = head && (snapshot(head) as Listed<M>);
-          readSession();
-          return value;
-        },
+        () => head(orderKey),
         (head) => JSON.stringify(head && [head.id, head.generation]) ?? "absent",
         cb,
       ),

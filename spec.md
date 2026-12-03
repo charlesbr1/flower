@@ -335,7 +335,7 @@ There is no `anyhow` dependency: crates report typed or string errors. There is 
 |---|---|---|
 | `openraft` (alias) | `flower-openraft = "=0.9.25-flower.1"` → `vendor/openraft` | Defaults off; `serde,storage-v2,loosen-follower-log-revert`; consensus/log ordering. Vendored with six changes (see "Patched dependencies and why"). |
 | `redb` (alias) | `flower-redb = "=4.4.0-flower.1"` → `vendor/redb` | Embedded transactional durable storage and pinned read snapshots. `[patch.crates-io]` resolves it to `vendor/redb`: upstream 4.4.0 plus bounded online compaction (below). |
-| `lz4_flex` | `0.14` | Defaults off; `std,safe-encode,safe-decode`; lz4-packed record values. |
+| `lz4_flex` | `0.14` | Defaults off; `std,safe-encode,safe-decode`; LZ4 blocks for compressible records. |
 | `zstd` | `0.13` | Continuous-backup object/segment compression at level 3. Backup only. |
 | `object_store` | `0.14` | Backup object storage: memory and local backends, plus S3 behind the `s3` feature; multipart uploads for objects past one part. |
 | `bytes` | `1` | Backup downloads: `object_store`'s byte chunks, opened frame by frame. |
@@ -751,7 +751,8 @@ report the accesses and their ceilings. A String primary-key lookup has a
 one-row bound. Each nonzero numeric key also takes one probe. A zero in a scalar or tuple
 requires one probe per combination of signs. Equality buckets have no proven cardinality.
 
-Named reads use host operation 35. Member and backup value format 8 requires
+Named reads use host operation 35. Ranked SQL and compact entity stamps share
+value format 11. SQL keys retain their format-7 numeric semantics, including
 stable binary64 round trips and exact validation of decimal input under integer
 schemas. Incompatible and unmarked backup images are refused.
 
@@ -759,7 +760,11 @@ Named `SqlWrite<Params>` plans use host operation `0x57`. A mutation can
 UPDATE or DELETE rows selected by exact primary-key or complete index equality.
 The host freezes visible targets before staging changes. A successful statement
 returns the number of direct targets, and a recoverable failure rolls back the
-statement's writes. The state-machine contract including ranked SQL indexes is `0x5717`. See [SQL pagination](SQL.md#page-a-declared-select) for the read fence, watch model, cursor validation and resource limits.
+statement's writes. Contract `0x5715` introduced these writes, joins and typed keys.
+Contract `0x5718` also maintains ranked indexes and stamps accepted logical
+writes. A physical index build leaves the row validator unchanged.
+See [SQL pagination](SQL.md#page-a-declared-select) for the read fence, watch
+model, cursor validation and resource limits.
 
 See [SQL.md](SQL.md) for exact semantics, compatibility and deferred features.
 
@@ -1652,7 +1657,7 @@ Here `A: Serialize + ?Sized` and `T: DeserializeOwned`. `query_value`/`mutate_va
 
 `transaction(&self, steps: &[TransactionStep], options: &TransactionOptions)` runs a multi-database transaction over `POST /v1/transaction`. Steps carry database, module, method and JSON arguments; `TransactionOptions` carries `request_id` plus base options, with no expected revision. `TransactionResult` carries per-step `values` in order, per-participant `revisions` and the applied log `position`. Step failures abort before replicating and surface as business failures.
 
-`RequestOptions` carries retry, timeout and credential overrides, the staleness bound, a whole-call `deadline` and a `cancel` token (`flower_client::CancellationToken`, re-exported from `tokio-util`); `MutationOptions` adds `request_id` and `expected_revision` (`u64`) and the same builders. Cancelling drops the attempt in flight or the wait before a retry and fails with `FlowerError::Cancelled`; an attempt already sent may still have applied, and repeating it with the same request ID is safe. An expected revision is part of original intent; it is never refreshed silently on retry. A `request_id` is a durable idempotency key: the first result replays until 24 hours past the call timestamp, across restarts and failover, with the revision and log position the original committed at.
+`RequestOptions` carries retry, timeout and credential overrides, the staleness bound, a whole-call `deadline` and a `cancel` token (`flower_client::CancellationToken`, re-exported from `tokio-util`); `MutationOptions` adds `request_id`, `expected_revision` (`u64`) and `expected_entity_version` (an opaque string). Only one precondition may be supplied. An entity precondition selects the protected HTTP route. Cancelling drops the attempt in flight or the wait before a retry and fails with `FlowerError::Cancelled`; an attempt already sent may still have applied, and repeating it with the same request ID is safe. An expected revision is part of original intent; it is never refreshed silently on retry. A `request_id` is a durable idempotency key: the first result replays until 24 hours past the call timestamp, across restarts and failover, with the revision and log position the original committed at.
 
 ### Descriptor-typed calls and targets
 
@@ -2029,20 +2034,28 @@ The member probes its directory every second: its file system must have `--stora
 
 A member keeps two redb files, `group.redb` (the engine's ten tables) and `raft.redb` (vote, log entries, purge point, committed index, and the current snapshot's record), plus snapshot images in `snapshots/` beside them. Two files are deliberate: the files compact independently, restore and point-in-time recovery write only the group file (a fresh Raft log beside it starts a new history), and Raft appends never wait behind apply transactions on one redb write lock. Both record the storage contract they were written under when they are created (`flower_cluster::compat::storage_contract`, `state<n>-snapshot<n>-value<n>`: how entries apply and how snapshots and values encode), the group file in an eleventh table of its own (`store`, which no snapshot, move or backup carries), the Raft file in its meta table, and a restore records it in the group file it writes.
 
-The current file marker is `state22295-snapshot1-value8`. Before upgrading,
-stop all members. On open, `GroupStore::claim_contract` and
-`LogStore::claim_contract` allow two earlier markers,
-`state22293-snapshot1-value7` and `state22294-snapshot1-value8`. Each file
-updates its own marker atomically. The record encodings are compatible and
-the state machine can replay the older staging commands at their original
-backfill boundaries. Current peers require the same Raft compatibility
-contract. The file upgrade is one-way.
+The current file marker is `state22296-snapshot1-value11`. Stop all members
+before upgrading. The group and log files each upgrade their own marker in a
+transaction. The following earlier state-machine and value-format pairs use
+snapshot framing 1.
 
-A populated file with a different marker, or without any marker, returns
-`incompatible_store`. Backups, sync batches and database snapshot payloads
-must carry the supported value format. For a format-7 backup, restore with the
-matching older binary into a fresh directory, stop it, then open the resulting
-marked files with the current binary. [Storage compatibility](SQL.md#compatibility-and-deployment)
+| State machine | Value format | Source |
+| --- | --- | --- |
+| `0x5715` | 7 | Exact numeric keys |
+| `0x5716` | 8 | Ranked-index or entity-guard preview |
+| `0x5717` | 8 | Ranked indexes and bounded backfill |
+| `0x5717` | 9 or 10 | Salted entity history and its later compact record encoding |
+
+The combined state machine preserves the original boundary of historical
+backfill commands and validates guarded patches at commit. A populated file
+with an unsupported or missing marker is refused. Upgrading a known file is
+one-way. At runtime every group member must advertise the same Raft contract.
+
+Live sync batches require format 11. Backups and snapshot payloads support
+formats 7 through 11. For an ambiguous format-8 image, restore it with its
+originating software and advance to its lineage's distinct file marker.
+Open the stopped store with the combined binary before exporting in format 11.
+[Storage compatibility](SQL.md#compatibility-and-deployment)
 
 Two files still cost one fsync per write: a follower syncs each append before it answers (Raft's one fsync), the leader replicates before its own flush and defers it while its followers commit, and applies commit deferred, flushed every second (see **Deferred flushes** below). OpenRaft's storage conformance suite (`openraft::testing::Suite`, storage-v2) runs against `LogStore` plus `StateMachine` as a member opens them (`flower-cluster/tests/conformance.rs`).
 
@@ -2077,7 +2090,7 @@ Repeated engine identifiers — collection names, index names and derived-defini
 | `meta` | database, well-known name | revision, applied-log position, history incarnation and a moved database's history lineage, retention floors, retention state and retry sessions, placement epoch, intern counter, deployed code identity, each module's code era (`code_era\0<module>`) and the counter minting them (`code_eras`), a removed module's kept declarations (`removed\0<module>`) and the purges in flight (`module_purges`); in `$cluster`, the group position, membership, expiry clock and head |
 | `intern_id` | database, intern ID | name bytes |
 | `intern_name` | database, name bytes | intern ID |
-| `records` | database, collection ID, key bytes | lz4-packed canonical-JSON value bytes |
+| `records` | database, collection ID, key bytes | canonical JSON, raw or LZ4, with a compact commit revision on activated records (see [entity write preconditions](ENTITY-PRECONDITIONS.md)) |
 | `index_entries` | database, index ID, index key bytes, primary key bytes | empty; the primary key locates the record |
 | `derived` | database, definition ID, canonical argument bytes | outcome: value or computation-error marker |
 | `dep_edges` | database, dependency key, dependent key | empty |
@@ -2185,7 +2198,9 @@ The replica holds one sync position: the cloud applied-log position consumed so 
 
 When the device's position has been purged from cloud logs, sync-down sends a snapshot at a newer position instead of effects. Snapshot installation follows the same generation-fenced publication as replica snapshot installation: newer local state never loses to an older snapshot, and an install is journaled before it starts, so an interrupted install finishes before any further sync-down applies; an installed database's modules reload from its installed rows alone, so a module removed since the device last synced leaves its memory too. Each synced entry commits together with the advanced sync position in one local transaction, a module removal and a removed module's purge pages included, which the device applies exactly as members do (see [Removing modules and purging their data](#removing-modules-and-purging-their-data)); a batch must be strictly increasing, past the position and no newer than the server's reported position, or it is refused before anything applies.
 
-The sync batch's `version` and the database snapshot payload tag carry value format 8. Devices reject an incompatible batch before journaling a snapshot, applying entries or advancing the local position. The HTTP API and the outer snapshot-file framing remain version 1. Standalone engines, cluster members and restoration tools claim the same full storage contract on an empty file, `state22295-snapshot1-value8`. Marked local stores from `state22293-snapshot1-value7` and `state22294-snapshot1-value8` upgrade on open. Other incompatible or unmarked populated files are refused. An older standalone executable that never checked local file markers must not be used to reopen a current device file.
+The sync batch version and the database snapshot payload tag carry value format 11. Devices reject an incompatible live batch before journaling, applying entries or advancing their local position. The HTTP API and the outer snapshot-file framing remain version 1. Members negotiate state machine `0x5718` and claim `state22296-snapshot1-value11`. Stop every member when upgrading across this contract. Keep an original backup for recovery with the source build.
+
+Files and backups carry different provenance. The file marker includes the state machine, snapshot and value versions. Historic ranked-index and entity-stamp releases both used value format 8. Snapshot import uses the source tag and stored representation. The [entity write contract](ENTITY-PRECONDITIONS.md) describes the supported upgrade paths, the exceptional maximum-length legacy row and the fallback to the original format-7 source. It also specifies author host operations `0x58` and `0x59`, token scope, activation, serialization, receipt ordering and the protected HTTP route.
 
 Every batch carries the serving member's history incarnation, since positions restart when a cluster is restored or re-bootstrapped. The replica records the incarnation it follows beside its position: it adopts the server's at position zero or with a snapshot install, in the same transaction, or from the replicated incarnation entry when it synced before the group had one. A batch from another incarnation is refused with `HistoryChanged` before anything applies; a batch from a server that has not established one yet applies nothing while the replica follows one.
 
@@ -2193,13 +2208,13 @@ A replica tracks no placement epochs of its own; it follows the currently author
 
 ### Queued intents and sync-up
 
-A queued intent is a locally stored mutation: target method alias, arguments, stable request identity and optional expected revision. Queueing commits only to a local-only intent log; it is not shared state and never affects other replicas. Intents submit in queue order when connectivity allows. Submission is an ordinary mutation call carrying the stored identity, so cloud-side deduplication and receipt replay apply unchanged within the idempotency horizon, and intent outcomes are identical to direct submission.
+A queued intent is a locally stored mutation: target method alias, arguments, stable request identity and an optional database revision or entity version. Queueing commits only to a local-only intent log; it is not shared state and never affects other replicas. Intents submit in queue order when connectivity allows. Submission is an ordinary mutation call carrying the stored identity, so cloud-side deduplication and receipt replay apply unchanged within the idempotency horizon, and intent outcomes are identical to direct submission.
 
 An intent can fail terminally: business failure, violated precondition, stale expected revision, retired identity or wrong history incarnation. Terminal failure drops the intent and reports the outcome to the application; it never substitutes a new identity. Transport loss during submission leaves the outcome unknown exactly as for any mutation; resubmission reuses the stored identity.
 
 An intent may record the followed database revision it was written against as its expected revision. A group sync position is a different counter and must never be used as a database revision. The cloud validates it like any expected revision; it is never refreshed silently on retry or resync. The intent queue is bounded; a full queue rejects new intents instead of growing without limit.
 
-The intent log lives inside the ten-table layout: intents are records of the reserved `$intents` collection keyed by big-endian sequence, a `$intents_by_identity` index maps identity bytes to sequence, and `$intent_seq` / `$intent_count` meta counters assign sequences and enforce the bound. Stored intents carry sequence, alias, canonical JSON arguments, identity bytes, optional expected revision and lifecycle status (queued, submitted, acknowledged, committed with revision, or failed with the terminal outcome), so statuses stay readable keyed by identity until the intent leaves the queue.
+The intent log lives inside the ten-table layout: intents are records of the reserved `$intents` collection keyed by big-endian sequence, a `$intents_by_identity` index maps identity bytes to sequence, and `$intent_seq` / `$intent_count` meta counters assign sequences and enforce the bound. Stored intents carry sequence, alias, canonical JSON arguments, identity bytes, optional precondition and lifecycle status (queued, submitted, acknowledged, committed with revision, or failed with the terminal outcome), so statuses stay readable keyed by identity until the intent leaves the queue.
 
 ### Offline reads, watches and authorization
 

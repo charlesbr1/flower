@@ -30,6 +30,10 @@ use object_store::{ObjectStore, ObjectStoreExt};
 async fn backup_restore_roundtrip() {
     let dir = tempfile::tempdir().unwrap();
     let engine = fixture(dir.path());
+    let write = engine.store().begin_write().unwrap();
+    let source_salt = [9; 32];
+    flower_engine::replication::establish_history(&write, 17, Some(&source_salt)).unwrap();
+    write.commit().unwrap();
     let store = Arc::new(InMemory::new());
     let logs = LogStore::open(&dir.path().join("raft.redb")).unwrap();
     let driver = Driver::new(
@@ -80,6 +84,8 @@ async fn backup_restore_roundtrip() {
         .clone();
     let manifest: BackupManifest =
         serde_json::from_slice(&key.open_sealed(&manifest_bytes).unwrap()).unwrap();
+    assert_eq!(manifest.history_salt, Some(source_salt));
+    assert_eq!(manifest.incarnation, 17);
     assert_eq!(manifest.objects.len(), 1);
     assert_eq!(manifest.objects[0].db, b"db");
     assert_eq!(manifest.objects[0].revision, 2);
@@ -91,6 +97,11 @@ async fn backup_restore_roundtrip() {
     assert_eq!(summary.objects, 1);
     let store = GroupStore::open(&restored).unwrap();
     let read = store.begin_read().unwrap();
+    assert!(
+        flower_engine::replication::history_salt(&read)
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(read.meta_u64(b"db", meta::APPLIED_LOG).unwrap(), 0);
     assert_eq!(read.meta_u64(b"db", meta::REVISION).unwrap(), 2);
     drop(read);

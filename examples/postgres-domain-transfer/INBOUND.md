@@ -57,6 +57,33 @@ PostgreSQL does not send DDL as logical table changes. The installer tracks the 
 
 A failed `resume` on broken history or incompatible DDL marks the guest generation invalid. A status probe also computes recoverability from the live slot and catalogs. A source outage cannot certify freshness. While a generation is being replaced, Flower refuses new deliveries and plan reads. The durable decision ledger still identifies previously accepted commands.
 
+### Native PostgreSQL planning after handback
+
+As long as planners use `public.route_plan`, PostgreSQL mirrors its selected fields into `delivery_exit.route_plan`. A table rewrite or a fast-default column replacement can change those fields without firing any row trigger. After a selected source table alteration, the database obtains a local planning write lock and merges the complete projected key/value set in the same transaction. Use `READ COMMITTED` for these migrations so a planner that commits before the lock is visible. The merge scans both tables, writes only changed rows, and preserves all delivery receipts, including those for removed keys. Extra planning columns are local to the planner. Keep the v1 mirrored types, the ordinary logged table and its bytewise, immediate primary key. Migrations on unrelated tables proceed independently. Rerunning the current installer on a completed handback refreshes stale plan values left by an earlier release. [PostgreSQL 17 DDL events](https://www.postgresql.org/docs/17/event-trigger-definition.html)
+
+To retire the original planning endpoint, first confirm `postgres_exit` and slot cleanup. Prepare the planner to use `delivery_exit.route_plan`. On the supplied role layout, the database owner can switch both write grants in one native PostgreSQL transaction. Remove any additional planning grants made outside the example as part of the same switch.
+
+```sql
+BEGIN ISOLATION LEVEL READ COMMITTED;
+LOCK TABLE public.route_plan, delivery_exit.route_plan IN ACCESS EXCLUSIVE MODE;
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT FROM delivery_bridge.control WHERE singleton
+                   AND phase='postgres_exit' AND slot_released) THEN
+        RAISE EXCEPTION 'Finish handback and release the slot before moving planning';
+    END IF;
+    PERFORM delivery_bridge.refresh_exit_after_ddl();
+END $$;
+REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON public.route_plan FROM delivery_planner;
+DROP TRIGGER delivery_plan_mirror ON public.route_plan;
+DROP TRIGGER delivery_plan_truncate ON public.route_plan;
+GRANT USAGE ON SCHEMA delivery_exit TO delivery_planner;
+GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE ON delivery_exit.route_plan TO delivery_planner;
+COMMIT;
+```
+
+Activate the new planner endpoint and retire the old transfer setup and periodic jobs. Repeating the current installer after retirement refuses to recreate the mirror or reopen the original planning grants. Keep the exit receipts and effects for command replay. The database owner now manages planning schema changes directly on the exit table, including corresponding changes to the native delivery function if its input contract changes.
+
 ## Limits and resource accounting
 
 - The stable delivery ID is 1–100 UTF-8 bytes under PostgreSQL's `C` collation. `route` is nullable text up to 16,384 UTF-8 bytes. `stops` uses the full signed bigint range as canonical decimal text. The snapshot cursor fetches 32 rows at a time (under 529 KiB of field data). Each outgoing copy batch is limited to 32 rows and 96 KiB of source field bytes. JSON framing and escaping add wire bytes. Each CDC transaction contains at most 64 changes and 96 KiB of DML payload. Oversized source transactions and TRUNCATE require rebuilding from a fresh snapshot. The source transaction commits normally.

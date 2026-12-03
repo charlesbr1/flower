@@ -28,6 +28,62 @@ SELECT 'public.route_plan'::regclass, oid, delivery_bridge.supported_plan_public
 FROM pg_publication WHERE pubname='flower_delivery_plan'
 ON CONFLICT DO NOTHING;
 
+-- Both native handback and later source DDL hold a local planning write lock.
+-- Matching rows need neither row locks nor the WAL of a no-op conflict update.
+CREATE OR REPLACE FUNCTION delivery_bridge.merge_exit_plans()
+RETURNS TABLE(removed bigint, changed bigint)
+LANGUAGE sql VOLATILE SET search_path=pg_catalog SET row_security=off AS $$
+    WITH changes AS (
+        MERGE INTO delivery_exit.route_plan e USING public.route_plan p ON e.id=p.id COLLATE "C"
+        WHEN MATCHED AND (e.route COLLATE "C",e.stops) IS DISTINCT FROM (p.route COLLATE "C",p.stops)
+            THEN UPDATE SET route=p.route,stops=p.stops
+        WHEN NOT MATCHED BY TARGET THEN INSERT (id,route,stops) VALUES (p.id,p.route,p.stops)
+        WHEN NOT MATCHED BY SOURCE THEN DELETE
+        RETURNING merge_action() AS action
+    ) SELECT count(*) FILTER (WHERE action='DELETE'),count(*) FILTER (WHERE action<>'DELETE') FROM changes
+$$;
+REVOKE ALL ON FUNCTION delivery_bridge.merge_exit_plans() FROM PUBLIC;
+
+CREATE OR REPLACE FUNCTION delivery_bridge.refresh_exit_after_ddl() RETURNS void
+LANGUAGE plpgsql SET search_path=pg_catalog SET row_security=off AS $$
+DECLARE
+    mode text;
+    source oid;
+BEGIN
+    SELECT phase INTO STRICT mode FROM delivery_bridge.control WHERE singleton FOR SHARE;
+    IF mode <> 'postgres_exit' THEN RETURN; END IF;
+    SELECT relation_oid INTO STRICT source FROM delivery_bridge.plan_schema_epoch WHERE singleton;
+    IF NOT EXISTS (SELECT FROM pg_trigger WHERE tgrelid=source AND tgname='delivery_plan_mirror') THEN
+        RETURN; -- The independent application has retired the original planning endpoint.
+    END IF;
+    IF current_setting('transaction_isolation') NOT IN ('read committed','read uncommitted') THEN
+        RAISE EXCEPTION 'Run source plan DDL in READ COMMITTED so the exit copy sees concurrent planning commits';
+    END IF;
+    IF source IS DISTINCT FROM to_regclass('public.route_plan')::oid THEN
+        RAISE EXCEPTION 'Retire the original planning endpoint before renaming its table';
+    END IF;
+    LOCK TABLE public.route_plan IN SHARE ROW EXCLUSIVE MODE;
+    -- Allow extra planning fields. Check the three mirrored columns before any
+    -- implicit cast in MERGE could silently narrow a value in the exit table.
+    IF NOT EXISTS (
+        SELECT FROM pg_class c JOIN pg_attribute a ON a.attrelid=c.oid AND a.attname='id'
+        JOIN pg_index i ON i.indrelid=c.oid AND i.indisprimary
+        WHERE c.oid=source AND c.relkind='r' AND c.relpersistence='p' AND NOT c.relrowsecurity
+          AND NOT EXISTS (SELECT FROM pg_inherits WHERE source IN (inhparent,inhrelid))
+          AND a.atttypid='text'::regtype AND a.attcollation='pg_catalog."C"'::regcollation
+          AND i.indnkeyatts=1 AND i.indkey[0]=a.attnum AND i.indimmediate
+          AND EXISTS (SELECT FROM pg_attribute r JOIN pg_collation col ON col.oid=r.attcollation
+                      WHERE r.attrelid=source AND r.attname='route' AND r.atttypid='text'::regtype
+                        AND col.collisdeterministic)
+          AND EXISTS (SELECT FROM pg_attribute WHERE attrelid=source AND attname='stops'
+                      AND atttypid='bigint'::regtype AND attnotnull)
+    ) THEN
+        RAISE EXCEPTION 'Keep the delivery planning key and v1 column types, or retire the original planning endpoint';
+    END IF;
+    PERFORM delivery_bridge.merge_exit_plans();
+END $$;
+REVOKE ALL ON FUNCTION delivery_bridge.refresh_exit_after_ddl() FROM PUBLIC;
+
 CREATE OR REPLACE FUNCTION delivery_bridge.note_plan_ddl() RETURNS event_trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
 DECLARE
@@ -59,6 +115,11 @@ BEGIN
                                FROM delivery_bridge.plan_schema_epoch);
     END IF;
     IF changed THEN
+        -- ALTER ... USING and fast defaults can change every projected row
+        -- without firing the row mirror. Refresh only after all subcommands.
+        IF TG_EVENT='ddl_command_end' AND TG_TAG IN ('ALTER TABLE','CREATE TABLE','ALTER TYPE') THEN
+            PERFORM delivery_bridge.refresh_exit_after_ddl();
+        END IF;
         UPDATE delivery_bridge.plan_schema_epoch SET epoch=epoch+1,
             supported_oid=delivery_bridge.supported_plan_publication(),
             publication_oid=COALESCE((SELECT oid FROM pg_publication
@@ -95,3 +156,6 @@ BEGIN
         PERFORM pg_logical_emit_message(true,'flower.domain.ddl.v1',version::text);
     END IF;
 END $$;
+
+-- Upgrading a completed handback also repairs an earlier unobserved table rewrite.
+SELECT delivery_bridge.refresh_exit_after_ddl();

@@ -79,6 +79,8 @@ while python inbound.py resume; do sleep 1; done
 PG_DSN="$WORKER_DSN" python outbound.py worker
 ```
 
+The PostgreSQL group roles are cluster-wide. Scope their logins and database access to the intended deployment.
+
 An empty poll sleeps. A recipient batch commits effects and receipts before settling claims. The continuous worker reconnects after a transient failure. When a claim may already have committed, it waits at least its lease duration before polling again. After five consecutive reconnect attempts it exits with the error. Restore connectivity and restart the same worker command. Inspect pressure with `python inbound.py status` (source confirmation, target checkpoint, lag, retained WAL), `python outbound.py status` (authority and frozen proof), and the queue counts below. The CLI reads `FLOWER_WORKER_TOKEN` from the worker environment.
 
 ```sh
@@ -131,14 +133,17 @@ ORDER BY p.id;
 
 ## Upgrade an installed domain
 
+These steps upgrade the connector on the same Flower engine line. Build the guest with the SDK matching that engine. The standalone upstream host uses `flower.host_call` and store format `state12-snapshot1-value4`. The numeric-key integration host uses `flower.host_call_v2` and `state22293-snapshot1-value7`. To switch engine lines, finish verified handback on the original engine, retain the v1 export, and use a fresh deployment for any later adoption. The independent PostgreSQL reader accepts logical files produced on either engine.
+
 Read `python outbound.py status` and `python inbound.py status` with the installed revision and the original endpoints. Pause the periodic inbound job and finish any running operator command.
 
 - **Through `e6146bc`**, queued events contain bare receipts. If adoption has started, finish it and run `python outbound.py cutover handback.jsonl` with that revision, its worker and its original guest. Confirm PostgreSQL shows `postgres_exit` and `slot_released=true` before updating. An installation still in `postgres` before adoption can upgrade directly. Its version 1 logical files remain readable.
-- **From `5d52ead`**, queued events already carry the adoption identity. An installation in `postgres` or `flower` can upgrade on the same deployment. Resume an interrupted `adopting` transition with `python outbound.py adopt` on the original endpoints. For an exit already under way (`exiting`, `verified` or a fenced guest), finish the original cutover first. A completed `postgres_exit` needs only the PostgreSQL setup and grants below.
+- **From `184f6ff`** on the numeric-key integration engine, keep the existing host and guest. Apply the updated PostgreSQL setup, grants and Python code. A current planning generation with the ALWAYS DDL guards keeps its epoch. Check status and resume catch-up. For an exit already under way, finish it on the original endpoints first.
+- **From `5d52ead`**, queued events already carry the adoption identity. An installation in `postgres` or `flower` can upgrade on the same deployment. Resume an interrupted `adopting` transition with `python outbound.py adopt` on the original endpoints. For an exit already under way (`exiting`, `verified` or a fenced guest), finish the original cutover first. A completed `postgres_exit` still using the source planning mirror needs only the PostgreSQL setup and grants below. If planning has already moved to the independent table, leave its native installation in place. Setup refuses to reinstate a retired mirror.
 
 If a lost adoption response was retried against a different Flower deployment on the older revision, inspect both command ledgers before upgrading. If both accepted decisions, suspend new delivery commands and reconcile those histories with the application owner. An automatic rebuild reads only its original deployment.
 
-For a domain still using Flower, stop the old worker, build the new guest and use the deployment command above with the existing Flower database and module. Apply the PostgreSQL installation and grants from the example directory.
+For a domain still using Flower, stop the old worker. When a guest upgrade is required, build the matching guest and use the deployment command above with the existing Flower database and module. Apply the PostgreSQL installation and grants from the example directory.
 
 ```sh
 PG_DSN="$INSTALLER_DSN" python outbound.py setup
@@ -146,7 +151,7 @@ psql "$INSTALLER_DSN" -X -v ON_ERROR_STOP=1 --single-transaction -f operator.sql
 export PG_DSN="$OPERATOR_DSN"
 ```
 
-Setup upgrades the origin-only DDL guards and advances the schema epoch. Run `python inbound.py rebuild` once for an existing planning generation, or `python inbound.py bootstrap` for an empty guest with a free slot. Confirm `python inbound.py status` reports `current=true`, then restart the updated inbound and worker commands. Skip these Flower steps after completed handback. A separate inbound-only login also needs the control-table column grants in the [source privilege instructions](INBOUND.md).
+Upgrading origin-only DDL guards advances the schema epoch. After that upgrade run `python inbound.py rebuild` once for an existing planning generation, or `python inbound.py bootstrap` for an empty guest with a free slot. Confirm `python inbound.py status` reports `current=true`, then restart the updated inbound and worker commands. Skip these Flower steps after completed handback. A separate inbound-only login also needs the control-table column grants in the [source privilege instructions](INBOUND.md).
 
 On the original Flower-owned ledger, rebuild replaces the plans and preserves the adoption, accepted decisions, command receipts and queued events. New delivery commands retry while the generation is unavailable. Already accepted command IDs keep their original result. If two deployments have already accepted conflicting decisions, recovering their authoritative ledger requires separate reconciliation.
 
@@ -154,4 +159,4 @@ On the original Flower-owned ledger, rebuild replaces the plans and preserves th
 
 The [grant script](operator.sql) creates the replication login `delivery_transfer_operator`. Set its credential and configure `pg_hba.conf` for the deployment. Set `OPERATOR_DSN` to that login. It owns the private `delivery_stage` schema it creates on first import. Use that same login on subsequent imports.
 
-The operator takes PostgreSQL 17 table locks with `MAINTAIN`. Business clients continue to use their distinct planner, client and worker roles. Give an independent reader CREATE on its destination database so it can create and own its private staging schema. [PostgreSQL 17 table lock privileges](https://www.postgresql.org/docs/17/sql-lock.html) · [Logical replication security](https://www.postgresql.org/docs/17/logical-replication-security.html)
+The operator takes PostgreSQL 17 table locks with `MAINTAIN`. Business clients continue to use their distinct planner, client and worker roles. Give an independent reader CREATE and TEMPORARY on its destination database so it can create and own its private staging schema. [PostgreSQL 17 table lock privileges](https://www.postgresql.org/docs/17/sql-lock.html) · [Logical replication security](https://www.postgresql.org/docs/17/logical-replication-security.html)

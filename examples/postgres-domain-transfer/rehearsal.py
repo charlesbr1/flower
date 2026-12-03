@@ -16,6 +16,8 @@ import time
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
 
 import inbound
 import inbound_rehearsal
@@ -75,9 +77,18 @@ def drain(dsn, flower):
     with logical.session(dsn) as conn:
         while time.monotonic() - start < 120:
             batch = outbound.worker_once(dsn, flower, "recipient", connection=conn)
-            if not batch["claimed"]:
-                return {"seconds": time.monotonic() - start, "claims": processed}
             processed += batch["claimed"]
+            if not batch["claimed"]:
+                # An expired or delayed claim may become eligible after an empty poll.
+                query = urlencode({"db": flower.db, "queue": QUEUE})
+                request = Request(f"{flower.url.geturl().rstrip('/')}/v1/queue/stats?{query}",
+                                  headers={"Authorization": f"Bearer {flower.token}"})
+                with urlopen(request, timeout=10) as response:
+                    counts = json.load(response)
+                assert counts["ok"] and not counts["dead"], counts
+                if not counts["pending"] and not counts["claimed"]:
+                    return {"seconds": time.monotonic() - start, "claims": processed}
+                time.sleep(.025)
     raise TimeoutError("Recipient did not drain")
 
 
@@ -346,9 +357,13 @@ def exercise(pg, node, logs, rows, writes):
         inbound.resume(pg.operator, operator)
         report["wrong_source_refusal"] = wrong_source(pg, operator)
         report["adoption_retry"] = adoption_retry(pg, operator, app)
-        # This recipient finishes before a separate worker is killed after commit.
+        # A voluntarily delayed item is still part of the backlog on an empty poll.
         with Flower(token=os.environ["FLOWER_WORKER_TOKEN"]) as adopter:
-            assert drain(pg.worker, adopter)["claims"] == 1
+            item, = adopter.poll(QUEUE, "delayed-recipient", 1, 120000)
+            adopter.release(QUEUE, item["id"], item["token"], delay_ms=500)
+            delayed = drain(pg.worker, adopter)
+            assert delayed["claims"] == 1
+            report["delayed_drain"] = delayed
         rejected(lambda: operator.mutate("mark", {"id": "parcel-pre", "command_id": "wrong-role"}),
                  FlowerError, "forbidden")
         with ClaimTrace(token=os.environ["FLOWER_WORKER_TOKEN"]) as worker_trace:

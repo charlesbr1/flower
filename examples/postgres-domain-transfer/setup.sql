@@ -56,6 +56,17 @@ BEGIN
         IF NOT EXISTS (SELECT FROM delivery_bridge.control WHERE singleton) THEN
             RAISE EXCEPTION 'Missing delivery authority record; recover the original control state before setup';
         END IF;
+        IF EXISTS (SELECT FROM delivery_bridge.control WHERE singleton AND phase='postgres_exit') THEN
+            -- Retirement locks this table before changing the grants and dropping
+            -- the mirror. Hold the same lock through setup and any exit refresh.
+            LOCK TABLE ONLY public.route_plan IN SHARE ROW EXCLUSIVE MODE;
+            IF (SELECT count(*) FROM pg_trigger WHERE tgrelid='public.route_plan'::regclass
+                AND tgname IN ('delivery_plan_mirror','delivery_plan_truncate')) <> 2
+               OR has_table_privilege('delivery_planner',to_regclass('delivery_exit.route_plan'),
+                                      'INSERT,UPDATE,DELETE,TRUNCATE') THEN
+                RAISE EXCEPTION 'Original planning mirror retired or incomplete; keep native PostgreSQL planning active and inspect its grants';
+            END IF;
+        END IF;
         ALTER TABLE delivery_bridge.control ADD COLUMN IF NOT EXISTS adoption text;
         IF EXISTS (SELECT FROM delivery_bridge.control
                    WHERE phase NOT IN ('postgres','postgres_exit') AND adoption IS NULL) THEN
@@ -77,7 +88,13 @@ CREATE TABLE IF NOT EXISTS delivery_bridge.effects (
     version integer NOT NULL CHECK (version > 0)
 );
 
-CREATE TABLE IF NOT EXISTS delivery_exit.route_plan (LIKE public.route_plan INCLUDING ALL);
+-- Carry only the portable planning contract. Application-specific defaults,
+-- checks and unique indexes remain on the planning authority.
+CREATE TABLE IF NOT EXISTS delivery_exit.route_plan (
+    id text COLLATE "C" PRIMARY KEY CHECK (octet_length(id) BETWEEN 1 AND 100),
+    route text CHECK (octet_length(route) <= 16384),
+    stops bigint NOT NULL
+);
 CREATE TABLE IF NOT EXISTS delivery_exit.receipts (LIKE delivery_bridge.receipts INCLUDING ALL);
 CREATE TABLE IF NOT EXISTS delivery_exit.effects (LIKE delivery_bridge.effects INCLUDING ALL);
 
@@ -179,22 +196,32 @@ END $$;
 -- final transaction installs a fully reconciled independent PostgreSQL copy.
 CREATE OR REPLACE FUNCTION delivery_bridge.mirror_plan() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog SET row_security=off AS $$
-DECLARE mode text;
+DECLARE
+    mode text;
+    affected text[];
 BEGIN
     SELECT phase INTO STRICT mode FROM delivery_bridge.control WHERE singleton FOR SHARE;
     IF mode = 'postgres_exit' THEN
         IF TG_OP='TRUNCATE' THEN
             TRUNCATE delivery_exit.route_plan;
+            -- An earlier AFTER TRUNCATE trigger may already have seeded new routes.
+            INSERT INTO delivery_exit.route_plan SELECT id,route,stops FROM public.route_plan;
         ELSE
-            IF TG_OP='UPDATE' THEN
-                -- Keep the tuple's update chain: a concurrent mark waiting in
-                -- SELECT FOR KEY SHARE can then find this same delivery.
-                UPDATE delivery_exit.route_plan SET id=NEW.id,route=NEW.route,stops=NEW.stops WHERE id=OLD.id;
-            ELSIF TG_OP='DELETE' THEN
-                DELETE FROM delivery_exit.route_plan WHERE id=OLD.id;
-            ELSE
-                INSERT INTO delivery_exit.route_plan VALUES (NEW.id,NEW.route,NEW.stops);
-            END IF;
+            -- Application triggers can make nested plan changes before this AFTER
+            -- trigger runs. NEW and OLD identify the affected keys, while the
+            -- current source rows carry their latest values and deletions.
+            affected := CASE TG_OP WHEN 'INSERT' THEN ARRAY[NEW.id]
+                                   WHEN 'DELETE' THEN ARRAY[OLD.id]
+                                   ELSE ARRAY[OLD.id,NEW.id] END;
+            MERGE INTO delivery_exit.route_plan e USING (
+                SELECT keys.id,p.id IS NOT NULL AS present,p.route,p.stops
+                FROM (SELECT DISTINCT k COLLATE "C" AS id FROM unnest(affected) AS key(k)) keys
+                LEFT JOIN public.route_plan p ON p.id=keys.id
+            ) s ON e.id=s.id
+            WHEN MATCHED AND NOT s.present THEN DELETE
+            WHEN MATCHED AND (e.route COLLATE "C",e.stops) IS DISTINCT FROM (s.route COLLATE "C",s.stops) THEN
+                UPDATE SET route=s.route,stops=s.stops
+            WHEN NOT MATCHED BY TARGET AND s.present THEN INSERT (id,route,stops) VALUES(s.id,s.route,s.stops);
         END IF;
     END IF;
     RETURN NULL;

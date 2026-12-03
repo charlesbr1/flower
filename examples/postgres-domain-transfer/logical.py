@@ -140,11 +140,17 @@ def pending_file(path):
     """Reuse the same private staging file if an export was killed before rename."""
     import fcntl  # The writer runs on POSIX. The independent reader needs no file lock.
 
-    prefix = ".flower-partial-"
-    if path.name.startswith(prefix):
-        raise ValueError("This filename is reserved for an incomplete delivery export")
-    suffix = hashlib.sha256(os.fsencode(path.name)).hexdigest()
-    pending = path.with_name(prefix + suffix)
+    reserved = ".flower-partial-exports"
+    if (path.name.casefold().startswith(".flower-partial-")
+            or any(part.casefold() == reserved for part in path.parent.resolve().parts)):
+        raise ValueError("This path is reserved for incomplete delivery exports")
+    # Use the destination's actual basename. A hash of its spelling gives two
+    # writers different locks for case or Unicode aliases of one filesystem name.
+    staging = path.parent / reserved
+    staging.mkdir(mode=0o700, exist_ok=True)
+    if not stat.S_ISDIR(staging.lstat().st_mode):
+        raise ValueError("The export staging directory must be a private directory")
+    pending = staging / path.name
     fd = os.open(pending, os.O_CREAT | os.O_RDWR | os.O_NONBLOCK | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "r+b") as output:
         try:
@@ -166,11 +172,12 @@ def pending_file(path):
             pending.unlink(missing_ok=True)
             raise
         os.replace(pending, path)
-        directory = os.open(path.parent, os.O_RDONLY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
+        for parent in (staging, path.parent):
+            directory = os.open(parent, os.O_RDONLY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
 
 
 def write_file(path, head, body):
@@ -271,10 +278,32 @@ def snapshot_replay(stream, header_bytes, budget, stored_digest):
     if checksum == stored_digest:
         return count
     # Another producer may encode the same boundary in a different record order.
-    # Process that snapshot normally. Only the digest of already-validated bytes
-    # lets us skip decoding the data rows and their database writes.
+    # Compare its decoded records with the ready tables. Only the digest of
+    # already-validated bytes lets us skip the comparison.
     stream.seek(start)
     return None
+
+
+def flush_snapshot(cur, plans, receipts, compare):
+    if compare:
+        # Keep only verified keys. A missing, different or duplicate row cannot
+        # insert a key, including a duplicate from an earlier committed batch.
+        plan_sql = """INSERT INTO pg_temp.delivery_replay_keys SELECT false,p.id
+            FROM (VALUES %s) AS v(id,route,stops,command_id,version) JOIN delivery_stage.plans p
+            ON p.id=v.id AND (p.route,p.stops,p.command_id,p.version)
+                IS NOT DISTINCT FROM (v.route,v.stops,v.command_id,v.version) ON CONFLICT DO NOTHING"""
+        receipt_sql = """INSERT INTO pg_temp.delivery_replay_keys SELECT true,r.command_id
+            FROM (VALUES %s) AS v(command_id,id,version) JOIN delivery_stage.receipts r
+            ON r.command_id=v.command_id AND (r.id,r.version)=(v.id,v.version) ON CONFLICT DO NOTHING"""
+    else:
+        plan_sql = "INSERT INTO delivery_stage.plans VALUES %s"
+        receipt_sql = "INSERT INTO delivery_stage.receipts VALUES %s"
+    for query, records in ((plan_sql, plans), (receipt_sql, receipts)):
+        if records:
+            execute_values(cur, query, records, page_size=BATCH)
+            if compare and cur.rowcount != len(records):
+                raise ValueError("Conflicting snapshot at the same boundary")
+            records.clear()
 
 
 def check_projection(cur):
@@ -435,17 +464,24 @@ def load(dsn, path):
         exact(head["boundary"], BOUNDARY)
         bound = boundary(head["boundary"])
         replay = False
+        compare_snapshot = False
         if snapshot:
             serial = integer(head["serial"], 2 ** 32 - 1)
-            if stream.seekable() and ready and current == bound and previous_serial == serial:
+            compare_snapshot = ready and current == bound and previous_serial == serial
+            if compare_snapshot and stream.seekable():
                 count = snapshot_replay(stream, data, budget, old_digest)
                 if count is not None:
                     return {"boundary": bound, "serial": serial, "records": count, "sha256": old_digest}
-            cur.execute("UPDATE delivery_stage.control SET ready=false,boundary=NULL,serial=NULL,digest=NULL")
-            # Readers may have observed readiness in an older MVCC snapshot
-            # without reading the data tables yet. Preserve their tuple versions.
-            cur.execute("DELETE FROM delivery_stage.plans")
-            cur.execute("DELETE FROM delivery_stage.receipts")
+            if compare_snapshot:
+                cur.execute("""CREATE TEMP TABLE delivery_replay_keys(
+                    is_receipt boolean NOT NULL,key text COLLATE "C" NOT NULL,PRIMARY KEY(is_receipt,key))
+                    ON COMMIT PRESERVE ROWS""")
+            else:
+                cur.execute("UPDATE delivery_stage.control SET ready=false,boundary=NULL,serial=NULL,digest=NULL")
+                # Readers may have observed readiness in an older MVCC snapshot
+                # without reading the data tables yet. Preserve their tuple versions.
+                cur.execute("DELETE FROM delivery_stage.plans")
+                cur.execute("DELETE FROM delivery_stage.receipts")
             conn.commit()
         else:
             if not lsn(bound["snapshot"]) <= lsn(head["previous"]) < lsn(bound["position"]):
@@ -458,13 +494,6 @@ def load(dsn, path):
                 raise ValueError("Transaction gap or different source history")
         digest = hashlib.sha256(data)
         plans, receipts, changes = [], [], []
-        def flush():
-            if plans:
-                execute_values(cur, "INSERT INTO delivery_stage.plans VALUES %s", plans)
-                plans.clear()
-            if receipts:
-                execute_values(cur, "INSERT INTO delivery_stage.receipts VALUES %s", receipts)
-                receipts.clear()
         count = receipt_count = 0
         for raw in lines:
             entry = decode_line(raw)
@@ -484,7 +513,7 @@ def load(dsn, path):
                     receipts.append(receipt(entry["receipt"]))
                     receipt_count += 1
                 if len(plans) + len(receipts) == BATCH:
-                    flush()
+                    flush_snapshot(cur, plans, receipts, compare_snapshot)
                     conn.commit()
             else:
                 exact(entry, ("change",))
@@ -503,11 +532,19 @@ def load(dsn, path):
             # The driver quotes each bound value. PostgreSQL executes up to 64 SQL
             # statements in order and rolls back the whole transaction on any error.
             cur.execute(b";".join(changes))
-        flush()
         if snapshot:
+            flush_snapshot(cur, plans, receipts, compare_snapshot)
             if receipt_count != serial:
                 raise ValueError("Decision serial differs from exported receipts")
-            check_projection(cur)
+            if compare_snapshot:
+                cur.execute("""SELECT (SELECT count(*) FROM delivery_stage.plans)
+                                    + (SELECT count(*) FROM delivery_stage.receipts)""")
+                if cur.fetchone()[0] != count:
+                    raise ValueError("Conflicting snapshot at the same boundary")
+                if old_digest == result["sha256"]:
+                    return result
+            else:
+                check_projection(cur)
         cur.execute("UPDATE delivery_stage.control SET ready=true,boundary=%s,serial=%s,digest=%s",
                     (Json(bound), serial, digest.hexdigest()))
         conn.commit()

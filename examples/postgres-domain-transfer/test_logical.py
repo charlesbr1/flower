@@ -42,7 +42,11 @@ class PortableReader(unittest.TestCase):
                         self.assertTrue(receive.recv())
                         with self.assertRaisesRegex(ValueError, "Another export owns"):
                             logical.write_snapshot(path, state, [], [])
-                        pending, = directory.glob(".flower-partial-*")
+                        pending, = (directory / ".flower-partial-exports").iterdir()
+                        if (directory / path.name.upper()).exists():
+                            # Distinct spellings of one directory entry on e.g. default APFS.
+                            with self.assertRaisesRegex(ValueError, "Another export owns"):
+                                logical.write_snapshot(directory / path.name.upper(), state, [], [])
                         partials.append(pending.stat().st_ino)
                         self.assertEqual(path.read_bytes(), original)
                     finally:
@@ -52,7 +56,8 @@ class PortableReader(unittest.TestCase):
             self.assertEqual(partials[0], partials[1])
             logical.write_snapshot(path, state, [], [])
             self.assertEqual(path.read_bytes(), original)
-            self.assertEqual(list(directory.iterdir()), [path])
+            self.assertEqual(list((directory / ".flower-partial-exports").iterdir()), [])
+            self.assertEqual({entry.name for entry in directory.iterdir()}, {path.name, ".flower-partial-exports"})
 
     def test_transaction_writer_rejects_lossy_or_impossible_archives(self):
         state = {"source": "pg/1", "generation": "A", "snapshot": "0/10", "position": "0/10", "serial": 0}
@@ -151,6 +156,39 @@ class PortableReader(unittest.TestCase):
             reordered = logical.load(dsn, path)
             self.assertNotEqual(reordered["sha256"], loaded["sha256"])
             self.assertEqual(reordered["boundary"], loaded["boundary"])
+
+    def test_same_boundary_requires_the_same_plans_and_entire_ledger(self):
+        with tempfile.TemporaryDirectory() as tmp, postgres(Path(tmp)) as dsn, closing(psycopg2.connect(dsn)) as db:
+            path = Path(tmp) / "snapshot.jsonl"
+            state = {"source": "pg/1", "generation": "A", "snapshot": "0/1", "position": "0/2", "serial": 1}
+            rows = [{"id": str(i), "route": None, "stops": "9007199254740993", "command_id": None, "version": 0}
+                    for i in range(logical.BATCH + 1)]
+            receipt = {"id": "removed", "command_id": "arrived", "version": 1}
+            logical.write_snapshot(path, state, rows, [receipt])
+            original = logical.load(dsn, path)
+            for plans, last in (
+                (rows[:-1] + [dict(rows[-1], route="")], receipt),
+                (rows[:-1], receipt),
+                (rows, dict(receipt, id="different")),
+                (rows[:-1] + [rows[0]], receipt),
+            ):
+                logical.write_snapshot(path, state, plans, [last])
+                with self.assertRaisesRegex(ValueError, "Conflicting snapshot at the same boundary"):
+                    logical.load(dsn, path)
+                with db.cursor() as cur:
+                    cur.execute("SELECT digest FROM delivery_stage.control WHERE ready")
+                    self.assertEqual(cur.fetchall(), [(original["sha256"],)])
+                    cur.execute("SELECT count(*) FROM delivery_stage.plans WHERE route IS NULL")
+                    self.assertEqual(cur.fetchone(), (len(rows),))
+                    cur.execute("SELECT command_id,id FROM delivery_stage.receipts")
+                    self.assertEqual(cur.fetchall(), [("arrived", "removed")])
+            # A seekless reader can also verify independently reordered, equivalent bytes.
+            logical.write_snapshot(path, state, reversed(rows), [receipt])
+            with open(path, "rb") as stream, patch.object(stream, "seekable", return_value=False), \
+                    patch("logical.open", return_value=stream):
+                reordered = logical.load(dsn, path)
+            self.assertNotEqual(reordered["sha256"], original["sha256"])
+            self.assertEqual(reordered["boundary"], original["boundary"])
 
     def test_reader_keeps_published_generation_across_replacement(self):
         with tempfile.TemporaryDirectory() as tmp:

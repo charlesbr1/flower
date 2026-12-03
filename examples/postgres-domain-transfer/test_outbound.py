@@ -316,6 +316,61 @@ class Recipient(unittest.TestCase):
                 cur.execute("SELECT id FROM delivery_exit.route_plan")
                 self.assertEqual(cur.fetchall(), [])
 
+    def test_install_keeps_application_constraints_on_the_planning_source(self):
+        with tempfile.TemporaryDirectory() as name, postgres(Path(name)) as dsn:
+            with outbound.transaction(dsn) as cur:
+                cur.execute("""CREATE TABLE public.route_plan(
+                    id text COLLATE "C" PRIMARY KEY CHECK (octet_length(id) BETWEEN 1 AND 100),
+                    route text UNIQUE CHECK (octet_length(route)<=16384),
+                    stops bigint NOT NULL CONSTRAINT early_limit CHECK (stops>=0))""")
+            outbound.setup(dsn)
+            with outbound.transaction(dsn) as cur:
+                outbound.inbound._schema(cur)
+                cur.execute("ALTER TABLE public.route_plan DROP CONSTRAINT early_limit")
+                cur.execute("UPDATE delivery_bridge.control SET phase='postgres_exit'")
+                cur.execute("SET LOCAL ROLE delivery_planner")
+                cur.execute("INSERT INTO public.route_plan VALUES ('A','west',-1)")
+            with outbound.transaction(dsn) as cur:
+                cur.execute("SELECT * FROM delivery_exit.route_plan")
+                self.assertEqual(cur.fetchall(), [("A", "west", -1)])
+
+    def test_exit_mirrors_rows_after_cascading_planner_triggers(self):
+        with tempfile.TemporaryDirectory() as name, postgres(Path(name)) as dsn:
+            outbound.setup(dsn)
+            with outbound.transaction(dsn) as cur:
+                cur.execute("UPDATE delivery_bridge.control SET phase='postgres_exit'")
+                # PostgreSQL fires AFTER triggers of the same kind in name order.
+                # This application's changes run before the delivery mirror.
+                cur.execute("""CREATE FUNCTION public.assign_route() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN
+                        IF TG_OP='TRUNCATE' THEN
+                            INSERT INTO public.route_plan VALUES ('default',NULL,0);
+                        ELSIF TG_OP='DELETE' THEN
+                            INSERT INTO public.route_plan VALUES (OLD.id,'reused',42);
+                        ELSIF NEW.route='assign' THEN
+                            UPDATE public.route_plan SET id=NEW.id||'-assigned',route=NULL WHERE id=NEW.id;
+                        END IF;
+                        RETURN NULL;
+                    END $$;
+                    CREATE TRIGGER assign_route AFTER INSERT OR UPDATE OR DELETE ON public.route_plan
+                        FOR EACH ROW EXECUTE FUNCTION public.assign_route();
+                    CREATE TRIGGER assign_defaults AFTER TRUNCATE ON public.route_plan
+                        FOR EACH STATEMENT EXECUTE FUNCTION public.assign_route()""")
+            def check(statement, expected):
+                with outbound.transaction(dsn) as cur:
+                    cur.execute("SET LOCAL ROLE delivery_planner")
+                    cur.execute(statement)
+                with outbound.transaction(dsn) as cur:
+                    cur.execute("SELECT id,route,stops FROM public.route_plan ORDER BY id")
+                    self.assertEqual(cur.fetchall(), expected)
+                    cur.execute("SELECT id,route,stops FROM delivery_exit.route_plan ORDER BY id")
+                    self.assertEqual(cur.fetchall(), expected)
+            check("INSERT INTO route_plan VALUES ('A','assign',1)", [("A-assigned", None, 1)])
+            check("UPDATE route_plan SET id='B',route='assign'", [("B-assigned", None, 1)])
+            check("DELETE FROM route_plan", [("B-assigned", "reused", 42)])
+            check("TRUNCATE route_plan", [("default", None, 0)])
+            self.assertEqual(outbound.pg_deliver(dsn, "after-reset", "default")["version"], 1)
+
     def test_worker_reconnects_without_repolling_an_ambiguous_claim(self):
         with tempfile.TemporaryDirectory() as tmp, postgres(Path(tmp)) as dsn:
             client = Mock()

@@ -52,6 +52,74 @@ class SourceBoundaryTest(unittest.TestCase):
                     cur.execute("SHOW synchronous_commit")
                     self.assertEqual(cur.fetchone()[0], "on" if mode == "off" else mode)
 
+    def test_post_exit_source_ddl_refreshes_the_independent_plans(self):
+        with tempfile.TemporaryDirectory() as name, postgres(Path(name)) as dsn, \
+                closing(inbound._session(dsn)) as conn, conn.cursor() as cur:
+            db = provision(dsn)
+            cur.execute("UPDATE delivery_bridge.control SET phase='postgres_exit',slot_released=true")
+            cur.execute("INSERT INTO public.route_plan VALUES ('A','west',1),('B',NULL,2)")
+            self.assertEqual(outbound.pg_deliver(db.client, "old", "A")["version"], 1)
+            cur.execute("SET session_replication_role=replica")
+            cur.execute("ALTER TABLE public.route_plan ALTER stops TYPE bigint USING stops+9")
+            cur.execute("""ALTER TABLE public.route_plan DROP COLUMN route,
+                        ADD COLUMN route text DEFAULT 'new',ADD COLUMN planner_note text""")
+            cur.execute("""ALTER TABLE public.route_plan ALTER id TYPE text COLLATE "C" USING ('new-'||id)""")
+            cur.execute("RESET session_replication_role")
+            cur.execute("SELECT id,route,stops FROM delivery_exit.route_plan ORDER BY id")
+            self.assertEqual(cur.fetchall(), [("new-A", "new", 10), ("new-B", "new", 11)])
+            self.assertEqual(outbound.pg_deliver(db.client, "old", "A")["version"], 1)
+            self.assertEqual(outbound.pg_deliver(db.client, "next", "new-A")["version"], 1)
+            with self.assertRaisesRegex(psycopg2.Error, "v1 column types"):
+                cur.execute("ALTER TABLE public.route_plan ALTER stops TYPE double precision")
+
+            # Setup also fixes an exit projection left stale by an older installer.
+            cur.execute("UPDATE delivery_exit.route_plan SET stops=1 WHERE id='new-A'")
+            outbound.setup(dsn)
+            cur.execute("SELECT xmin::text,stops FROM delivery_exit.route_plan WHERE id='new-A'")
+            restored = cur.fetchone()
+            self.assertEqual(restored[1], 10)
+            outbound.setup(dsn)
+            cur.execute("SELECT xmin::text,stops FROM delivery_exit.route_plan WHERE id='new-A'")
+            self.assertEqual(cur.fetchone(), restored)
+
+            # A migration with an old transaction snapshot cannot safely refresh
+            # rows committed by a concurrent planner. Other tables are independent.
+            with closing(inbound._session(dsn)) as migration, migration.cursor() as ddl:
+                ddl.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+                ddl.execute("SELECT id FROM public.route_plan ORDER BY id")
+                cur.execute("INSERT INTO public.route_plan (id,route,stops) VALUES ('late',NULL,5)")
+                ddl.execute("CREATE TABLE unrelated(n bigint)")
+                ddl.execute("ALTER TABLE unrelated ALTER n TYPE bigint USING n+1")
+                with self.assertRaisesRegex(psycopg2.Error, "READ COMMITTED"):
+                    ddl.execute("ALTER TABLE public.route_plan ALTER stops TYPE bigint USING stops+1")
+                ddl.execute("ROLLBACK")
+            cur.execute("SELECT stops FROM delivery_exit.route_plan WHERE id='late'")
+            self.assertEqual(cur.fetchone(), (5,))
+
+    def test_setup_preserves_a_retired_planning_endpoint(self):
+        with tempfile.TemporaryDirectory() as name, postgres(Path(name)) as dsn, \
+                closing(inbound._session(dsn)) as conn, conn.cursor() as cur:
+            db = provision(dsn)
+            cur.execute("UPDATE delivery_bridge.control SET phase='postgres_exit',slot_released=true")
+            cur.execute("INSERT INTO public.route_plan VALUES ('A','old',1)")
+            cur.execute("""BEGIN;
+                LOCK TABLE public.route_plan,delivery_exit.route_plan IN ACCESS EXCLUSIVE MODE;
+                REVOKE INSERT,UPDATE,DELETE,TRUNCATE ON public.route_plan FROM delivery_planner;
+                DROP TRIGGER delivery_plan_mirror ON public.route_plan;
+                DROP TRIGGER delivery_plan_truncate ON public.route_plan;
+                GRANT USAGE ON SCHEMA delivery_exit TO delivery_planner;
+                GRANT SELECT,INSERT,UPDATE,DELETE,TRUNCATE ON delivery_exit.route_plan TO delivery_planner;
+                COMMIT""")
+            with closing(inbound._session(db.planner)) as planner, planner.cursor() as routes:
+                routes.execute("INSERT INTO delivery_exit.route_plan VALUES ('B','native',2)")
+                with self.assertRaisesRegex(psycopg2.Error, "planning mirror retired or incomplete"):
+                    outbound.setup(dsn)
+                with self.assertRaises(psycopg2.errors.InsufficientPrivilege):
+                    routes.execute("UPDATE public.route_plan SET stops=10 WHERE id='A'")
+                routes.execute("UPDATE delivery_exit.route_plan SET stops=3 WHERE id='B' RETURNING stops")
+                self.assertEqual(routes.fetchall(), [(3,)])
+                self.assertEqual(outbound.pg_deliver(db.client, "new", "B")["version"], 1)
+
     def test_copy_catchup_and_history_boundaries(self):
         target = Path(os.environ.get("CARGO_TARGET_DIR", Path(__file__).resolve().parents[2] / "target"))
         node = target / "release/cargo-flower"

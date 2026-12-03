@@ -412,17 +412,21 @@ async fn available_edge<'a>(
     None
 }
 
-/// Validate and finalize the chosen route before sealing it. A full base and
-/// its predecessor can reach the same token using independent stored objects.
-async fn prepare(
+struct PlanRequest {
+    peers: BTreeMap<u64, String>,
+    requested: Value,
+    operation: String,
+}
+
+/// Reconstruct the exact operation committed by the locator's digest.
+async fn recipe(
     a: &Archive,
     source: &Record,
     record_digest: &str,
     slice: Option<&Slice>,
-    peers: &BTreeMap<u64, String>,
-    requested: &Value,
+    request: &PlanRequest,
     route: Route,
-) -> Result<(Record, Plan, Value)> {
+) -> Result<(Record, Plan)> {
     let mut selected = source.clone();
     if route == Route::PreviousBase {
         selected.groups = selected.bridge.take().ok_or("no previous base route")?;
@@ -431,19 +435,41 @@ async fn prepare(
         project_base(a, &mut selected, s, transition::EventView::Applied).await?;
     }
     let projection = Projection::new(route, &selected);
-    let operation = new_id();
-    let binding = digest(&(record_digest, slice, &projection, peers, &operation))?;
-    let replacement = layout(&selected, peers.clone(), operation, binding)?;
+    let binding = digest(&(
+        record_digest,
+        slice,
+        &projection,
+        &request.peers,
+        &request.operation,
+    ))?;
+    let replacement = layout(
+        &selected,
+        request.peers.clone(),
+        request.operation.clone(),
+        binding,
+    )?;
     let plan = Plan {
         version: 2,
         generation: a.generation.clone(),
         slot: source.slot,
         record_digest: record_digest.to_owned(),
-        requested: requested.clone(),
+        requested: request.requested.clone(),
         target: slice.cloned(),
         projection: Some(projection),
         replacement,
     };
+    Ok((selected, plan))
+}
+
+async fn prepare(
+    a: &Archive,
+    source: &Record,
+    record_digest: &str,
+    slice: Option<&Slice>,
+    request: &PlanRequest,
+    route: Route,
+) -> Result<(Record, Plan, Value)> {
+    let (selected, plan) = recipe(a, source, record_digest, slice, request, route).await?;
     let scratch = a.scratch()?;
     let timings = a
         .materialize(&selected, &plan.replacement, scratch.path())
@@ -525,17 +551,24 @@ fn parse_peers(bytes: &[u8]) -> Result<BTreeMap<u64, String>> {
 }
 
 pub(super) async fn plan(a: &Archive, mut target: Target, peers: &Path, out: &Path) -> Result<()> {
-    match out.symlink_metadata() {
-        Ok(_) => return Err(format!("{}: plan output already exists", out.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+    let existing = match out.symlink_metadata() {
+        Ok(meta) if meta.is_file() => Some(Locator::read(a, &read_document(out)?)?),
+        Ok(_) => {
+            return Err(format!(
+                "{}: expected a regular plan locator",
+                out.display()
+            ));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(err(e)),
-    }
-    let parent = out
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let peers = parse_peers(&read_document(peers)?)?;
-    let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(err)?;
+    };
+    let request = PlanRequest {
+        peers: parse_peers(&read_document(peers)?)?,
+        requested: json!(&target),
+        operation: existing
+            .as_ref()
+            .map_or_else(new_id, |loc| loc.operation.clone()),
+    };
     let mut records = Vec::new();
     let mut gaps = Vec::new();
     let mut previous_slot = 0;
@@ -550,7 +583,6 @@ pub(super) async fn plan(a: &Archive, mut target: Target, peers: &Path, out: &Pa
             Err(e) => gaps.push(format!("slot {slot}: {e}")),
         }
     }
-    let requested = json!(&target);
     if let Some((token, suffix)) = target.token.as_deref().and_then(|v| v.split_once('~')) {
         if target.before.is_some() || target.through.is_some() {
             return Err("duplicate prefix selector".into());
@@ -559,7 +591,15 @@ pub(super) async fn plan(a: &Archive, mut target: Target, peers: &Path, out: &Pa
         target.token = Some(token.into());
     }
     let mut audited = Audited::default();
-    let (r, record_digest) = if let Some(name) = &target.point {
+    // A retry of --latest or a date must use the exact slot and reconstruction
+    // route chosen when the locator was reserved, even after the archive advances.
+    let retry_source = match &existing {
+        Some(loc) => Some(loc.source_for_retry(a, &request, &target, &records).await?),
+        None => None,
+    };
+    let (r, record_digest) = if let Some(source) = &retry_source {
+        a.bound_record(source.slot).await?
+    } else if let Some(name) = &target.point {
         match a.bound_point(name).await? {
             Some(pair) => pair,
             None => a
@@ -593,20 +633,13 @@ pub(super) async fn plan(a: &Archive, mut target: Target, peers: &Path, out: &Pa
     };
     verify_witness(a, &r).await?;
     let slice = requested_slice(&target, &r.groups)?;
-    let build = |route| {
-        prepare(
-            a,
-            &r,
-            &record_digest,
-            slice.as_ref(),
-            &peers,
-            &requested,
-            route,
-        )
-    };
-    let (selected, plan, timings) = match build(Route::CurrentBase).await {
+    let build = |route| prepare(a, &r, &record_digest, slice.as_ref(), &request, route);
+    let route = retry_source
+        .as_ref()
+        .map_or(Route::CurrentBase, |source| source.route.clone());
+    let (selected, plan, timings) = match build(route).await {
         Ok(prepared) => prepared,
-        Err(first) if r.bridge.is_some() => build(Route::PreviousBase)
+        Err(first) if retry_source.is_none() && r.bridge.is_some() => build(Route::PreviousBase)
             .await
             .map_err(|other| format!("primary route: {first}; previous base: {other}"))?,
         Err(e) if !r.gaps_before.is_empty() => {
@@ -616,33 +649,42 @@ pub(super) async fn plan(a: &Archive, mut target: Target, peers: &Path, out: &Pa
     };
     let oldest = available_edge(a, records.iter(), &mut audited, &mut gaps).await;
     let latest = available_edge(a, records.iter().rev(), &mut audited, &mut gaps).await;
-    let locator = Locator {
-        version: 1,
-        generation: a.generation.clone(),
-        operation: plan.replacement.operation.clone(),
-        digest: digest(&plan)?,
-    };
-    let bytes = serde_json::to_vec_pretty(&locator).map_err(err)?;
-    temp.write_all(&bytes).map_err(err)?;
-    temp.as_file().sync_all().map_err(err)?;
-    temp.persist_noclobber(out).map_err(err)?;
+    let parent = out
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    if let Some(loc) = existing {
+        loc.check_plan(&plan)?;
+    } else {
+        let locator = Locator {
+            version: 1,
+            generation: a.generation.clone(),
+            operation: request.operation,
+            digest: digest(&plan)?,
+        };
+        let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(err)?;
+        temp.write_all(&serde_json::to_vec_pretty(&locator).map_err(err)?)
+            .map_err(err)?;
+        temp.as_file().sync_all().map_err(err)?;
+        temp.persist_noclobber(out).map_err(err)?;
+    }
     #[cfg(unix)]
     std::fs::File::open(parent)
         .and_then(|f| f.sync_all())
         .map_err(err)?;
-    // Reserve the locator before publishing. An uncertain store response then
-    // leaves the operator the exact identity to verify.
-    a.store
+    if !retry_source.is_some_and(|source| source.published) {
+        a.store
         .write_plan(&plan.replacement.operation, &plan)
         .await
         .map_err(|e| {
             format!(
-                "could not confirm plan publication: {e}; verify the locator at {}",
+                "could not confirm plan publication: {e}; retry with the same arguments and output {}",
                 out.display()
             )
         })?;
+    }
     print(
-        json!({"requested":requested,"route":plan.projection.as_ref().map(|p| &p.route),"timings":timings,"resolved":resolved(&selected,plan.target.as_ref()),"gaps":gaps,"within_token":r.token(),"oldest":oldest,"latest":latest,"operation":plan.replacement.operation}),
+        json!({"requested":request.requested,"route":plan.projection.as_ref().map(|p| &p.route),"timings":timings,"resolved":resolved(&selected,plan.target.as_ref()),"gaps":gaps,"within_token":r.token(),"oldest":oldest,"latest":latest,"operation":plan.replacement.operation}),
     )
 }
 
@@ -652,14 +694,9 @@ pub(super) async fn apply(a: &Archive, path: &Path, dest: Option<(u64, &Path)>) 
         let key = BackupKey::open(&a.keystore, a.kek).map_err(err)?;
         serde_json::from_slice(&key.open_sealed(&bytes).map_err(err)?).map_err(err)?
     } else {
-        let locator: Locator = serde_json::from_slice(&bytes).map_err(err)?;
-        if locator.version != 1 || locator.generation != a.generation {
-            return Err("foreign restore plan reference".into());
-        }
+        let locator = Locator::read(a, &bytes)?;
         let plan: Plan = a.store.read_plan(&locator.operation).await.map_err(err)?;
-        if digest(&plan)? != locator.digest || plan.replacement.operation != locator.operation {
-            return Err("substituted restore plan".into());
-        }
+        locator.check_plan(&plan)?;
         plan
     };
     if !matches!(plan.version, 1 | 2) || plan.generation != a.generation {
@@ -820,6 +857,80 @@ struct Locator {
     generation: String,
     operation: String,
     digest: String,
+}
+
+struct RetrySource {
+    slot: u64,
+    route: Route,
+    published: bool,
+}
+
+impl Locator {
+    fn read(a: &Archive, bytes: &[u8]) -> Result<Self> {
+        let loc: Self = serde_json::from_slice(bytes).map_err(err)?;
+        if loc.generation != a.generation || loc.version != 1 || !opaque_id(&loc.operation) {
+            return Err("foreign restore plan reference".into());
+        }
+        Ok(loc)
+    }
+
+    async fn source_for_retry(
+        &self,
+        a: &Archive,
+        request: &PlanRequest,
+        target: &Target,
+        records: &[IndexEntry],
+    ) -> Result<RetrySource> {
+        match a.store.read_plan::<Plan>(&self.operation).await {
+            Ok(plan) => {
+                self.check_plan(&plan)?;
+                if plan.requested != request.requested || plan.replacement.peers != request.peers {
+                    return Err(
+                        "plan output already exists for a different selector or peers".into(),
+                    );
+                }
+                let projection = plan.projection.ok_or("missing restore plan projection")?;
+                return Ok(RetrySource {
+                    slot: plan.slot,
+                    route: projection.route,
+                    published: true,
+                });
+            }
+            Err(flower_backup::BackupError::NotFound(_)) => (),
+            Err(e) => return Err(err(e)),
+        }
+
+        // An interrupted locator (including one written by an older CLI) has
+        // only an operation ID and a digest. Match it before re-running replay.
+        // In particular, --latest or a date may select a newer record today.
+        for entry in records.iter().rev() {
+            let (r, hash) = a.bound_record(entry.slot).await?;
+            let Ok(slice) = requested_slice(target, &r.groups) else {
+                continue;
+            };
+            let alternate = r.bridge.as_ref().map(|_| Route::PreviousBase);
+            for route in [Some(Route::CurrentBase), alternate].into_iter().flatten() {
+                if let Ok((_, plan)) =
+                    recipe(a, &r, &hash, slice.as_ref(), request, route.clone()).await
+                    && self.check_plan(&plan).is_ok()
+                {
+                    return Ok(RetrySource {
+                        slot: r.slot,
+                        route,
+                        published: false,
+                    });
+                }
+            }
+        }
+        Err("no archived plan matches this locator; check the original selector, peers and available recovery records".into())
+    }
+
+    fn check_plan(&self, plan: &Plan) -> Result<()> {
+        if digest(plan)? != self.digest || plan.replacement.operation != self.operation {
+            return Err("substituted restore plan".into());
+        }
+        Ok(())
+    }
 }
 
 fn resolved(r: &Record, slice: Option<&Slice>) -> Value {

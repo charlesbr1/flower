@@ -82,8 +82,10 @@ def exercise(server, guest, root):
     archive.run("plan", "--token", last, "--peers", peers, "--out", current_plan)
     plans = archive.objects / "flower-recovery" / "v1" / "plan" / archive.generation
     published_plans = set(plans.iterdir())
-    refused = rejected(archive.argv("plan", "--token", last, "--peers", peers, "--out", current_plan),
-                       archive.env, "occupied plan path")
+    repeated = archive.run("plan", "--token", last, "--peers", peers, "--out", current_plan)
+    assert repeated["operation"] == json.loads(current_plan.read_text())["operation"]
+    refused = rejected(archive.argv("plan", "--token", first, "--peers", peers, "--out", current_plan),
+                       archive.env, "occupied plan path with a different token")
     assert "already exists" in refused and set(plans.iterdir()) == published_plans
     shared = root / "race.plan"
     def plan_shared(_):
@@ -91,7 +93,8 @@ def exercise(server, guest, root):
                               env=archive.env, capture_output=True, text=True, timeout=30)
     with ThreadPoolExecutor(max_workers=2) as pool:
         contenders = list(pool.map(plan_shared, range(2)))
-    assert sum(c.returncode == 0 for c in contenders) == 1, contenders
+    succeeded = [json.loads(c.stdout)["operation"] for c in contenders if c.returncode == 0]
+    assert set(succeeded) == {json.loads(shared.read_text())["operation"]}, contenders
     assert len(set(plans.iterdir()) - published_plans) == 1
     archive.run("verify", "--plan", shared)
     beyond = sealed[-1]["positions"]["root"] + 1

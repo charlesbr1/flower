@@ -25,7 +25,6 @@ jobs:
     env:
       RUSTUP_TOOLCHAIN: 1.99.1
       CARGO_INCREMENTAL: 0
-      PYTHONWARNINGS: error
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -51,8 +50,12 @@ jobs:
           echo "PG_BINDIR=$RUNNER_TEMP/pg17/bin" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
       - name: Rehearse transfer under live traffic and process failures
+        env:
+          PYTHONWARNINGS: error
         run: ./examples/postgres-domain-transfer/rehearse.sh --output-dir "$RUNNER_TEMP/delivery-evidence"
       - name: Run connector regressions
+        env:
+          PYTHONWARNINGS: error
         working-directory: examples/postgres-domain-transfer
         run: uv run --python 3.13 --with-requirements requirements.txt python -m unittest discover -v
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7

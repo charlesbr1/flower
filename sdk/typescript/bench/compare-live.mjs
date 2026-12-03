@@ -3,9 +3,11 @@
 import assert from "node:assert/strict";
 import { readFile, writeFile } from "node:fs/promises";
 
-const [, , basePath, candidatePath, outputPath] = process.argv;
+const [, , basePath, candidatePath, outputPath, offlineBase, offlineCandidate] = process.argv;
 if (!basePath || !candidatePath || !outputPath) {
-  throw new Error("Usage: node compare-live.mjs base.json candidate.json output.json");
+  throw new Error(
+    "Usage: node compare-live.mjs base.json candidate.json output.json [offline-base.json offline-candidate.json]",
+  );
 }
 const [base, candidate] = await Promise.all(
   [basePath, candidatePath].map(async (path) => JSON.parse(await readFile(path, "utf8"))),
@@ -40,4 +42,20 @@ for (const scenario of ["sparse", "reorder", "dense"]) {
   );
   console.log([scenario, ...values.map((v) => v.toFixed(3))].join("\t"));
 }
-await writeFile(outputPath, `${JSON.stringify({ base, candidate }, null, 2)}\n`);
+let offlineCopies;
+if (offlineBase || offlineCandidate) {
+  assert.ok(offlineBase && offlineCandidate, "Supply both offline copy probes");
+  const [before, after] = await Promise.all(
+    [offlineBase, offlineCandidate].map(async (path) => JSON.parse(await readFile(path, "utf8"))),
+  );
+  for (const [probe, run] of [
+    [before, base],
+    [after, candidate],
+  ]) {
+    for (const key of ["archiveSha256", "serverBinarySha256", "guestWasmSha256"])
+      assert.equal(probe[key], run[key]);
+    assert.equal(probe.updates.length, run.iterations);
+  }
+  offlineCopies = { base: before, candidate: after };
+}
+await writeFile(outputPath, `${JSON.stringify({ base, candidate, offlineCopies }, null, 2)}\n`);

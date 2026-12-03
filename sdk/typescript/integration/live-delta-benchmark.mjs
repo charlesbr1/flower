@@ -88,7 +88,12 @@ async function connect({ parcel, token, options, legacyWire }) {
         {
           deltas,
           onSnapshot(snapshot) {
-            slot.next.resolve({ callback: performance.now(), value: snapshot.value });
+            slot.next.resolve({
+              callback: performance.now(),
+              firstChunk: slot.first,
+              lastChunk: slot.last,
+              value: snapshot.value,
+            });
           },
           onError(error) {
             slot.next.reject(new Error(error.message));
@@ -110,7 +115,7 @@ async function connect({ parcel, token, options, legacyWire }) {
       Promise.all(slots.map((s) => s.next.promise)),
       assign(driver),
     ]);
-    return replies.map(({ callback, value }, i) => {
+    return replies.map(({ callback, firstChunk, lastChunk, value }) => {
       // Check the completed result after timestamping entry to the callback.
       if (value.length !== 1024) throw new Error("Missing updated rows");
       for (const index of [0, 512, 1023]) {
@@ -122,8 +127,8 @@ async function connect({ parcel, token, options, legacyWire }) {
       }
       return {
         callback: callback - start,
-        firstToLastChunk: slots[i].last - slots[i].first,
-        lastChunkToCallback: callback - slots[i].last,
+        firstToLastChunk: lastChunk - firstChunk,
+        lastChunkToCallback: callback - lastChunk,
         // Across all subscriptions in this commit.
         copies: copies - before,
       };

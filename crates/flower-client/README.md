@@ -89,6 +89,18 @@ structured failure causes survive restarts. A successful remote result is kept
 even if client-side result decoding fails; it is never resent for that reason.
 The native file journal uses format 2 and checksums the exact record bytes,
 including signed zeros and large integer arguments.
+
+For an unversioned journal from the previous client, use
+`FileCommandStore::export_legacy(path)?`. The export verifies each historical
+checksum and returns every complete transition in append order. Group by
+`request_id` and take its last transition to inspect the latest `generation`
+and `status`. Each `record` contains the original JSON, including the argument
+bytes, receipts, failures and reconciliation evidence. A transition marked
+`numeric_argument_precision_unknown` contains numbers whose original precision
+the old encoder could lose. Reconcile against independent business evidence
+under the original ID. The export only reads the file and ignores a torn final
+line. Use a separate format-2 journal for new work.
+
 Use `resume(&module, &mutation, request_id)` with current credentials and the
 current contract after restarting. Credentials and delivery settings are not
 part of the persisted command.

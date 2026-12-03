@@ -9,7 +9,9 @@ use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex, PoisonError},
 };
-pub use store::{CommandStore, FileCommandStore, MemoryCommandStore, StoreError};
+pub use store::{
+    CommandStore, FileCommandStore, LegacyJournalRecord, MemoryCommandStore, StoreError,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]

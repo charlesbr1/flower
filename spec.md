@@ -748,7 +748,7 @@ report the accesses and their ceilings. A String primary-key lookup has a
 one-row bound. Each nonzero numeric key also takes one probe. A zero in a scalar or tuple
 requires one probe per combination of signs. Equality buckets have no proven cardinality.
 
-Named reads use host operation 35. Member and backup value format 7 requires
+Named reads use host operation 35. Member and backup value formats 7 and 8 require
 stable binary64 round trips and exact validation of decimal input under integer
 schemas. Incompatible and unmarked backup images are refused.
 
@@ -756,7 +756,7 @@ Named `SqlWrite<Params>` plans use host operation `0x57`. A mutation can
 UPDATE or DELETE rows selected by exact primary-key or complete index equality.
 The host freezes visible targets before staging changes. A successful statement
 returns the number of direct targets, and a recoverable failure rolls back the
-statement's writes. The state-machine contract for these writes, joins and typed keys is `0x5715`.
+statement's writes. State machine `0x5715` introduced these writes, joins and typed keys. Contract `0x5716` preserves their key equality and stamps their logical writes.
 
 See [SQL.md](SQL.md) for exact semantics, compatibility and deferred features.
 
@@ -1649,7 +1649,7 @@ Here `A: Serialize + ?Sized` and `T: DeserializeOwned`. `query_value`/`mutate_va
 
 `transaction(&self, steps: &[TransactionStep], options: &TransactionOptions)` runs a multi-database transaction over `POST /v1/transaction`. Steps carry database, module, method and JSON arguments; `TransactionOptions` carries `request_id` plus base options, with no expected revision. `TransactionResult` carries per-step `values` in order, per-participant `revisions` and the applied log `position`. Step failures abort before replicating and surface as business failures.
 
-`RequestOptions` carries retry, timeout and credential overrides, the staleness bound, a whole-call `deadline` and a `cancel` token (`flower_client::CancellationToken`, re-exported from `tokio-util`); `MutationOptions` adds `request_id` and `expected_revision` (`u64`) and the same builders. Cancelling drops the attempt in flight or the wait before a retry and fails with `FlowerError::Cancelled`; an attempt already sent may still have applied, and repeating it with the same request ID is safe. An expected revision is part of original intent; it is never refreshed silently on retry. A `request_id` is a durable idempotency key: the first result replays until 24 hours past the call timestamp, across restarts and failover, with the revision and log position the original committed at.
+`RequestOptions` carries retry, timeout and credential overrides, the staleness bound, a whole-call `deadline` and a `cancel` token (`flower_client::CancellationToken`, re-exported from `tokio-util`); `MutationOptions` adds `request_id`, `expected_revision` (`u64`) and `expected_entity_version` (an opaque string). Only one precondition may be supplied. An entity precondition selects the protected HTTP route. Cancelling drops the attempt in flight or the wait before a retry and fails with `FlowerError::Cancelled`; an attempt already sent may still have applied, and repeating it with the same request ID is safe. An expected revision is part of original intent; it is never refreshed silently on retry. A `request_id` is a durable idempotency key: the first result replays until 24 hours past the call timestamp, across restarts and failover, with the revision and log position the original committed at.
 
 ### Descriptor-typed calls and targets
 
@@ -2117,7 +2117,9 @@ The replica holds one sync position: the cloud applied-log position consumed so 
 
 When the device's position has been purged from cloud logs, sync-down sends a snapshot at a newer position instead of effects. Snapshot installation follows the same generation-fenced publication as replica snapshot installation: newer local state never loses to an older snapshot, and an install is journaled before it starts, so an interrupted install finishes before any further sync-down applies; an installed database's modules reload from its installed rows alone, so a module removed since the device last synced leaves its memory too. Each synced entry commits together with the advanced sync position in one local transaction, a module removal and a removed module's purge pages included, which the device applies exactly as members do (see [Removing modules and purging their data](#removing-modules-and-purging-their-data)); a batch must be strictly increasing, past the position and no newer than the server's reported position, or it is refused before anything applies.
 
-The sync batch's `version` and the database snapshot payload tag carry value format 7. Devices reject an incompatible batch before journaling a snapshot, applying entries or advancing the local position. The HTTP API and the outer snapshot-file framing remain version 1. Standalone engines, cluster members and restoration tools claim the same full storage contract on an empty file, `state22293-snapshot1-value7`. All three refuse populated unmarked files and files with a different state-machine, snapshot or value version. An older standalone executable that never checked local file markers must not be used to reopen a current device file.
+The sync batch version and the database snapshot payload tag carry value format 8. Devices reject an incompatible live batch before journaling, applying entries or advancing their local position. The HTTP API and the outer snapshot-file framing remain version 1. Members negotiate state machine `0x5716` and claim `state22294-snapshot1-value8`. A stopped format-7 installation with the exact preceding marker `state22293-snapshot1-value7` can upgrade in place. Snapshot import accepts tags 7 and 8. Unmarked and other foreign formats remain unsupported. Stop the entire group for this upgrade. Keep original backups if a rollback is required.
+
+The [entity write contract](ENTITY-PRECONDITIONS.md) specifies author host operations `0x58` and `0x59`, token scope, activation, serialization, receipt ordering and the protected HTTP route.
 
 Every batch carries the serving member's history incarnation, since positions restart when a cluster is restored or re-bootstrapped. The replica records the incarnation it follows beside its position: it adopts the server's at position zero or with a snapshot install, in the same transaction, or from the replicated incarnation entry when it synced before the group had one. A batch from another incarnation is refused with `HistoryChanged` before anything applies; a batch from a server that has not established one yet applies nothing while the replica follows one.
 
@@ -2125,13 +2127,13 @@ A replica tracks no placement epochs of its own; it follows the currently author
 
 ### Queued intents and sync-up
 
-A queued intent is a locally stored mutation: target method alias, arguments, stable request identity and optional expected revision. Queueing commits only to a local-only intent log; it is not shared state and never affects other replicas. Intents submit in queue order when connectivity allows. Submission is an ordinary mutation call carrying the stored identity, so cloud-side deduplication and receipt replay apply unchanged within the idempotency horizon, and intent outcomes are identical to direct submission.
+A queued intent is a locally stored mutation: target method alias, arguments, stable request identity and an optional database revision or entity version. Queueing commits only to a local-only intent log; it is not shared state and never affects other replicas. Intents submit in queue order when connectivity allows. Submission is an ordinary mutation call carrying the stored identity, so cloud-side deduplication and receipt replay apply unchanged within the idempotency horizon, and intent outcomes are identical to direct submission.
 
 An intent can fail terminally: business failure, violated precondition, stale expected revision, retired identity or wrong history incarnation. Terminal failure drops the intent and reports the outcome to the application; it never substitutes a new identity. Transport loss during submission leaves the outcome unknown exactly as for any mutation; resubmission reuses the stored identity.
 
 An intent may record the followed database revision it was written against as its expected revision. A group sync position is a different counter and must never be used as a database revision. The cloud validates it like any expected revision; it is never refreshed silently on retry or resync. The intent queue is bounded; a full queue rejects new intents instead of growing without limit.
 
-The intent log lives inside the ten-table layout: intents are records of the reserved `$intents` collection keyed by big-endian sequence, a `$intents_by_identity` index maps identity bytes to sequence, and `$intent_seq` / `$intent_count` meta counters assign sequences and enforce the bound. Stored intents carry sequence, alias, canonical JSON arguments, identity bytes, optional expected revision and lifecycle status (queued, submitted, acknowledged, committed with revision, or failed with the terminal outcome), so statuses stay readable keyed by identity until the intent leaves the queue.
+The intent log lives inside the ten-table layout: intents are records of the reserved `$intents` collection keyed by big-endian sequence, a `$intents_by_identity` index maps identity bytes to sequence, and `$intent_seq` / `$intent_count` meta counters assign sequences and enforce the bound. Stored intents carry sequence, alias, canonical JSON arguments, identity bytes, optional precondition and lifecycle status (queued, submitted, acknowledged, committed with revision, or failed with the terminal outcome), so statuses stay readable keyed by identity until the intent leaves the queue.
 
 ### Offline reads, watches and authorization
 

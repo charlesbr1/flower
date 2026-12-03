@@ -6,7 +6,9 @@ export interface Queries {
   "delivery_proof": { args: { "intent": string; }; result: ({ "parcel": string; "intent": string; "driver": string; } | null); errors: Json };
   "driver_count": { args: { "driver": string; }; result: number; errors: Json };
   "my_route": { args: {  }; result: Array<string>; errors: Json };
+  "open_note": { args: { "parcel": string; }; result: ({ "value": string; "version": string; } | null); errors: Json };
   "read_numeric_key": { args: { "key": [string, string, number, number]; }; result: ([number, number] | null); errors: Json };
+  "save_count": { args: { "parcel": string; }; result: number; errors: Json };
   "watch_numbers": { args: { "parcel": string; }; result: Array<number>; errors: Json };
   "watch_rows": { args: { "parcel": string; }; result: Array<{ "id": number; "label": string; "delivered": boolean; }>; errors: Json };
 }
@@ -16,5 +18,8 @@ export interface Mutations {
   "change_numeric_key": { args: { "key": [string, string, number, number]; "marker"?: (number | null); }; result: ([number, number] | null); errors: Json };
   "grant": { args: { "digest": string; "driver"?: (string | null); }; result: null; errors: Json };
   "mark_delivered": { args: { "parcel": string; "intent": string; }; result: { "parcel": string; "intent": string; "driver": string; }; errors: { "code": "DELIVERY_WRITE_FAILED" | "DRIVER_REQUIRED" | "PARCEL_REASSIGNED"; "message": string; "details"?: Json; } };
+  "parcel_editor": { args: { "parcel": string; "driver": string; "allowed": boolean; }; result: null; errors: Json };
   "refuse_transfer": { args: { "parcel": string; }; result: null; errors: Json };
+  "replace_note": { args: { "parcel": string; "note"?: (string | null); }; result: null; errors: Json };
+  "save_note": { args: { "parcel": string; "note": string; }; result: null; errors: Json };
 }

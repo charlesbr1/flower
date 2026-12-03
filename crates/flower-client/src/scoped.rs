@@ -57,6 +57,8 @@ pub struct PreparedCommand<T, E = flower_sdk::Failure> {
     pub(crate) args: Box<serde_json::value::RawValue>,
     pub(crate) request_id: String,
     pub(crate) expected_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) expected_entity_version: Option<flower_protocol::EntityVersion>,
     pub(crate) contract: crate::CommandContract,
     #[serde(skip)]
     types: PhantomData<fn() -> (T, E)>,
@@ -70,6 +72,11 @@ impl<T, E> PreparedCommand<T, E> {
             ));
         }
         Ok(self.expected_revision(token.revision))
+    }
+    /// Save against the displayed version. The handler chooses the storage key.
+    pub fn if_entity_unchanged(mut self, version: flower_protocol::EntityVersion) -> Self {
+        self.expected_entity_version = Some(version);
+        self
     }
     pub fn request_id(&self) -> &str {
         &self.request_id
@@ -279,6 +286,7 @@ impl ModuleClient {
             args,
             request_id,
             expected_revision: None,
+            expected_entity_version: None,
             contract: crate::CommandContract::of::<A, T, E>()?,
             types: PhantomData,
         };
@@ -290,7 +298,7 @@ impl ModuleClient {
         command: &PreparedCommand<T, E>,
         options: &crate::CommandOptions,
     ) -> Result<CommandResult<T>, CommandError<E>> {
-        let result = self.execute_raw(command, options).await?;
+        let result = self.execute_raw(command, options, false).await?;
         let value = json_value(&result.value)
             .and_then(|value| T::decode(value).map_err(|e| FlowerError::Decode(e.message)))
             .map_err(|error| CommandError {
@@ -311,6 +319,7 @@ impl ModuleClient {
         &self,
         command: &PreparedCommand<T, E>,
         options: &crate::CommandOptions,
+        previously_uncertain: bool,
     ) -> Result<CommandResult<serde_json::Value>, CommandError<E>> {
         let mut execution = flower_protocol::Execution::NotStarted;
         let result = async {
@@ -342,16 +351,18 @@ impl ModuleClient {
             let options = MutationOptions {
                 request_id: Some(command.request_id.clone()),
                 expected_revision: command.expected_revision,
+                expected_entity_version: command.expected_entity_version.clone(),
                 base: options.0.clone(),
             };
             let result = self
                 .client
-                .mutate_with_args(
+                .mutate_intent(
                     &command.database,
                     &command.module,
                     &command.method,
                     &command.args,
                     &options,
+                    previously_uncertain,
                 )
                 .await
                 .inspect_err(|error| {

@@ -1439,7 +1439,7 @@ async fn device_refuses_old_sync_before_applying_history_or_entries() {
     }))
     .unwrap();
     assert!(matches!(sync.apply_batch(&batch).await,
-        Err(flower_client::FlowerError::Unsupported(message)) if message.contains("sync value format 6, expected 7")));
+        Err(flower_client::FlowerError::Unsupported(message)) if message.contains("sync value format 6, expected 8")));
     assert_eq!(sync.position().await.unwrap(), 0);
     assert_eq!(sync.incarnation().await.unwrap(), 0);
 }
@@ -2925,4 +2925,52 @@ async fn sync_applies_module_removals_and_purge_pages_as_members_do() {
         obj(vec![("title", s("kept"))])
     );
     assert!(module_keys(&early, "bulk").await.is_empty());
+}
+
+#[tokio::test]
+async fn guarded_replica_intent_survives_reopen_and_retains_its_content_binding() {
+    use flower_client::{
+        EntityVersion, RetryIdentity,
+        testing::{MockReply, MockTransport},
+    };
+    use flower_sdk::MutationOp;
+    let mock = MockTransport::scripted([MockReply::ok(serde_json::Value::Null)]);
+    let client = mock.client();
+    let dir = tempfile::tempdir().unwrap();
+    let scope = client.database("db").module("app");
+    let op: MutationOp<Value, Value> = MutationOp::new("save");
+    let version = EntityVersion("opaque".into());
+    let command = scope
+        .prepare_with_identity(
+            &op,
+            &Value::Null,
+            &RetryIdentity {
+                incarnation: 7,
+                epoch: 1,
+                min_epoch: 1,
+                epoch_ms: None,
+                initialized: true,
+            },
+        )
+        .unwrap()
+        .if_entity_unchanged(version.clone());
+    let handle = {
+        let queue = IntentQueue::new(client.clone(), device_engine(dir.path(), "guarded.redb"));
+        let handle = queue.enqueue_command(&command).await.unwrap();
+        assert_eq!(queue.enqueue_command(&command).await.unwrap(), handle);
+        let altered = command
+            .clone()
+            .if_entity_unchanged(EntityVersion("another".into()));
+        assert!(queue.enqueue_command(&altered).await.is_err());
+        handle
+    };
+    let reopened = IntentQueue::new(client.clone(), device_engine(dir.path(), "guarded.redb"));
+    let intent = reopened.intent(&handle).await.unwrap().unwrap();
+    assert_eq!(intent.expected_entity_version.as_ref(), Some(&version));
+    assert_eq!(reopened.submit_pending(1).await.unwrap().submitted, 1);
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].path, flower_protocol::ENTITY_MUTATION_PATH);
+    assert_eq!(requests[0].json()["expected_entity_version"], version.0);
+    assert_eq!(requests[0].json()["idempotency_key"], handle.request_id);
 }

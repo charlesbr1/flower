@@ -290,7 +290,7 @@ test("new journal schema closes old connections and denies old writers", async (
   const upgraded = await b.evaluate(
     () =>
       new Promise((resolve, reject) => {
-        const req = indexedDB.open("flower.offline-actions", 4);
+        const req = indexedDB.open("flower.offline-actions", 5);
         req.onupgradeneeded = () => req.result.createObjectStore("future");
         req.onblocked = () => reject(new Error("An old writer blocked the upgrade"));
         req.onerror = () => reject(req.error);
@@ -308,7 +308,7 @@ test("new journal schema closes old connections and denies old writers", async (
   const count = await b.evaluate(
     () =>
       new Promise((resolve) => {
-        const req = indexedDB.open("flower.offline-actions", 4);
+        const req = indexedDB.open("flower.offline-actions", 5);
         req.onsuccess = () => {
           const db = req.result;
           const count = db.transaction("records").objectStore("records").count();

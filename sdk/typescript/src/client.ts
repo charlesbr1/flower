@@ -1,5 +1,7 @@
 import { normalizeEndpoint } from "./endpoint.js";
 import {
+  checkedEntityVersion,
+  type EntityVersion,
   encodeExpectedRevision,
   freezeArgs,
   frozenMutationBody,
@@ -56,6 +58,8 @@ export interface MutationOptions extends RequestOptions {
   idempotencyKey?: string;
   /** Require the database to be at this revision when applying the mutation. */
   expectedRevision?: bigint;
+  /** Compare the version of the entity selected by the mutation handler. */
+  expectedEntityVersion?: EntityVersion;
 }
 
 export type MutationResult<T, E> = WriteResult<T, E> & { idempotencyKey: string };
@@ -157,7 +161,7 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
   let lastCredentials: string | undefined;
   // Handles can outlive sign-out. Keep their serialized arguments and credentials
   // in the active identity only, and allow abandoned handles to be collected.
-  let preparedBodies = new WeakMap<object, ReturnType<typeof body>>();
+  let preparedBodies = new WeakMap<object, ReturnType<typeof mutationBody>>();
 
   function replaceIdentity(encoded: string | undefined, reason?: unknown) {
     const previous = identity;
@@ -206,7 +210,13 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
     return { payload, owner };
   }
 
-  function mutationBody(name: string, args: unknown, key: string, revision: string | null) {
+  function mutationBody(
+    name: string,
+    args: unknown,
+    key: string,
+    revision: string | null,
+    version: EntityVersion | undefined,
+  ) {
     const { credential, owner } = currentCredentials();
     const payload = frozenMutationBody(
       db,
@@ -216,12 +226,17 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
       key,
       revision,
       credential,
+      version,
     );
-    return { payload, owner };
+    return {
+      payload,
+      owner,
+      path: version === undefined ? ("mutate" as const) : ("mutate-entity" as const),
+    };
   }
 
   function post(
-    path: "query" | "mutate" | "watch",
+    path: "query" | "mutate" | "mutate-entity" | "watch",
     payload: string,
     signal?: AbortSignal,
     atLeast?: string,
@@ -258,7 +273,7 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
   }
 
   function call<T, E>(
-    path: "mutate",
+    path: "mutate" | "mutate-entity",
     requestBody: ReturnType<typeof body>,
     signal: AbortSignal | undefined,
   ): Promise<WriteResult<T, E>>;
@@ -269,7 +284,7 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
     atLeast?: ReturnType<typeof encodeReadBound>,
   ): Promise<CallResult<T, E>>;
   async function call<T, E>(
-    path: "query" | "mutate",
+    path: "query" | "mutate" | "mutate-entity",
     { owner, payload }: ReturnType<typeof body>,
     signal: AbortSignal | undefined,
     atLeast?: ReturnType<typeof encodeReadBound>,
@@ -311,7 +326,7 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
           error: invalidResponse("Call response is not valid UTF-8", reply),
         };
       }
-      const result = decodeCall<T, E>(raw, reply, path === "mutate");
+      const result = decodeCall<T, E>(raw, reply, path !== "query", path === "mutate-entity");
       const token = result.ok ? result.readToken : result.error.readToken;
       if (token && token.database !== db) {
         return {
@@ -364,10 +379,10 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
 
   async function deliver<T, E>(
     idempotencyKey: string,
-    requestBody: ReturnType<typeof body>,
+    requestBody: ReturnType<typeof mutationBody>,
     signal: AbortSignal | undefined,
   ): Promise<MutationResult<T, E>> {
-    const outcome = await call<T, E>("mutate", requestBody, signal);
+    const outcome = await call<T, E>(requestBody.path, requestBody, signal);
     return { ...outcome, idempotencyKey };
   }
 
@@ -463,6 +478,10 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
     ): PreparedMutation<M[K]["result"], M[K]["errors"]> {
       const owner = identity.signal;
       const idempotencyKey = mutationKey(options);
+      // A prepared handle can be retried after a lost response. Only a replay
+      // receipt can make a later rejection evidence about the first delivery.
+      let unknown = false;
+      let inFlight = 0;
       const handle: PreparedMutation<M[K]["result"], M[K]["errors"]> = {
         idempotencyKey,
         async send(options: RequestOptions = {}) {
@@ -470,12 +489,43 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
           if (!signal?.aborted && preparedBodies.has(handle)) currentCredentials();
           const intent = preparedBodies.get(handle);
           if (!intent) return { ok: false, idempotencyKey, error: identityChanged("not_started") };
-          return deliver<M[K]["result"], M[K]["errors"]>(idempotencyKey, intent, signal);
+          if (intent.path === "mutate")
+            return deliver<M[K]["result"], M[K]["errors"]>(idempotencyKey, intent, signal);
+          const previouslyUncertain = unknown || inFlight > 0;
+          ++inFlight;
+          try {
+            const result = await deliver<M[K]["result"], M[K]["errors"]>(
+              idempotencyKey,
+              intent,
+              signal,
+            );
+            if (!result.ok && previouslyUncertain && !result.error.duplicate) {
+              unknown = true;
+              if (result.error.kind === "entity-conflict" || result.error.kind === "business")
+                return {
+                  ok: false,
+                  idempotencyKey,
+                  error: {
+                    kind: "unconfirmed",
+                    code: "outcome_unavailable",
+                    message: "Original save outcome unavailable",
+                    execution: "unknown",
+                    retryable: false,
+                  },
+                };
+              return { ...result, error: { ...result.error, execution: "unknown" } };
+            }
+            unknown = !result.ok && result.error.execution === "unknown";
+            return result;
+          } finally {
+            --inFlight;
+          }
         },
       };
       const revision = encodeExpectedRevision(options.expectedRevision);
+      const version = checkedEntityVersion(options.expectedEntityVersion);
       if (!owner.aborted) {
-        const intent = mutationBody(name, args, idempotencyKey, revision);
+        const intent = mutationBody(name, args, idempotencyKey, revision, version);
         if (!intent.owner.aborted) preparedBodies.set(handle, intent);
       }
       return Object.freeze(handle);
@@ -492,9 +542,10 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
         return { ok: false, idempotencyKey, error: cancelled(signal, "not_started") };
       }
       const revision = encodeExpectedRevision(options.expectedRevision);
+      const version = checkedEntityVersion(options.expectedEntityVersion);
       if (owner.aborted)
         return { ok: false, idempotencyKey, error: identityChanged("not_started") };
-      const intent = mutationBody(name, args, idempotencyKey, revision);
+      const intent = mutationBody(name, args, idempotencyKey, revision, version);
       return deliver<M[K]["result"], M[K]["errors"]>(idempotencyKey, intent, signal);
     },
   };

@@ -187,6 +187,14 @@ mod app {
     }
 
     #[query]
+    pub fn link_version(
+        ctx: &mut QueryCtx<'_, '_>,
+        key: String,
+    ) -> Result<Option<flower_sdk::EntityVersion>> {
+        Ok(Links::get_versioned(ctx, &key)?.map(|row| row.version))
+    }
+
+    #[query]
     pub fn visible_count(ctx: &mut QueryCtx<'_, '_>, parent: String) -> Result<u32> {
         let args = ChildCountArgs { parent }.encode()?;
         u32::decode(ctx.get_derived("", CHILD_COUNT.name, &args)?)
@@ -283,6 +291,7 @@ mod app {
         &SETTLED_DELETE,
         &CHILD_COUNT,
         &VISIBLE_COUNT,
+        &LINK_VERSION,
         &KEEP_PARENTS,
         &KEEP_CHILDREN,
         &Detach::TRIGGER,
@@ -516,6 +525,19 @@ fn restrict_is_deferred_and_committed_cascades_and_hooks_do_not_inflate_the_coun
             )
             .unwrap()
     };
+    let version = |engine: &Engine| {
+        engine
+            .invoke_query(
+                b"db",
+                "app",
+                "link_version",
+                &obj(vec![("key", s("a"))]),
+                &Default::default(),
+            )
+            .unwrap()
+    };
+    let before = version(&engine);
+    assert!(matches!(before, Value::String(_)));
     assert_eq!(view(&engine, "a"), n(3.0));
     assert_eq!(view(&engine, "c"), n(3.0));
     assert_eq!(
@@ -543,7 +565,17 @@ fn restrict_is_deferred_and_committed_cascades_and_hooks_do_not_inflate_the_coun
     }
 
     assert_eq!(view(&engine, "a"), n(3.0));
+    assert_eq!(
+        version(&engine),
+        before,
+        "the restricted deletion rolled back"
+    );
     assert_eq!(clear(&mut engine, true).unwrap(), n(2.0));
+    assert_ne!(
+        version(&engine),
+        before,
+        "set-null advanced the dependent row"
+    );
     assert_eq!(view(&engine, "a"), n(0.0));
     assert_eq!(view(&engine, "c"), n(3.0));
     assert_eq!(row(&engine, "audit", "after_statement"), Some(n(2.0)));

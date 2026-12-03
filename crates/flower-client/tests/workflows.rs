@@ -937,3 +937,94 @@ fn earlier_command_formats_are_refused_before_sending() {
     }
     assert!(mock.requests().is_empty());
 }
+
+#[tokio::test]
+async fn entity_outbox_preserves_the_guard_and_requires_a_replayed_decision_after_loss() {
+    for replay in [true, false] {
+        let mock = MockTransport::scripted([
+            MockReply::hang(),
+            MockReply::json(
+                422,
+                &json!({
+                    "ok": false, "code": "stale_entity", "message": "Entity changed",
+                    "duplicate": replay, "receipt_recorded": true
+                }),
+            ),
+        ]);
+        let scope = mock.client().database("parcels").module("depot");
+        let version = flower_sdk::EntityVersion("opaque-token".into());
+        let command = prepare(&scope).if_entity_unchanged(version.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("commands");
+        let outbox = CommandOutbox::new(Arc::new(FileCommandStore::open(&path).unwrap()));
+        let handle = outbox.enqueue(&scope, &PUT, &command).await.unwrap();
+        let altered = command
+            .clone()
+            .if_entity_unchanged(flower_sdk::EntityVersion("other".into()));
+        assert!(outbox.enqueue(&scope, &PUT, &altered).await.is_err());
+        let _ = handle
+            .execute(&CommandOptions::new().timeout(Duration::from_millis(5)))
+            .await
+            .unwrap_err();
+        drop(handle);
+        drop(outbox);
+        let reopened = CommandOutbox::new(Arc::new(FileCommandStore::open(&path).unwrap()));
+        let handle = reopened
+            .resume(&scope, &PUT, command.request_id())
+            .await
+            .unwrap();
+        let error = handle
+            .retry_uncertain(&CommandOptions::new())
+            .await
+            .unwrap_err();
+        if replay {
+            assert!(
+                matches!(error, OutboxError::Command(ref error) if matches!(error.source.source(),FlowerError::EntityConflict{receipt_recorded:true}))
+            );
+            assert_eq!(
+                handle.status().await.unwrap().status,
+                CommandStatus::Rejected
+            );
+        } else {
+            assert!(
+                matches!(error, OutboxError::Command(ref error) if error.execution == Execution::Unknown)
+            );
+            assert_eq!(
+                handle.status().await.unwrap().status,
+                CommandStatus::Unresolved
+            );
+        }
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 2);
+        for request in &requests {
+            assert_eq!(request.path, "/v1/mutate-entity");
+            assert_eq!(request.json()["expected_entity_version"], version.0);
+            assert_eq!(request.json()["idempotency_key"], command.request_id());
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_guarded_internal_retry_preserves_uncertainty_and_the_admission_code() {
+    let mock = MockTransport::scripted([
+        MockReply::hang(),
+        MockReply::error(400, "identity_conflict", "different command"),
+    ]);
+    let client = mock.client();
+    let options = MutationOptions::new()
+        .request_id("immutable")
+        .expected_entity_version(EntityVersion("opaque".into()))
+        .retry(
+            RetryPolicy::default()
+                .attempts(2)
+                .delays(Duration::ZERO, Duration::ZERO),
+        )
+        .timeout(Duration::from_millis(10));
+    let err = client
+        .mutate_value("db", "app", "put", &json!({}), &options)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some("identity_conflict"));
+    assert_eq!(err.execution(), Execution::Unknown);
+    assert_eq!(mock.requests().len(), 2);
+}

@@ -58,6 +58,9 @@ pub struct MutationRequest<A = Value> {
     pub call: QueryRequest<A>,
     pub idempotency_key: Option<String>,
     pub expected_revision: Option<u64>,
+    /// Required on the entity mutation endpoint and absent on the ordinary path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_entity_version: Option<crate::EntityVersion>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WatchRequest<A = Value> {

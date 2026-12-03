@@ -850,6 +850,10 @@ impl Timing {
 
 /// One guest invocation's session.
 pub struct Invocation {
+    pub(crate) entity_request: Option<[u8; 32]>,
+    pub(crate) entity_redaction: Option<[u8; 32]>,
+    pub(crate) expected_entity_version: Option<flower_protocol::EntityVersion>,
+    pub(crate) entity_guard: Option<crate::entity::Guard>,
     /// Current module identity.
     pub module: String,
     /// Database identifier bytes.
@@ -905,6 +909,10 @@ impl Invocation {
         fuel: u64,
     ) -> Self {
         Invocation {
+            entity_request: None,
+            entity_redaction: None,
+            expected_entity_version: None,
+            entity_guard: None,
             module,
             db,
             kind,
@@ -928,6 +936,16 @@ impl Invocation {
             graph: None,
             folds: crate::access::Folds::new(),
         }
+    }
+
+    pub(crate) fn receipt_target(&self) -> Option<Box<crate::retry::EntityTarget>> {
+        let guard = self.entity_guard.as_ref()?;
+        Some(Box::new(crate::retry::EntityTarget {
+            collection: guard.collection,
+            key: guard.key.clone(),
+            request: self.entity_request?,
+            redaction: self.entity_redaction,
+        }))
     }
 
     /// Mark the session ephemeral: derived caches computed over

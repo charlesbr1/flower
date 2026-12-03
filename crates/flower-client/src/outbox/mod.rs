@@ -56,6 +56,7 @@ fn same_command<T, E>(
         && a.method == b.method
         && a.request_id == b.request_id
         && a.expected_revision == b.expected_revision
+        && a.expected_entity_version == b.expected_entity_version
         && a.contract == b.contract
         && flower_protocol::json::same_arguments(a.args.get(), b.args.get())
             .map_err(StoreError::message)?)
@@ -358,7 +359,10 @@ impl<T: FlowerType, E: BusinessError> CommandHandle<T, E> {
         if sent.generation != generation + 1 {
             return Err(OutboxError::Conflict);
         }
-        let result = self.scope.execute_raw(&self.command, options).await;
+        let result = self
+            .scope
+            .execute_raw(&self.command, options, prior_uncertainty)
+            .await;
         match result {
             Ok(result) => {
                 sent.status = CommandStatus::Succeeded;
@@ -378,7 +382,15 @@ impl<T: FlowerType, E: BusinessError> CommandHandle<T, E> {
                         Execution::NotStarted if prior_uncertainty => CommandStatus::Unknown,
                         Execution::NotStarted => CommandStatus::Pending,
                         Execution::Unknown => CommandStatus::Unknown,
-                        Execution::Decided if crate::typed::call_failure(&source).is_some() => {
+                        Execution::Decided
+                            if crate::typed::call_failure(&source).is_some()
+                                || matches!(
+                                    source,
+                                    FlowerError::EntityConflict {
+                                        receipt_recorded: true
+                                    }
+                                ) =>
+                        {
                             CommandStatus::Rejected
                         }
                         Execution::Decided => CommandStatus::Unresolved,

@@ -77,6 +77,8 @@ pub mod meta {
     /// the same history it carried here (see
     /// [`crate::placement::lineage`]). Moves with the database.
     pub const HISTORY_LINEAGE: &[u8] = b"history_lineage";
+    /// Random key for opaque validators, copied by moves and retired by restore.
+    pub const ENTITY_SECRET: &[u8] = b"entity_version_key_v1";
     /// Retention floors, count plus `u64` entries.
     pub const RETENTION_FLOORS: &[u8] = b"retention_floors";
     /// Placement of a named partition in its group, JSON (see
@@ -287,11 +289,17 @@ impl SnapshotTable {
 pub use flower_protocol::VALUE_FORMAT;
 
 /// Replicated execution semantics shared by cluster members and standalone replicas.
-pub const STATE_MACHINE_VERSION: u32 = 0x5715;
+pub const STATE_MACHINE_VERSION: u32 = 0x5716;
 
 /// File marker recognized by every reader of group data, including recovery tools.
 pub fn storage_contract(state_machine: u32, snapshot: u32, value: u32) -> String {
     format!("state{state_machine}-snapshot{snapshot}-value{value}")
+}
+
+/// Only the previous #17 file layout can upgrade without a rewrite. New
+/// decoders understand its unstamped rows and patches; old readers must stop.
+pub fn upgrades_storage_contract(old: &str, new: &str) -> bool {
+    old == "state22293-snapshot1-value7" && new == current_storage_contract()
 }
 
 /// This build's marker for standalone, restored and replicated files.
@@ -404,6 +412,12 @@ impl GroupStore {
                 .map(|row| String::from_utf8_lossy(row.value()).into_owned());
             match stored {
                 Some(stored) if stored == contract => Ok(()),
+                Some(stored) if upgrades_storage_contract(&stored, contract) => {
+                    table
+                        .insert(STORE_CONTRACT, contract.as_bytes())
+                        .map_err(storage)?;
+                    Ok(())
+                }
                 Some(stored) => Err(Some(stored)),
                 None => {
                     let mut empty = true;
@@ -797,6 +811,18 @@ impl ReadTxn {
         }
     }
 
+    /// Unrecorded patch metadata, read through one table handle. Neither the
+    /// planning revision nor a proposed first activation fences speculation:
+    /// the applier assigns its real revision and installs a key only if absent.
+    pub(crate) fn entity_patch_base(&self, db: &[u8]) -> Result<(u64, bool)> {
+        let revision = encode_meta_key(db, meta::REVISION)?;
+        let key = encode_meta_key(db, meta::ENTITY_SECRET)?;
+        with_table!(unrecorded self, SnapshotTable::Meta, |table| {
+            let revision = get_bytes(&table,&revision)?.map(|v| decode_u64(&v)).transpose()?.unwrap_or(0);
+            Ok((revision,get_bytes(&table,&key)?.is_some()))
+        })
+    }
+
     /// Resolve an interned name to its 32-bit ID.
     pub fn intern_id(&self, db: &[u8], name: &[u8]) -> Result<Option<u32>> {
         let key = encode_intern_name_key(db, name)?;
@@ -829,6 +855,24 @@ impl ReadTxn {
                 Some(packed) => Ok(Some(unpack_value(&packed)?)),
             }
         )
+    }
+
+    /// Read the row and its stored commit stamp from the same exact lookup.
+    pub(crate) fn get_stamped(
+        &self,
+        db: &[u8],
+        collection: u32,
+        key: &[u8],
+    ) -> Result<Option<(Vec<u8>, u64)>> {
+        let full = encode_record_key(db, collection, key)?;
+        with_table!(self, SnapshotTable::Records, |table| {
+            get_bytes(&table, &full)?
+                .map(|bytes| {
+                    let (revision, _) = codec::record_frame(&bytes)?;
+                    Ok((unpack_value(&bytes)?, revision))
+                })
+                .transpose()
+        })
     }
 
     /// Scan one collection in key order: `(key bytes, canonical JSON)`.
@@ -2011,11 +2055,50 @@ impl WriteTxn {
     /// Upsert one record. The value must be valid UTF-8 canonical JSON;
     /// canonicalization itself is the writer lane's contract.
     pub fn put_record(&self, db: &[u8], collection: u32, key: &[u8], json: &[u8]) -> Result<()> {
+        let stamp = if self.meta(db, meta::ENTITY_SECRET)?.is_some() {
+            let revision = crate::lane::next_revision(self.meta_u64(db, meta::REVISION)?)?;
+            Some(revision)
+        } else {
+            None
+        };
+        self.put_record_at(db, collection, key, json, stamp)?;
+        if let Some(revision) = stamp {
+            self.set_meta_u64(db, meta::REVISION, revision)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn put_record_at(
+        &self,
+        db: &[u8],
+        collection: u32,
+        key: &[u8],
+        json: &[u8],
+        stamp: Option<u64>,
+    ) -> Result<()> {
         std::str::from_utf8(json).map_err(|_| Error::corrupt("record value is not UTF-8"))?;
         let mut table = self.table(RECORDS)?;
         let full = encode_record_key(db, collection, key)?;
-        let packed = pack_value(json);
+        let packed = match stamp {
+            Some(revision) => codec::pack_record(json, revision)?,
+            None => pack_value(json),
+        };
         self.put_row(&mut table, &full, &packed)
+    }
+
+    /// One authoritative compare reads only the stored header, never the JSON.
+    pub(crate) fn record_stamp(
+        &self,
+        db: &[u8],
+        collection: u32,
+        key: &[u8],
+    ) -> Result<Option<u64>> {
+        let table = self.table(RECORDS)?;
+        let full = encode_record_key(db, collection, key)?;
+        ReadableTable::get(&table, full.as_slice())
+            .map_err(storage)?
+            .map(|guard| codec::record_frame(guard.value()).map(|(stamp, _)| stamp))
+            .transpose()
     }
 
     /// Delete one record, reporting whether it existed.
@@ -2312,10 +2395,46 @@ mod tests {
             drop(db);
             let error = GroupStore::open(&path).err().unwrap().to_string();
             assert!(
-                error.contains(old) && error.contains("expected state22293-snapshot1-value7"),
+                error.contains(old) && error.contains(current_storage_contract()),
                 "{error}"
             );
         }
+    }
+
+    #[test]
+    fn exact_previous_contract_upgrades_without_rewriting_rows_and_fences_downgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v7.redb");
+        let old = "state22293-snapshot1-value7";
+        let db = redb::Database::create(&path).unwrap();
+        let full = encode_record_key(b"db", 1, b"k").unwrap();
+        let packed = pack_value(b"42");
+        let write = db.begin_write().unwrap();
+        write
+            .open_table(STORE)
+            .unwrap()
+            .insert(STORE_CONTRACT, old.as_bytes())
+            .unwrap();
+        write
+            .open_table(RECORDS)
+            .unwrap()
+            .insert(full.as_slice(), packed.as_slice())
+            .unwrap();
+        write.commit().unwrap();
+        drop(db);
+        let store = GroupStore::open(&path).unwrap();
+        assert_eq!(
+            store
+                .begin_read()
+                .unwrap()
+                .get_stamped(b"db", 1, b"k")
+                .unwrap(),
+            Some((b"42".to_vec(), 0))
+        );
+        assert_eq!(
+            store.claim_contract(old).unwrap(),
+            Err(Some(current_storage_contract().to_owned()))
+        );
     }
 
     #[test]

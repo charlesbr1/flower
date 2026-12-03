@@ -30,6 +30,38 @@ pub fn pack_value(json: &[u8]) -> Vec<u8> {
     lz4_flex::compress_prepend_size(json)
 }
 
+/// Reserved uncompressed size: an application record is bounded by transaction
+/// and host-message limits well below 4 GiB. Keep legacy LZ4 frames readable.
+const STAMPED: [u8; 4] = [0xff; 4];
+
+pub(crate) fn pack_record(json: &[u8], revision: u64) -> Result<Vec<u8>> {
+    let len = u32::try_from(json.len()).map_err(|_| Error::corrupt("record too large"))?;
+    let mut bytes = vec![0; 16 + lz4_flex::block::get_maximum_output_size(json.len())];
+    bytes[..4].copy_from_slice(&STAMPED);
+    bytes[4..12].copy_from_slice(&revision.to_be_bytes());
+    bytes[12..16].copy_from_slice(&len.to_le_bytes());
+    let used = lz4_flex::block::compress_into(json, &mut bytes[16..])
+        .map_err(|_| Error::corrupt("record compression failed"))?;
+    bytes.truncate(16 + used);
+    Ok(bytes)
+}
+
+/// Revision zero denotes the original live row at activation. Every subsequent
+/// logical record put uses the positive revision of the applying commit.
+pub(crate) fn record_frame(bytes: &[u8]) -> Result<(u64, &[u8])> {
+    if !bytes.starts_with(&STAMPED) {
+        return Ok((0, bytes));
+    }
+    let (header, frame) = bytes
+        .split_at_checked(12)
+        .ok_or_else(|| Error::corrupt("truncated record version"))?;
+    let revision = u64::from_be_bytes(header[4..].try_into().expect("eight revision bytes"));
+    if revision == 0 {
+        return Err(Error::corrupt("invalid record revision zero"));
+    }
+    Ok((revision, frame))
+}
+
 /// Most bytes one lz4 input byte can expand to: a match-length
 /// extension byte adds 255 output bytes. Bounds the size prefix.
 const LZ4_MAX_RATIO: usize = 256;
@@ -39,7 +71,8 @@ const LZ4_MAX_RATIO: usize = 256;
 /// before anything is allocated, so a corrupt prefix fails as
 /// [`Error::Corrupt`] instead of reserving gigabytes.
 pub fn unpack_value(packed: &[u8]) -> Result<Vec<u8>> {
-    let size = unpacked_size(packed)?;
+    let (_, packed) = record_frame(packed)?;
+    let size = frame_size(packed)?;
     let value = lz4_flex::decompress(&packed[4..], size)
         .map_err(|error| Error::corrupt(format!("record lz4 payload rejected: {error}")))?;
     if value.len() != size {
@@ -50,6 +83,10 @@ pub fn unpack_value(packed: &[u8]) -> Result<Vec<u8>> {
 
 /// Validate a record's expansion size without allocating its decoded payload.
 pub(crate) fn unpacked_size(packed: &[u8]) -> Result<usize> {
+    frame_size(record_frame(packed)?.1)
+}
+
+fn frame_size(packed: &[u8]) -> Result<usize> {
     let (size, payload) = lz4_flex::block::uncompressed_size(packed)
         .map_err(|error| Error::corrupt(format!("record lz4 payload rejected: {error}")))?;
     if size > payload.len().saturating_mul(LZ4_MAX_RATIO) {

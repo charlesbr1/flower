@@ -90,13 +90,14 @@ impl IntentQueue {
             .engine
             .lock()
             .await
-            .enqueue_prepared_intent(
+            .enqueue_command_intent(
                 command.database.as_bytes(),
                 &command.module,
                 &command.method,
                 command.args.get(),
                 command.request_id.as_bytes(),
                 command.expected_revision,
+                command.expected_entity_version.as_ref(),
                 INTENT_BOUND,
             )
             .map_err(engine_err)?;
@@ -312,9 +313,17 @@ impl IntentQueue {
             if let Some(revision) = intent.expected_revision {
                 options = options.expected_revision(revision);
             }
+            options.expected_entity_version = intent.expected_entity_version.clone();
             match self
                 .client
-                .mutate_with_args(&db, module, name, args, &options)
+                .mutate_intent(
+                    &db,
+                    module,
+                    name,
+                    args,
+                    &options,
+                    intent.status == IntentStatus::Submitted,
+                )
                 .await
             {
                 Ok(_) => {
@@ -328,6 +337,29 @@ impl IntentQueue {
                 Err(error) if error.is_transient() => {
                     // Retain the original key and preserve delivery order.
                     break;
+                }
+                Err(FlowerError::UnconfirmedEntitySave) => {
+                    self.mark(
+                        &intent.identity,
+                        IntentStatus::Unresolved {
+                            failure: fail(
+                                "outcome_unavailable",
+                                "Original save outcome unavailable",
+                            ),
+                        },
+                    )
+                    .await?;
+                    break;
+                }
+                Err(FlowerError::EntityConflict { .. }) => {
+                    self.mark(
+                        &intent.identity,
+                        IntentStatus::Failed {
+                            failure: fail("stale_entity", "Entity version changed"),
+                        },
+                    )
+                    .await?;
+                    failed_business += 1;
                 }
                 Err(FlowerError::Business {
                     code,

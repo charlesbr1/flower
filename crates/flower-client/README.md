@@ -281,3 +281,26 @@ default for compatibility; ordinary `Option<T>` struct fields remain required.
 
 Validation includes the default remote-only build and
 `cargo test --workspace --features flower-client/replica` for offline support.
+
+## Guard a parcel edit
+
+With generated `open_note` and `save_note` operation handles, use the authorized value and version from a single query:
+
+```rust
+let opened = module.query(&open_note, &OpenNoteArgs { parcel: parcel.clone() }).await?;
+let draft = opened.value.ok_or("parcel unavailable")?;
+let args = SaveNoteArgs { parcel, note: edited_text };
+let command = module.prepare(&save_note, &args).await?.if_entity_unchanged(draft.version);
+let handle = outbox.enqueue(&module, &save_note, &command).await?;
+let result = handle.execute(&CommandOptions::new()).await;
+```
+
+Here the query result is `Option<flower_client::Versioned<String>>` and the mutation result is unit. The dynamic client accepts `MutationOptions::expected_entity_version(version)`. Both send to `/v1/mutate-entity`. Flower rejects a request carrying both an entity version and a database expected revision. The protected handler identifies the storage key from its own arguments. A stale save returns `FlowerError::EntityConflict` without database ordering metadata or the current record.
+
+Persist the prepared command before its first submission. After an interrupted delivery, reopen the outbox and use `retry_uncertain` with the original ID. A recovered receipt identifies that delivery. A new refusal after an unknown attempt leaves the original command unresolved. The server checks authorization even when replaying. Store a durable outbox per account and deployment; cached client-side results are local data. The optional replica intent queue can transport guarded commands, and its preview stops at a guarded intent until the server establishes the result. Old clients reject guarded prepared commands and guarded replica journal rows before sending.
+
+For the runnable console equivalent, start `npm run example:entity-editor` from
+`sdk/typescript`. Set `FLOWER_ENDPOINT` to the printed loopback origin and
+`FLOWER_PARCEL_TOKEN` to the token from your session link. From the repository
+root run `cargo run -p flower-client --example edit_parcel -- A`. Leave the
+prompt open, save A in the browser, then enter your new note in the console.

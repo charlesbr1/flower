@@ -398,6 +398,10 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/v1/query", post(post_query))
         .route("/v1/mutate", post(post_mutate))
+        .route(
+            flower_protocol::ENTITY_MUTATION_PATH,
+            post(post_mutate_entity),
+        )
         .route("/v1/transaction", post(post_transaction))
         .route("/v1/watch", post(post_watch))
         .merge(crate::retention::routes())
@@ -918,6 +922,7 @@ type QueryRequest = HttpCall<QueryFields>;
 
 #[derive(serde::Deserialize)]
 struct MutationFields {
+    expected_entity_version: Option<flower_protocol::EntityVersion>,
     idempotency_key: Option<String>,
     expected_revision: Option<u64>,
 }
@@ -1254,6 +1259,44 @@ async fn post_mutate(
     headers: HeaderMap,
     TimedJson(body): TimedJson<MutateRequest>,
 ) -> Result<CallResponse, ApiError> {
+    if body.extra.expected_entity_version.is_some() {
+        return Err(ApiError::BadRequest(
+            "use /v1/mutate-entity for an entity precondition".into(),
+        ));
+    }
+    mutate(state, headers, body).await
+}
+
+async fn post_mutate_entity(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    TimedJson(body): TimedJson<MutateRequest>,
+) -> Result<CallResponse, ApiError> {
+    let version = body
+        .extra
+        .expected_entity_version
+        .as_ref()
+        .ok_or_else(|| ApiError::Refused {
+            code: "entity_version_required".into(),
+            message: "this endpoint requires an entity version".into(),
+        })?;
+    if version.0.is_empty() || version.0.len() > 256 {
+        return Err(ApiError::BadRequest("invalid entity version".into()));
+    }
+    if body.extra.expected_revision.is_some() {
+        return Err(ApiError::Refused {
+            code: "incompatible_preconditions".into(),
+            message: "choose either an entity version or a database revision".into(),
+        });
+    }
+    mutate(state, headers, body).await
+}
+
+async fn mutate(
+    state: AppState,
+    headers: HeaderMap,
+    body: MutateRequest,
+) -> Result<CallResponse, ApiError> {
     let mut call = body.options(&state.trust(&headers))?;
     let args = body.args.for_call(&body.db, &mut call);
     // An `f1:`/`f2:` request ID is a scoped retry identity, whose
@@ -1265,11 +1308,12 @@ async fn post_mutate(
             None => (None, Some(key.into_bytes())),
             Some(identity) => {
                 let identity = identity.map_err(|failure| ApiError::BadRequest(failure.message))?;
-                let fingerprint = flower_engine::retention::request_fingerprint(
+                let fingerprint = flower_engine::retention::request_fingerprint_with_entity(
                     &body.module,
                     &body.name,
                     &args,
                     body.extra.expected_revision,
+                    body.extra.expected_entity_version.as_ref(),
                 )
                 .map_err(|failure| ApiError::BadRequest(failure.message))?;
                 let retry = flower_engine::engine::RetryIdentity {
@@ -1285,6 +1329,7 @@ async fn post_mutate(
         retry,
         idempotency_key,
         expected_revision: body.extra.expected_revision,
+        expected_entity_version: body.extra.expected_entity_version,
     };
     let response = state
         .node
@@ -1298,6 +1343,30 @@ async fn post_mutate(
         .await
         .map_err(ApiError::node)?;
     let mut result = response_from(&response)?;
+    if options.expected_entity_version.is_some() {
+        if result.code.as_deref() == Some("identity_conflict") {
+            return Err(ApiError::Refused {
+                code: "identity_conflict".into(),
+                message: "the scoped identity belongs to a different command".into(),
+            });
+        }
+        if result
+            .code
+            .as_deref()
+            .is_some_and(|code| code == codes::ACCESS_DENIED || code == UNAUTHORIZED)
+        {
+            return Err(ApiError::Forbidden("access denied".into()));
+        }
+        if result.code.as_deref() == Some("stale_entity") {
+            result.revision = None;
+            result.position = None;
+            result.revisions = None;
+            result.positions = None;
+            result.details = None;
+            result.message = Some("the edit is stale".into());
+            return Ok(result);
+        }
+    }
     result.read_token = state
         .node
         .read_token(
@@ -1346,6 +1415,7 @@ async fn post_transaction(
         retry: None,
         idempotency_key: body.idempotency_key.map(String::into_bytes),
         expected_revision: None,
+        expected_entity_version: None,
     };
     // On a host, steps in several groups commit by two-phase commit
     // from this, the first step's group (see `flower_cluster::txn`).

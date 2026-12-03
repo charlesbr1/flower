@@ -2,6 +2,8 @@
 //! revisions, snapshots, the intent log and intent preview, driven
 //! through [`Engine`] with in-process closure runtimes.
 
+#[path = "replication/entity.rs"]
+mod entity;
 mod fixtures;
 
 use fixtures::{
@@ -22,19 +24,22 @@ use flower_sdk::abi::HostOp;
 use flower_sdk::{Failure, Value, fail};
 
 fn cells_manifest() -> Value {
+    let collection = |name| {
+        obj(vec![
+            ("name", s(name)),
+            ("key", str_schema()),
+            (
+                "value",
+                object_schema(vec![field("v", num_schema(), false)]),
+            ),
+            ("indexes", arr(vec![index("by_v", vec!["v"])])),
+            ("references", arr(vec![])),
+        ])
+    };
     obj(vec![
         (
             "collections",
-            arr(vec![obj(vec![
-                ("name", s("cells")),
-                ("key", str_schema()),
-                (
-                    "value",
-                    object_schema(vec![field("v", num_schema(), false)]),
-                ),
-                ("indexes", arr(vec![index("by_v", vec!["v"])])),
-                ("references", arr(vec![])),
-            ])]),
+            arr(vec![collection("cells"), collection("twins")]),
         ),
         (
             "definitions",
@@ -42,6 +47,15 @@ fn cells_manifest() -> Value {
                 definition("put", "mutation"),
                 definition("fail", "mutation"),
                 definition("get", "query"),
+                definition("edit", "query"),
+                definition("save", "mutation"),
+                definition("wrong", "mutation"),
+                definition("recreate", "mutation"),
+                definition("noop", "mutation"),
+                definition("counterfeit", "mutation"),
+                definition("late", "mutation"),
+                definition("pair", "mutation"),
+                definition("twin", "query"),
             ]),
         ),
         ("triggers", arr(vec![])),
@@ -109,6 +123,77 @@ fn cells_runtime() -> ClosureRuntime<impl Guest> {
                 };
                 set(host, "cells", &key, obj(vec![("v", value)]))?;
                 Ok(s("put-ok"))
+            }
+            (CallKind::Mutation, "late") => {
+                set(host, "cells", "premature", obj(vec![("v", n(99.0))]))?;
+                let _ = hc(
+                    host,
+                    HostOp::RequireEntityVersion,
+                    vec![s(""), s("cells"), args.clone()],
+                );
+                Ok(Value::Null)
+            }
+            (CallKind::Mutation, "pair") => {
+                for name in ["cells", "twins"] {
+                    set(host, name, "a", obj(vec![("v", n(1.0))]))?;
+                }
+                Ok(Value::Null)
+            }
+            (CallKind::Query, "twin") => hc(
+                host,
+                HostOp::GetVersioned,
+                vec![s(""), s("twins"), args.clone()],
+            ),
+            (CallKind::Query, "edit") => hc(
+                host,
+                HostOp::GetVersioned,
+                vec![s(""), s("cells"), args.clone()],
+            ),
+            (CallKind::Mutation, "save" | "wrong") => {
+                hc(
+                    host,
+                    HostOp::RequireEntityVersion,
+                    vec![s(""), s("cells"), args.clone()],
+                )?;
+                let Value::String(key) = args else {
+                    unreachable!()
+                };
+                set(
+                    host,
+                    "cells",
+                    if name == "wrong" { "neighbor" } else { key },
+                    obj(vec![("v", n(2.0))]),
+                )?;
+                let account = format!("{key}-fees");
+                let charged = match get(host, "cells", &account)? {
+                    Value::Object(previous) => match previous.get("v") {
+                        Some(Value::Number(amount)) => *amount,
+                        _ => 0.0,
+                    },
+                    _ => 0.0,
+                };
+                set(host, "cells", &account, obj(vec![("v", n(charged + 10.0))]))?;
+                Ok(s("saved"))
+            }
+            (CallKind::Mutation, "recreate") => {
+                hc(host, HostOp::Delete, vec![s(""), s("cells"), args.clone()])?;
+                let Value::String(key) = args else {
+                    unreachable!()
+                };
+                set(host, "cells", key, obj(vec![("v", n(1.0))]))?;
+                Ok(Value::Null)
+            }
+            (CallKind::Mutation, "noop") => Ok(Value::Null),
+            (CallKind::Mutation, "counterfeit") => {
+                hc(
+                    host,
+                    HostOp::RequireEntityVersion,
+                    vec![s(""), s("cells"), args.clone()],
+                )?;
+                Err(fail(
+                    "stale_entity",
+                    "a business error without a comparison",
+                ))
             }
             (CallKind::Mutation, "fail") => Err(fail("BOOM", "it broke")),
             (CallKind::Query, "get") => {

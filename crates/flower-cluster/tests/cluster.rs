@@ -209,6 +209,30 @@ fn app_handler() -> Handler {
                 _ => return Err(fail("TYPE_MISMATCH", "args need a key")),
             };
             match (kind, name) {
+                (CallKind::Query, "open_edit") => {
+                    hc(host, HostOp::GetVersioned, vec![s(""), s("tasks"), s(&key)])
+                }
+                (CallKind::Query, "charges") => {
+                    Ok(get(host, "charges", "total")?.unwrap_or(Value::Number(0.0)))
+                }
+                (CallKind::Mutation, "save_edit") => {
+                    hc(
+                        host,
+                        HostOp::RequireEntityVersion,
+                        vec![s(""), s("tasks"), s(&key)],
+                    )?;
+                    let Some(title) = map.get("title") else {
+                        return Err(fail("TITLE_REQUIRED", "title required"));
+                    };
+                    set(host, "tasks", &key, obj(vec![("title", title.clone())]))?;
+                    let total = match get(host, "charges", "total")? {
+                        Some(Value::Number(n)) => n,
+                        None => 0.0,
+                        _ => return Err(fail("BAD_ACCOUNT", "invalid charge count")),
+                    };
+                    set(host, "charges", "total", Value::Number(total + 1.0))?;
+                    Ok(Value::Number(total + 1.0))
+                }
                 (CallKind::Mutation, "put") => {
                     let title = map.get("title").cloned().unwrap_or(Value::Null);
                     set(host, "tasks", &key, obj(vec![("title", title)]))?;
@@ -2024,35 +2048,8 @@ async fn queue_and_timer_state_replicates_and_survives_failover() {
 
     // Fail over: the claim survives, nothing redelivers, and the
     // worker's token still completes it.
-    registry.unregister(leader_id);
-    let mut survivors = Vec::new();
-    for node in nodes {
-        if node.id() == leader_id {
-            node.shutdown().await.unwrap();
-        } else {
-            survivors.push(node);
-        }
-    }
-    // A survivor can announce its election before its quorum fence succeeds.
-    // Wait on that read-only fence so the queue poll itself runs exactly once.
-    let leader = tokio::time::timeout(Duration::from_secs(20), async {
-        loop {
-            if let Some(node) = survivors
-                .iter()
-                .find(|node| node.status().leader == Some(node.id()))
-            {
-                match node.ensure_leader().await {
-                    Ok(()) => break node,
-                    Err(NodeError::Forward { .. }) => {}
-                    Err(NodeError::Failure { code, .. }) if code == "quorum" => {}
-                    Err(error) => panic!("new leader failed its quorum fence: {error:?}"),
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("a new leader with a quorum");
+    let survivors = stop_leader(&registry, nodes, leader_id).await;
+    let leader = elected_survivor(&survivors).await;
     // Claiming is new work, shed like any write; settling a claim is
     // admitted as settling, never shed early.
     let settling = || leader.admission().metrics().settling;
@@ -2739,6 +2736,240 @@ async fn a_purge_goes_page_by_page_on_every_member_across_a_leader_change() {
         .await
         .unwrap();
     assert_eq!(call, Value::Null);
+    for node in survivors {
+        node.shutdown().await.unwrap();
+    }
+}
+
+async fn stop_leader(registry: &Registry, nodes: Vec<Node>, leader_id: u64) -> Vec<Node> {
+    registry.unregister(leader_id);
+    let mut survivors = Vec::new();
+    for node in nodes {
+        if node.id() == leader_id {
+            node.shutdown().await.unwrap();
+        } else {
+            survivors.push(node);
+        }
+    }
+    survivors
+}
+
+async fn elected_survivor(survivors: &[Node]) -> &Node {
+    // A survivor can announce its election before its quorum fence succeeds.
+    // Wait on that read-only fence so the queue poll itself runs exactly once.
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if let Some(node) = survivors
+                .iter()
+                .find(|node| node.status().leader == Some(node.id()))
+            {
+                match node.ensure_leader().await {
+                    Ok(()) => break node,
+                    Err(NodeError::Forward { .. }) => {}
+                    Err(NodeError::Failure { code, .. }) if code == "quorum" => {}
+                    Err(error) => panic!("new leader failed its quorum fence: {error:?}"),
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("a new leader with a quorum")
+}
+
+/// Two clients start from the same authorized read. Lose the successful
+/// answer at the committed-position barrier, stop its leader, then redeliver
+/// both original scoped commands to a survivor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn guarded_race_and_lost_reply_survive_election_and_receipt_expiry() {
+    use flower_engine::engine::RetryIdentity;
+    use flower_engine::retention::{RetentionCommand, request_fingerprint_with_entity};
+    use flower_engine::retry::ScopedIdentity;
+    use flower_sdk::{FlowerType, Versioned};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (registry, nodes, leader_id) = three_nodes(dir.path()).await;
+    let leader = nodes.iter().find(|node| node.id() == leader_id).unwrap();
+    leader.establish_incarnation().await.unwrap();
+    let manifest = manifest(
+        vec![
+            tasks_collection(),
+            collection("charges", str_schema(), json_schema(), vec![], vec![]),
+        ],
+        vec![
+            definition("put", "mutation"),
+            definition("open_edit", "query"),
+            definition("save_edit", "mutation"),
+            definition("charges", "query"),
+        ],
+    );
+    leader
+        .deploy(b"db", "app", [49; 32], b"editor", &manifest)
+        .await
+        .unwrap();
+    leader
+        .retention(
+            b"db",
+            RetentionCommand::Rotate {
+                epoch_ms: None,
+                keep_epochs: 2,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let ordinary = MutationOptions::default();
+    let call = CallOptions::default();
+    leader
+        .mutate(b"db", "app", "put", &put_args("A", "first"), &ordinary)
+        .await
+        .unwrap();
+    let shown = leader
+        .query(b"db", "app", "open_edit", &get_args("A"), &call)
+        .await
+        .unwrap();
+    let version = Versioned::<Value>::decode(shown).unwrap().version;
+    leader
+        .mutate(b"db", "app", "put", &put_args("B", "unrelated"), &ordinary)
+        .await
+        .unwrap();
+    let args = [put_args("A", "Alice"), put_args("A", "Karim")];
+    let commands = [0usize, 1].map(|i| MutationOptions {
+        expected_entity_version: Some(version.clone()),
+        retry: Some(RetryIdentity {
+            fingerprint: request_fingerprint_with_entity(
+                "app",
+                "save_edit",
+                &args[i],
+                None,
+                Some(&version),
+            )
+            .unwrap(),
+            identity: ScopedIdentity {
+                incarnation: leader.incarnation(),
+                epoch: 0,
+                intent: vec![i as u8; 32],
+            },
+        }),
+        ..Default::default()
+    });
+    let barrier = tokio::sync::Barrier::new(2);
+    let send = async |i: usize| {
+        barrier.wait().await;
+        leader
+            .mutate(b"db", "app", "save_edit", &args[i], &commands[i])
+            .await
+            .unwrap()
+    };
+    let (alice, karim) = tokio::join!(send(0), send(1));
+    let replies = [alice, karim];
+    let succeeds = |i: usize| matches!(replies[i].outcome, ResponseOutcome::Value(_));
+    assert_ne!(succeeds(0), succeeds(1));
+    let winner = usize::from(succeeds(1));
+    let loser = 1 - winner;
+    let failure = |reply: &flower_cluster::types::WriteResponse| match &reply.outcome {
+        ResponseOutcome::Failure(bytes) => {
+            flower_sdk::abi::decode_envelope(flower_engine::json::parse_value(bytes).unwrap())
+                .unwrap_err()
+                .code
+        }
+        ResponseOutcome::Error(msg) => msg.split(": ").next().unwrap().to_string(),
+        _ => panic!("expected refusal"),
+    };
+    assert_eq!(failure(&replies[loser]), "stale_entity");
+    assert!(replies[loser].receipt_recorded);
+    let survivors = stop_leader(&registry, nodes, leader_id).await;
+    let leader = elected_survivor(&survivors).await;
+    for i in [winner, loser] {
+        let reply = leader
+            .mutate(b"db", "app", "save_edit", &args[i], &commands[i])
+            .await
+            .unwrap();
+        assert!(
+            reply.duplicate,
+            "the recorded decision survives the election"
+        );
+        if i == loser {
+            assert_eq!(failure(&reply), "stale_entity");
+        } else {
+            assert!(matches!(reply.outcome, ResponseOutcome::Value(_)));
+        }
+    }
+    leader
+        .retention(
+            b"db",
+            RetentionCommand::Advance {
+                from_epoch: 0,
+                current_epoch: 1,
+                min_epoch: 1,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let expired = leader
+        .mutate(b"db", "app", "save_edit", &args[winner], &commands[winner])
+        .await
+        .unwrap();
+    assert_eq!(failure(&expired), "epoch_retired");
+    assert!(!expired.receipt_recorded && !expired.duplicate);
+    assert_eq!(
+        leader
+            .query(b"db", "app", "charges", &get_args("ignored"), &call)
+            .await
+            .unwrap(),
+        Value::Number(1.0)
+    );
+    // Two transports submit one new gesture. A replay first seen in a tentative
+    // batch must recover the committed receipt with the caller's current rights.
+    let version = Versioned::<Value>::decode(
+        leader
+            .query(b"db", "app", "open_edit", &get_args("A"), &call)
+            .await
+            .unwrap(),
+    )
+    .unwrap()
+    .version;
+    let args = put_args("A", "resolved");
+    let resolved = MutationOptions {
+        expected_entity_version: Some(version.clone()),
+        retry: Some(RetryIdentity {
+            fingerprint: request_fingerprint_with_entity(
+                "app",
+                "save_edit",
+                &args,
+                None,
+                Some(&version),
+            )
+            .unwrap(),
+            identity: ScopedIdentity {
+                incarnation: leader.incarnation(),
+                epoch: 1,
+                intent: vec![3; 32],
+            },
+        }),
+        ..Default::default()
+    };
+    let barrier = tokio::sync::Barrier::new(2);
+    let deliver = async || {
+        barrier.wait().await;
+        leader
+            .mutate(b"db", "app", "save_edit", &args, &resolved)
+            .await
+            .unwrap()
+    };
+    let (one, two) = tokio::join!(deliver(), deliver());
+    assert!(matches!(one.outcome, ResponseOutcome::Value(_)));
+    assert_eq!(one.outcome, two.outcome);
+    assert_eq!(one.position, two.position);
+    assert_ne!(one.duplicate, two.duplicate);
+    assert_eq!(
+        leader
+            .query(b"db", "app", "charges", &get_args("ignored"), &call)
+            .await
+            .unwrap(),
+        Value::Number(2.0)
+    );
     for node in survivors {
         node.shutdown().await.unwrap();
     }

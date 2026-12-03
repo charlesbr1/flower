@@ -91,3 +91,46 @@ fn retry_advice_and_execution_certainty_are_independent() {
     assert_eq!(rejected.execution, Execution::NotStarted);
     assert_eq!(rejected.retry_after_ms, Some(1200));
 }
+
+#[test]
+fn guarded_refusal_requires_a_redacted_envelope_and_keeps_legacy_rules() {
+    let conflict = serde_json::json!({
+        "ok": false, "code": "stale_entity", "message": "the edit is stale",
+        "duplicate": true, "receipt_recorded": true
+    });
+    let decode = |value| serde_json::from_value::<CallEnvelope>(value).unwrap();
+    assert!(decode(conflict.clone()).validate_entity().is_ok());
+    assert!(decode(conflict.clone()).validate(true).is_err());
+    for (field, value) in [
+        ("revision", serde_json::json!(42)),
+        ("position", serde_json::json!(1)),
+        ("details", serde_json::json!({"key":"other"})),
+        ("value", serde_json::Value::Null),
+        ("receipt_recorded", serde_json::Value::Bool(false)),
+    ] {
+        let mut malformed = conflict.clone();
+        malformed[field] = value;
+        assert!(decode(malformed).validate_entity().is_err(), "{field}");
+    }
+}
+
+#[test]
+fn entity_version_uses_one_lossless_author_and_client_contract() {
+    use flower_sdk::FlowerType;
+    let shown = Versioned {
+        value: "dock 3".to_owned(),
+        version: EntityVersion("opaque-9007199254740993".into()),
+    };
+    let wire = serde_json::to_value(&shown).unwrap();
+    assert_eq!(json::to_json(&shown.encode().unwrap()).unwrap(), wire);
+    assert_eq!(
+        Versioned::<String>::decode(json::from_json(&wire).unwrap()).unwrap(),
+        shown
+    );
+    let request: request::MutationRequest = serde_json::from_value(serde_json::json!({
+        "db":"depot", "module":"parcels", "name":"save", "args":{"key":"A"},
+        "expected_entity_version":shown.version
+    }))
+    .unwrap();
+    assert_eq!(request.expected_entity_version.unwrap(), shown.version);
+}

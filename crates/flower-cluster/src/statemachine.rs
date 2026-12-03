@@ -2384,6 +2384,7 @@ mod tests {
             receipts: Vec::new(),
             result: b"null".to_vec(),
             expected_revision: None,
+            entity: Default::default(),
             base_revision: 0,
         })
         .unwrap();
@@ -2426,6 +2427,7 @@ mod tests {
             intent: key.as_bytes().to_vec(),
         };
         let receipt = Receipt {
+            entity_target: None,
             result: Some(Outcome::Value(b"null".to_vec())),
             fingerprint: [0; 32],
             floor: 0,

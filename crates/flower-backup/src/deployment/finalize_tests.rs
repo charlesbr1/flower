@@ -103,6 +103,7 @@ fn prepare(group: &mut Group, p: &Participant, value: &[u8]) {
         receipts: vec![],
         result: b"null".to_vec(),
         expected_revision: None,
+        entity: Default::default(),
         base_revision: 0,
     };
     group
@@ -709,6 +710,7 @@ fn a_new_local_reply_supersedes_a_collected_distributed_reply_on_second_restore(
     collect_original_receipt(dir);
 
     let local = Receipt {
+        entity_target: None,
         result: Some(Outcome::Value(b"[3,3]".to_vec())),
         fingerprint: [0; 32],
         floor: 0,

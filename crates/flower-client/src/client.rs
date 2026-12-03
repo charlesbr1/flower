@@ -176,6 +176,8 @@ pub struct MutationOptions {
     pub request_id: Option<String>,
     /// Revision the submission was written against.
     pub expected_revision: Option<u64>,
+    /// Opaque version returned by the authorized entity query.
+    pub expected_entity_version: Option<flower_protocol::EntityVersion>,
     /// Base call options.
     pub base: RequestOptions,
 }
@@ -209,6 +211,12 @@ impl MutationOptions {
     /// Set the expected revision.
     pub fn expected_revision(mut self, revision: u64) -> Self {
         self.expected_revision = Some(revision);
+        self
+    }
+
+    /// Protect the entity selected inside the mutation handler.
+    pub fn expected_entity_version(mut self, version: flower_protocol::EntityVersion) -> Self {
+        self.expected_entity_version = Some(version);
         self
     }
 
@@ -349,6 +357,7 @@ pub(crate) struct Call<'a> {
 
 /// A successful HTTP exchange or a 422 call envelope.
 pub(crate) struct Reply {
+    prior_uncertainty: bool,
     status: u16,
     /// Response body.
     pub(crate) body: Vec<u8>,
@@ -623,6 +632,7 @@ pub(crate) async fn send_call(
                 // (a proxy's, a framework's) is the server's failure.
                 200 => {
                     return Ok(Reply {
+                        prior_uncertainty: uncertain,
                         status: response.status,
                         body: response.body,
                         headers,
@@ -634,6 +644,7 @@ pub(crate) async fn send_call(
                             && legacy_limit_replay(call.path, &response.body)) =>
                 {
                     return Ok(Reply {
+                        prior_uncertainty: uncertain,
                         status: response.status,
                         body: response.body,
                         headers,
@@ -684,10 +695,17 @@ pub(crate) async fn send_call(
                         )
                     }
                 }
-                401 | 403 => {
-                    return Err(status_error(response.status, &response.body));
+                status => {
+                    let mut error = status_error(status, &response.body);
+                    if uncertain
+                        && call.path == flower_protocol::ENTITY_MUTATION_PATH
+                        && let FlowerError::Http(problem) = &mut error
+                    {
+                        // This authorization or admission refusal covers only this attempt.
+                        problem.execution = flower_protocol::Execution::Unknown;
+                    }
+                    return Err(error);
                 }
-                status => return Err(status_error(status, &response.body)),
             },
         };
         if overloaded && let Some(overloads) = bounds.overloads {
@@ -933,6 +951,19 @@ impl FlowerClient {
         args: &(impl Serialize + ?Sized),
         options: &MutationOptions,
     ) -> Result<MutationResult<serde_json::Value>, FlowerError> {
+        self.mutate_intent(db, module, name, args, options, false)
+            .await
+    }
+
+    pub(crate) async fn mutate_intent(
+        &self,
+        db: &str,
+        module: &str,
+        name: &str,
+        args: &(impl Serialize + ?Sized),
+        options: &MutationOptions,
+        previously_uncertain: bool,
+    ) -> Result<MutationResult<serde_json::Value>, FlowerError> {
         crate::options::require_command_options(&options.base)?;
         let request_id = options
             .request_id
@@ -942,19 +973,28 @@ impl FlowerClient {
             call: flower_protocol::request::QueryRequest::with_args(db, module, name, args),
             idempotency_key: Some(request_id.clone()),
             expected_revision: options.expected_revision,
+            expected_entity_version: options.expected_entity_version.clone(),
         })
         .map_err(|e| FlowerError::Decode(e.to_string()))?;
         let reply = self
             .send_encoded(
                 Method::Post,
-                "/v1/mutate",
+                if options.expected_entity_version.is_some() {
+                    flower_protocol::ENTITY_MUTATION_PATH
+                } else {
+                    "/v1/mutate"
+                },
                 &body,
                 Some(db),
                 &[],
                 &options.base,
             )
             .await?;
-        let response = decode_call(&reply, true)?;
+        let response = if options.expected_entity_version.is_some() {
+            decode_entity_reply(&reply, previously_uncertain)?
+        } else {
+            decode_call(&reply, true)?
+        };
         response.validate(true).map_err(FlowerError::Decode)?;
         Ok(MutationResult {
             value: response.value.expect("validated value"),
@@ -1110,11 +1150,46 @@ impl FlowerClient {
     }
 }
 
+fn decode_entity_reply(
+    reply: &Reply,
+    previously_uncertain: bool,
+) -> Result<CallResponse, FlowerError> {
+    let envelope: CallResponse =
+        serde_json::from_slice(&reply.body).map_err(|why| FlowerError::Decode(why.to_string()))?;
+    if !envelope.ok
+        && (reply.prior_uncertainty || previously_uncertain)
+        && !envelope.duplicate
+        && !envelope
+            .code
+            .as_deref()
+            .is_some_and(flower_protocol::unresolved_outcome)
+    {
+        return Err(FlowerError::UnconfirmedEntitySave);
+    }
+    if !envelope.ok && envelope.code.as_deref() == Some("stale_entity") {
+        envelope.validate_entity().map_err(FlowerError::Decode)?;
+        if reply.status != 422 {
+            return Err(FlowerError::Decode("invalid entity conflict status".into()));
+        }
+        let receipt_recorded = recorded_refusal(reply, &envelope, true)?;
+        return Err(FlowerError::EntityConflict { receipt_recorded });
+    }
+    decode_envelope(reply, envelope, true)
+}
+
 /// Decode a call envelope: business failures surface as
 /// [`FlowerError::Business`].
 fn decode_call(reply: &Reply, mutation: bool) -> Result<CallResponse, FlowerError> {
     let call: CallResponse = serde_json::from_slice(&reply.body)
         .map_err(|error| FlowerError::Decode(format!("call envelope: {error}")))?;
+    decode_envelope(reply, call, mutation)
+}
+
+fn decode_envelope(
+    reply: &Reply,
+    call: CallResponse,
+    mutation: bool,
+) -> Result<CallResponse, FlowerError> {
     if call.ok {
         Ok(call)
     } else {

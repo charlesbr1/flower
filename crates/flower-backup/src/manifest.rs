@@ -82,7 +82,7 @@ impl BackupManifest {
     pub(crate) fn check_value_format(&self) -> Result<(), crate::BackupError> {
         let local = flower_cluster::compat::compatibility().value_format;
         match self.value_format {
-            Some(source) if source == local => Ok(()),
+            Some(source) if source == local || (source == 7 && local == 8) => Ok(()),
             Some(source) => Err(crate::BackupError::Refused(format!(
                 "backup value format {source} does not match local value format {local}"
             ))),

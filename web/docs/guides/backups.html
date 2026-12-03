@@ -99,7 +99,7 @@ start the node with --bootstrap to serve the restored state</code></pre>
 </ul>
 
 <div class="callout">
-<p><span class="callout-title">Upgrades across a compatibility contract</span> A member refuses to open data files written under another compatibility contract, so a Flower upgrade that changes the contract cannot reuse a member's directory. To upgrade across a state-machine change, take a backup with the old build and stop every member. Restore into fresh directories with a new build supporting the backup’s value format, then bootstrap. See <a href="operations.html#upgrades">Upgrading Flower</a>.</p>
+<p><span class="callout-title">Upgrades across a compatibility contract</span> The entity-version upgrade can reopen marked format 7 member files after a full cluster stop and can restore sealed format 7 backups. Other incompatible file contracts require fresh directories. To upgrade across a state-machine change, take a backup with the old build and stop every member. Restore into fresh directories with a new build supporting the backup’s value format, then bootstrap. See <a href="operations.html#upgrades">Upgrading Flower</a>.</p>
 </div>
 
 <h2 id="distributed">Coordinated multi-group recovery</h2>

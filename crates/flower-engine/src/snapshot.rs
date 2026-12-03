@@ -230,7 +230,7 @@ struct DecodedSnapshot {
 /// Check a database view's first byte before journaling a multi-view install.
 pub fn check_snapshot_format(tag: Option<u8>) -> Result<()> {
     let found = tag.ok_or_else(|| Error::corrupt("missing snapshot value format"))?;
-    if found != SNAPSHOT_TAG {
+    if found != 7 && found != SNAPSHOT_TAG {
         return Err(Error::corrupt(format!(
             "unsupported snapshot value format {found}, expected {SNAPSHOT_TAG}"
         )));
@@ -374,7 +374,7 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("unsupported snapshot value format 6, expected 7")
+                .contains("unsupported snapshot value format 6, expected 8")
         );
         assert_eq!(
             store

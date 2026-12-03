@@ -641,6 +641,22 @@ pub(crate) fn expand(
                 Self::SOURCE.get(__ctx, __key)
             }
 
+            /// Read the authorized row and its opaque version in a single snapshot.
+            pub fn get_versioned(
+                __ctx: &mut ::flower_sdk::QueryCtx<'_, '_>,
+                __key: &#key_ty,
+            ) -> ::flower_sdk::Result<::core::option::Option<::flower_sdk::Versioned<#value_ty>>> {
+                Self::SOURCE.get_versioned(__ctx, __key)
+            }
+
+            /// Require the caller's version for the row this mutation edits.
+            pub fn require_version(
+                __ctx: &mut ::flower_sdk::MutationCtx<'_, '_>,
+                __key: &#key_ty,
+            ) -> ::flower_sdk::Result<()> {
+                Self::SOURCE.require_version(__ctx, __key)
+            }
+
             /// Upsert one row under its key.
             pub fn set(
                 __ctx: &mut ::flower_sdk::MutationCtx<'_, '_>,

@@ -127,6 +127,7 @@ impl Node {
             retry: None,
             idempotency_key: None,
             expected_revision: None,
+            expected_entity_version: None,
         };
         let indexes: Vec<usize> = request.steps.iter().map(|step| step.index).collect();
         let started = Instant::now();

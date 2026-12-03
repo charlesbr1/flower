@@ -86,7 +86,7 @@ admin=$(node -p 'crypto.randomUUID()')
 start_node() {
   local name=$1 log="$temp/$1.log" server address attempt
   : > "$log"
-  FLOWER_ADMIN_TOKEN="$admin" "$cli" serve --dir "$temp/$name" --id 1 --bootstrap 1 \
+  FLOWER_ADMIN_TOKEN="$admin" "${2:-$cli}" serve --dir "$temp/$name" --id 1 --bootstrap 1 \
     --http 127.0.0.1:0 --raft 127.0.0.1:0 > "$log" 2>&1 &
   server=$!
   servers+=("$server")
@@ -107,7 +107,7 @@ start_node a
 export FLOWER_ENDPOINT="$node_endpoint"
 endpoints=("$FLOWER_ENDPOINT")
 unset FLOWER_SECONDARY_ENDPOINT
-if [[ "$test_suite" != "--browsers" && "$test_suite" != "--watch-deltas" ]]; then
+if [[ "$test_suite" != "--browsers" && "$test_suite" != "--watch-deltas" && "$test_suite" != "--test-entity" && "$test_suite" != "--entity-editor" ]]; then
   start_node b
   export FLOWER_SECONDARY_ENDPOINT="$node_endpoint"
   endpoints+=("$node_endpoint")
@@ -144,7 +144,7 @@ for endpoint in "${endpoints[@]}"; do
     --db sdk --module routes --wasm "$temp/sdk-test-routes.wasm"
 done
 cd sdk/typescript
-if [[ "$test_suite" != "--browsers" && "$test_suite" != "--watch-deltas" ]]; then
+if [[ "$test_suite" != "--browsers" && "$test_suite" != "--watch-deltas" && "$test_suite" != "--test-entity" && "$test_suite" != "--entity-editor" ]]; then
   export FLOWER_TEST_BEARER
   FLOWER_TEST_BEARER=$(FLOWER_ADMIN_TOKEN="$admin" node integration/provision.mjs)
 fi
@@ -156,6 +156,23 @@ for endpoint in "${endpoints[@]}"; do
     -H 'content-type: application/json' --data '{"db":"sdk","operation":"rotate","keep_epochs":2}' \
     "$endpoint/v1/admin/retention" | node -e 'if (!JSON.parse(require("fs").readFileSync(0)).ok) process.exit(1)'
 done
+if [[ "$test_suite" == "--test-entity" ]]; then
+  if [[ -n "${FLOWER_LEGACY_CLI:-}" ]]; then
+    start_node pre-entity "$FLOWER_LEGACY_CLI"
+    export FLOWER_LEGACY_ENDPOINT="$node_endpoint"
+    FLOWER_ENDPOINT="$node_endpoint" FLOWER_ADMIN_TOKEN="$admin" "$cli" deploy \
+      --db sdk --module routes --wasm "$temp/sdk-test-routes.wasm"
+    export FLOWER_LEGACY_ROUTE_TOKEN
+    FLOWER_LEGACY_ROUTE_TOKEN=$(FLOWER_ENDPOINT="$node_endpoint" FLOWER_ADMIN_TOKEN="$admin" \
+      node integration/provision-routes.mjs | node -pe 'JSON.parse(require("fs").readFileSync(0)).dispatcher')
+  fi
+  FLOWER_TEST_RETENTION_OPERATOR="$admin" node --test integration/entity-editor.test.mjs
+  exit
+fi
+if [[ "$test_suite" == "--entity-editor" ]]; then
+  node integration/serve-entity-editor.mjs
+  exit
+fi
 if [[ "$test_suite" == "--watch-deltas" ]]; then
   FLOWER_TEST_METRICS_TOKEN="$admin" node --test "${FLOWER_BENCH_FILE:-integration/live-deltas.test.mjs}"
   exit
@@ -168,4 +185,4 @@ if [[ -n "${FLOWER_BENCH_FILE:-}" ]]; then
   node --test "$FLOWER_BENCH_FILE"
   exit
 fi
-FLOWER_TEST_RETENTION_OPERATOR="$admin" node --test --test-concurrency=1 "$temp/consumer/calls.test.mjs" integration/browser.test.mjs integration/live-deltas.test.mjs integration/offline-*.test.mjs
+FLOWER_TEST_RETENTION_OPERATOR="$admin" node --test --test-concurrency=1 "$temp/consumer/calls.test.mjs" integration/browser.test.mjs integration/entity-editor.test.mjs integration/live-deltas.test.mjs integration/offline-*.test.mjs

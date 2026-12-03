@@ -644,6 +644,7 @@ dependencies = [
  "flower-sql",
  "lz4_flex",
  "rand 0.9.5",
+ "ring",
  "serde",
  "serde_json",
  "sha2",
@@ -675,6 +676,7 @@ name = "flower-sdk"
 version = "0.0.20261105"
 dependencies = [
  "flower-sdk-macros",
+ "serde",
 ]
 
 [[package]]

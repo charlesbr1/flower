@@ -284,7 +284,7 @@ For a cold start offline the application shell must also be available. The integ
 
 The SDK checks the protocol envelope. Flower checks method arguments on the server. The client trusts the deployed module to produce the result and declared error shapes in its manifest. Generated TypeScript types provide editor completion and compile-time checks. Keep the generated contract aligned with the deployment. Pass JSON values for arguments and credentials. Convert containers such as JavaScript maps and sets to the shape your module expects before calling the SDK. Omit optional fields or send explicit `null` where allowed. A successful response must contain `value`, even when its value is `null`.
 
-A failed call returns `error.kind` (`authorization`, `business`, `server`, `transport` or `invalid-response`), `execution` and `retryable`. When reported, status, headers, code, message, details, ordering, read token and retry delay remain available. On a successful mutation, `revision` and `position` are both present. For conflicting receipt or retry advice, `reportedExecution` and `reportedRetryAfterMs` preserve the server’s values. Local configuration and JSON serialization errors reject the call promise. Invalid inputs to `prepareMutation` throw synchronously. On a business failure, `error.declared("TASK_DONE")` matches a code declared by a typed Rust method and returns its generated error shape or `undefined`. Host or validation codes can also occur. Direct calls trust method-specific payloads. The optional action queue also supports application-supplied result decoders.
+A failed call returns `error.kind` (`authorization`, `business`, `entity-conflict`, `unconfirmed`, `server`, `transport` or `invalid-response`), `execution` and `retryable`. When reported, status, headers, code, message, details, ordering, read token and retry delay remain available. On a successful mutation, `revision` and `position` are both present. For conflicting receipt or retry advice, `reportedExecution` and `reportedRetryAfterMs` preserve the server’s values. Local configuration and JSON serialization errors reject the call promise. Invalid inputs to `prepareMutation` throw synchronously. On a business failure, `error.declared("TASK_DONE")` matches a code declared by a typed Rust method and returns its generated error shape or `undefined`. Host or validation codes can also occur. Direct calls trust method-specific payloads. The optional action queue also supports application-supplied result decoders.
 
 Numeric protocol counters (including revision and position) are `bigint`. Decimal strings in read tokens and application wire types stay strings. The decoder reads numeric protocol counters from the original JSON text and preserves the full u64 range. Application values use ordinary JSON number semantics. Rust `DecimalI64` and `DecimalU64` arguments and results are decimal strings in the generated TypeScript contract. Convert a JavaScript `bigint` with `.toString()` to send the full range. An argument supplied as a JavaScript `number` carries its existing binary64 value, including the sign of zero. The SDK writes an integral number outside the safe interval using the exact integer held by that binary64. For example, `Number(1000000000000000128n)` travels as `1000000000000000128`. An explicit raw JSON number keeps its supplied token. For integer arguments Flower checks the exact JSON number it receives.
 
@@ -307,3 +307,37 @@ FLOWER_MATRIX_TARGETS=chrome,firefox,safari,safari-ios,chrome-android-emulated,f
 ```
 
 The portable targets are `chrome`, `firefox`, `webkit`, `chrome-android-emulated`, `firefox-android-emulated` and `webkit-ios-emulated`. The emulated profiles exercise phone dimensions and touch input on desktop engines. The Safari iOS target terminates and relaunches Mobile Safari on a disposable iPhone simulator. On macOS, Safari WebDriver closes all application tabs and opens fresh ones in the same isolated session so IndexedDB survives. Chrome and Firefox restart with the same temporary profile. Set `CHROME_BIN` or `FIREFOX_BIN` to select an installed executable. The test output reports the browser identity and the independent server counters for each target.
+
+## Edit one entity and recover a save
+
+The demo guest exposes `open_note({parcel})` and `save_note({parcel,note})`. An editor must have a current grant for the requested parcel. In the generated query contract the result is `Versioned<string> | null`. Keep the displayed value and opaque version together. An arriving watch snapshot can mark the form as stale while its original token stays attached to the draft.
+
+```ts
+const opened = await client.query("open_note", {parcel: "A"});
+if (opened.ok && opened.value) {
+  const draft = opened.value;
+  const save = client.prepareMutation("save_note", {parcel: "A", note: draft.value.trim()}, {
+    expectedEntityVersion: draft.version,
+  });
+  const result = await save.send();
+  if (!result.ok && result.error.kind === "entity-conflict") {
+    // Keep the draft. Reload from open_note only when the user requests it.
+  }
+}
+```
+
+For offline delivery pass the same `expectedEntityVersion` to `queue.enqueue` before sending. The IndexedDB command binds the method, arguments, original version, destination and scoped ID. A fresh save after resolution creates a new gesture. The guarded HTTP endpoint rejects combining this token with `expectedRevision`. An old peer cannot execute this endpoint. Opening the upgraded journal closes version-three connections and fences older workers. Version-three rows keep their original bytes, IDs and lifecycle. New protected rows also bind the token in their command digest.
+
+`npm run example:entity-editor` builds the Rust guest and starts a temporary Flower node and loopback web server. Open the two printed session links for A. Type in both tabs, save in one, then save in the other and choose **Reload current note**. Open the link for B to edit independently. The demo retains command arguments in the login-scoped journal, does not cache authorized query results and clears the displayed draft on revocation. A browser without an active grant cannot retrieve the current note or replay a successful receipt. A local journal is application data on a trusted device; purge it when retiring a login or device.
+
+Run `npm run test:entity-editor` with `CHROME_BIN` or the installed Playwright Chromium. A loopback proxy cuts the response after the real node commits. Reopening the browser profile exercises replay, revocation and receipt expiration. An uncertain command whose receipt is lost stays in verification; the queue never invents a second intent to make it succeed.
+
+To include a real old server in the test, build `cargo-flower` from the published base
+`978a5045a5da6bf218e42e1293faeace8bbc689b` in a separate checkout and set
+`FLOWER_LEGACY_CLI` to its absolute executable path before `npm run test:entity-editor`.
+The check first writes to a numeric-key row using the original route, attempts a
+guarded change against the old node, and queries the row to verify the original value.
+
+Set `FLOWER_LEGACY_BROWSER_DIST` to the built `sdk/typescript/dist` from the same
+base to test migration with the actual prior SDK. An open old tab is fenced,
+and the new SDK submits both its saved legacy gesture and a guarded command.

@@ -882,7 +882,7 @@ const patch = (id, base, operations) =>
   `event: patch\ndata: {"revision":7,"id":${id},"base":${base},"patch":${operations.replaceAll("\n", "\ndata: ")}}\n\n`;
 
 test("matches independent full server frames for every retained result", async (t) => {
-  const { frames, oracle } = JSON.parse(
+  const { frames, oracle, terminal } = JSON.parse(
     await readFile(
       new URL("../../../crates/flower-protocol/fixtures/live-watch.json", import.meta.url),
       "utf8",
@@ -893,22 +893,32 @@ test("matches independent full server frames for every retained result", async (
   const runs = [false, true].map((deltas) => {
     const source = stream();
     const values = [];
+    const errors = [];
     const watch = startWatch(async () => source.response, new AbortController().signal, {
       deltas,
       onSnapshot: (s) => values.push(s),
-      onError: assert.fail,
+      onError: (error, retry) => errors.push({ error, retry }),
     });
     t.after(() => watch.cancel());
-    source.send((deltas ? frames : oracle).join(""));
-    return values;
+    source.send((deltas ? frames : oracle).join("") + terminal);
+    return { values, errors };
   });
   await settled();
-  assert.equal(runs[0].length, oracle.length);
-  assert.deepEqual(runs[1], runs[0]);
+  assert.equal(runs[0].values.length, oracle.length);
+  assert.deepEqual(runs[1].values, runs[0].values);
   assert.deepEqual(
-    runs[1].slice(0, 3).map((snapshot) => snapshot.value.boundary),
+    runs[1].values.slice(0, 3).map((snapshot) => snapshot.value.boundary),
     [Number.MAX_VALUE, -Number.MAX_VALUE, 1.9999999999999998],
   );
+  let expectedDetails = null;
+  for (let depth = 0; depth < 128; depth++) expectedDetails = [expectedDetails];
+  for (const { errors } of runs) {
+    assert.equal(errors.length, 1);
+    const [{ error, retry }] = errors;
+    assert.equal(retry, false);
+    assert.equal(error.status, 422);
+    assert.deepEqual(error.declared("QUERY_STOPPED").details, expectedDetails);
+  }
 });
 
 test("isolates live values and metadata and preserves the snapshot consumer's JSON semantics", async (t) => {

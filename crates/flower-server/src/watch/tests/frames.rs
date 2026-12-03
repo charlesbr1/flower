@@ -76,7 +76,15 @@ async fn shared_live_watch_frames_match_the_sender() {
     assert!(frames[1].starts_with("event: patch\n"));
     assert!(frames[2].starts_with("event: patch\n"));
     assert!(frames[3].starts_with("event: snapshot\n"));
-    let actual = serde_json::json!({ "frames": frames, "oracle": oracle });
+    let details = (0..flower_sdk::value::MAX_VALUE_DEPTH)
+        .fold(Value::Null, |value, _| Value::Array(vec![value]));
+    let failure = flower_sdk::Failure::with_details("QUERY_STOPPED", "Query stopped", details);
+    let terminal = frame(
+        HubMessage::from_error(&NodeError::application(failure)),
+        &history,
+    )
+    .await;
+    let actual = serde_json::json!({ "frames": frames, "oracle": oracle, "terminal": terminal });
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../flower-protocol/fixtures/live-watch.json");
     if std::env::var_os("FLOWER_UPDATE_WATCH_FIXTURE").is_some() {

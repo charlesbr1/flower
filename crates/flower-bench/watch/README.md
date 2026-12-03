@@ -19,7 +19,7 @@ The benchmark builds each sender in a separate optimized executable. Both use se
 
 ## Where the live request spends CPU
 
-A second run placed thread CPU and wall clocks around the actual `query_certified`, canonical renderer and delta branch on the synchronous evaluation worker. Disposable copies of the pinned base and current sender at `e5155ecc424d61b24f5786fbe9f8f9239eb17da4` served the same authenticated 1,024-row Wasm query in Chrome. Both nodes used the current packed SDK so they received identical `deltas` flags for the snapshot-only, single-delta and mixed-subscriber cases. The workload changes text and booleans or reorders rows with small integer IDs. The trace is written after the three intervals. Each case discarded four warmups and kept 20 updates. [All 18 timing rows](./stages.csv)
+A second run placed thread CPU and wall clocks around the actual `query_certified`, canonical renderer and delta branch on the synchronous evaluation worker. Disposable copies of the pinned base and current sender at `e5155ecc424d61b24f5786fbe9f8f9239eb17da4` served the same authenticated 1,024-row Wasm query in Chrome. All measured refreshes succeeded. The later terminal-refusal change in `f754d498666e1f4ba0866f8b3223fdd8265de498` runs on a separate error path. Both nodes used the current packed SDK so they received identical `deltas` flags for the snapshot-only, single-delta and mixed-subscriber cases. The workload changes text and booleans or reorders rows with small integer IDs. The trace is written after the three intervals. Each case discarded four warmups and kept 20 updates. [All 18 timing rows](./stages.csv)
 
 | Edit, one actual delta subscriber | Base diff CPU (µs) | Candidate diff CPU (µs) | Candidate query CPU (µs) | Candidate render CPU (µs) |
 | --- | ---: | ---: | ---: | ---: |
@@ -63,6 +63,8 @@ cargo test --release --locked -p flower-client --test client --features replica 
 The shared fixture records the real hub's mixed delta and snapshot-only deliveries through axum's SSE encoder. The native and TypeScript receivers replay the same bytes. Each reconstructed value is checked against the separate queue of complete snapshots. To regenerate it after a deliberate contract change, run `FLOWER_UPDATE_WATCH_FIXTURE=1 cargo test --release --locked -p flower-server --lib shared_live_watch_frames_match_the_sender`. [Shared frames and snapshot oracle](../../flower-protocol/fixtures/live-watch.json), [fixture generator](../../flower-server/src/watch/tests/frames.rs)
 
 The real-node browser study covers archive installation, connections that deliver only snapshots, concurrent snapshot and delta watches, authorization, disconnection and offline view persistence. Its report includes commands for both release node builds and browser runs. [Browser measurements and commands](../../../sdk/typescript/bench/live-deltas.md)
+
+The native reader study measures the cost of exact binary64 decoding through the public Rust stream, including allocations for sparse patches and complete snapshots. [Native reader measurements](./native-reader.md)
 
 For the cross-engine gates, use the same release CLI and an installed SDK archive. The six target profiles exercise three desktop engines and three emulated touch devices. The benchmark timings use desktop Chrome over loopback.
 

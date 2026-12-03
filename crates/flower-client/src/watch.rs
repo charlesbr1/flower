@@ -182,6 +182,8 @@ struct SseParser {
     limit: usize,
     /// A UTF-8 BOM is recognized only at the start of the connection.
     first_line: bool,
+    /// Bytes in this SSE block, counting one LF per nonempty line.
+    block_bytes: usize,
     /// The current line, without its terminator.
     line: Vec<u8>,
     /// Whether the current line had any bytes, buffered or not.
@@ -247,6 +249,7 @@ impl SseParser {
         SseParser {
             limit,
             first_line: true,
+            block_bytes: 0,
             line: Vec::new(),
             line_seen: false,
             after_cr: false,
@@ -298,7 +301,8 @@ impl SseParser {
         if self.oversized {
             return;
         }
-        if self.buffered() + bytes.len() > self.limit {
+        self.block_bytes = self.block_bytes.saturating_add(bytes.len());
+        if self.block_bytes > self.limit {
             self.overflow();
             return;
         }
@@ -323,8 +327,13 @@ impl SseParser {
             &line
         };
         if !std::mem::take(&mut self.line_seen) {
+            self.block_bytes = 0;
             self.dispatch();
             return;
+        }
+        self.block_bytes = self.block_bytes.saturating_add(1);
+        if self.block_bytes > self.limit {
+            self.overflow();
         }
         if self.oversized || line.first() == Some(&b':') {
             return;
@@ -341,9 +350,6 @@ impl SseParser {
             b"data" => {
                 self.data.extend_from_slice(value);
                 self.data.push(b'\n');
-                if self.buffered() > self.limit {
-                    self.overflow();
-                }
             }
             // `id`, `retry` and unknown fields carry nothing here.
             _ => {}
@@ -1406,7 +1412,7 @@ mod tests {
         .unwrap();
         let mut actual = canned(&fixture.frames.concat());
         let mut expected = canned(&fixture.oracle.concat());
-        for _ in &fixture.frames {
+        for (i, _) in fixture.frames.iter().enumerate() {
             let Some(Ok(WatchEvent::Snapshot { revision, value })) = actual.next_event().await
             else {
                 panic!("expected a reconstructed value")
@@ -1419,6 +1425,18 @@ mod tests {
                 panic!("expected a complete snapshot")
             };
             assert_eq!(revision, at);
+            if let Some(expected) = [f64::MAX, f64::MIN, 2.0_f64.next_down()].get(i) {
+                assert_eq!(
+                    value["boundary"].as_f64().unwrap().to_bits(),
+                    expected.to_bits()
+                );
+                assert_eq!(
+                    full["boundary"].as_f64().unwrap().to_bits(),
+                    expected.to_bits()
+                );
+                let zero: f64 = if i == 1 { -0.0 } else { 0.0 };
+                assert_eq!(value["zero"].as_f64().unwrap().to_bits(), zero.to_bits());
+            }
             // Value equality alone treats the two signs of zero as equal.
             assert_eq!(value.to_string(), full.to_string());
         }
@@ -1617,6 +1635,17 @@ mod tests {
         assert!(matches!(parser.pop(), Some(Err(FlowerError::Decode(_)))));
         assert_eq!(revision(&parser.pop().unwrap()), 9);
         assert!(parser.pop().is_none());
+    }
+
+    #[test]
+    fn event_budget_counts_the_complete_block_up_to_the_blank_line() {
+        let block =
+            b"event: snapshot\ndata: {\"revision\":1,\"id\":1,\"history\":null,\"value\":0}\n\n";
+        // Like the browser, count one LF for each nonempty line, excluding
+        // the dispatching blank line. The limit is independent of chunking.
+        let chunks: Vec<_> = block.chunks(3).collect();
+        assert_eq!(revision(&parse(block.len() - 1, &chunks)[0]), 1);
+        assert!(parse(block.len() - 2, &chunks)[0].is_err());
     }
 
     #[test]

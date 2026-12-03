@@ -29,6 +29,9 @@ fn document(step: usize) -> Value {
     );
     let adjacent = f64::from_bits(1.0_f64.to_bits() + step as u64);
     object.insert("near".into(), Value::Number(adjacent));
+    // Flower renders the largest finite floats as 309 integer digits.
+    let boundary = [f64::MAX, f64::MIN, 2.0_f64.next_down()][step];
+    object.insert("boundary".into(), Value::Number(boundary));
     Value::Object(object)
 }
 

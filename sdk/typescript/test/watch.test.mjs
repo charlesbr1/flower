@@ -905,6 +905,10 @@ test("matches independent full server frames for every retained result", async (
   await settled();
   assert.equal(runs[0].length, oracle.length);
   assert.deepEqual(runs[1], runs[0]);
+  assert.deepEqual(
+    runs[1].slice(0, 3).map((snapshot) => snapshot.value.boundary),
+    [Number.MAX_VALUE, -Number.MAX_VALUE, 1.9999999999999998],
+  );
 });
 
 test("isolates live values and metadata and preserves the snapshot consumer's JSON semantics", async (t) => {

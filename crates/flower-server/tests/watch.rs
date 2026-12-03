@@ -386,7 +386,7 @@ async fn declared_instants_refresh_without_commits() {
     let (first, mut watch) = served
         .watch("gate", obj(vec![("at", n(at as f64))]), false)
         .await;
-    assert_eq!(first.value, b"false");
+    assert_eq!(first.value.as_ref(), b"false");
     assert_eq!(snapshot(&mut watch).await, serde_json::json!(true));
     assert!(flower_cluster::exec::now_ms() >= at);
     // Open, it declares nothing more: no further refreshes.
@@ -424,7 +424,7 @@ async fn a_subscribers_deadline_bounds_its_first_snapshot_only() {
         .subscribe_with(b"db", "app", "get", &key("a"), &options, false)
         .await
         .unwrap();
-    assert_eq!(first.value, br#""first""#);
+    assert_eq!(first.value.as_ref(), br#""first""#);
     let (_, mut sharing) = served.watch("get", key("a"), false).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     served.put("a", "second").await;
@@ -514,7 +514,7 @@ async fn commits_handled_before_a_subscriber_registers_still_reach_it() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     served.put("a", "second").await;
     let (first, mut watch) = subscribing.await.unwrap();
-    assert_eq!(first.value, br#""first""#);
+    assert_eq!(first.value.as_ref(), br#""first""#);
     assert_eq!(snapshot(&mut watch).await, serde_json::json!("second"));
 }
 
@@ -571,6 +571,24 @@ async fn sse_streams_carry_identities_and_patches_when_asked() {
         assert!(second.contains(event), "{text}");
     }
     assert!(patched_text.contains("\"base\":"), "{patched_text}");
+    let activity: serde_json::Value = served
+        .http
+        .get(format!("{}/v1/admin/activity", served.base))
+        .bearer_auth("secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let watches = &activity["watches"];
+    assert_eq!(watches["active"], 2);
+    assert_eq!(watches["updates"], 4);
+    for stream in watches["entries"].as_array().unwrap() {
+        assert_eq!(stream["updates"], 2);
+    }
 }
 
 /// A separate owner's subscription witnesses the unrelated commit before the shared parent is renamed.
@@ -617,9 +635,8 @@ async fn foreign_key_joins_follow_parents_and_rights() {
         response: reqwest::Response,
         pending: Vec<u8>,
     }
-    let open = |name: &str, owner: &str, principal: Option<&str>| {
-        let mut call =
-            json!({"db":"db","module":"app","name":name,"args":{"owner":owner,"limit":10}});
+    let open = |name: &str, owner: &str, principal: Option<&str>, deltas: bool| {
+        let mut call = json!({"db":"db","module":"app","name":name,"args":{"owner":owner,"limit":10},"deltas":deltas});
         if let Some(subject) = principal {
             call["principal"] = json!({"subject":subject});
         }
@@ -636,7 +653,7 @@ async fn foreign_key_joins_follow_parents_and_rights() {
             }
         }
     };
-    async fn rows(stream: &mut Snapshots) -> Json {
+    async fn frame(stream: &mut Snapshots) -> (String, Json) {
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 if let Some(end) = stream.pending.windows(2).position(|pair| pair == b"\n\n") {
@@ -648,22 +665,27 @@ async fn foreign_key_joins_follow_parents_and_rights() {
                     {
                         continue;
                     }
-                    assert!(
-                        frame.lines().any(|line| line == "event: snapshot"),
-                        "{frame}"
-                    );
+                    let kind = frame
+                        .lines()
+                        .find_map(|line| line.strip_prefix("event: "))
+                        .unwrap();
                     let data = frame
                         .lines()
                         .find_map(|line| line.strip_prefix("data: "))
                         .unwrap();
-                    return serde_json::from_str::<Json>(data).unwrap()["value"].clone();
+                    return (kind.to_owned(), serde_json::from_str(data).unwrap());
                 }
                 let chunk = stream.response.chunk().await.unwrap().expect("watch ended");
                 stream.pending.extend_from_slice(&chunk);
             }
         })
         .await
-        .expect("watch snapshot")
+        .expect("watch frame")
+    }
+    async fn rows(stream: &mut Snapshots) -> Json {
+        let (kind, body) = frame(stream).await;
+        assert_eq!(kind, "snapshot");
+        body["value"].clone()
     }
     let named = |name: &str| json!([{"task_title":"Draft", "project_name":name}]);
     write("ada", "put_project", project("p", "Original", true)).await;
@@ -675,11 +697,11 @@ async fn foreign_key_joins_follow_parents_and_rights() {
         json!({"id":"witness","task":{"title":"Draft","owner":"bea","project":"unread"}}),
     )
     .await;
-    let mut anon = open("project_tasks", "ada", None).await;
-    let mut owner = open("project_tasks", "ada", Some("ada")).await;
-    let mut left_anon = open("all_project_tasks", "ada", None).await;
-    let mut left_owner = open("all_project_tasks", "ada", Some("ada")).await;
-    let mut witness = open("project_tasks", "bea", Some("bea")).await;
+    let mut anon = open("project_tasks", "ada", None, false).await;
+    let mut owner = open("project_tasks", "ada", Some("ada"), false).await;
+    let mut left_anon = open("all_project_tasks", "ada", None, false).await;
+    let mut left_owner = open("all_project_tasks", "ada", Some("ada"), false).await;
+    let mut witness = open("project_tasks", "bea", Some("bea"), false).await;
     let unmatched = json!([{"task_title":"Draft", "project_name":null}]);
     assert_eq!(rows(&mut anon).await, json!([]));
     assert_eq!(rows(&mut owner).await, json!([]));
@@ -718,4 +740,52 @@ async fn foreign_key_joins_follow_parents_and_rights() {
     for stream in [&mut anon, &mut owner, &mut left_anon, &mut left_owner] {
         assert_eq!(rows(stream).await, named("Restored"));
     }
+
+    let title = "Draft".repeat(90);
+    write(
+        "ada",
+        "put_task",
+        json!({
+            "id":"t", "task":{"title":title,"owner":"ada","project":"p"}
+        }),
+    )
+    .await;
+    let visible = json!([{"task_title":title, "project_name":"Restored"}]);
+    let mut delta_anon = open("all_project_tasks", "ada", None, true).await;
+    let mut delta_owner = open("all_project_tasks", "ada", Some("ada"), true).await;
+    for stream in [
+        &mut left_anon,
+        &mut left_owner,
+        &mut delta_anon,
+        &mut delta_owner,
+    ] {
+        assert_eq!(rows(stream).await, visible);
+    }
+
+    // One write changes the owner's field and masks it for anonymous readers.
+    write(
+        "ada",
+        "put_project",
+        json!({
+            "id":"p", "project":{"owner":"ada","shared":true,"show_name":false,"name":"Owner only"}
+        }),
+    )
+    .await;
+    assert_eq!(rows(&mut left_anon).await, json!([{"task_title":title}]));
+    assert_eq!(
+        rows(&mut left_owner).await,
+        json!([{"task_title":title,"project_name":"Owner only"}])
+    );
+    let (kind, masked) = frame(&mut delta_anon).await;
+    assert_eq!(kind, "patch");
+    assert_eq!(
+        masked["patch"],
+        json!([{"op":"remove","path":"/0/project_name"}])
+    );
+    let (kind, owner) = frame(&mut delta_owner).await;
+    assert_eq!(kind, "patch");
+    assert_eq!(
+        owner["patch"],
+        json!([{"op":"replace","path":"/0/project_name","value":"Owner only"}])
+    );
 }

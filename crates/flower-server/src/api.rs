@@ -1456,8 +1456,10 @@ async fn post_watch(
         .activity
         .watch(&call.db, &call.module, &call.name, initial.revision);
     let rest = tokio_stream::wrappers::ReceiverStream::new(rx).map(move |message| {
-        if let HubMessage::Snapshot(event) = &message {
-            watched.update(event.revision);
+        match &message {
+            HubMessage::Snapshot(event) => watched.update(event.revision),
+            HubMessage::Delta(delta) => watched.update(delta.revision),
+            HubMessage::Error { .. } => {}
         }
         hub_event(message, history.as_ref())
     });
@@ -1468,32 +1470,47 @@ async fn post_watch(
     ))
 }
 
+/// Write directly into axum's SSE buffer, without an intermediate copy of
+/// the complete value or patch for each subscriber.
+fn value_event(kind: &str, data: std::fmt::Arguments<'_>) -> Event {
+    use std::fmt::Write as _;
+
+    let mut writer = Event::default().event(kind).into_data_writer();
+    writer.write_fmt(data).expect("SSE buffer is infallible");
+    writer.into_event()
+}
+
 /// Render a hub event as a snapshot SSE event.
 fn snapshot_event(
     event: &crate::watch::HubEvent,
     history: Option<&flower_protocol::WatchHistory>,
 ) -> Event {
-    let data = format!(
-        "{{\"revision\":{},\"id\":{},\"history\":{},\"value\":{}}}",
-        event.revision,
-        event.id,
-        serde_json::to_string(&history).expect("history serializes"),
-        String::from_utf8_lossy(&event.value)
-    );
-    Event::default().event("snapshot").data(data)
+    value_event(
+        "snapshot",
+        format_args!(
+            "{{\"revision\":{},\"id\":{},\"history\":{},\"value\":{}}}",
+            event.revision,
+            event.id,
+            serde_json::to_string(&history).expect("history serializes"),
+            String::from_utf8_lossy(&event.value)
+        ),
+    )
 }
 
 /// Map a hub message into an infallible SSE result.
-fn hub_event(
+pub(super) fn hub_event(
     message: HubMessage,
     history: Option<&flower_protocol::WatchHistory>,
 ) -> Result<Event, std::convert::Infallible> {
     Ok(match message {
         HubMessage::Snapshot(event) => snapshot_event(&event, history),
-        HubMessage::Delta(delta) => Event::default().event("patch").data(format!(
-            "{{\"revision\":{},\"id\":{},\"base\":{},\"patch\":{}}}",
-            delta.revision, delta.id, delta.base, delta.patch
-        )),
+        HubMessage::Delta(delta) => value_event(
+            "patch",
+            format_args!(
+                "{{\"revision\":{},\"id\":{},\"base\":{},\"patch\":{}}}",
+                delta.revision, delta.id, delta.base, delta.patch
+            ),
+        ),
         HubMessage::Error {
             status,
             code,

@@ -1269,6 +1269,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn native_receiver_matches_shared_full_snapshot_oracle() {
+        #[derive(serde::Deserialize)]
+        struct Frames {
+            frames: Vec<String>,
+            oracle: Vec<String>,
+        }
+        let fixture: Frames = serde_json::from_str(include_str!(
+            "../../flower-protocol/fixtures/live-watch.json"
+        ))
+        .unwrap();
+        let mut actual = canned(&fixture.frames.concat());
+        let mut expected = canned(&fixture.oracle.concat());
+        for _ in &fixture.frames {
+            let Some(Ok(WatchEvent::Snapshot { revision, value })) = actual.next_event().await
+            else {
+                panic!("expected a reconstructed value")
+            };
+            let Some(Ok(WatchEvent::Snapshot {
+                revision: at,
+                value: full,
+            })) = expected.next_event().await
+            else {
+                panic!("expected a complete snapshot")
+            };
+            assert_eq!(revision, at);
+            // Value equality alone treats the two signs of zero as equal.
+            assert_eq!(value.to_string(), full.to_string());
+        }
+        assert!(actual.next_event().await.is_none());
+        assert!(expected.next_event().await.is_none());
+    }
+
+    #[tokio::test]
     async fn streams_that_cannot_reconnect_surface_gaps() {
         // The patch names a value the stream never held.
         let mut stream = canned(concat!(

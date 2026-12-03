@@ -77,6 +77,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
+use axum::body::Bytes;
 use flower_cluster::admission::{Class, input_bytes};
 use flower_cluster::exec::now_ms;
 use flower_cluster::node::{Node, NodeError};
@@ -138,7 +139,7 @@ pub struct HubEvent {
     /// Database revision at evaluation.
     pub revision: u64,
     /// Rendered JSON value bytes.
-    pub value: Vec<u8>,
+    pub value: Bytes,
     /// The value's identity on the stream that carries it: a later
     /// delta names the identity it applies to.
     pub id: u64,
@@ -277,8 +278,9 @@ struct QueryKey {
     db: Vec<u8>,
     /// Module name.
     module: String,
-    /// Method name, as callers reach it over HTTP.
+    /// Method name and whether it is an external alias.
     name: String,
+    external: bool,
     /// Canonical argument bytes.
     args: Vec<u8>,
     /// Canonical bytes of the principal the call runs as, empty when
@@ -293,12 +295,14 @@ impl QueryKey {
         module: &str,
         name: &str,
         args: &Value,
+        external: bool,
         principal: Option<&Principal>,
     ) -> Result<Self, NodeError> {
         Ok(QueryKey {
             db: db.to_vec(),
             module: module.to_string(),
             name: name.to_string(),
+            external,
             args: render(args).map_err(engine_error)?,
             principal: principal_bytes(principal)?,
         })
@@ -454,8 +458,6 @@ struct Delta {
 struct Entry {
     /// What to evaluate.
     spec: Spec,
-    /// The principal every subscriber here runs as.
-    principal: Option<Principal>,
     /// Newest evaluation, if any.
     last: Option<Arc<HubEvent>>,
     /// What the newest evaluation observed.
@@ -520,22 +522,43 @@ impl Entry {
         report: &mut dyn FnMut(u64, Delivery, usize),
     ) -> bool {
         let mut held = false;
+        // Streams holding the same hub value share the (possibly large) byte
+        // comparison as well as the patch. A candidate already proved change.
+        let latest = self.last.as_ref().map(|last| {
+            let unchanged =
+                !delta.is_some_and(|patch| patch.from == last.id) && event.value == last.value;
+            (last.id, unchanged)
+        });
         self.subscribers.retain_mut(|subscriber| {
             if !event.newer_than(&subscriber.last) {
                 report(subscriber.id, Delivery::Unchanged, 0);
                 return true;
             }
-            if subscriber.authorized_at < event.revision {
+            if (subscriber.authorized_at, subscriber.access.evaluated_ms)
+                < (event.revision, event.evaluated_ms)
+            {
                 held = true;
                 return true;
             }
-            if event.value == subscriber.last.value {
+            let unchanged = match latest {
+                Some((id, unchanged)) if id == subscriber.last.id => unchanged,
+                _ => event.value == subscriber.last.value,
+            };
+            if unchanged {
                 subscriber.last = event.clone();
                 report(subscriber.id, Delivery::Unchanged, 0);
                 return true;
             }
             let message = match delta {
-                Some(delta) if subscriber.deltas && delta.from == subscriber.last.id => {
+                Some(delta)
+                    if subscriber.deltas
+                        && delta.from == subscriber.last.id
+                        && patch_fits(
+                            delta.patch.len(),
+                            event.value.len(),
+                            subscriber.delivered,
+                        ) =>
+                {
                     HubMessage::Delta(HubDelta {
                         revision: event.revision,
                         id: event.id,
@@ -643,14 +666,14 @@ struct Round {
     mode: Mode,
     key: QueryKey,
     spec: Spec,
-    principal: Option<Principal>,
-    presented: Vec<(u64, Arc<CallOptions>)>,
+    presented: Vec<(u64, Arc<CallOptions>, bool)>,
     /// The entry's newest value, for the delta; `None` when no
     /// subscriber takes deltas.
     previous: Option<Arc<HubEvent>>,
 }
 
 /// A subscriber's fresh access decision.
+#[derive(Clone)]
 enum Verdict {
     /// Still authorized, as the entry's principal, by a decision that
     /// observed this.
@@ -679,23 +702,57 @@ struct Refreshed {
     evaluation: Option<Evaluation>,
 }
 
-/// The patch turning `previous` into `next`, both rendered JSON, when
-/// it is smaller than `next` itself.
+/// Compare complete SSE frame lengths for the wire ID this subscriber holds.
+/// The revision, new ID and final delimiters cancel. Null is the shortest
+/// possible history, so a patch that wins this comparison always saves bytes.
+fn patch_fits(patch_len: usize, snapshot_len: usize, base: u64) -> bool {
+    let digits = base.checked_ilog10().unwrap_or(0) as usize + 1;
+    b"patch".len() + br#","base":,"patch":"#.len() + digits + patch_len
+        < b"snapshot".len() + br#","history":null,"value":"#.len() + snapshot_len
+}
+
+/// The patch computed once for the subscribers that can use this base.
 fn delta(previous: &HubEvent, next: &[u8]) -> Option<Delta> {
-    if previous.value == next {
-        return None;
-    }
-    let before: serde_json::Value = serde_json::from_slice(&previous.value).ok()?;
-    let after: serde_json::Value = serde_json::from_slice(next).ok()?;
-    let operations = crate::json_patch::diff(&before, &after)?;
-    let patch = serde_json::to_string(&operations).ok()?;
-    (patch.len() < next.len()).then(|| Delta {
+    let patch = crate::json_patch::diff_rendered(&previous.value, next)?;
+    Some(Delta {
         from: previous.id,
         patch: patch.into(),
     })
 }
 
 impl Round {
+    /// Capture one round under the entry lock. Snapshot-only and access-only
+    /// rounds release the prior value as soon as the hub advances.
+    fn new(mode: Mode, key: &QueryKey, entry: &Entry) -> Self {
+        let mut wants_delta = false;
+        let presented = entry
+            .subscribers
+            .iter()
+            .filter(|subscriber| !subscriber.tx.is_closed())
+            .map(|subscriber| {
+                let eligible = mode == Mode::Evaluate
+                    && subscriber.deltas
+                    && entry
+                        .last
+                        .as_ref()
+                        .is_some_and(|last| last.id == subscriber.last.id);
+                wants_delta |= eligible;
+                (subscriber.id, subscriber.options.clone(), eligible)
+            })
+            .collect();
+        Round {
+            mode,
+            key: key.clone(),
+            spec: entry.spec.clone(),
+            presented,
+            previous: if wants_delta {
+                entry.last.clone()
+            } else {
+                None
+            },
+        }
+    }
+
     /// Reauthorize every subscriber on one view and evaluate the query
     /// there as the entry's principal. Subscribers presenting the same
     /// credentials and asserted principal share one decision.
@@ -712,45 +769,46 @@ impl Round {
         let timestamp = options.timestamp_ms.unwrap_or_else(now_ms);
         let view = reader.view().map_err(failed)?;
         let revision = view.revision(db).map_err(failed)?;
-        let mut decided: HashMap<Vec<u8>, Result<(Authorized, Observed), Failure>> = HashMap::new();
+        let mut decided = HashMap::new();
         let mut authorized = None;
         let mut verdicts = Vec::with_capacity(self.presented.len());
-        for (id, presented) in &self.presented {
+        let mut wants_delta = false;
+        for (id, presented, eligible) in &self.presented {
             let memo = presentation_key(presented)?;
-            let decision = match decided.get(&memo) {
-                Some(decision) => decision.clone(),
-                None => {
+            let verdict = match decided.entry(memo) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
                     let presented = CallOptions {
                         timestamp_ms: Some(timestamp),
                         ..(**presented).clone()
                     };
-                    let decision =
-                        match view.authorize_certified(db, module, name, args, &presented) {
-                            Ok((decision, certificate)) => Ok((
-                                decision,
-                                Observed::on(&view, db, Arc::new(certificate), timestamp)?,
-                            )),
-                            Err(failure) => Err(failure),
-                        };
-                    decided.insert(memo, decision.clone());
-                    decision
+                    let verdict = match view.authorize_certified(db, module, name, args, &presented)
+                    {
+                        Err(failure) => Verdict::End(HubMessage::denied(&failure)),
+                        Ok((decision, _))
+                            if principal_bytes(decision.principal())? != self.key.principal =>
+                        {
+                            Verdict::End(HubMessage::scope_changed())
+                        }
+                        Ok((decision, certificate)) => {
+                            authorized.get_or_insert(decision);
+                            Verdict::Keep(Observed::on(
+                                &view,
+                                db,
+                                Arc::new(certificate),
+                                timestamp,
+                            )?)
+                        }
+                    };
+                    entry.insert(verdict)
                 }
             };
-            let verdict = match decision {
-                Err(failure) => Verdict::End(HubMessage::denied(&failure)),
-                Ok((decision, _)) if decision.principal() != self.principal.as_ref() => {
-                    Verdict::End(HubMessage::scope_changed())
-                }
-                Ok((decision, observed)) => {
-                    authorized.get_or_insert(decision);
-                    Verdict::Keep(observed)
-                }
-            };
-            verdicts.push((*id, verdict));
+            wants_delta |= *eligible && matches!(verdict, Verdict::Keep(_));
+            verdicts.push((*id, verdict.clone()));
         }
-        let evaluation = match authorized.filter(|_| self.mode == Mode::Evaluate) {
-            None => None,
-            Some(authorized) => {
+        let result = authorized
+            .filter(|_| self.mode == Mode::Evaluate)
+            .map(|authorized| {
                 let options = CallOptions {
                     timestamp_ms: Some(timestamp),
                     ..options.clone()
@@ -759,15 +817,30 @@ impl Round {
                     .query_certified(db, &authorized, args, &options)
                     .map_err(NodeError::application)?;
                 let value = render(&value).map_err(engine_error)?;
-                Some(Evaluation {
+                Ok(Evaluation {
                     delta: self
                         .previous
                         .as_deref()
+                        .filter(|_| wants_delta)
                         .and_then(|previous| delta(previous, &value)),
                     value,
                     evaluated_ms: timestamp,
                     observed: Observed::on(&view, db, certificate, timestamp)?,
                 })
+            })
+            .transpose();
+        let evaluation = match result {
+            Ok(evaluation) => evaluation,
+            Err(error) => {
+                // A failed authorized evaluation can contain application details.
+                // Subscribers denied on this view retain their own terminal error.
+                let message = HubMessage::from_error(&error);
+                for (_, verdict) in &mut verdicts {
+                    if matches!(verdict, Verdict::Keep(_)) {
+                        *verdict = Verdict::End(message.clone());
+                    }
+                }
+                None
             }
         };
         Ok(Refreshed {
@@ -1217,10 +1290,17 @@ impl Hub {
             mut observed,
             evaluated_ms,
         } = first;
-        let key = QueryKey::new(db, module, name, args, authorized.principal())?;
+        let key = QueryKey::new(
+            db,
+            module,
+            name,
+            args,
+            options.external,
+            authorized.principal(),
+        )?;
         let event = Arc::new(HubEvent {
             revision,
-            value,
+            value: value.into(),
             id: self.event_id(),
             evaluated_ms,
         });
@@ -1242,7 +1322,6 @@ impl Hub {
                         ..(*standing).clone()
                     },
                 },
-                principal: authorized.principal().cloned(),
                 last: None,
                 observed: None,
                 subscribers: Vec::new(),
@@ -1512,24 +1591,7 @@ impl Hub {
                     {
                         deliveries.watch(key, entry);
                     }
-                    Some(Round {
-                        mode,
-                        key: key.clone(),
-                        spec: entry.spec.clone(),
-                        principal: entry.principal.clone(),
-                        presented: entry
-                            .subscribers
-                            .iter()
-                            .map(|subscriber| (subscriber.id, subscriber.options.clone()))
-                            .collect(),
-                        // Diff only for subscribers that take deltas.
-                        previous: entry
-                            .subscribers
-                            .iter()
-                            .any(|subscriber| subscriber.deltas)
-                            .then(|| entry.last.clone())
-                            .flatten(),
-                    })
+                    Some(Round::new(mode, key, entry))
                 })
                 .collect()
         };
@@ -1619,7 +1681,7 @@ impl Hub {
                         self.schedule(observed.due_ms(Some(self.poll)));
                         let event = Arc::new(HubEvent {
                             revision: refreshed.revision,
-                            value,
+                            value: value.into(),
                             id: self.event_id(),
                             evaluated_ms,
                         });
@@ -1693,6 +1755,8 @@ impl Hub {
 mod tests {
     use super::*;
 
+    mod frames;
+
     #[test]
     fn refresh_forward_uses_503_only_for_leader_routing() {
         let cases = [
@@ -1741,7 +1805,7 @@ mod tests {
     fn event_with(revision: u64, value: &str, id: u64) -> Arc<HubEvent> {
         Arc::new(HubEvent {
             revision,
-            value: value.as_bytes().to_vec(),
+            value: Bytes::copy_from_slice(value.as_bytes()),
             id,
             evaluated_ms: 0,
         })
@@ -1766,7 +1830,6 @@ mod tests {
                 args: Arc::new(Value::Null),
                 options: CallOptions::default(),
             },
-            principal: None,
             last: None,
             observed: None,
             subscribers,
@@ -1884,6 +1947,51 @@ mod tests {
                 (3, Delivery::Ended, 0),
             ]
         );
+    }
+
+    #[test]
+    fn only_a_live_delta_subscriber_holding_the_base_pins_it_for_the_round() {
+        let (snapshot, _rx) = subscriber(1, 2);
+        let mut entry = entry(vec![snapshot]);
+        entry.last = Some(event(1, "a"));
+        let key = QueryKey::new(b"db", "app", "me", &Value::Null, true, None).unwrap();
+        assert!(Round::new(Mode::Evaluate, &key, &entry).previous.is_none());
+        let (mut deltas, delta_rx) = subscriber(2, 2);
+        deltas.deltas = true;
+        entry.subscribers.push(deltas);
+        assert!(Round::new(Mode::Evaluate, &key, &entry).previous.is_some());
+        assert!(
+            Round::new(Mode::Reauthorize, &key, &entry)
+                .previous
+                .is_none()
+        );
+        entry.last = Some(event(2, "b"));
+        assert!(Round::new(Mode::Evaluate, &key, &entry).previous.is_none());
+        entry.last = Some(event(1, "a"));
+        drop(delta_rx);
+        assert!(Round::new(Mode::Evaluate, &key, &entry).previous.is_none());
+    }
+
+    #[test]
+    fn a_late_subscriber_waits_for_its_clock_decision_at_the_same_revision() {
+        let (only, mut rx) = subscriber(1, 5);
+        let mut entry = entry(vec![only]);
+        let next = Arc::new(HubEvent {
+            evaluated_ms: 10,
+            ..(*event(5, "b")).clone()
+        });
+        assert!(entry.publish(next.clone(), None, None));
+        assert!(rx.try_recv().is_err());
+        entry.subscribers[0].access.evaluated_ms = 10;
+        assert!(!entry.publish(next, None, None));
+        assert!(matches!(rx.try_recv(), Ok(HubMessage::Snapshot(_))));
+    }
+
+    #[test]
+    fn a_large_wire_base_can_outweigh_body_savings() {
+        assert!(patch_fits(99, 100, 1));
+        assert!(!patch_fits(99, 100, u64::MAX));
+        assert!(patch_fits(70, 100, u64::MAX));
     }
 
     #[test]

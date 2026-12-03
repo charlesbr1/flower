@@ -319,11 +319,15 @@ impl Served {
     }
 
     async fn watch(&self, bearer: Option<&str>) -> reqwest::Response {
+        self.watch_with(bearer, false).await
+    }
+
+    async fn watch_with(&self, bearer: Option<&str>, deltas: bool) -> reqwest::Response {
         let args: serde_json::Value = serde_json::from_slice(b"{}").unwrap();
         let mut request = self
             .http
             .post(format!("{}/v1/watch", self.base))
-            .json(&serde_json::json!({"db": "db", "module": "app", "name": "me", "args": args}));
+            .json(&serde_json::json!({"db": "db", "module": "app", "name": "me", "args": args, "deltas": deltas}));
         if let Some(bearer) = bearer {
             request = request.header("authorization", format!("Bearer {bearer}"));
         }
@@ -551,7 +555,7 @@ async fn subscribers_share_an_evaluation_but_not_access() {
         .grant("t2", "ada", "reader", now_ms() + HOUR_MS)
         .await;
     let mut first = served.watch(Some("t1")).await;
-    let mut second = served.watch(Some("t2")).await;
+    let mut second = served.watch_with(Some("t2"), true).await;
     assert!(read_dispatch(&mut first).await.contains("snapshot"));
     assert!(read_dispatch(&mut second).await.contains("snapshot"));
     assert_eq!(served.hub.keys().await, 1);

@@ -214,6 +214,18 @@ pub fn watch_rows(ctx: &mut QueryCtx<'_, '_>, parcel: String) -> Result<Vec<Watc
         .collect())
 }
 
+/// Sparse numeric edits whose exact binary64 values are visible to a snapshot reader.
+#[query(http, access = dispatch)]
+pub fn watch_numbers(ctx: &mut QueryCtx<'_, '_>, parcel: String) -> Result<Vec<f64>> {
+    let changed = Assignments::get(ctx, &parcel)?.is_some();
+    let mut values = alloc::vec![0.0; 128];
+    if changed {
+        values[0] = -0.0;
+        values[1] = 1.9999999999999998;
+    }
+    Ok(values)
+}
+
 static AUTH: Authorization = Authorization {
     authenticate: Authentication::Callback(authenticate),
     default: Access::Authenticated,
@@ -238,6 +250,7 @@ static APP: App = App::new(&[
     &DRIVER_COUNT,
     &MY_ROUTE,
     &WATCH_ROWS,
+    &WATCH_NUMBERS,
 ]);
 
 export!(APP);

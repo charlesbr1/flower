@@ -41,8 +41,13 @@ else
   cp "$archive" "$temp/sdk.tgz"
   archive="$temp/sdk.tgz"
 fi
-node -e 'const fs = require("node:fs"), { createHash } = require("node:crypto");
-  console.log("Installed SDK archive SHA-256", createHash("sha256").update(fs.readFileSync(process.argv[1])).digest("hex"))' "$archive"
+digest_file() {
+  node -e 'const fs = require("node:fs"), { hash } = require("node:crypto");
+    console.log(hash("sha256", fs.readFileSync(process.argv[1])))' "$1"
+}
+export FLOWER_TEST_ARCHIVE_SHA
+FLOWER_TEST_ARCHIVE_SHA=$(digest_file "$archive")
+echo "Installed SDK archive SHA-256 $FLOWER_TEST_ARCHIVE_SHA"
 (
   cd "$temp/consumer"
   printf '%s\n' '{"type":"module","private":true}' > package.json
@@ -69,6 +74,11 @@ fi
 if [[ "$test_suite" != "--sql" ]]; then
   "$cli" build --locked --package sdk-test-routes --out-dir "$temp"
   check_contract sdk-test-routes routes
+  if [[ -n "${FLOWER_BENCH_FILE:-}" ]]; then
+    export FLOWER_TEST_GUEST_SHA FLOWER_TEST_CLI_SHA
+    FLOWER_TEST_GUEST_SHA=$(digest_file "$temp/sdk-test-routes.wasm")
+    FLOWER_TEST_CLI_SHA=$(digest_file "$cli")
+  fi
 fi
 
 # The operator credential stays in server-side processes, outside the browser.

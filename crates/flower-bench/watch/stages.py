@@ -1,8 +1,9 @@
 """Measure thread CPU and wall time inside the live release server's watch refresh.
 
 The source is HEAD of the specified checkout. The current harness deploys the
-same guest for all runs. Pass --archive for the historical SDK. With it omitted,
-the current SDK negotiates deltas with the specified server. Use the browser
+same guest for all runs. Select the historical SDK with --archive and --legacy-sdk.
+A --legacy-offer pass measures the old sender's active delta path on this numeric-
+safe fixture. The shipping browser never substitutes that offer. Use the browser
 test prerequisites and a Unix CLOCK_THREAD_CPUTIME_ID. Only the disposable
 source copy and its executable contain the timing probes.
 """
@@ -21,6 +22,9 @@ repo = Path(__file__).resolve().parents[3]
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("checkout", type=Path)
 parser.add_argument("--archive", type=Path)
+parser.add_argument("--legacy-sdk", action="store_true", help="expect the pinned snapshot-only SDK")
+parser.add_argument("--legacy-server", action="store_true", help="server predates exact_deltas")
+parser.add_argument("--legacy-offer", action="store_true", help="send the deployed legacy deltas offer in this sender study")
 parser.add_argument("--output", type=Path, required=True)
 args = parser.parse_args()
 
@@ -85,6 +89,8 @@ with tempfile.TemporaryDirectory(prefix="flower-watch-stage-") as tmp:
     browser_results = temp / "browser.json"
     env.update(FLOWER_STAGE_TRACE=str(trace), FLOWER_TEST_CLI=str(cli),
                FLOWER_BENCH_OUTPUT=str(browser_results), FLOWER_BENCH_FILE="integration/live-delta-benchmark.mjs")
+    env.update(FLOWER_BENCH_TRIALS="1", FLOWER_TEST_LEGACY_SDK=str(int(args.legacy_sdk)),
+               FLOWER_TEST_LEGACY_SERVER=str(int(args.legacy_server)), FLOWER_BENCH_LEGACY_DELTAS=str(int(args.legacy_offer)))
     env.pop("FLOWER_TEST_ARCHIVE", None)
     if args.archive:
         env["FLOWER_TEST_ARCHIVE"] = str(args.archive.resolve())
@@ -96,15 +102,18 @@ with tempfile.TemporaryDirectory(prefix="flower-watch-stage-") as tmp:
     # The browser runs each group serially with one fresh parcel. Mixed fan-out
     # has two browser result records and one shared server evaluation per write.
     browser = json.loads(browser_results.read_text())
-    labels = dict.fromkeys((r["scenario"], r["mode"]) for r in browser["results"])
+    counts = {}
+    for row in browser["results"]:
+        label = (row["scenario"], row["mode"])
+        counts[label] = counts.get(label, 0) + int(row["deltaEnabled"])
     warmups = browser["warmups"]
     rows = []
-    for (scenario, mode), samples in zip(labels, groups.values(), strict=True):
+    for (scenario, mode), samples in zip(counts, groups.values(), strict=True):
         assert len(samples) == warmups + browser["iterations"], f"Unexpected rounds for {scenario}/{mode}"
         timings = [statistics.median(column) / 1000 for column in zip(*samples[warmups:], strict=True)]
-        rows.append([scenario, mode, *[round(t, 2) for t in timings]])
+        rows.append([scenario, mode, counts[(scenario, mode)], *[round(t, 2) for t in timings]])
     with args.output.open("w") as out:
         writer = csv.writer(out, lineterminator="\n")
-        writer.writerow(["scenario", "mode", "query_cpu_us", "render_cpu_us", "diff_cpu_us",
+        writer.writerow(["scenario", "mode", "delta_subscribers", "query_cpu_us", "render_cpu_us", "diff_cpu_us",
                          "query_wall_us", "render_wall_us", "diff_wall_us"])
         writer.writerows(rows)

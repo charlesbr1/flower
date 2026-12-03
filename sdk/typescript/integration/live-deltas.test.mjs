@@ -5,6 +5,12 @@ import { harness } from "./harness.mjs";
 import { watchWire } from "./live-delta-wire.mjs";
 import { launchPlaywright, portableTargets } from "./matrix-playwright.mjs";
 
+// The archive and node are chosen independently by the integration runner.
+const legacySdk = process.env.FLOWER_TEST_LEGACY_SDK === "1";
+const legacyNode = process.env.FLOWER_TEST_LEGACY_SERVER === "1";
+const optedInOffer = legacySdk ? { deltas: false } : { exact_deltas: true };
+const sparseFrame = legacySdk || legacyNode ? "snapshot" : "patch";
+
 async function fixture(t, target) {
   const wire = watchWire();
   const proxy = await harness(t, { "": process.env.FLOWER_ENDPOINT }, undefined, wire.observe);
@@ -33,7 +39,7 @@ async function fixture(t, target) {
 
 for (const target of portableTargets()) {
   test(
-    `installed SDK reconstructs real SSE patches and starts fresh after disconnect on ${target}`,
+    `installed SDK receives complete authorized results and starts fresh after disconnect on ${target}`,
     {
       timeout: 60_000,
     },
@@ -90,7 +96,7 @@ for (const target of portableTargets()) {
       await verify(3, false);
       assert.deepEqual(
         wire.streams[0].frames.map((f) => f.kind),
-        ["snapshot", "patch", "snapshot"],
+        ["snapshot", sparseFrame, "snapshot"],
       );
       assert.deepEqual(
         await page.evaluate(() => [
@@ -101,6 +107,7 @@ for (const target of portableTargets()) {
         ["application edit", false, false],
       );
 
+      assert.deepEqual(wire.streams[0].offer, optedInOffer);
       proxy.disconnect();
       await page.waitForFunction(() => window.errors.some((e) => e.reconnecting));
       await mutate("assign", { parcel, driver: "original" });
@@ -110,9 +117,10 @@ for (const target of portableTargets()) {
       await verify(5, false);
       assert.deepEqual(
         wire.streams[1].frames.map((f) => f.kind),
-        ["snapshot", "patch"],
+        ["snapshot", sparseFrame],
       );
 
+      assert.deepEqual(wire.streams[1].offer, optedInOffer);
       await mutate("grant", { digest, driver: null });
       await page.waitForFunction(() => window.errors.some((e) => !e.reconnecting));
       const refusal = await page.evaluate(() => window.errors.at(-1));
@@ -125,7 +133,90 @@ for (const target of portableTargets()) {
   );
 
   test(
-    `watchOffline persists the complete confirmed patch result across a page reload on ${target}`,
+    `opt-in and snapshot-only subscribers agree on binary64 values on ${target}`,
+    { timeout: 60_000 },
+    async (t) => {
+      const { wire, page, operator, token, parcel } = await fixture(t, target);
+      await page.evaluate(
+        async ({ parcel, token }) => {
+          const { createClient } = await import("/sdk/index.js");
+          const app = createClient({
+            endpoint: location.origin,
+            db: "sdk",
+            module: "routes",
+            credentials: () => token,
+          });
+          window.numericFrames = [[], []];
+          // Open in order so the proxy can associate the exact negotiation with each observer.
+          for (const [i, deltas] of [false, true].entries()) {
+            const first = Promise.withResolvers();
+            app.watch(
+              "watch_numbers",
+              { parcel },
+              {
+                deltas,
+                onSnapshot: (s) => {
+                  window.numericFrames[i].push(s);
+                  first.resolve();
+                },
+                onError: (e) => first.reject(new Error(e.message)),
+              },
+            );
+            await first.promise;
+          }
+        },
+        { token, parcel },
+      );
+      const reply = await operator.mutate("assign", { parcel, driver: "changed" });
+      assert.ok(reply.ok, reply.error?.message);
+      await page.waitForFunction(() => window.numericFrames.every((frames) => frames.length >= 2));
+      const comparison = await page.evaluate(() => {
+        const [oracle, optedIn] = window.numericFrames;
+        const equal =
+          oracle.length === optedIn.length &&
+          oracle.every((s, i) => {
+            const other = optedIn[i];
+            return (
+              s.value.length === other.value.length &&
+              s.value.every((v, j) => Object.is(v, other.value[j])) &&
+              s.revision === other.revision &&
+              s.reset === other.reset
+            );
+          });
+        return {
+          equal,
+          initialZero: Object.is(oracle[0].value[0], 0),
+          changedZero: Object.is(oracle[1].value[0], -0),
+          near: oracle[1].value[1],
+          revision: oracle[1].revision,
+          reset: oracle[1].reset,
+        };
+      });
+      const { revision, ...semantics } = comparison;
+      assert.ok(revision >= reply.revision);
+      assert.deepEqual(semantics, {
+        equal: true,
+        initialZero: true,
+        changedZero: true,
+        near: 1.9999999999999998,
+        reset: false,
+      });
+      assert.deepEqual(
+        wire.streams.map((s) => s.offer),
+        [{ deltas: false }, optedInOffer],
+      );
+      assert.deepEqual(
+        wire.streams.map((s) => s.frames.map((f) => f.kind)),
+        [
+          ["snapshot", "snapshot"],
+          ["snapshot", sparseFrame],
+        ],
+      );
+    },
+  );
+
+  test(
+    `watchOffline persists a complete confirmed view across a page reload on ${target}`,
     {
       timeout: 60_000,
     },
@@ -176,7 +267,7 @@ for (const target of portableTargets()) {
       const confirmed = await waitFor("confirmed", true);
       assert.deepEqual(
         wire.streams[0].frames.map((f) => f.kind),
-        ["snapshot", "patch"],
+        ["snapshot", sparseFrame],
       );
 
       proxy.offline(true);

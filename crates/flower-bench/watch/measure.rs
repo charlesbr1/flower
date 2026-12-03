@@ -53,6 +53,7 @@ fn cpu_ns() -> u64 {
 fn measure<T>(case: &str, stage: &str, mut operation: impl FnMut() -> T) {
     #[cfg(feature = "count-allocations")]
     {
+        drop(black_box(operation())); // Exclude one-time initialization from steady-state counts.
         let (calls, bytes, peak, retained) = allocations::measure(&mut operation);
         println!("{case},{stage},{calls},{bytes},{peak},{retained}");
     }
@@ -138,10 +139,8 @@ fn main() {
                 #[cfg(feature = "candidate")]
                 println!(
                     "{case},candidate_frame,bytes,{}",
-                    bytes(candidate::diff_rendered(
-                        before.as_bytes(),
-                        after.as_bytes()
-                    ))
+                    bytes(candidate::diff_rendered(before.as_bytes(), after.as_bytes()))
+                        .min(snapshot.len()) // Same full-frame comparison for this null-history subscriber.
                 );
             }
         }

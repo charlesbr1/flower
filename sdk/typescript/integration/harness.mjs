@@ -171,6 +171,24 @@ export async function harness(
         return;
       }
     }
+    // Observed watch requests are tiny fixtures. Retain only negotiation fields
+    // for assertions; the frozen request body itself stays in this forwarding call.
+    let watchBody;
+    let offer;
+    if (observeWatch && watch) {
+      try {
+        watchBody = await text(req);
+        const body = JSON.parse(watchBody);
+        offer = Object.fromEntries(
+          ["deltas", "exact_deltas"]
+            .filter((key) => Object.hasOwn(body, key))
+            .map((key) => [key, body[key]]),
+        );
+      } catch {
+        res.destroy();
+        return;
+      }
+    }
     // The API can go offline before Flower has sent any response headers.
     calls.add(res);
     const upstream = request(
@@ -180,7 +198,7 @@ export async function harness(
         res.writeHead(reply.statusCode, reply.headers);
         if (watch && reply.statusCode === 200) {
           streams.add(res);
-          observeWatch?.(req.url, reply);
+          observeWatch?.(req.url, reply, offer);
         }
         reply.on("error", () => res.destroy());
         reply.pipe(res);
@@ -192,7 +210,8 @@ export async function harness(
       streams.delete(res);
       upstream.destroy();
     });
-    req.pipe(upstream);
+    if (watchBody === undefined) req.pipe(upstream);
+    else upstream.end(watchBody);
   });
   const closed = once(server, "close");
   t.after(() => {

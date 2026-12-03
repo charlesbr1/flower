@@ -8,6 +8,11 @@ import { watchWire } from "./live-delta-wire.mjs";
 
 const iterations = 20;
 const warmups = 4;
+const trials = Number(process.env.FLOWER_BENCH_TRIALS ?? 3);
+assert.ok(Number.isInteger(trials) && trials > 0);
+const legacyWire = process.env.FLOWER_BENCH_LEGACY_DELTAS === "1";
+const legacySdk = process.env.FLOWER_TEST_LEGACY_SDK === "1";
+const legacyServer = process.env.FLOWER_TEST_LEGACY_SERVER === "1";
 const modes = { snapshots: [false], delta: [true], mixed: [false, true] };
 
 function quantile(values, q) {
@@ -25,7 +30,7 @@ async function evaluations() {
 
 // Browser realm. The transparent stream forwards the original Uint8Array
 // chunks. Timing in onSnapshot precedes assertions and application work.
-async function connect({ parcel, token, options }) {
+async function connect({ parcel, token, options, legacyWire }) {
   const { createClient } = await import("/sdk/index.js");
   const base = { db: "sdk", module: "routes", credentials: () => token };
   const writer = createClient({ ...base, endpoint: location.origin });
@@ -49,6 +54,16 @@ async function connect({ parcel, token, options }) {
       ...base,
       endpoint: `${location.origin}/slot${i}`,
       async fetch(url, init) {
+        // Sender-only comparison for this fixture with numeric IDs and text/boolean edits.
+        // Deployed legacy clients send this offer. Browser application
+        // measurements always preserve the installed SDK's own negotiation.
+        if (legacyWire && deltas) {
+          const body = JSON.parse(init.body);
+          if (body.exact_deltas !== true) throw new Error("Missing browser delta offer");
+          delete body.exact_deltas;
+          body.deltas = true;
+          init = { ...init, body: JSON.stringify(body) };
+        }
         const response = await fetch(url, init);
         if (!response.ok) return response;
         return new Response(
@@ -73,7 +88,7 @@ async function connect({ parcel, token, options }) {
         {
           deltas,
           onSnapshot(snapshot) {
-            slot.next.resolve({ callback: performance.now(), rows: snapshot.value.length });
+            slot.next.resolve({ callback: performance.now(), value: snapshot.value });
           },
           onError(error) {
             slot.next.reject(new Error(error.message));
@@ -82,7 +97,7 @@ async function connect({ parcel, token, options }) {
       ),
     );
     const first = await slot.next.promise;
-    if (first.rows !== 1024) throw new Error("Missing initial rows");
+    if (first.value.length !== 1024) throw new Error("Missing initial rows");
   }
   window.step = async (driver) => {
     for (const slot of slots) {
@@ -95,8 +110,16 @@ async function connect({ parcel, token, options }) {
       Promise.all(slots.map((s) => s.next.promise)),
       assign(driver),
     ]);
-    return replies.map(({ callback, rows }, i) => {
-      if (rows !== 1024) throw new Error("Missing updated rows");
+    return replies.map(({ callback, value }, i) => {
+      // Check the completed result after timestamping entry to the callback.
+      if (value.length !== 1024) throw new Error("Missing updated rows");
+      for (const index of [0, 512, 1023]) {
+        const expectedId = driver === "reorder" ? 1023 - index : index;
+        const delivered = driver === "dense" || (driver === "sparse" && index === 512);
+        if (value[index].id !== expectedId || value[index].delivered !== delivered) {
+          throw new Error("Unexpected row in the updated result");
+        }
+      }
       return {
         callback: callback - start,
         firstToLastChunk: slots[i].last - slots[i].first,
@@ -201,8 +224,11 @@ test(
     const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN });
     t.after(() => browser.close());
     const results = [];
-    for (const scenario of ["sparse", "reorder", "dense"]) {
-      for (const [mode, options] of Object.entries(modes)) {
+    const cases = ["sparse", "reorder", "dense"].flatMap((scenario) =>
+      Object.entries(modes).map(([mode, options]) => ({ scenario, mode, options })),
+    );
+    for (let trial = 1; trial <= trials; trial++) {
+      for (const { scenario, mode, options } of trial % 2 ? cases : cases.toReversed()) {
         const page = await browser.newPage();
         await page.goto(proxy.url);
         const cdp = await page.context().newCDPSession(page);
@@ -212,6 +238,7 @@ test(
           parcel: randomUUID(),
           token: JSON.parse(process.env.FLOWER_ROUTE_TOKENS).dispatcher,
           options,
+          legacyWire,
         });
         const streams = wire.streams.slice(firstStream);
         assert.equal(streams.length, options.length);
@@ -233,6 +260,7 @@ test(
           }
         }
         const reevaluations = (await evaluations()) - startEvaluations;
+        assert.equal(reevaluations, iterations, "The hub should evaluate once per changed result");
         await cdp.send("HeapProfiler.collectGarbage");
         const steadyUsed = (await cdp.send("Runtime.getHeapUsage")).usedSize;
         await page.evaluate(() => window.cancelLive());
@@ -245,12 +273,26 @@ test(
               frames.filter((frame) => frame.kind === kind).length,
             ]),
           );
+          const requested = options[i];
+          const offer =
+            requested && !legacySdk
+              ? legacyWire
+                ? { deltas: true }
+                : { exact_deltas: true }
+              : { deltas: false };
+          assert.deepEqual(stream.offer, offer);
+          const active = requested && !legacySdk && (!legacyServer || legacyWire);
+          assert.equal(kinds.patch, active && scenario === "sparse" ? iterations : 0);
+          assert.equal(kinds.snapshot + kinds.patch, iterations);
           const samples = events.map((e) => e[i]);
           const cost = await replayCost(page, cdp, stream.frames, options[i]);
           const row = {
+            trial,
             scenario,
             mode,
-            deltas: options[i],
+            offer: stream.offer,
+            deltaEnabled: active,
+            deltas: requested,
             reevaluations,
             ...kinds,
             meanSseBytes: frames.reduce((sum, f) => sum + f.bytes, 0) / iterations,
@@ -288,6 +330,10 @@ test(
         `${JSON.stringify(
           {
             browser: browser.version(),
+            archiveSha256: process.env.FLOWER_TEST_ARCHIVE_SHA,
+            serverBinarySha256: process.env.FLOWER_TEST_CLI_SHA,
+            guestWasmSha256: process.env.FLOWER_TEST_GUEST_SHA,
+            trials,
             iterations,
             warmups,
             rows: 1024,

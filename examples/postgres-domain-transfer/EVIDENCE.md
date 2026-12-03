@@ -2,7 +2,7 @@
 
 The final optimized build’s December 3, 2026 rehearsal fenced delivery at `0/D568F10` and reconciled eight outstanding receipts. The standalone reader rebuilt 517 plans and 413 receipts. A separate SQL cross-check reproduced both digests across all 930 records. The old writer and late worker were fenced, and a PostgreSQL client accepted version 4 after Flower stopped. Reconciliation took 82.9 ms and command probes bounded interruption at 136.1–187.7 ms. [Optimized rehearsal report](evidence/pg17-optimized.json) · [Latency comparison](LATENCY.md)
 
-The final build copied 512 plans in 16 batches over 171.4 ms (2,987/s). The reader-outage backlog began 74,688 WAL bytes behind, with 419,384 bytes retained. It recovered 128 changes in 94.0 ms (1,362/s). The largest copy batch carried 9,046 bytes. The connector reached 46,039,040 bytes of peak RSS and the Flower process reached 154,058,752 sampled bytes. At exit the export occupied 81,439 bytes and PostgreSQL staging occupied 409,600 bytes. [Measurements and environment](evidence/pg17-optimized.json)
+The final build copied 512 plans in 16 batches over 171.4 ms (2,987/s). The reader-outage backlog began 74,688 WAL bytes behind, with 419,384 bytes retained. It recovered 128 changes in 94.0 ms (1,362/s). The largest copy batch carried 9,046 bytes. The connector reached 46,039,040 bytes of peak RSS and the Flower process reached 154,058,752 sampled bytes. At exit the export occupied 81,439 bytes and PostgreSQL staging occupied 417,792 bytes. [Measurements and environment](evidence/pg17-optimized.json)
 
 ## Original release rehearsal
 
@@ -33,6 +33,7 @@ The plan hash at the fence was `5e87e0e2041bb014984903e4ab0b89dfb810c9b63dab7c08
 
 ## Additional regressions
 
+* A gateway returned a transient HTTP error with a stale-lease message after a settlement. The continuous worker waited for the outstanding lease and resumed polling. A missing batch route switched it to individual settlement on the next poll.
 * The independent reader rejected a validly checksummed file claiming the current boundary with contradictory rows and receipts. Reordering the same records succeeded. On a case-insensitive filesystem, two writers using different spellings of a single filename also contended for the same export.
 * PostgreSQL application triggers changed, renamed and recycled plan keys and seeded a plan after TRUNCATE. Both the live plan and its exit projection agreed. A replica-session table rewrite and a metadata-only default replacement after handback also updated the independent projection. The planner can switch to the exit table entirely through PostgreSQL. Repeating setup after that switch refused to restore the stale source writer and preserved new plans written directly to the exit table.
 * A recipient released a real claim with a delay. An empty poll during the delay kept the drain open until the queue had zero pending and claimed items, without dead letters. The release rehearsal repeats this check before the outage measurements.
@@ -104,7 +105,7 @@ WHEN NOT MATCHED BY SOURCE THEN DELETE;
 
 ## Repository checks
 
-The original release passed 32 Python regressions with resource warnings enabled. The optimized connector passed 42. Workspace Rust formatting, Clippy, release selection, six release-script tests and dry runs of all 14 production packages passed. The guest is a non-publishable example. The dedicated GitHub workflow builds the checksummed PostgreSQL 17.12 release, runs the process rehearsal and regression suite, and preserves their evidence.
+The original release passed 32 Python regressions with resource warnings enabled. The optimized connector passed 44. Workspace Rust formatting, Clippy, release selection, six release-script tests and dry runs of all 14 production packages passed. The guest is a non-publishable example. The dedicated GitHub workflow builds the checksummed PostgreSQL 17.12 release, runs the process rehearsal and regression suite, and preserves their evidence.
 
 ```sh
 export RUSTUP_TOOLCHAIN=1.99.1 CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0

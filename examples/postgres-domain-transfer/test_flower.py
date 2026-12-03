@@ -3,8 +3,9 @@
 import json
 import os
 import unittest
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext, redirect_stderr
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from io import StringIO
 from threading import Thread
 from unittest.mock import patch
 
@@ -114,6 +115,46 @@ class Transport(unittest.TestCase):
                 self.assertEqual(len(calls), 1)
                 self.assertEqual(failed.exception.business_refusal, reply is not None and reply[0] == 200)
 
+    def test_ambiguous_settlement_reconnects_and_polls_after_the_lease(self):
+        from outbound import run_worker
+
+        token_error = b'{"ok":false,"code":"INVALID_VALUE","message":"claim token mismatch"}'
+        empty = (200, {}, b'{"ok":true,"items":[],"batch_complete":true}')
+        denied = (403, {}, b'{"ok":false,"code":"forbidden","message":"test finished"}')
+        for size, response, capable in (
+                (2, (503, {}, token_error), True),
+                (1, (503, {}, token_error), True),
+                (2, (404, {}, b'{"ok":false,"code":"not_found"}'), False),
+                (2, (200, {}, b'{"ok":true}'), True)):
+            items = [{"id": str(i), "token": f"token-{i}"} for i in range(size)]
+            poll = (200, {}, json.dumps({"ok": True, "items": items, "batch_complete": True}).encode())
+            with (self.subTest(size=size, response=response),
+                  responses(poll, response, empty, denied) as (client, calls),
+                  patch("outbound.logical.session", return_value=nullcontext(None)),
+                  patch("outbound.commit_claims", return_value=[(item, "applied") for item in items]),
+                  patch("outbound.time.sleep") as sleep, redirect_stderr(StringIO()) as log):
+                with self.assertRaisesRegex(FlowerError, "test finished"):
+                    run_worker("", client, once=False, lease_ms=2000, coalesce_ms=0)
+                settlement = "complete-batch" if size > 1 else "complete"
+                self.assertEqual([path.rsplit("/", 1)[-1] for path, _ in calls],
+                                 ["poll", settlement, "poll", "poll"])
+                self.assertEqual([call.args[0] for call in sleep.call_args_list], [2, .25])
+                self.assertIn("reconnecting in 2s", log.getvalue())
+                if response[0] == 503:
+                    self.assertIn("HTTP 503 (INVALID_VALUE)", log.getvalue())
+                self.assertEqual(client.batch_complete, capable)
+
+    def test_missing_database_group_does_not_disable_batch_support(self):
+        advertised = (200, {}, b'{"ok":true,"items":[],"batch_complete":true}')
+        missing_group = (404, {}, b'{"ok":false,"code":"unknown_group","message":"partition names no listed group"}')
+        with responses(advertised, missing_group) as (client, calls):
+            client.poll("jobs", "recipient", 2, 30000)
+            with self.assertRaises(FlowerError) as failed:
+                client.complete_batch("jobs", [{"id": "job", "token": "token"}])
+            self.assertEqual((failed.exception.code, failed.exception.http_status), ("unknown_group", 404))
+            self.assertTrue(client.batch_complete)
+            self.assertEqual(len(calls), 2)
+
     def test_gateway_outage_is_retryable_without_repeating_a_poll(self):
         for status, body, code in ((503, b"<p>Upstream offline</p>", "unavailable"),
                                    (502, b'{"detail":"upstream offline"}', "unavailable"),
@@ -124,11 +165,12 @@ class Transport(unittest.TestCase):
                 self.assertEqual((failed.exception.code, failed.exception.retry_after_ms), (code, 3000))
                 self.assertEqual(len(calls), 1)
 
-        # A structured Flower business refusal takes precedence over a proxy status.
+        # Retain the application diagnostic alongside the ambiguous HTTP status.
         body = b'{"ok":false,"code":"FENCED","message":"handoff","retry_after_ms":9}'
         with (patch("flower.time.time", return_value=0),
               responses((503, {"Retry-After": "Thu, 01 Jan 1970 00:00:02 GMT"}, body)) as (client, calls)):
             with self.assertRaises(FlowerError) as failed:
                 client.poll("delivery_events", "recipient", 2, 30000)
-            self.assertEqual((failed.exception.code, failed.exception.retry_after_ms), ("FENCED", 2000))
+            self.assertEqual((failed.exception.code, failed.exception.http_status, failed.exception.retry_after_ms),
+                             ("FENCED", 503, 2000))
             self.assertEqual(len(calls), 1)

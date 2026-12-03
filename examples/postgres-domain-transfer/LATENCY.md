@@ -17,6 +17,19 @@ The final M4 series replayed the old release, the optimized build with its defau
 
 The local volume’s 4 KiB flush p95 ranged from 4.15 to 13.97 ms across the nine blocks. Even with the connector off, closed-loop p95 was 17.04 ms on the old binary and 12.41 ms on the optimized default. Under offered load, one default block fell behind its 75/s schedule and reached 2.79 s at p95 measured from scheduled arrival. These M4 numbers include substantial variation in storage service time and do not establish a 7 ms tail on this machine. The same-binary crossover below isolates the writer setting over four blocks per arm.
 
+## Hosted release build under concurrent load
+
+The three-arm experiment also ran on one Ubuntu 24.04.5 VM with four AMD EPYC 9V74 vCPUs. Each saturated cell pools all 1,000 active writes from two blocks. At 75/s each cell has 500 writes. Flower requested durable flushes throughout. Both versions already met the 7 ms foreground p95 on this virtual ext4 volume. [Raw per-request samples, driver and binary fingerprints](https://github.com/charlesbr1/flower/actions/runs/47173759880/artifacts/15760807094)
+
+| Active connector load | Release and successor wait | Foreground p95 / p99 | Writes/s | PostgreSQL visible by ACK, p95 |
+|---|---|---:|---:|---:|
+| Closed loop | Original | 3.88 / 6.32 ms | 356.2 | 187.90 ms |
+| Closed loop | Optimized, 0 µs (default) | 3.05 / 4.03 ms | 487.3 | 34.66 ms |
+| Closed loop | Optimized, 500 µs | 3.91 / 5.40 ms | 456.4 | 37.20 ms |
+| 75 writes/s | Original | 3.21 / 3.78 ms | 75.1 | 9.42 ms |
+| 75 writes/s | Optimized, 0 µs (default) | 2.81 / 3.22 ms | 75.1 | 27.91 ms |
+| 75 writes/s | Optimized, 500 µs | 4.21 / 4.79 ms | 75.1 | 31.87 ms |
+
 ## Where the time went
 
 The historical rehearsal measured wall time. A separate five-mode run on that release captured Flower’s existing `Server-Timing` header for every write. With both connector directions running, 422 of 440 replies took at least 7 ms. In **all 422**, the Raft commit occupied more than three quarters of that individual request. Among those slow requests the median was 8.08 ms end to end, including 7.6 ms in commit. The Wasm evaluation took 0.2 ms at the median and the client-side remainder took 0.22 ms. The append timer starts when the entry is submitted to Raft and ends when its log is durable. Commit also covers quorum and application. The stages overlap. [Server timing definitions](../../crates/flower-server/src/telemetry.rs) · [Five-mode results](evidence/latency-comparison.json)

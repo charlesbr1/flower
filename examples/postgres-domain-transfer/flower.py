@@ -13,11 +13,12 @@ from urllib.parse import urlsplit
 
 
 class FlowerError(RuntimeError):
-    def __init__(self, code, message, retry_after_ms=0, *, business_refusal=False):
+    def __init__(self, code, message, retry_after_ms=0, *, http_status=None, business_refusal=False):
         super().__init__(f"{code}: {message}")
         self.code = code
         self.message = message
         self.retry_after_ms = retry_after_ms
+        self.http_status = http_status
         self.business_refusal = business_refusal
 
 
@@ -94,17 +95,20 @@ class Flower:
         # can confirm success. A claim with an unknown outcome is not replayed.
         success = 200 <= reply.status < 300
         if not isinstance(result, dict):
-            if success:
-                raise FlowerError("invalid_response", f"HTTP {reply.status} at {path} without a JSON object")
             result = {}
+        if success and type(result.get("ok")) is not bool:
+            raise FlowerError("invalid_response", f"Missing Flower outcome at {path}", http_status=reply.status)
         if not success or result.get("ok") is not True:
             fallback = {429: "overloaded", 502: "unavailable", 503: "unavailable", 504: "unavailable"}
             code = result.get("code") if result.get("ok") is False else None
+            if not isinstance(code, str):
+                code = None
             delay = result.get("retry_after_ms")
             delay = delay if type(delay) is int and delay > 0 else 0
             raise FlowerError(code or fallback.get(reply.status, f"HTTP_{reply.status}"),
                               result.get("message") or f"HTTP {reply.status} at {path}",
                               max(delay, retry_hint_ms(reply.getheader("Retry-After"))),
+                              http_status=reply.status,
                               business_refusal=reply.status == 200 and result.get("ok") is False)
         return result
 
@@ -139,8 +143,11 @@ class Flower:
         return self._claims(response)
 
     def _claims(self, response):
+        items = response.get("items")
+        if not isinstance(items, list):
+            raise FlowerError("invalid_response", "Queue response has no list of claimed items")
         self.local.batch_complete = response.get("batch_complete") is True
-        return response["items"]
+        return items
 
     @property
     def batch_complete(self):
@@ -161,12 +168,16 @@ class Flower:
         try:
             response = self._post("/v1/queue/complete-batch", body)
         except FlowerError as error:
-            if error.code == "HTTP_404":
+            # Native routers return an empty 404 for an unmatched path and an
+            # explicit unknown_group for an unroutable database. Gateways may
+            # add a generic not-found code to their missing-route response.
+            if error.http_status == 404 and error.code.lower() in ("http_404", "not_found", "route_not_found"):
                 # An older forwarding member can pass on a leader's capability
                 # but lack its route. Future polls use singles, even on reconnect.
                 # This batch has an unknown outcome and must await redelivery.
                 self.local.batch_route_missing = True
-                raise FlowerError("unavailable", "Queue batch endpoint disappeared after poll") from error
+                raise FlowerError("unavailable", "Queue batch endpoint disappeared after poll",
+                                  error.retry_after_ms, http_status=404) from error
             raise
         return self._claims(response)
 

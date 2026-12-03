@@ -196,7 +196,7 @@ def commit_claims(dsn, items, connection):
 
 
 def lost_claim(error):
-    return error.code == "INVALID_VALUE" and error.message in (
+    return error.business_refusal and error.code == "INVALID_VALUE" and error.message in (
         "claim token mismatch", "unknown queue item", "claim lapsed on its last attempt")
 
 
@@ -219,7 +219,7 @@ def worker_once(dsn, flower, owner=None, lease_ms=30000, connection=None, *, cha
                 items = flower.complete_batch(QUEUE, reports, next_claim=next_claim)
                 continue
             except FlowerError as error:
-                if not (error.business_refusal and lost_claim(error)):
+                if not lost_claim(error):
                     raise
                 # This business refusal guarantees no lease was settled or
                 # acquired. Settle the still-valid leases individually.
@@ -246,7 +246,10 @@ def worker_once(dsn, flower, owner=None, lease_ms=30000, connection=None, *, cha
 
 def transient_connection(error):
     if isinstance(error, FlowerError):
-        return error.code in ("transport", "forward", "unavailable", "overloaded")
+        # A proxy can preserve an upstream error body on an ambiguous HTTP
+        # response. Retry by polling after the lease even if its code looks final.
+        return (error.http_status in (429, 502, 503, 504) or
+                error.code in ("transport", "invalid_response", "forward", "unavailable", "overloaded"))
     if error.pgcode:
         return error.pgcode.startswith("08") or error.pgcode in ("57P01", "57P02", "57P03", "53300", "40001", "40P01")
     # libpq can report startup failures before SQLSTATE is available.
@@ -299,7 +302,10 @@ def run_worker(dsn, flower, *, once, lease_ms, coalesce_ms=DEFAULT_COALESCE_MS):
                 delay = max(delay, lease_ms / 1000)
             failures += 1
             flower.close()
-            print(f"Worker connection interrupted; reconnecting in {delay:g}s "
+            reason = type(error).__name__
+            if isinstance(error, FlowerError):
+                reason = f"HTTP {error.http_status} ({error.code})" if error.http_status else error.code
+            print(f"Worker reconnecting in {delay:g}s after {reason} "
                   f"(retry {failures} of 5)", file=sys.stderr, flush=True)
             time.sleep(delay)
 

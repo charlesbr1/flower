@@ -472,7 +472,7 @@ class Recipient(unittest.TestCase):
 
             def complete(self, queue, job, token, *, next_claim=None):
                 if job == "1":
-                    raise FlowerError("INVALID_VALUE", self.message)
+                    raise FlowerError("INVALID_VALUE", self.message, business_refusal=True)
                 self.settled.append(job)
                 return []
 

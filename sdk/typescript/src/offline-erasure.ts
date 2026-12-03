@@ -1,5 +1,3 @@
-import { isLegacyNumericView, isLegacyOriginScope } from "./offline-key.js";
-
 /** Durable fallback for a failed IndexedDB erase. Entries contain only local
  * view addresses and generation stamps; snapshot data stays in IndexedDB. */
 export interface EraseTarget {
@@ -16,8 +14,8 @@ interface Intent extends EraseTarget {
   id: string;
 }
 
-export const seenErasureKey = "flower.offline-seen-erasure.v1";
-export const erasureJournalKey = "flower.offline-pending-erasures.v1";
+export const seenErasureKey = "flower.offline-seen-erasure.v2";
+export const erasureJournalKey = "flower.offline-pending-erasures.v2";
 const LIMIT = 64;
 
 const fenceFormat = /^([0-9]+(?:-[0-9]+){3}):([1-9][0-9]*)$/;
@@ -82,23 +80,14 @@ export function pendingErasures(scope: string, key?: string): Intent[] {
 
 // localStorage has no compare-and-swap. Serialize changes to the single
 // bounded journal; normal IndexedDB operations never need a Web Lock.
-async function update(openedCurrentSchema: boolean, edit: (items: Intent[]) => Intent[]) {
+async function update(edit: (items: Intent[]) => Intent[]) {
   const locks = globalThis.navigator?.locks;
   if (!locks || !globalThis.localStorage)
     throw new Error("Durable offline erasure retry is unavailable");
   await locks.request(erasureJournalKey, { signal: AbortSignal.timeout(5_000) }, () => {
     const storage = globalThis.localStorage;
     const items = read(storage);
-    // Older tabs can still enqueue after migration. Keep scope-wide intents:
-    // v3 can verify even those guarded by a migrated numeric generation.
-    const live = openedCurrentSchema
-      ? items.filter(
-          (item) =>
-            !isLegacyOriginScope(item.scope) &&
-            (item.key === undefined || !isLegacyNumericView(item.key)),
-        )
-      : items;
-    const next = edit(live.length === items.length ? items : live);
+    const next = edit(items);
     if (next === items) return;
     if (next.length) storage.setItem(erasureJournalKey, JSON.stringify(next));
     else storage.removeItem(erasureJournalKey);
@@ -118,12 +107,8 @@ function covers(outer: EraseTarget, inner: EraseTarget): boolean {
   );
 }
 
-export function rememberErasure(
-  target: EraseTarget,
-  stillCurrent: () => boolean,
-  openedCurrentSchema: boolean,
-) {
-  return update(openedCurrentSchema, (items) => {
+export function rememberErasure(target: EraseTarget, stillCurrent: () => boolean) {
+  return update((items) => {
     if (!stillCurrent() || items.some((item) => covers(item, target))) return items;
     const keep = items.filter((item) => !covers(target, item));
     if (keep.length >= LIMIT) throw new Error("Offline erasure retry limit reached");
@@ -134,5 +119,5 @@ export function rememberErasure(
 
 export function finishErasures(done: Intent[]) {
   const ids = new Set(done.map((item) => item.id));
-  return update(true, (items) => items.filter((item) => !ids.has(item.id)));
+  return update((items) => items.filter((item) => !ids.has(item.id)));
 }

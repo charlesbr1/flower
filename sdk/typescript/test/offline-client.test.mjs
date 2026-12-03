@@ -103,7 +103,7 @@ test("raw numeric arguments select their exact wire view and credentials retain 
     const sub = client.watchOffline("route", { id: JSON.rawJSON(id) }, { ...view, onState() {} });
     await settled();
     sub.cancel();
-    assert.equal(keys.at(-1), `numeric:["1","route",{"id":${id}}]`);
+    assert.equal(keys.at(-1), `["1","route",{"id":${id}}]`);
     assert.ok(requests.at(-1)?.includes(`"args":{"id":${id}}`));
     assert.ok(requests.at(-1)?.includes(`"credentials":{"principal":${id}}`));
   }

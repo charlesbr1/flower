@@ -10,7 +10,7 @@ import { materializedBytes } from "../dist/watch-patch.js";
 const encoder = new TextEncoder();
 const headers = { "content-type": "text/event-stream; charset=utf-8" };
 const snapshot = (revision, value) =>
-  `event: snapshot\ndata: ${JSON.stringify({ revision, value })}\n\n`;
+  `event: snapshot\ndata: ${JSON.stringify({ revision, id: revision, history: null, value })}\n\n`;
 
 function stream() {
   let controller;
@@ -44,6 +44,19 @@ function observe(open, signal = new AbortController().signal) {
   return { sub, values, errors };
 }
 
+function refusal(code, message) {
+  const scopeChanged = code === "watch_scope_changed";
+  const problem = {
+    code,
+    message,
+    status: scopeChanged ? 503 : 403,
+    origin: scopeChanged ? "host" : "authorization",
+    execution: "not_started",
+    retryable: scopeChanged,
+  };
+  return `event: error\ndata: ${JSON.stringify({ ok: false, code, message, problem })}\n\n`;
+}
+
 function jsonError(status, code) {
   return Response.json({ ok: false, code, message: code }, { status });
 }
@@ -65,11 +78,11 @@ test("decodes fragmented UTF-8, multiple data lines, comments, BOM, and SSE line
   const source = stream();
   const { sub, values, errors } = observe(async () => source.response);
   const text =
-    '\ufeff: watching\r\n\r\nevent: snapshot\rdata: {"revision":9,\r\ndata: "value":"été 🪴"}\n\revent: later\ndata: ignored\n\nevent:snapshot\r\ndata:{"revision":10,"id":1,"history":null,"value":null}\r\n\r\n';
+    '\ufeff: watching\r\n\r\nevent: snapshot\rdata: {"revision":9,"id":0,"history":null,\r\ndata: "value":"été 🪴"}\n\revent: later\ndata: ignored\n\nevent:snapshot\r\ndata:{"revision":10,"id":1,"history":null,"value":null}\r\n\r\n';
   for (const byte of encoder.encode(text)) source.send(Uint8Array.of(byte));
   await settled();
   assert.deepEqual(values, [
-    { revision: 9n, value: "été 🪴", reset: true },
+    { revision: 9n, id: 0n, history: null, value: "été 🪴", reset: true },
     { revision: 10n, id: 1n, history: null, value: null, reset: false },
   ]);
   assert.equal(sub.latest, values[1]);
@@ -152,7 +165,7 @@ test("classifies a refusal on open and a declared error after opening", async ()
   };
   source.send(snapshot(1, true));
   source.send(
-    `event: error\ndata: ${JSON.stringify({ code: "CLOSED", message: "Closed", problem })}\n\n`,
+    `event: error\ndata: ${JSON.stringify({ ok: false, code: "CLOSED", message: "Closed", problem })}\n\n`,
   );
   await settled();
   assert.equal(values.length, 1);
@@ -195,7 +208,9 @@ test("reopens after failures with increasing delay and marks a fresh baseline af
   t.mock.timers.tick(1);
   first.send(snapshot(8, "first"));
   first.send(snapshot(9, "live"));
-  first.send('event: snapshot\ndata: {"revision":10,"value":"undispatched"}');
+  first.send(
+    'event: snapshot\ndata: {"revision":10,"id":10,"history":null,"value":"undispatched"}',
+  );
   first.close();
   await settled();
   assert.equal(sub.latest.value, "live");
@@ -224,7 +239,7 @@ test("uses native retry advice and cancels while waiting to reconnect", async (t
     return source.response;
   });
   source.send(
-    'event: error\ndata: {"code":"shutdown","message":"restart","problem":{"status":503,"code":"shutdown","message":"restart","origin":"host","execution":"unknown","retryable":true,"retry_after_ms":2200}}\n\n',
+    'event: error\ndata: {"ok":false,"code":"shutdown","message":"restart","problem":{"status":503,"code":"shutdown","message":"restart","origin":"host","execution":"unknown","retryable":true,"retry_after_ms":2200}}\n\n',
   );
   await settled();
   assert.equal(errors[0]?.reconnecting, true);
@@ -253,7 +268,7 @@ test("revocation and server-side identity changes clear the last value before re
     source.send(snapshot(2, "private"));
     await settled();
     assert.equal(sub.latest.value, "private");
-    source.send(`event: error\ndata: {"code":"${code}","message":"ended"}\n\n`);
+    source.send(refusal(code, "ended"));
     await settled();
     assert.deepEqual(errors, [{ code, reconnecting: false, latest: undefined }]);
     assert.equal(source.canceled, true);
@@ -288,43 +303,37 @@ test("a declared error can share the watch scope-change code", async () => {
   assert.equal(sub.latest, undefined);
 });
 
-for (const status of [500, 503]) {
-  test(`honors the server's watch forward advice (status ${status})`, async (t) => {
-    t.mock.timers.enable({ apis: ["setTimeout"] });
-    const first = stream();
-    const next = stream();
-    let attempts = 0;
-    const { sub, errors, values } = observe(async () => (++attempts === 1 ? first : next).response);
-    first.send(snapshot(19, "last"));
-    // Older hubs can emit 500 for either a leader transition or a guest
-    // failure. Corrected hubs mark the native NodeError::Forward as retryable.
-    const problem = {
-      status,
-      code: "forward",
-      message: "leadership moved; leader is None",
-      origin: "host",
-      execution: "unknown",
-      retryable: status === 503,
-    };
-    first.send(
-      `event: error\ndata: ${JSON.stringify({ ok: false, code: problem.code, message: problem.message, problem })}\n\n`,
-    );
-    await settled();
-    assert.equal(errors[0]?.error.status, status);
-    assert.equal(errors[0]?.reconnecting, problem.retryable);
-    assert.equal(first.canceled, true);
-    t.mock.timers.tick(250);
-    await settled();
-    assert.equal(attempts, status === 503 ? 2 : 1);
-    if (status === 503) {
-      next.send(snapshot(21, "current"));
-      await settled();
-      assert.equal(values.at(-1).value, "current");
-      assert.equal(values.at(-1).reset, true);
-    }
-    sub.cancel();
-  });
-}
+test("honors the server's watch forward advice", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const first = stream();
+  const next = stream();
+  let attempts = 0;
+  const { sub, errors, values } = observe(async () => (++attempts === 1 ? first : next).response);
+  first.send(snapshot(19, "last"));
+  const problem = {
+    status: 503,
+    code: "forward",
+    message: "leadership moved; leader is None",
+    origin: "host",
+    execution: "unknown",
+    retryable: true,
+  };
+  first.send(
+    `event: error\ndata: ${JSON.stringify({ ok: false, code: problem.code, message: problem.message, problem })}\n\n`,
+  );
+  await settled();
+  assert.equal(errors[0]?.error.status, 503);
+  assert.equal(errors[0]?.reconnecting, true);
+  assert.equal(first.canceled, true);
+  t.mock.timers.tick(250);
+  await settled();
+  assert.equal(attempts, 2);
+  next.send(snapshot(21, "current"));
+  await settled();
+  assert.equal(values.at(-1).value, "current");
+  assert.equal(values.at(-1).reset, true);
+  sub.cancel();
+});
 
 test("identity invalidation and cancellation interrupt a pending read or open", async (t) => {
   const source = stream();
@@ -606,13 +615,15 @@ test("new watch histories establish fresh baselines even within one stream", asy
   const source = stream();
   const { sub, values } = observe(async () => source.response);
   const send = (revision, history) =>
-    source.send(`event: snapshot\ndata: ${JSON.stringify({ revision, history, value: true })}\n\n`);
+    source.send(
+      `event: snapshot\ndata: ${JSON.stringify({ revision, id: revision, history, value: true })}\n\n`,
+    );
   try {
     send(27, { group: "east", incarnation: "1" });
     send(28, { group: "east", incarnation: "1" });
     send(0, { group: "east", incarnation: "2" });
     send(1, { group: "west", incarnation: "2" });
-    send(0, undefined);
+    send(0, null);
     send(0, null);
     send(2, { group: "west", incarnation: "2" });
     await settled();
@@ -633,7 +644,7 @@ test("multiline data survives empty fields, trailing comments and a late event n
       "ignored",
       "data",
       "data: {",
-      'data:"revision": 1,',
+      'data:"revision": 1, "id": 2, "history": null,',
       ":heartbeat",
       'data:"value": "été"',
       "data:}",
@@ -644,7 +655,7 @@ test("multiline data survives empty fields, trailing comments and a late event n
     ].join("\r\n"),
   );
   await settled();
-  assert.deepEqual(values, [{ reset: true, revision: 1n, value: "été" }]);
+  assert.deepEqual(values, [{ reset: true, revision: 1n, id: 2n, history: null, value: "été" }]);
   assert.deepEqual(errors, []);
   sub.cancel();
 });
@@ -933,7 +944,7 @@ test("isolates live values and metadata and preserves the snapshot consumer's JS
   source.send(
     patch(first + 10n, first + 8n, '[{"op":"replace","path":"","value":null}]').replace(
       '"patch"',
-      '"history":{"group":"tasks","incarnation":"1"},"patch"',
+      '"history":{"group":"extension","incarnation":"2"},"patch"',
     ),
   );
   await settled();
@@ -949,6 +960,7 @@ test("isolates live values and metadata and preserves the snapshot consumer's JS
   assert.equal(Object.getPrototypeOf(second.value), Object.prototype);
   assert.deepEqual(values[2].value["a/b"]["~1"], [-0, null, true]);
   assert.equal(values[3].value, null);
+  assert.deepEqual(values[3].history, { group: "tasks", incarnation: "1" });
   assert.equal(values[0].value["a/b"]["~1"][0], "changed by app");
 });
 
@@ -959,11 +971,6 @@ test("an invalid patch never publishes a partial value and reopens for a fresh s
     patch(first + 1n, first - 1n, "[]"),
     patch(first, first, "[]"),
     patch(first + 1n, first, "[]").replace('"revision":7', '"revision":6'),
-    patch(first + 1n, first, "[]").replace(
-      '"patch"',
-      '"history":{"group":"tasks","incarnation":"2"},"patch"',
-    ),
-    patch(first + 1n, first, "[]").replace('"patch"', '"history":null,"patch"'),
     patch(first + 1n, first, "{}"),
     patch(first + 1n, first, '[{"op":"replace","op":"add","path":"/new","value":5}]'),
     patch(first + 1n, first, `[${Array(257).fill(edited).join(",")}]`),
@@ -1028,8 +1035,7 @@ test("negotiates on each public open, resets the gap budget only on a patch and 
     module: "test",
     fetch: async (_url, init) => {
       assert.equal(new Headers(init.headers).has("last-event-id"), false);
-      const { deltas, exact_deltas } = JSON.parse(init.body);
-      modes.push([deltas, exact_deltas]);
+      modes.push(JSON.parse(init.body).deltas);
       return sources[modes.length - 1].response;
     },
   });
@@ -1054,14 +1060,14 @@ test("negotiates on each public open, resets the gap budget only on a patch and 
   // The new connection cannot use even an exactly matching ID from the previous stream.
   sources[3].send(gap);
   sources[4].send(gap);
-  sources[5].send(snapshot(1, "legacy") + gap);
+  sources[5].send(snapshot(1, "snapshot only") + gap);
   await settled();
-  assert.deepEqual(modes, [...Array(5).fill([undefined, true]), [false, undefined]]);
+  assert.deepEqual(modes, [true, true, true, true, true, false]);
   assert.deepEqual(values, [
     [1, true],
     [2, true],
     [3, false],
-    ["legacy", true],
+    ["snapshot only", true],
   ]);
   assert.deepEqual(errors, [
     ...Array(5).fill(["invalid-response", true]),
@@ -1082,7 +1088,7 @@ test("a refusal retires a patched view and ignores buffered frames", async (t) =
   source.send(
     identified(1, "null") +
       patch(3, 1, '[{"op":"add","path":"","value":"visible"}]') +
-      'event: error\ndata: {"code":"unauthorized","message":"revoked"}\n\n' +
+      refusal("unauthorized", "revoked") +
       identified(4, '"stale"'),
   );
   await settled();
@@ -1192,9 +1198,7 @@ test("retiring the subscription while selecting a callback prevents its delivery
     });
     t.after(() => watch.cancel());
     source.send(
-      event === "snapshot"
-        ? identified(1, '"retired"')
-        : 'event: error\ndata: {"code":"unauthorized","message":"retired"}\n\n',
+      event === "snapshot" ? identified(1, '"retired"') : refusal("unauthorized", "retired"),
     );
     await settled();
     assert.deepEqual(called, [], event);
@@ -1284,19 +1288,44 @@ test("the public watch keeps the callback receiver and suppresses a patch when i
   assert.equal(sub.latest, undefined);
 });
 
-test("an overdeep full value cannot seed an otherwise shallow patch", async (t) => {
-  const sources = [stream(), stream()];
-  const { values, errors } = collectDeltaFrames(t, sources, ({ id }) => id);
-  const deep = `${"[".repeat(129)}0${"]".repeat(129)}`;
+test("full snapshots enforce the same value depth in both delivery modes", async (t) => {
   const atLimit = `${"[".repeat(128)}{   }${"]".repeat(128)}`;
-  sources[0].send(identified(1, deep));
-  sources[0].send(identified(2, atLimit));
-  sources[0].send(patch(3, 2, '[{"op":"replace","path":"","value":0}]'));
-  sources[0].send(identified(4, `{"other":0,"nested":${deep}}`));
-  sources[0].send(patch(5, 4, '[{"op":"replace","path":"/other","value":1}]'));
-  sources[1].send(identified(6, "null"));
-  await settled();
-  assert.deepEqual(values, [1n, 2n, 3n, 4n, 6n]);
-  assert.equal(errors.length, 1);
-  assert.equal(errors[0][1], true);
+  const deep = `${"[".repeat(129)}0${"]".repeat(129)}`;
+  for (const deltas of [false, true]) {
+    const source = stream();
+    const values = [],
+      errors = [];
+    const watch = startWatch(async () => source.response, new AbortController().signal, {
+      deltas,
+      onSnapshot: ({ id }) => values.push(id),
+      onError: (error, reconnecting) => errors.push([error.message, reconnecting]),
+    });
+    t.after(() => watch.cancel());
+    source.send(identified(1, atLimit));
+    source.send(identified(2, deep));
+    source.send(identified(3, "null"));
+    await settled();
+    assert.deepEqual(values, [1n]);
+    assert.deepEqual(errors, [["Watch result exceeds Flower's value depth", false]]);
+  }
+});
+
+test("incomplete snapshots and error envelopes cannot produce a confirmed result", async () => {
+  for (const data of [
+    'snapshot\ndata: {"revision":1,"id":1,"value":null}',
+    'snapshot\ndata: {"revision":1,"history":null,"value":null}',
+    'error\ndata: {"ok":false,"code":"unauthorized","message":"denied"}',
+    'error\ndata: {"code":"unauthorized","message":"denied","problem":{"status":403}}',
+  ]) {
+    const source = stream();
+    const { values, errors } = observe(async () => source.response);
+    source.send(`event: ${data}\n\n`);
+    await settled();
+    assert.deepEqual(values, []);
+    assert.deepEqual(
+      errors.map(({ error, reconnecting }) => [error.kind, reconnecting]),
+      [["invalid-response", false]],
+    );
+    assert.ok(source.canceled);
+  }
 });

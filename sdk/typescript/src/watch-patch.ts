@@ -1,5 +1,5 @@
 import type { Json } from "./json.js";
-import { counter, MAX_WATCH_VALUE_DEPTH, parseWireObject, watchHistory } from "./protocol.js";
+import { counter, MAX_WATCH_VALUE_DEPTH, parseWireObject } from "./protocol.js";
 import type { WatchSnapshot } from "./watch.js";
 
 const MAX_OPERATIONS = 256;
@@ -102,20 +102,11 @@ export function applyWatchPatch<T>(
   text: string,
   previous: WatchSnapshot<T> | undefined,
 ): WatchSnapshot<T> {
-  const frame = parseWireObject(text, true);
+  const frame = parseWireObject(text, "patch");
   const base = counter(frame, "base");
   const id = counter(frame, "id");
   const revision = counter(frame, "revision");
   if (previous?.id !== base || base === id) throw new TypeError("Watch patch has no matching base");
-  if (Object.hasOwn(frame, "history")) {
-    const history = watchHistory(frame.history);
-    if (
-      history?.group !== previous.history?.group ||
-      history?.incarnation !== previous.history?.incarnation
-    ) {
-      throw new TypeError("Watch patch cannot change its base history");
-    }
-  }
   if (revision < previous.revision) throw new TypeError("Watch patch revision moved backwards");
   if (!Array.isArray(frame.patch) || frame.patch.length > MAX_OPERATIONS) {
     throw new TypeError("Invalid watch patch operation list");

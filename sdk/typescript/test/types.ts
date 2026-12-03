@@ -27,8 +27,14 @@ export async function checkTypes(endpoint: string) {
 
   const watch = app.watch("pizza.shop", ["tenant-1", "store-0"], {
     deltas: true,
-    onSnapshot({ value, revision, reset }) {
-      const current: [number, bigint, boolean] = [value.tips, revision, reset];
+    onSnapshot({ value, revision, id, history, reset }) {
+      const current: [number, bigint, bigint, string | null, boolean] = [
+        value.tips,
+        revision,
+        id,
+        history === null ? null : history.group,
+        reset,
+      ];
       void current;
     },
   });
@@ -98,7 +104,7 @@ export async function checkTypes(endpoint: string) {
         return;
       }
       const result: Queries["pizza.shop"]["result"] = state.snapshot.value;
-      const counters: [bigint, bigint | undefined] = [state.snapshot.revision, state.snapshot.id];
+      const counters: [bigint, bigint] = [state.snapshot.revision, state.snapshot.id];
       const confirmedAt: number = state.confirmedAt;
       void [result, counters, confirmedAt];
     },

@@ -95,8 +95,7 @@ function captureFields(
   body: WireObject | undefined,
   start: number,
   root = true,
-  patch = false,
-  onDeepValue?: () => void,
+  frame?: "snapshot" | "patch",
 ): number {
   const boundary = /["[\]{},]/g;
   const nested = /["[\]{}]/g;
@@ -122,19 +121,17 @@ function captureFields(
         while (text.charCodeAt(valueStart) <= 32) valueStart++;
       }
     } else if (mark === "{" || mark === "[") {
-      // A container at the maximum value depth may be empty; its children
-      // would be too deep. Reuse this scan so an opted-in snapshot needs no
-      // additional traversal to decide whether it can seed a later patch.
-      if (onDeepValue && key === "value" && depth === MAX_WATCH_VALUE_DEPTH) {
+      // A container at the maximum depth may be empty; its children
+      // would exceed Flower's value depth. Check within the existing scan.
+      if (frame === "snapshot" && key === "value" && depth === MAX_WATCH_VALUE_DEPTH) {
         let next = cursor;
         while (text.charCodeAt(next) <= 32) next++;
         if (text[next] !== (mark === "[" ? "]" : "}")) {
-          onDeepValue();
-          onDeepValue = undefined;
+          throw new TypeError("Watch result exceeds Flower's value depth");
         }
       }
       // Each operation must have unambiguous fields (RFC 6902, Appendix A.13).
-      if (patch && key === "patch" && depth === 1 && mark === "{") {
+      if (frame === "patch" && key === "patch" && depth === 1 && mark === "{") {
         cursor = captureFields(text, undefined, token.index, false);
         continue;
       }
@@ -156,7 +153,9 @@ function captureFields(
           }
         } else if (
           root &&
-          ["read_token", "problem", "revisions", "positions", "history"].includes(key) &&
+          (frame === "snapshot"
+            ? key === "history"
+            : !frame && ["read_token", "problem", "revisions", "positions"].includes(key)) &&
           text[valueStart] === "{"
         ) {
           captureFields(text, object(value), valueStart, false);
@@ -174,7 +173,7 @@ export function hasUnpairedSurrogate(text: string): boolean {
   return /[\uD800-\uDFFF]/u.test(text);
 }
 
-export function parseWireObject(text: string, patch = false, onDeepValue?: () => void): WireObject {
+export function parseWireObject(text: string, frame?: "snapshot" | "patch"): WireObject {
   const body = object(
     JSON.parse(text, (key, value: unknown) => {
       if (hasUnpairedSurrogate(key) || (typeof value === "string" && hasUnpairedSurrogate(value))) {
@@ -186,7 +185,7 @@ export function parseWireObject(text: string, patch = false, onDeepValue?: () =>
       return value;
     }),
   );
-  captureFields(text, body, text.indexOf("{"), true, patch, onDeepValue);
+  captureFields(text, body, text.indexOf("{"), true, frame);
   return body;
 }
 
@@ -206,10 +205,8 @@ export function decimalCounter(value: unknown): string {
   return value;
 }
 
-export function watchHistory(
-  value: unknown,
-): { group: string; incarnation: string } | null | undefined {
-  if (value === null || value === undefined) return value;
+export function watchHistory(value: unknown): { group: string; incarnation: string } | null {
+  if (value === null) return null;
   const h = object(value);
   if (
     !Object.hasOwn(h, "group") ||

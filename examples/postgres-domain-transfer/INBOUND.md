@@ -1,0 +1,57 @@
+# PostgreSQL to Flower
+
+The connector imports one UTF-8 planning table from PostgreSQL 17. The rehearsal pins PostgreSQL 17.12 and protocol version 1 of the built-in `pgoutput` plugin. Each committed source transaction becomes one Flower mutation. Delivery decisions and receipts have separate keys and survive planning updates, deletes and rebuilds. See the [portable format](FORMAT.md) and [operator runbook](README.md).
+
+## Source and privileges
+
+Use one primary endpoint for all SQL and replication connections. The profile requires `wal_level=logical`, an available replication slot and WAL sender, and finite `max_slot_wal_keep_size`. The rehearsal uses 64 MB. PostgreSQL enforces this WAL retention setting at checkpoints. Files can occupy more space between checkpoints and retained bytes include unrelated activity in the same cluster. The status command exposes the slot's `wal_status`, `safe_wal_bytes` and distance from `restart_lsn`. [PostgreSQL 17 replication configuration](https://www.postgresql.org/docs/17/runtime-config-replication.html)
+
+Install the profile with `python outbound.py setup` as a PostgreSQL administrator. It installs schema event triggers, which require superuser privileges in PostgreSQL 17. For inbound runtime use a separate login. The following grants assume default PostgreSQL function privileges and a database named `deliveries`. Configure its credential and database access in `pg_hba.conf` separately. [PostgreSQL 17 logical replication security](https://www.postgresql.org/docs/17/logical-replication-security.html)
+
+```sql
+CREATE ROLE flower_plan_reader LOGIN REPLICATION;
+GRANT CONNECT ON DATABASE deliveries TO flower_plan_reader;
+GRANT USAGE ON SCHEMA public, delivery_bridge TO flower_plan_reader;
+GRANT SELECT ON public.route_plan, delivery_bridge.plan_schema_epoch TO flower_plan_reader;
+GRANT EXECUTE ON FUNCTION delivery_bridge.supported_plan_publication() TO flower_plan_reader;
+GRANT EXECUTE ON FUNCTION pg_catalog.pg_logical_emit_message(boolean,text,text,boolean)
+    TO flower_plan_reader;
+```
+
+Reserve the slot name `flower_delivery_v1_<database OID>`, logical message prefixes `flower.domain.v1` and `flower.domain.ddl.v1`, and the selected publication for this installation. A replication login has cluster-level powers over replication slots. Restrict its use to the connector. Ordinary planner, recipient and delivery logins have separate grants in the runbook. Only the trusted administrator controls the publication, source schema and DDL guards. Replacing the epoch table, disabling event triggers, cloning or rewinding a primary behind the same endpoint requires a new deployment or an operator-led history review.
+
+## Consistent copy and catch-up
+
+1. The operator acquires a session-level advisory lock on the source database. This lock serializes connector and handoff processes. Planning writes never acquire it. A rebuild first revokes the old plan's readable status. A fresh bootstrap refuses an occupied reserved slot. Before using `rebuild` to reclaim an orphan, verify the installation is the intended owner.
+2. Hold an `ACCESS SHARE` lock on the relation while opening a replication connection and issuing `CREATE_REPLICATION_SLOT ... LOGICAL pgoutput (SNAPSHOT 'export')`. This lock permits ordinary planning writes and serializes relation rewrites and truncates with snapshot acquisition. Import the **returned snapshot name** into a separate `REPEATABLE READ READ ONLY` transaction before reading anything. Acquire that transaction's own relation lock before releasing the first lock. Record the **returned consistent point** as the generation's starting LSN. [Exported snapshots](https://www.postgresql.org/docs/17/logicaldecoding-explanation.html) and [replication protocol](https://www.postgresql.org/docs/17/protocol-replication.html)
+3. The snapshot contains the transactions visible at the consistent point. A transaction still running at that boundary and committed later appears in logical decoding. Changes committed during the scan and after the scan follow the same stream. A server-side cursor reads the exported snapshot in bytewise key order. Flower holds the new generation in `pruning`, `copy`, then `catchup`. Bounded prune calls reclaim the previous planning namespace. Decisions and command receipts use independent storage. A failed copy restarts with a **new slot, snapshot and generation**, even if many rows were previously copied.
+4. Send a uniquely identified, transactional `pg_logical_emit_message` marker. Consume `pgoutput` with `proto_version=1`, `messages=true` and the selected publication. Validate each relation message. Buffer at most one supported source transaction. At `Commit`, send its ordered changes, expected previous checkpoint, generation and commit end LSN in one Flower `apply`. A process crash after commit and before feedback replays an already durable prefix. Compare each commit end against the target position under the operator lock and skip that prefix. An advancing apply must match the guest's previous position. Send write/flush/apply feedback only through the durable commit. [Logical replication flow](https://www.postgresql.org/docs/17/protocol-logical-replication.html) and [message layouts](https://www.postgresql.org/docs/17/protocol-logicalrep-message-formats.html)
+5. At the marker commit, publish the completed generation. Each subsequent `resume` also stops exactly at its own committed marker, including when there was no business DML. A concurrent operator gets a busy response. The reconciler can supply its own marker from the same source transaction that fixes its independent reference snapshot. The final state is described by the source history, generation, planning commit LSN and Flower decision serial.
+
+`current` means the complete generation at its recorded checkpoint. The source may already have later commits. `lag_bytes` measures physical WAL distance, including unrelated changes. Run `resume` repeatedly for ongoing service. A session can survive source pauses while waiting for the marker. With no replication payload for 60 seconds it returns a retryable timeout.
+
+## Source history, DDL and recovery
+
+The checkpoint binds the PostgreSQL system identifier, timeline, database name/OID and planning relation OID to the generation. The generation also records the source schema epoch. This profile rejects timeline changes and relation replacement, even if an operator reuses their names. Rebuilds can attach the original source history to existing decisions; attaching a different history requires explicit domain migration. Keep the primary endpoint and owner permissions within this trust boundary.
+
+PostgreSQL does not send DDL as logical table changes. The installer tracks the selected relation and publication through local event triggers and a transactionally incremented epoch. Every selected change emits a transactional logical marker. A running consumer stops at that marker. A restarted consumer checks the stored epoch before streaming, so removing a publication member, performing a write and restoring membership cannot silently omit the write. The catalog check validates the exact ordinary relation, primary key, column types, byte-limit constraints, collation, replica identity and unfiltered full publication. The schema must follow `setup.sql`. Row security, inheritance, deferred primary keys, column/filter publications and publication-wide membership are outside this profile. [PostgreSQL 17 restrictions](https://www.postgresql.org/docs/17/logical-replication-restrictions.html) and [event trigger matrix](https://www.postgresql.org/docs/17/event-trigger-matrix.html)
+
+| Observation from `python inbound.py status` | Operator action |
+| --- | --- |
+| `empty` | Run `python inbound.py bootstrap`. |
+| `busy` | Wait for the active operator to finish or release its session. |
+| `copy` or `pruning` after the copy process exited | Run `python inbound.py rebuild`. The old snapshot session is gone. |
+| `catchup` or `current` following a disconnect | Restore connectivity and run `python inbound.py resume`. |
+| `HistoryLost` with a missing or invalidated slot, or source confirmation ahead of the target | Verify the primary and target identities, then run `python inbound.py rebuild` on the original history. |
+| `SchemaMismatch` or a changed epoch | Inspect the DDL. Restore the supported schema/publication and run `python inbound.py rebuild`. |
+| `invalid` after TRUNCATE or a transaction over the CDC limit | Inspect the reported reason, constrain future writes, then run `python inbound.py rebuild`. |
+| `retired` | Finish the handoff runbook. `python inbound.py cleanup` idempotently releases the reserved slot after retirement. |
+
+A failed `resume` on broken history or incompatible DDL marks the guest generation invalid. A status probe also computes recoverability from the live slot and catalogs. A source outage cannot certify freshness. While a generation is being replaced, Flower refuses new deliveries and plan reads. The durable decision ledger still identifies previously accepted commands.
+
+## Limits and resource accounting
+
+- The stable delivery ID is 1–100 UTF-8 bytes under PostgreSQL's `C` collation. `route` is nullable text up to 16,384 UTF-8 bytes. `stops` uses the full signed bigint range as canonical decimal text. The snapshot cursor fetches 32 rows at a time (under 529 KiB of field data). Each outgoing copy batch is limited to 32 rows and 96 KiB of source field bytes. JSON framing and escaping add wire bytes. Each CDC transaction contains at most 64 changes and 96 KiB of DML payload. Oversized source transactions and TRUNCATE require rebuilding from a fresh snapshot. The source transaction commits normally.
+- A PostgreSQL UPDATE with a changed primary key carries the old identity and the new tuple. The guest moves the plan under the new key in the same commit, retaining any omitted unchanged TOAST field from the old row. The original delivery identity keeps its own decision history. Explicit NULL clears the nullable route. SQL DELETE removes the plan and keeps its command audit. These rules also apply when multiple changes touch one row in the same source transaction.
+- One active or partial plan occupies at most one complete planning namespace. Copy and CDC client buffers are bounded independently of domain size. PostgreSQL can spill large source transactions to disk during decoding; configure `logical_decoding_work_mem` and provision WAL/disk accordingly. Libpq receives a complete protocol frame at a time. Avoid unbounded unrelated logical messages on this database when configuring memory. The rehearsal reports peak buffered payload, total staged logical planning field bytes, WAL distance and observed process RSS. Physical storage includes metadata, indexes, logs and checkpoints.
+- Set `DELIVERY_ARCHIVE_DIR` to an existing directory to archive each committed planning transaction and its marker before applying and acknowledging it. Use a storage quota for this operator-owned archive and move verified files out according to the replay window. Space exhaustion stops progress at a recoverable boundary. A completed file contains the source commit even if the Flower apply has not happened yet. Its name combines generation and LSN. Import transactions in **numeric LSN order** following a matching complete snapshot. A snapshot of the decision ledger is required for a new decision boundary. See [format and replay rules](FORMAT.md).

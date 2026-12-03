@@ -554,6 +554,7 @@ async fn the_root_stream_carries_every_group_partition_and_transaction() {
             steps: vec![0],
         }],
         steps: vec![StepWire {
+            check_integer_input: false,
             index: 0,
             db: "acme".into(),
             module: "app".into(),

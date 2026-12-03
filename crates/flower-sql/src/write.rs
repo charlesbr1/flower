@@ -19,9 +19,9 @@ pub fn write_collection(statement: &str) -> Result<String> {
     Ok(parse::parse_write(statement)?.collection)
 }
 
-// Redeployment can narrow schemas without rewriting old rows. Use the
-// parameter type to exclude signed zero from numeric indexes. Numeric
-// primary keys can also round during decoding and alias a different key.
+// Writes retain their single-encoding selector contract. Redeployment can
+// narrow schemas without rewriting old rows, so use the parameter type
+// to exclude signed zeros from numeric secondary-index selectors.
 fn exact_parameter(schema: Schema, primary: bool) -> bool {
     match crate::inner(schema) {
         number @ (Schema::Int { .. } | Schema::Number { .. }) => {
@@ -39,9 +39,14 @@ impl Plan {
     pub(super) fn exact_write_selector(&self, rhs: &Expr, primary: bool, canonical: bool) -> bool {
         match rhs {
             // Access::Empty is exact for every storage encoding.
-            Expr::Literal(Value::Null) => true,
-            Expr::Literal(Value::Number(n)) => canonical && !primary && *n != 0.0,
-            Expr::Literal(_) => canonical,
+            Expr::Literal {
+                value: Value::Null, ..
+            } => true,
+            Expr::Literal {
+                value: Value::Number(n),
+                ..
+            } => canonical && !primary && *n != 0.0,
+            Expr::Literal { .. } => canonical,
             Expr::Param(_) => self.expr_schema(rhs).is_ok_and(|(parameter, _, _)| {
                 crate::inner(parameter) == Schema::Null
                     || (canonical && exact_parameter(parameter, primary))
@@ -124,7 +129,7 @@ impl WritePlan {
                 projection: Vec::new(),
                 star: false,
                 order: Vec::new(),
-                limit: Expr::Literal(Value::Number(budget.candidates.into())),
+                limit: Expr::literal(Value::Number(budget.candidates.into())),
             },
             key,
             value,
@@ -151,7 +156,11 @@ impl WritePlan {
                 .find(|f| f.name == name)
                 .ok_or_else(|| invalid(alloc::format!("unknown SET field `{name}`")))?;
             let fits = match rhs {
-                Expr::Literal(v) => field.schema.is(v) && patterns.matches(field.schema, v),
+                Expr::Literal { value: v, .. } => {
+                    rhs.exact_for(field.schema)
+                        && field.schema.is(v)
+                        && patterns.matches(field.schema, v)
+                }
                 Expr::Param(_) => field.schema.accepts(&filter.expr_schema(rhs)?.0),
                 Expr::Path(_) | Expr::RightPath(_) => false,
             };

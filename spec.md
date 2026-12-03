@@ -302,7 +302,7 @@ The crate runs `run_queue_worker` over any `QueueClient` (`FlowerClient` impleme
 
 #### `cargo-flower` 0.1.0: operator tooling and serving
 
-Direct dependencies are path `flower-server`, `flower-client`, `flower-cluster`, `flower-engine`, `flower-sdk`, `flower-crypto` and `flower-backup`, plus `clap` `4` with `derive,env`, `openraft` `0.9`, `serde` `1` (derive, for Cargo's JSON messages), `serde_json` `1`, `sha2` `0.10` (artifact digests) and Tokio `1` with `rt-multi-thread,macros,signal`. The CLI uses `tempfile` to stage build artifacts before publishing them. Subprocess tests also enable Tokio process and I/O support.
+Direct dependencies are path `flower-server`, `flower-client`, `flower-cluster`, `flower-engine`, `flower-protocol`, `flower-sdk`, `flower-crypto` and `flower-backup`, plus `clap` `4` with `derive,env`, `openraft` `0.9`, `serde` `1` (derive, for Cargo's JSON messages), `serde_json` `1`, `sha2` `0.10` (artifact digests) and Tokio `1` with `rt-multi-thread,macros,signal`. The CLI uses `tempfile` to stage build artifacts before publishing them. Subprocess tests also enable Tokio process and I/O support.
 
 Contract inspection, diffs, `build` and `plan` link the engine core (and its wasmtime backend) and need no operating cluster. Serving links the server and cluster crates. The tool reports string errors to stderr with a nonzero exit; there is no `anyhow` dependency.
 
@@ -327,7 +327,7 @@ The following are **direct dependencies**, grouped by responsibility. Versions a
 | `tokio-stream` | `0.1` | SSE stream combinators for watches. |
 | `base64` | `0.22` | Binary/key/artifact encoding. |
 
-There is no `anyhow` dependency: crates report typed or string errors. There is no `ryu-js`, `rustc-hash` or `futures-executor` dependency, and `libc` only on Unix in `flower-cluster` (the evaluating thread's CPU time, free disk space before a failed member exits, macOS's boot session for `FLOWER_FSYNC=off`), as `windows-sys` is on Windows; canonical number rendering goes through the engine's canonicalizer over `serde_json`. Neither `serde_json/preserve_order` nor `arbitrary_precision` is enabled: workspace feature unification must not change the map/number representation on which server canonicalization relies. Float round-trip parsing policy needs consistency when native callers re-canonicalize read values.
+There is no `anyhow` dependency: crates report typed or string errors. There is no `ryu-js`, `rustc-hash` or `futures-executor` dependency, and `libc` only on Unix in `flower-cluster` (the evaluating thread's CPU time, free disk space before a failed member exits, macOS's boot session for `FLOWER_FSYNC=off`), as `windows-sys` is on Windows; the SDK uses Rust’s binary64 `Display` for canonical numbers. The protocol crate requires `serde_json/float_roundtrip` in both the standalone server and the workspace. Flower’s supplied builds use ordered maps and finite binary64 values.
 
 #### Persistence, consensus and allocation
 
@@ -514,7 +514,7 @@ Registry crates may support multiple targets; the native build links only its ta
 
 Flower does not enable HTTP/3. The resolved build graph establishes what is active.
 
-Canonical JSON rendering goes through the engine's canonicalizer over `serde_json`; there is no `ryu-js` dependency. Replacing the formatting rules changes fingerprints, derived identities and potentially persisted keys. Switching renderings is a data/protocol change.
+The engine and SDK share the canonical JSON renderer in `flower_sdk::Value`. Replacing the formatting rules changes fingerprints, derived identities and potentially persisted keys. Switching renderings is a data/protocol change.
 
 ### Build and deployment boundary
 
@@ -634,7 +634,7 @@ pub struct Tasks;
 
 The macro keeps the marker struct, makes it the component an app lists (`App::new(&[&Tasks, ...])`), and gives it an inherent handle: `NAME`, `raw()` (a `const fn`), and typed `get`/`set`/`delete` by key (`Tasks::get(ctx, &id)`). Writes take `&mut MutationCtx`; reads take `&mut impl ReadCtx`. A field reference needs a covering index (an index leading with its fields, after the discriminator for a polymorphic one), as deploy checks: the attribute refuses one without at compile time, naming the index to add. The option `export` lets other modules read the collection, and `access = policy` (a `fn() -> access::Policy`) guards callers' operations on it. A hidden `TASKS_COLLECTION` static carries the raw descriptor. Index and reference `fields` name wire fields directly. References use `fields(...)` (or `key` / `key_prefix` instead), `target` or poly `targets(...)` with `discriminator`, and `on_delete` (`restrict`, `cascade` or `set_null`, defaulting to `restrict`). Only field references can be polymorphic. Reference targets name marker structs and resolve to the sibling `*_COLLECTION` static, so renamed imports do not resolve. Markers cannot be generic.
 
-Keys are values: typed handles take `&K`, the raw context `&Value`, and the SDK renders the canonical text the host compares (canonical JSON, quotes around string keys and Rust `Display` number formatting included) at the call, so no guest ever builds key text. Hosts treat key bytes opaquely and never re-render them. Scan and range responses carry keys back as decoded values so guests never parse canonical text. Low-level unkeyed raw string storage has a different encoding: writes go through `set`/`delete` addressed at `$raw/<namespace>` with verbatim key text and string values, while `raw_get`/`raw_scan` accept either the `$raw/<namespace>` or the bare `<namespace>` spelling; both fold to one namespace under the shared `$raw` collection with verbatim stored strings, no schemas and no triggers. Preserving an existing collection requires preserving its raw descriptor, not merely choosing the same Rust key type. Typed stored records cannot be null; a missing row reads as `None`.
+Typed handles take keys by `&K` and the raw context takes `&Value`. Numbers, booleans, arrays and objects cross the guest ABI as binary values in key arguments and index range components. The host also accepts JSON text from earlier guests in these positions. A top-level string argument therefore carries JSON text including its quotes. The SDK sends literal null as the text `null`, leaving an absent range bound as binary null. The host derives storage identity from the decoded value. An older host that expects a text key rejects the new binary operand. Scan and range responses carry keys back as decoded values so guests never parse canonical text. Low-level unkeyed raw string storage has a different encoding: writes go through `set`/`delete` addressed at `$raw/<namespace>` with verbatim key text and string values, while `raw_get`/`raw_scan` accept either the `$raw/<namespace>` or the bare `<namespace>` spelling; both fold to one namespace under the shared `$raw` collection with verbatim stored strings, no schemas and no triggers. Preserving an existing collection requires preserving its raw descriptor, not merely choosing the same Rust key type. Typed stored records cannot be null; a missing row reads as `None`.
 
 Core handle operations, with `Result` abbreviating `flower_sdk::Result`:
 
@@ -745,19 +745,19 @@ bucket, right keys probed even when absent, and policy lookups. A watch can
 therefore refresh when only the parent or its visibility changes.
 `explain(ctx)` and offline `cargo flower sql-explain --manifest FILE --plan NAME`
 report the accesses and their ceilings. A String primary-key lookup has a
-one-row bound. Numeric keys can have several physical matches, and equality
-buckets have no proven cardinality.
+one-row bound. Each nonzero numeric key also takes one probe. A zero in a scalar or tuple
+requires one probe per combination of signs. Equality buckets have no proven cardinality.
 
-Named reads use host operation 35. The member and
-backup value format identifies the JSON number decoder used for stored indexes
-(4 for default, 5 for float_roundtrip).
+Named reads use host operation 35. Member and backup value format 6 requires
+stable binary64 round trips and exact validation of decimal input under integer
+schemas. Incompatible and unmarked backup images are refused.
 
 Named `SqlWrite<Params>` plans use host operation `0x57`. A mutation can
 UPDATE or DELETE rows selected by exact primary-key or complete index equality.
 The host freezes visible targets before staging changes. A successful statement
 returns the number of direct targets, and a recoverable failure rolls back the
 statement's writes. The standalone write contract is `0x5706`, and the
-standalone JOIN contract is 17. The combined build requires `0x5713`.
+standalone JOIN contract is 17. The combined build with exact numeric keys requires `0x5714`.
 
 See [SQL.md](SQL.md) for exact semantics, compatibility and deferred features.
 
@@ -2099,6 +2099,8 @@ A synced replica is a device deployment running the engine core without the repl
 The replica holds one sync position: the cloud applied-log position consumed so far, shared across followed databases. Sync-down is ordered and gapless: the device requests effects after its position and applies them in order, advancing the position only after durable local application. Results, receipts and revision metadata ship with effects, so local reads observe the same committed revisions the cloud published at that position. Per-database positions are future work.
 
 When the device's position has been purged from cloud logs, sync-down sends a snapshot at a newer position instead of effects. Snapshot installation follows the same generation-fenced publication as replica snapshot installation: newer local state never loses to an older snapshot, and an install is journaled before it starts, so an interrupted install finishes before any further sync-down applies; an installed database's modules reload from its installed rows alone, so a module removed since the device last synced leaves its memory too. Each synced entry commits together with the advanced sync position in one local transaction, a module removal and a removed module's purge pages included, which the device applies exactly as members do (see [Removing modules and purging their data](#removing-modules-and-purging-their-data)); a batch must be strictly increasing, past the position and no newer than the server's reported position, or it is refused before anything applies.
+
+The sync batch's `version` and the database snapshot payload tag carry value format 6. Devices reject an incompatible batch before journaling a snapshot, applying entries or advancing the local position. The HTTP API and the outer snapshot-file framing remain version 1. Standalone engines claim the value format on first opening an empty file. Populated unmarked files and files marked with another value format are refused. Cluster group files carry the same value version in their full storage contract. An older standalone executable that never checked local file markers must not be used to reopen a current device file.
 
 Every batch carries the serving member's history incarnation, since positions restart when a cluster is restored or re-bootstrapped. The replica records the incarnation it follows beside its position: it adopts the server's at position zero or with a snapshot install, in the same transaction, or from the replicated incarnation entry when it synced before the group had one. A batch from another incarnation is refused with `HistoryChanged` before anything applies; a batch from a server that has not established one yet applies nothing while the replica follows one.
 

@@ -2661,14 +2661,7 @@ impl Driver {
         manifest: &BackupManifest,
         group_path: &Path,
     ) -> Result<Vec<SpooledView>, BackupError> {
-        let local = flower_cluster::compat::compatibility().value_format;
-        if let Some(source) = manifest.value_format
-            && source != local
-        {
-            return Err(BackupError::Refused(format!(
-                "backup value format {source} does not match local value format {local}"
-            )));
-        }
+        manifest.check_value_format()?;
         let dir = restore_dir(group_path);
         let mut views = Vec::with_capacity(manifest.objects.len());
         for object in &manifest.objects {

@@ -6,10 +6,12 @@ export interface Queries {
   "delivery_proof": { args: { "intent": string; }; result: ({ "parcel": string; "intent": string; "driver": string; } | null); errors: Json };
   "driver_count": { args: { "driver": string; }; result: number; errors: Json };
   "my_route": { args: {  }; result: Array<string>; errors: Json };
+  "read_numeric_key": { args: { "key": [string, string, number, number]; }; result: ([number, number] | null); errors: Json };
 }
 export interface Mutations {
   "assign": { args: { "parcel": string; "driver": string; }; result: null; errors: Json };
   "assign_batch": { args: { "parcels": Array<string>; "driver": string; }; result: null; errors: Json };
+  "change_numeric_key": { args: { "key": [string, string, number, number]; "marker"?: (number | null); }; result: ([number, number] | null); errors: Json };
   "grant": { args: { "digest": string; "driver"?: (string | null); }; result: null; errors: Json };
   "mark_delivered": { args: { "parcel": string; "intent": string; }; result: { "parcel": string; "intent": string; "driver": string; }; errors: { "code": "DELIVERY_WRITE_FAILED" | "DRIVER_REQUIRED" | "PARCEL_REASSIGNED"; "message": string; "details"?: Json; } };
   "refuse_transfer": { args: { "parcel": string; }; result: null; errors: Json };

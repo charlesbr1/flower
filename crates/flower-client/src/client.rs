@@ -819,11 +819,20 @@ impl FlowerClient {
         args: &serde_json::Value,
         options: &RequestOptions,
     ) -> Result<QueryResult<serde_json::Value>, FlowerError> {
-        let body = serde_json::to_value(flower_protocol::request::QueryRequest::new(
-            db,
-            module,
-            name,
-            args.clone(),
+        self.query_with_args(db, module, name, args, options).await
+    }
+
+    /// A query with serializable arguments, including borrowed raw JSON.
+    pub async fn query_with_args(
+        &self,
+        db: &str,
+        module: &str,
+        name: &str,
+        args: &(impl Serialize + ?Sized),
+        options: &RequestOptions,
+    ) -> Result<QueryResult<serde_json::Value>, FlowerError> {
+        let body = serde_json::to_vec(&flower_protocol::request::QueryRequest::with_args(
+            db, module, name, args,
         ))
         .map_err(|e| FlowerError::Decode(e.to_string()))?;
         let mut headers: Vec<(&'static str, String)> = options
@@ -844,7 +853,14 @@ impl FlowerClient {
             None
         };
         let reply = self
-            .send_with(Method::Post, "/v1/query", Some(&body), &headers, options)
+            .send_encoded(
+                Method::Post,
+                "/v1/query",
+                &body,
+                Some(db),
+                &headers,
+                options,
+            )
             .await?;
         let response = decode_call(&reply, false)?;
         response.validate(false).map_err(FlowerError::Decode)?;
@@ -905,18 +921,40 @@ impl FlowerClient {
         args: &serde_json::Value,
         options: &MutationOptions,
     ) -> Result<MutationResult<serde_json::Value>, FlowerError> {
+        self.mutate_with_args(db, module, name, args, options).await
+    }
+
+    /// A mutation with serializable arguments, including borrowed raw JSON.
+    pub async fn mutate_with_args(
+        &self,
+        db: &str,
+        module: &str,
+        name: &str,
+        args: &(impl Serialize + ?Sized),
+        options: &MutationOptions,
+    ) -> Result<MutationResult<serde_json::Value>, FlowerError> {
         crate::options::require_command_options(&options.base)?;
         let request_id = options
             .request_id
             .clone()
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-        let body = serde_json::to_value(flower_protocol::request::MutationRequest {
-            call: flower_protocol::request::QueryRequest::new(db, module, name, args.clone()),
+        let body = serde_json::to_vec(&flower_protocol::request::MutationRequest {
+            call: flower_protocol::request::QueryRequest::with_args(db, module, name, args),
             idempotency_key: Some(request_id.clone()),
             expected_revision: options.expected_revision,
         })
         .map_err(|e| FlowerError::Decode(e.to_string()))?;
-        let response = self.execute("/v1/mutate", &body, &options.base).await?;
+        let reply = self
+            .send_encoded(
+                Method::Post,
+                "/v1/mutate",
+                &body,
+                Some(db),
+                &[],
+                &options.base,
+            )
+            .await?;
+        let response = decode_call(&reply, true)?;
         response.validate(true).map_err(FlowerError::Decode)?;
         Ok(MutationResult {
             value: response.value.expect("validated value"),
@@ -937,9 +975,9 @@ impl FlowerClient {
         args: &A,
         options: &RequestOptions,
     ) -> Result<QueryResult<T>, FlowerError> {
-        let args =
-            serde_json::to_value(args).map_err(|error| FlowerError::Decode(error.to_string()))?;
-        let result = self.query_value(db, module, name, &args, options).await?;
+        let result = self
+            .query_with_args(db, module, name, args, options)
+            .await?;
         let value = serde_json::from_value(result.value)
             .map_err(|error| FlowerError::Decode(error.to_string()))?;
         Ok(QueryResult {
@@ -958,9 +996,9 @@ impl FlowerClient {
         args: &A,
         options: &MutationOptions,
     ) -> Result<MutationResult<T>, FlowerError> {
-        let args =
-            serde_json::to_value(args).map_err(|error| FlowerError::Decode(error.to_string()))?;
-        let result = self.mutate_value(db, module, name, &args, options).await?;
+        let result = self
+            .mutate_with_args(db, module, name, args, options)
+            .await?;
         let value = serde_json::from_value(result.value)
             .map_err(|error| FlowerError::Decode(error.to_string()))?;
         Ok(MutationResult {
@@ -1000,13 +1038,6 @@ impl FlowerClient {
         headers: &[(&'static str, String)],
         options: &RequestOptions,
     ) -> Result<Reply, FlowerError> {
-        let retry = options.retry.as_ref().unwrap_or(&self.retry);
-        let policy = retry.policy();
-        let timeout = options
-            .timeout
-            .or_else(|| retry.attempt_timeout())
-            .unwrap_or(self.timeout);
-        let credentials = options.credentials.as_ref().or(self.credentials.as_ref());
         let bytes = match body {
             Some(body) => {
                 serde_json::to_vec(body).map_err(|error| FlowerError::Decode(error.to_string()))?
@@ -1020,10 +1051,30 @@ impl FlowerClient {
                 .or_else(|| body.get("steps")?.get(0)?.get("db"))?
                 .as_str()
         });
+        self.send_encoded(method, path, &bytes, db, headers, options)
+            .await
+    }
+
+    pub(crate) async fn send_encoded(
+        &self,
+        method: Method,
+        path: &str,
+        bytes: &[u8],
+        db: Option<&str>,
+        headers: &[(&'static str, String)],
+        options: &RequestOptions,
+    ) -> Result<Reply, FlowerError> {
+        let retry = options.retry.as_ref().unwrap_or(&self.retry);
+        let policy = retry.policy();
+        let timeout = options
+            .timeout
+            .or_else(|| retry.attempt_timeout())
+            .unwrap_or(self.timeout);
+        let credentials = options.credentials.as_ref().or(self.credentials.as_ref());
         let call = Call {
             method,
             path,
-            body: &bytes,
+            body: bytes,
             headers,
             credentials,
             db,

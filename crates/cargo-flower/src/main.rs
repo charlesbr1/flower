@@ -2352,10 +2352,10 @@ async fn run(command: Command) -> Result<(), String> {
                 Some(path) => std::fs::read_to_string(path).map_err(|error| error.to_string())?,
                 None => args,
             };
-            let args: serde_json::Value =
+            let args: &serde_json::value::RawValue =
                 serde_json::from_str(&args).map_err(|error| error.to_string())?;
             if let Some(path) = contract {
-                codegen::validate_call(&load_manifest(&path)?, &name, mutation, &args)?;
+                codegen::validate_call(&load_manifest(&path)?, &name, mutation, args.get())?;
             }
             let client = client(&endpoint, token)?;
             if mutation {
@@ -2364,7 +2364,7 @@ async fn run(command: Command) -> Result<(), String> {
                     ..MutationOptions::default()
                 };
                 let result = client
-                    .mutate_value(&db, &module, &name, &args, &options)
+                    .mutate_with_args(&db, &module, &name, args, &options)
                     .await
                     .map_err(|error| error.to_string())?;
                 println!("{}", result.value);
@@ -2374,7 +2374,7 @@ async fn run(command: Command) -> Result<(), String> {
                 );
             } else {
                 let result = client
-                    .query_value(&db, &module, &name, &args, &RequestOptions::default())
+                    .query_with_args(&db, &module, &name, args, &RequestOptions::default())
                     .await
                     .map_err(|error| error.to_string())?;
                 println!("{}", result.value);
@@ -3215,14 +3215,14 @@ async fn run_transaction(
     request_id: Option<String>,
 ) -> Result<(), String> {
     let client = client(endpoint, token)?;
-    let steps: Vec<TransactionStep> =
+    let steps: Vec<TransactionStep<Option<&serde_json::value::RawValue>>> =
         serde_json::from_str(steps_json).map_err(|error| format!("bad steps JSON: {error}"))?;
     let options = TransactionOptions {
         request_id,
         base: RequestOptions::default(),
     };
     let result = client
-        .transaction(&steps, &options)
+        .transaction_with_args(&steps, &options)
         .await
         .map_err(|error| error.to_string())?;
     println!(

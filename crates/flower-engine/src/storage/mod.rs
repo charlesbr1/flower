@@ -283,6 +283,9 @@ impl SnapshotTable {
     }
 }
 
+/// The value decoder required by data in group files and standalone replicas.
+pub use flower_protocol::VALUE_FORMAT;
+
 /// One group's durable store: a single redb file.
 pub struct GroupStore {
     db: Arc<redb::Database>,
@@ -309,6 +312,22 @@ impl GroupStore {
     /// backend, creating any missing tables. `path` names its file, for
     /// online compaction; without one the store never compacts.
     pub fn from_database(db: redb::Database, path: Option<&Path>) -> Result<Self> {
+        let local = format!("value{VALUE_FORMAT}");
+        Self::from_database_with_contract(db, path, &local)?.map_err(|other| {
+            Error::Storage(format!(
+                "incompatible store: found {}, expected {local}",
+                other.as_deref().unwrap_or("an unmarked populated store")
+            ))
+        })
+    }
+
+    /// Open with a cluster's full storage contract. Cluster members also compare
+    /// the state machine and snapshot versions and report mismatches by file name.
+    pub fn from_database_with_contract(
+        db: redb::Database,
+        path: Option<&Path>,
+        contract: &str,
+    ) -> Result<std::result::Result<Self, Option<String>>> {
         let db = Arc::new(db);
         let hook = Arc::new(DurableHook::default());
         let store = GroupStore {
@@ -316,8 +335,8 @@ impl GroupStore {
             db,
             hook,
         };
-        store.ensure_tables()?;
-        Ok(store)
+        let claimed = store.claim_contract(contract)?;
+        Ok(claimed.map(|()| store))
     }
 
     /// Run `hook` before every later durable commit of this file, the
@@ -365,44 +384,43 @@ impl GroupStore {
             let stored = ReadableTable::get(&table, STORE_CONTRACT)
                 .map_err(storage)?
                 .map(|row| String::from_utf8_lossy(row.value()).into_owned());
+            let local = format!("value{VALUE_FORMAT}");
             match stored {
                 Some(stored) if stored == contract => Ok(()),
-                Some(stored) => Err(Some(stored)),
-                None => {
-                    let meta = txn.open_table(META).map_err(storage)?;
-                    if ReadableTable::first(&meta).map_err(storage)?.is_some() {
-                        Err(None)
-                    } else {
+                // Standalone engines only use the value part of a member's contract.
+                Some(stored) if contract == local && stored.rsplit('-').next() == Some(&local) => {
+                    Ok(())
+                }
+                Some(stored) if stored != local => Err(Some(stored)),
+                // An untouched standalone store may acquire a member's full
+                // contract. Never adopt populated data of unproven provenance.
+                _ => {
+                    let mut empty = true;
+                    for name in SnapshotTable::ALL {
+                        let data = txn.open_table(name.def()).map_err(storage)?;
+                        if ReadableTable::first(&data).map_err(storage)?.is_some() {
+                            empty = false;
+                            break;
+                        }
+                    }
+                    if empty {
                         table
                             .insert(STORE_CONTRACT, contract.as_bytes())
                             .map_err(storage)?;
                         Ok(())
+                    } else {
+                        Err(stored)
                     }
                 }
             }
         };
-        txn.commit().map_err(storage)?;
-        Ok(claimed)
-    }
-
-    fn ensure_tables(&self) -> Result<()> {
-        let txn = self.db.begin_write().map_err(storage)?;
-        for table in [
-            META,
-            INTERN_ID,
-            INTERN_NAME,
-            RECORDS,
-            INDEX_ENTRIES,
-            DERIVED,
-            DEP_EDGES,
-            DEPENDENT_EDGES,
-            RECEIPTS,
-            CODE,
-        ] {
-            txn.open_table(table).map_err(storage)?;
+        if claimed.is_ok() {
+            for table in SnapshotTable::ALL {
+                txn.open_table(table.def()).map_err(storage)?;
+            }
+            txn.commit().map_err(storage)?;
         }
-        txn.commit().map_err(storage)?;
-        Ok(())
+        Ok(claimed)
     }
 
     /// Begin a read transaction: a pinned snapshot.
@@ -2244,6 +2262,38 @@ mod tests {
         let mut dir = std::env::temp_dir();
         dir.push(format!("flower-engine-test-{name}-{}", std::process::id()));
         dir
+    }
+
+    #[test]
+    fn standalone_store_refuses_unmarked_rows_and_old_member_formats() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("device.redb");
+        // Even data without a meta row must keep its original interpretation.
+        let db = redb::Database::create(&path).unwrap();
+        let write = db.begin_write().unwrap();
+        write
+            .open_table(RECORDS)
+            .unwrap()
+            .insert(b"key".as_slice(), b"row".as_slice())
+            .unwrap();
+        write.commit().unwrap();
+        drop(db);
+        for result in [GroupStore::open(&path), GroupStore::create(&path)] {
+            let error = result.err().unwrap().to_string();
+            assert!(error.contains("unmarked populated store"), "{error}");
+        }
+
+        let clean = dir.path().join("old.redb");
+        GroupStore::create(&clean)
+            .unwrap()
+            .claim_contract("state1-snapshot1-value4")
+            .unwrap()
+            .unwrap();
+        let error = GroupStore::open(&clean).err().unwrap().to_string();
+        assert!(
+            error.contains("state1-snapshot1-value4") && error.contains("value6"),
+            "{error}"
+        );
     }
 
     #[test]

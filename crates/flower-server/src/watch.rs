@@ -716,7 +716,7 @@ impl Round {
         let mut authorized = None;
         let mut verdicts = Vec::with_capacity(self.presented.len());
         for (id, presented) in &self.presented {
-            let memo = presentation_key(presented)?;
+            let memo = presentation_key(presented, db)?;
             let decision = match decided.get(&memo) {
                 Some(decision) => decision.clone(),
                 None => {
@@ -894,11 +894,15 @@ impl Deliveries {
 
 /// What a subscriber presents to the hook, as bytes: credentials and the
 /// asserted principal.
-fn presentation_key(options: &CallOptions) -> Result<Vec<u8>, NodeError> {
+fn presentation_key(options: &CallOptions, db: &[u8]) -> Result<Vec<u8>, NodeError> {
     let mut key =
         render(options.credentials.as_ref().unwrap_or(&Value::Null)).map_err(engine_error)?;
     key.push(0);
     key.extend(principal_bytes(options.principal.as_ref())?);
+    if let Some(raw) = options.numeric_inputs.get(db) {
+        key.push(0);
+        key.extend_from_slice(raw.as_bytes());
+    }
     Ok(key)
 }
 
@@ -1102,7 +1106,7 @@ impl Hub {
         options: &CallOptions,
         declared: Option<ReadConsistency>,
     ) -> Result<Option<First>, NodeError> {
-        let bytes = input_bytes(args) + module.len() + name.len();
+        let bytes = input_bytes(args) + options.numeric_input_bytes(db) + module.len() + name.len();
         let permit = self
             .node
             .admission()
@@ -1186,7 +1190,7 @@ impl Hub {
             ..options.clone()
         };
         let charge = self.charge(
-            render(args).map_err(engine_error)?.len() + presentation_key(&standing)?.len(),
+            render(args).map_err(engine_error)?.len() + presentation_key(&standing, db)?.len(),
         )?;
         let plan = self
             .node

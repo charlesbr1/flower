@@ -405,6 +405,21 @@ fn nested_nullable_parents_and_literal_projection_contracts() {
         name: Option<String>,
         answer: u32,
     }
+    for literal in ["1.9999999999999999999", "4294967296", "-1"] {
+        let sql = format!("SELECT nested.name AS name, {literal} AS answer FROM items LIMIT 1");
+        assert!(
+            Plan::bind(
+                &sql,
+                String::SCHEMA,
+                Source::SCHEMA,
+                <()>::SCHEMA,
+                ResultRow::SCHEMA,
+                budget(),
+                false
+            )
+            .is_err()
+        );
+    }
     let p = Plan::bind(
         "SELECT nested.name AS name, 42 AS answer FROM items LIMIT 1",
         String::SCHEMA,
@@ -466,4 +481,35 @@ fn repeated_large_projection_is_charged_before_values_are_cloned() {
             .code,
         SQL_BUDGET
     );
+}
+
+#[test]
+fn integer_literal_keeps_its_decimal_precision_until_binding() {
+    let bind = |sql: &str| {
+        Plan::bind_dynamic(
+            sql,
+            String::SCHEMA,
+            Record::SCHEMA,
+            &Value::Null,
+            budget(),
+            false,
+        )
+    };
+    for literal in [
+        "1.9999999999999996170",
+        "1.9999999999999999999",
+        "2.0000000000000000001",
+        "9007199254740993",
+        "1e-9999",
+    ] {
+        for predicate in [format!("score = {literal}"), format!("{literal} = score")] {
+            let sql = format!("SELECT _key AS id FROM items WHERE {predicate} LIMIT 1");
+            assert!(bind(&sql).is_err(), "{sql}");
+        }
+    }
+    for literal in ["2.0000", "20e-1", "-0", "9007199254740991"] {
+        let sql = format!("SELECT _key AS id FROM items WHERE score = {literal} LIMIT 1");
+        assert!(bind(&sql).is_ok(), "{sql}");
+    }
+    assert!(bind("SELECT _key AS id FROM items LIMIT 1.00000000000000000001").is_err());
 }

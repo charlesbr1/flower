@@ -303,7 +303,7 @@ async fn files_written_under_another_contract_never_open() {
     for (name, file) in [("group", "group.redb"), ("raft", "raft.redb")] {
         let path = dir.path().join(name);
         std::fs::create_dir_all(&path).unwrap();
-        let other = "state0-snapshot0-value0";
+        let other = "state22291-snapshot1-value4";
         let claimed = if file == "group.redb" {
             GroupStore::create(path.join(file))
                 .unwrap()
@@ -321,11 +321,17 @@ async fn files_written_under_another_contract_never_open() {
 
     let legacy = dir.path().join("legacy");
     std::fs::create_dir_all(&legacy).unwrap();
-    let store = GroupStore::create(legacy.join("group.redb")).unwrap();
-    let write = store.begin_write().unwrap();
-    write.set_meta_u64(b"db", b"revision", 1).unwrap();
+    // A pre-contract member wrote metadata but no file marker.
+    let db = redb::Database::create(legacy.join("group.redb")).unwrap();
+    let write = db.begin_write().unwrap();
+    let table = redb::TableDefinition::<&[u8], &[u8]>::new("meta");
+    write
+        .open_table(table)
+        .unwrap()
+        .insert(b"legacy".as_slice(), b"row".as_slice())
+        .unwrap();
     write.commit().unwrap();
-    drop(store);
+    drop(db);
     refused(
         open("legacy").await.err().unwrap(),
         "recorded no storage contract",

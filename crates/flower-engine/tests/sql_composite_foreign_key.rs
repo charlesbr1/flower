@@ -292,8 +292,7 @@ fn cascade_finds_numeric_key_prefixes_admitted_by_the_outgoing_check() {
 
 #[test]
 fn cascade_finds_an_object_as_the_first_element_of_a_child_key() {
-    // The parent starts with an object. Its tuple children start with an
-    // opening bracket and require a second seek under the legacy decoder.
+    // The scalar parent and the tuple children occupy separate key ranges.
     let keys = surviving_member_keys("seed_objects", "remove_objects", "object_members");
     assert_eq!(keys.len(), 1);
     assert_eq!(keys[0][0]["scope"], "q");

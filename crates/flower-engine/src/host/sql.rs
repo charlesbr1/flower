@@ -52,10 +52,25 @@ fn append_json_fragment(out: &mut Vec<u8>, part: &str, limit: usize) {
     out.extend_from_slice(part.as_bytes());
 }
 
-fn encode_selector(value: &Value, limit: usize) -> OpResult<Vec<u8>> {
+fn render_selector(value: &Value, bits: Option<&mut usize>, limit: usize) -> OpResult<Vec<u8>> {
+    if matches!(value, Value::Number(_)) && bits.is_none() {
+        let bytes = render(value)?;
+        return if bytes.len() <= limit {
+            Ok(bytes)
+        } else {
+            Err(scan_failure())
+        };
+    }
+    // Reject oversized raw strings (also inside tuples) before the escaping
+    // loop visits them. The sink enforces the final size for each zero sign.
+    if matches!(value, Value::String(_) | Value::Array(_) | Value::Object(_))
+        && !crate::json::key_fits(value, limit)
+    {
+        return Err(scan_failure());
+    }
     let mut out = Vec::new();
     value
-        .write_canonical_json(&mut |part| {
+        .write_key_json(bits, &mut |part| {
             if part.len() > limit - out.len() {
                 return Err(scan_failure().failure);
             }
@@ -80,7 +95,7 @@ pub(crate) fn bounded_index_part(
     charge: impl FnOnce(usize) -> OpResult<()>,
 ) -> OpResult<Vec<u8>> {
     let rendered = match remaining.checked_sub(4) {
-        Some(limit) => encode_selector(value, limit),
+        Some(limit) => render_selector(value, None, limit),
         None => Err(scan_failure()),
     };
     let spent = match &rendered {
@@ -108,44 +123,6 @@ fn variant_count(zeros: u32, limit: usize) -> OpResult<usize> {
         .checked_shl(zeros)
         .filter(|n| *n <= limit)
         .ok_or_else(scan_failure)
-}
-
-fn set_zero_signs(value: &mut Value, bits: &mut usize) {
-    match value {
-        Value::Number(n) if *n == 0.0 => {
-            *n = if *bits & 1 == 0 { 0.0 } else { -0.0 };
-            *bits >>= 1;
-        }
-        Value::Array(items) => {
-            for item in items {
-                set_zero_signs(item, bits);
-            }
-        }
-        Value::Object(fields) => {
-            for value in fields.values_mut() {
-                set_zero_signs(value, bits);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn render_selector(value: &Value, bits: Option<&mut usize>, bytes: usize) -> OpResult<Vec<u8>> {
-    // Validate the selector before cloning it. Recheck the variant after adding minus signs.
-    if !crate::json::key_fits(value, bytes) {
-        return Err(scan_failure());
-    }
-    if let Some(bits) = bits
-        && matches!(value, Value::Number(_) | Value::Array(_) | Value::Object(_))
-    {
-        let mut variant = value.clone();
-        set_zero_signs(&mut variant, bits);
-        if !crate::json::key_fits(&variant, bytes) {
-            return Err(scan_failure());
-        }
-        return encode_selector(&variant, bytes);
-    }
-    encode_selector(value, bytes)
 }
 
 impl Host<'_> {

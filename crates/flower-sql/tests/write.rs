@@ -62,6 +62,7 @@ fn writes_require_a_local_exact_access_and_constant_assignments() {
         "UPDATE tasks SET owner = 'a', owner = 'b' WHERE _key = 'x'",
         "UPDATE tasks SET rank = -1 WHERE _key = 'x'",
         "UPDATE tasks SET rank = 1.5 WHERE _key = 'x'",
+        "UPDATE tasks SET rank = 1.9999999999999999999 WHERE _key = 'x'",
         "UPDATE tasks SET owner = NULL WHERE _key = 'x'",
         "UPDATE tasks SET owner = :project WHERE _key = 'x'",
         "UPDATE tasks SET status = :missing WHERE _key = 'x'",

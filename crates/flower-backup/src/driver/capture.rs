@@ -846,15 +846,7 @@ impl Driver {
         {
             return Err(format(format!("invalid recovery base {}", base.manifest)));
         }
-        let local = flower_cluster::compat::compatibility().value_format;
-        if let Some(source) = image.views.value_format
-            && source != local
-        {
-            return Err(refused(format!(
-                "recovery base {} for group {} uses value format {source}, local format is {local}",
-                base.manifest, base.probe.group
-            )));
-        }
+        image.views.check_value_format()?;
         Ok(image)
     }
 

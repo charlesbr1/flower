@@ -209,6 +209,7 @@ fn real_guest_put_get_roundtrip() {
     assert_eq!(
         definitions,
         vec![
+            "numeric_echo".to_string(),
             "get".to_string(),
             "put".to_string(),
             "sign_message".to_string(),

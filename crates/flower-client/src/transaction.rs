@@ -5,9 +5,8 @@
 
 use std::collections::BTreeMap;
 
-use crate::client::{FlowerClient, RequestOptions};
+use crate::client::{FlowerClient, Method, RequestOptions, decode_ok};
 use crate::error::FlowerError;
-use crate::work::post;
 
 /// One transaction step: a mutation against one database.
 pub use flower_protocol::request::TransactionStep;
@@ -60,6 +59,15 @@ impl FlowerClient {
         steps: &[TransactionStep],
         options: &TransactionOptions,
     ) -> Result<TransactionResult, FlowerError> {
+        self.transaction_with_args(steps, options).await
+    }
+
+    /// Submit steps with serializable arguments, including borrowed raw JSON.
+    pub async fn transaction_with_args<A: serde::Serialize>(
+        &self,
+        steps: &[TransactionStep<A>],
+        options: &TransactionOptions,
+    ) -> Result<TransactionResult, FlowerError> {
         crate::options::require_command_options(&options.base)?;
         if steps.is_empty()
             || steps
@@ -75,16 +83,25 @@ impl FlowerClient {
             .request_id
             .clone()
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-        let body = serde_json::to_value(flower_protocol::request::TransactionRequest {
-            steps: steps.to_vec(),
+        let body = serde_json::to_vec(&flower_protocol::request::TransactionRequest {
+            steps,
             idempotency_key: Some(request_id.clone()),
             principal: None,
             timestamp_ms: None,
             credentials: None,
         })
         .map_err(|e| FlowerError::Decode(e.to_string()))?;
-        let response: TransactionResponse =
-            post(self, "/v1/transaction", &body, &options.base).await?;
+        let reply = self
+            .send_encoded(
+                Method::Post,
+                "/v1/transaction",
+                &body,
+                Some(&steps[0].db),
+                &[],
+                &options.base,
+            )
+            .await?;
+        let response: TransactionResponse = decode_ok(&reply.body)?;
         response.validate(true).map_err(FlowerError::Decode)?;
         let values = match response.value {
             Some(serde_json::Value::Array(values)) if values.len() == steps.len() => values,

@@ -15,6 +15,7 @@ path = "src/main.rs"
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 futures = "0.3"
+flower-protocol = { version = "0.0.20261105", path = "../flower-protocol" }
 flower-server = { version = "0.0.20261105", path = "../flower-server" }
 flower-client = { version = "0.0.20261105", path = "../flower-client" }
 flower-cluster = { version = "0.0.20261105", path = "../flower-cluster" }
@@ -26,7 +27,7 @@ object_store = "0.14"
 clap = { version = "4", features = ["derive", "env"] }
 openraft = { package = "flower-openraft", version = "=0.9.25-flower.1" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "process", "time"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
 rand = "0.9"

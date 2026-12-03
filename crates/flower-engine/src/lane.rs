@@ -1382,9 +1382,18 @@ fn enforce_fk(host: &mut Host, fresh: &[RecordChange]) -> OpResult<()> {
         let Some((target_module, def)) = fk_collection(host, *collection)? else {
             continue;
         };
-        match host.read_record(*collection, key)? {
-            Some(json) => check_outgoing(host, &target_module, &def, key, &json)?,
-            None => check_incoming(host, &target_module, &def, *collection, key, &mut origins)?,
+        // An earlier cascade in this round may have replaced the gathered image.
+        let current = host
+            .session
+            .staged
+            .staged_record_view(*collection, key)
+            .ok_or_else(|| Error::corrupt("staged journal diverged from overlay"))?;
+        match current {
+            Some(json) if !def.references.is_empty() => {
+                check_outgoing(host, &target_module, def, key, json)?;
+            }
+            Some(_) => {}
+            None => check_incoming(host, &target_module, def, *collection, key, &mut origins)?,
         }
     }
     Ok(())
@@ -1392,7 +1401,10 @@ fn enforce_fk(host: &mut Host, fresh: &[RecordChange]) -> OpResult<()> {
 
 /// Resolve a touched collection to its owning module plus descriptor,
 /// skipping raw storage and unknown collections (which carry no keys).
-fn fk_collection(host: &Host, collection: u32) -> OpResult<Option<(String, CollectionDef)>> {
+fn fk_collection<'a>(
+    host: &Host<'a>,
+    collection: u32,
+) -> OpResult<Option<(String, &'a CollectionDef)>> {
     let name_bytes = host
         .read
         .intern_name(&host.session.db, collection)?
@@ -1408,14 +1420,13 @@ fn fk_collection(host: &Host, collection: u32) -> OpResult<Option<(String, Colle
     let def = host
         .descriptors
         .get(&module)
-        .and_then(|defs| defs.collection(&name))
-        .cloned();
+        .and_then(|defs| defs.collection(&name));
     Ok(def.map(|def| (module, def)))
 }
 
 /// Check one inserted or updated row's outgoing references.
 fn check_outgoing(
-    host: &mut Host,
+    host: &Host,
     module: &str,
     def: &CollectionDef,
     key: &[u8],
@@ -1427,17 +1438,14 @@ fn check_outgoing(
             None => reference
                 .targets
                 .first()
-                .ok_or_else(|| Error::corrupt("reference without targets"))?
-                .clone(),
+                .ok_or_else(|| Error::corrupt("reference without targets"))?,
             Some(discriminator) => {
                 let map = match &row {
                     Value::Object(map) => map,
                     _ => continue,
                 };
                 match map.get(discriminator) {
-                    Some(Value::String(target)) if reference.targets.contains(target) => {
-                        target.clone()
-                    }
+                    Some(Value::String(target)) if reference.targets.contains(target) => target,
                     None | Some(Value::Null) => continue,
                     _ => {
                         return Err(OpError::from(fail(
@@ -1465,14 +1473,14 @@ fn check_outgoing(
                             skip = true;
                             break;
                         }
-                        Some(value) => parts.push(value.clone()),
+                        Some(value) => parts.push(value),
                     }
                 }
                 if skip {
                     continue;
                 }
                 let needle = fk_needle(&parts)?;
-                if !target_has(host, module, &target, &needle)? {
+                if !target_has(host, module, target, &needle)? {
                     return Err(OpError::from(fail(
                         "foreign_key_violation",
                         format!("row in `{}` references missing `{target}`", def.name),
@@ -1480,7 +1488,7 @@ fn check_outgoing(
                 }
             }
             PlaceDescriptor::Key => {
-                if !target_has(host, module, &target, key)? {
+                if !target_has(host, module, target, key)? {
                     return Err(OpError::from(fail(
                         "foreign_key_violation",
                         format!("row in `{}` references missing `{target}`", def.name),
@@ -1488,7 +1496,7 @@ fn check_outgoing(
                 }
             }
             PlaceDescriptor::KeyPrefix => {
-                if !target_has_prefix(host, module, &target, key)? {
+                if !target_has_prefix(host, module, target, key)? {
                     return Err(OpError::from(fail(
                         "foreign_key_violation",
                         format!("row in `{}` references missing `{target}`", def.name),
@@ -1502,13 +1510,23 @@ fn check_outgoing(
 
 /// Encode a field tuple as its match key: one field renders directly,
 /// several render as their canonical array.
-fn fk_needle(parts: &[Value]) -> OpResult<Vec<u8>> {
-    if parts.len() == 1 {
-        render(&parts[0]).map_err(|_| Error::corrupt("foreign key part does not render").into())
-    } else {
-        render(&Value::Array(parts.to_vec()))
-            .map_err(|_| Error::corrupt("foreign key parts do not render").into())
+fn fk_needle(parts: &[&Value]) -> OpResult<Vec<u8>> {
+    if let [part] = parts {
+        return Ok(render(part)?);
     }
+    let mut key = Vec::from(b"[".as_slice());
+    for (i, part) in parts.iter().enumerate() {
+        if i != 0 {
+            key.push(b',');
+        }
+        part.write_key_json(None, &mut |text| {
+            key.extend_from_slice(text.as_bytes());
+            Ok(())
+        })
+        .map_err(|_| Error::corrupt("foreign key parts do not render"))?;
+    }
+    key.push(b']');
+    Ok(key)
 }
 
 /// Whether a target collection holds one key, staged-or-committed.
@@ -1533,16 +1551,18 @@ fn target_has_prefix(host: &Host, module: &str, target: &str, key: &[u8]) -> OpR
 }
 
 fn any_key_prefix(key: &[u8], mut exists: impl FnMut(&[u8]) -> OpResult<bool>) -> OpResult<bool> {
-    match parse_value(key)? {
-        Value::Array(items) => any_array_prefix(&items, exists),
-        scalar => exists(&render(&scalar)?),
+    if !key.starts_with(b"[") {
+        return exists(key);
     }
+    let items: Vec<&serde_json::value::RawValue> = serde_json::from_slice(key)
+        .map_err(|_| Error::corrupt("stored key is not a JSON array"))?;
+    any_array_prefix(items.into_iter().map(|item| item.get().as_bytes()), exists)
 }
 
 /// Probe canonical array prefixes in order, then the scalar first element.
 /// Keep one growing key and stop rendering elements as soon as a parent exists.
 fn any_array_prefix<'a>(
-    items: impl IntoIterator<Item = &'a Value>,
+    items: impl IntoIterator<Item = &'a [u8]>,
     mut exists: impl FnMut(&[u8]) -> OpResult<bool>,
 ) -> OpResult<bool> {
     let mut prefix = b"[]".to_vec();
@@ -1555,8 +1575,8 @@ fn any_array_prefix<'a>(
         if i > 0 {
             prefix.push(b',');
         }
-        prefix.extend(render(item)?);
-        if i == 0 && !matches!(item, Value::Array(_)) {
+        prefix.extend_from_slice(item);
+        if i == 0 && !item.starts_with(b"[") {
             first_scalar = Some(prefix.len());
         }
         prefix.push(b']');
@@ -1579,33 +1599,15 @@ fn prefixed_keys(
     deleted: &[u8],
     work: Option<&mut bounded_fk::Work>,
 ) -> OpResult<Vec<Vec<u8>>> {
-    let target = parse_value(deleted)?;
-    let element = |value: &Value| {
-        render(value).map_err(|_| OpError::from(Error::corrupt("key prefix does not render")))
-    };
-    let mut text = b"[".to_vec();
-    match &target {
-        Value::Array(items) => {
-            for item in items {
-                text.extend_from_slice(&element(item)?);
-                text.push(b',');
-            }
-            // An empty prefix matches every array; a full one matches
-            // longer arrays here and the key itself below.
-            if items.is_empty() {
-                text.truncate(1);
-            }
-        }
-        scalar => text.extend_from_slice(&element(scalar)?),
-    }
+    let prefix = child_prefix(deleted);
     let live = if let Some(work) = work {
-        bounded_fk::key_prefix(host, work, source, &text, deleted)?
+        bounded_fk::key_prefix(host, work, source, &prefix, deleted)?
     } else {
         let db = host.session.db.as_slice();
         let mut live: BTreeMap<Vec<u8>, bool> = BTreeMap::new();
         for (key, _) in
             host.read
-                .scan_records_with_key_prefix(db, source, &text, None, usize::MAX)?
+                .scan_records_with_key_prefix(db, source, &prefix, None, usize::MAX)?
         {
             live.insert(key, true);
         }
@@ -1617,71 +1619,30 @@ fn prefixed_keys(
         }
         live
     };
-    let mut found = Vec::new();
-    for (key, present) in live {
-        if present && match_prefix(&target, &parse_value(&key)?) {
-            found.push(key);
-        }
-    }
-    Ok(found)
+    Ok(live
+        .into_iter()
+        .filter_map(|(key, present)| {
+            (present && (key == deleted || is_child_key(&key, &prefix))).then_some(key)
+        })
+        .collect())
 }
 
-/// Structural prefix match: array prefixes match element-wise, a scalar
-/// prefixes an array by first element, anything else matches exactly.
-fn match_prefix(candidate: &Value, key: &Value) -> bool {
-    match (candidate, key) {
-        (Value::Array(prefix), Value::Array(full)) => {
-            full.len() >= prefix.len() && full[..prefix.len()] == prefix[..]
-        }
-        (scalar, Value::Array(full)) => full.first() == Some(scalar),
-        _ => candidate == key,
+/// A canonical tuple's leading elements, including the opening bracket.
+/// The next byte must be a delimiter, so a scalar 1 cannot match [10].
+fn child_prefix(parent: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    if parent.starts_with(b"[") {
+        std::borrow::Cow::Borrowed(&parent[..parent.len() - 1])
+    } else {
+        let mut prefix = Vec::with_capacity(parent.len() + 1);
+        prefix.push(b'[');
+        prefix.extend_from_slice(parent);
+        std::borrow::Cow::Owned(prefix)
     }
 }
 
-/// In the legacy decoder several physical numbers can satisfy the same
-/// outgoing prefix lookup. Only bytes before the first unquoted number
-/// are safe as a reverse seek prefix. Strings and field names stay exact.
-fn stable_numeric_prefix(key: &[u8]) -> Option<&[u8]> {
-    if matches!(key.first(), Some(b'"' | b't' | b'f' | b'n')) || crate::json::numbers_roundtrip() {
-        return None;
-    }
-    let mut quoted = false;
-    let mut bytes = key.iter().enumerate();
-    while let Some((i, byte)) = bytes.next() {
-        match byte {
-            b'"' => quoted = !quoted,
-            b'\\' if quoted => {
-                bytes.next();
-            }
-            b'-' | b'0'..=b'9' if !quoted => return Some(&key[..i]),
-            _ => {}
-        }
-    }
-    None
-}
-
-fn legacy_prefix_references(
-    host: &Host,
-    work: &mut bounded_fk::Work,
-    source: u32,
-    deleted: &[u8],
-    prefix: &[u8],
-) -> OpResult<Vec<(u32, Vec<u8>)>> {
-    let mut live = bounded_fk::key_prefix(host, work, source, prefix, deleted)?;
-    // A non-array parent can also be the first element in a child's tuple.
-    // The empty seek prefix already includes both shapes.
-    if !prefix.is_empty() && !deleted.starts_with(b"[") {
-        let mut tuple = vec![b'['];
-        tuple.extend_from_slice(prefix);
-        live.extend(bounded_fk::key_prefix(host, work, source, &tuple, deleted)?);
-    }
-    let mut found = Vec::new();
-    for (key, present) in live {
-        if present && any_key_prefix(&key, |candidate| Ok(candidate == deleted))? {
-            found.push((source, key));
-        }
-    }
-    Ok(found)
+fn is_child_key(key: &[u8], prefix: &[u8]) -> bool {
+    key.starts_with(prefix)
+        && (prefix == b"[" || matches!(key.get(prefix.len()), Some(b',' | b']')))
 }
 
 /// Check one deleted row's incoming references: every referencing row
@@ -1694,27 +1655,16 @@ fn check_incoming(
     key: &[u8],
     origins: &mut bounded_fk::Origins,
 ) -> OpResult<()> {
-    let collections: Vec<CollectionDef> = host
-        .descriptors
-        .get(module)
-        .map(|defs| defs.collections.clone())
-        .unwrap_or_default();
-    for source in &collections {
+    let Some(definitions) = host.descriptors.get(module) else {
+        return Ok(());
+    };
+    for source in &definitions.collections {
         for reference in &source.references {
             if !reference.targets.contains(&def.name) {
                 continue;
             }
             let bounded = origins.contains(host, target_id, key)?;
-            let legacy_prefix = match reference.place {
-                PlaceDescriptor::KeyPrefix => stable_numeric_prefix(key),
-                _ => None,
-            };
-            let referencing = if let Some(prefix) = legacy_prefix {
-                let source_id = host.collection_id(module, &source.name)?;
-                bounded_fk::metered(host, |host, work| {
-                    legacy_prefix_references(host, work, source_id, key, prefix)
-                })
-            } else if bounded {
+            let referencing = if bounded {
                 bounded_fk::metered(host, |host, work| {
                     find_referencing(host, module, source, reference, &def.name, key, Some(work))
                 })
@@ -1908,9 +1858,7 @@ fn fk_prefix(key: &[u8], fields: usize) -> OpResult<Option<Vec<Vec<u8>>>> {
         parse_value(key)?;
         return Ok(None);
     }
-    // The outgoing check and the child's index already rendered the same
-    // parsed field values. Preserve those exact bytes when splitting the key:
-    // decoding a numeric component again can move it by one ULP.
+    // Split the canonical tuple directly into the bytes used by each field index.
     let items: Vec<&serde_json::value::RawValue> = serde_json::from_slice(key)
         .map_err(|_| Error::corrupt("stored foreign key tuple is not a JSON array"))?;
     Ok((items.len() == fields).then(|| {
@@ -2022,17 +1970,7 @@ fn set_null(
             ),
         )));
     }
-    let json = if crate::host::can_contain_number(source.value_schema) {
-        let mut bytes = Vec::with_capacity(old.len());
-        let assignments = names.map(|name| (name.as_str(), &Value::Null));
-        crate::host::patch_wire_fields(&old, assignments, &mut |part| {
-            bytes.extend_from_slice(part.as_bytes());
-            Ok(())
-        })?;
-        bytes
-    } else {
-        render(&nulled).map_err(|_| Error::corrupt("nulled row does not render"))?
-    };
+    let json = render(&nulled).map_err(|_| Error::corrupt("nulled row does not render"))?;
     if bounded {
         bounded_fk::stage_indexes(host, module, source, source_key, Some(&old), Some(&json))?;
     } else {
@@ -2077,41 +2015,26 @@ mod tests {
 
     #[test]
     fn prefixes_match_structurally() {
-        let array = |items: Vec<Value>| Value::Array(items);
-        // Array prefixes match element-wise.
-        assert!(match_prefix(
-            &array(vec![Value::String("t".to_string())]),
-            &array(vec![Value::String("t".to_string()), Value::Number(1.0)]),
-        ));
-        assert!(!match_prefix(
-            &array(vec![Value::String("t".to_string()), Value::Number(2.0)]),
-            &array(vec![Value::String("t".to_string())]),
-        ));
-        // Scalars prefix arrays by first element.
-        assert!(match_prefix(
-            &Value::String("t".to_string()),
-            &array(vec![Value::String("t".to_string()), Value::Number(1.0)]),
-        ));
-        assert!(!match_prefix(
-            &Value::String("x".to_string()),
-            &array(vec![Value::String("t".to_string())]),
-        ));
-        // Anything else matches exactly.
-        assert!(match_prefix(
-            &Value::String("t".to_string()),
-            &Value::String("t".to_string())
-        ));
-        assert!(!match_prefix(
-            &Value::String("t".to_string()),
-            &Value::String("x".to_string())
-        ));
+        let matches = |parent: &[u8], child: &[u8]| {
+            parent == child || is_child_key(child, &child_prefix(parent))
+        };
+        assert!(matches(br#"["t"]"#, br#"["t",1]"#));
+        assert!(!matches(br#"["t",2]"#, br#"["t"]"#));
+        assert!(matches(br#""t""#, br#"["t",1]"#));
+        assert!(!matches(br#""x""#, br#"["t"]"#));
+        assert!(matches(br#""t""#, br#""t""#));
+        assert!(!matches(br#""t""#, br#""x""#));
+        assert!(matches(b"[]", b"[1]"));
+        assert!(!matches(b"1", b"[10]"));
+        assert!(!matches(b"0", b"[-0,1]"));
+        assert!(!matches(b"[-0]", b"[0,1]"));
     }
 
     #[test]
     fn fk_needles_encode_field_tuples() {
-        let single = fk_needle(&[Value::String("p1".to_string())]).unwrap();
+        let single = fk_needle(&[&Value::from("p1")]).unwrap();
         assert_eq!(single, b"\"p1\"".to_vec());
-        let pair = fk_needle(&[Value::String("a".to_string()), Value::Number(1.0)]).unwrap();
+        let pair = fk_needle(&[&Value::from("a"), &Value::Number(1.0)]).unwrap();
         assert_eq!(pair, b"[\"a\",1]".to_vec());
     }
 
@@ -2131,9 +2054,10 @@ mod tests {
             Value::from("a,]\""),
             Value::Array(vec![Value::Number(-0.0)]),
         ];
+        let wire = items.each_ref().map(|item| render(item).unwrap());
         let mut probes = Vec::new();
         assert!(
-            !any_array_prefix(&items, |bytes| {
+            !any_array_prefix(wire.iter().map(Vec::as_slice), |bytes| {
                 probes.push(bytes.to_vec());
                 Ok(false)
             })
@@ -2146,16 +2070,17 @@ mod tests {
         assert_eq!(probes, expected);
         let mut visited = 0;
         assert!(
-            any_array_prefix(items.iter().inspect(|_| visited += 1), |bytes| {
-                Ok(bytes == expected[1])
-            })
+            any_array_prefix(
+                wire.iter().map(Vec::as_slice).inspect(|_| visited += 1),
+                |bytes| { Ok(bytes == expected[1]) }
+            )
             .unwrap()
         );
         assert_eq!(visited, 1);
-        let nested = [Value::Array(vec![Value::from("x")])];
+        let nested = [br#"["x"]"#.as_slice()];
         let mut visited = 0;
         assert!(
-            !any_array_prefix(&nested, |_| {
+            !any_array_prefix(nested, |_| {
                 visited += 1;
                 Ok(false)
             })

@@ -335,10 +335,11 @@ impl SyncClient {
             current: position,
             snapshot: false,
         };
-        if batch.version != flower_protocol::VERSION {
+        if batch.version != u32::from(flower_protocol::VALUE_FORMAT) {
             return Err(FlowerError::Unsupported(format!(
-                "sync version {}",
-                batch.version
+                "sync value format {}, expected {}",
+                batch.version,
+                flower_protocol::VALUE_FORMAT
             )));
         }
         if let Some(snapshot) = &batch.snapshot {

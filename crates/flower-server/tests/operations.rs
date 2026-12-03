@@ -378,7 +378,7 @@ async fn queries_and_mutations_write_a_value_with_the_same_bytes() {
     let cluster = Cluster::start(1, AdmissionConfig::default()).await;
     let base = cluster.bases[0].clone();
     let http = reqwest::Client::new();
-    let args = serde_json::json!({"n": [1e21, 1e-7, 0.5, 3, -2.5e-300, 1e16]});
+    let args = serde_json::json!({"n": [1e21, 1e-7, 0.5, 3, -2.5e-300, 1e16, -0.0]});
     let answer = |path: &str, name: &str| {
         let request = http
             .post(format!("{base}{path}"))
@@ -407,7 +407,7 @@ async fn queries_and_mutations_write_a_value_with_the_same_bytes() {
     assert_eq!(cached, written);
     assert_eq!(
         written,
-        r#"{"n":[1e+21,1e-7,0.5,3,-2.5e-300,10000000000000000]}"#
+        r#"{"n":[1e+21,1e-7,0.5,3,-2.5e-300,10000000000000000,-0.0]}"#
     );
 }
 

@@ -295,6 +295,7 @@ async fn a_move_waits_for_a_prepared_transaction_and_fences_it_afterwards() {
             steps: vec![0],
         }],
         steps: vec![StepWire {
+            check_integer_input: false,
             index: 0,
             db: "acme".into(),
             module: "app".into(),

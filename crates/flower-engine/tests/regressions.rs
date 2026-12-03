@@ -1185,19 +1185,19 @@ fn call_nesting_is_capped() {
     assert_eq!(deepest, 33);
 }
 
-// Finding 17: integer keys beyond the safe range reject instead of
-// collapsing onto their neighbours' keys.
+// A raw exact-integer key may use any exactly representable decimal within
+// its schema bounds. An adjacent integer must never alias it after conversion.
 #[test]
-fn unsafe_integer_keys_reject() {
+fn integer_keys_reject_lossy_decimal_input() {
     let manifest = manifest(
-        vec![collection("cells", "number", vec![], vec![])],
+        vec![collection("cells", "int", vec![], vec![])],
         vec![definition("put", "mutation")],
     );
     let runtime = runtime(|_kind, _module, _name, args, host| {
         set(host, "cells", &text(args), obj(vec![]))?;
         Ok(Value::Null)
     });
-    let (store, path) = temp_store("unsafe-keys");
+    let (store, path) = temp_store("exact-integer-keys");
     let mut engine = Engine::new(store);
     engine
         .deploy(b"db", "app", [7u8; 32], b"", &manifest, runtime)
@@ -1205,12 +1205,13 @@ fn unsafe_integer_keys_reject() {
     let put = |engine: &mut Engine, key: &str| {
         engine.invoke_mutation(b"db", "app", "put", &s(key), &MutationOptions::default())
     };
-    put(&mut engine, "9007199254740991").unwrap();
+    for key in ["9007199254740991", "9007199254740992", "2.00"] {
+        put(&mut engine, key).unwrap();
+    }
     for key in [
-        "9007199254740992",
         "9007199254740993",
         "-9007199254740993",
-        "1e300",
+        "1.9999999999999999999",
     ] {
         assert_eq!(
             put(&mut engine, key).unwrap_err().code,

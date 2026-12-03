@@ -79,7 +79,7 @@ use flower_engine::auth::UNAUTHORIZED;
 use flower_engine::descriptors::MAX_STALENESS_MS;
 use flower_engine::engine::{CallOptions, Engine, MutationOptions};
 use flower_engine::error::IO_FAILURE;
-use flower_engine::json::{canonicalize, parse_value, render};
+use flower_engine::json::{canonicalize, parse_value};
 use flower_engine::query_cache::Encoded;
 use flower_sdk::abi::decode_envelope;
 use flower_sdk::error::codes;
@@ -896,15 +896,42 @@ impl PrincipalWire for PrincipalDto {
     }
 }
 
-/// Shared call fields.
-type CallRequest = flower_protocol::request::QueryRequest;
-
-trait CallWire {
-    fn call_options(&self, trust: &Trust) -> Result<CallOptions, ApiError>;
+// Deserialize args directly from the HTTP JSON. Serde's flattened field
+// buffer would replace numeric tokens with decoded numbers before RawValue
+// could capture their spelling.
+#[derive(serde::Deserialize)]
+struct HttpCall<Extra> {
+    db: String,
+    module: String,
+    name: String,
+    args: HttpArgs,
+    principal: Option<PrincipalDto>,
+    timestamp_ms: Option<u64>,
+    credentials: Option<serde_json::Value>,
+    #[serde(flatten)]
+    extra: Extra,
 }
-impl CallWire for CallRequest {
-    /// Engine call options under the request's trust.
-    fn call_options(&self, trust: &Trust) -> Result<CallOptions, ApiError> {
+
+#[derive(serde::Deserialize)]
+struct QueryFields {}
+type QueryRequest = HttpCall<QueryFields>;
+
+#[derive(serde::Deserialize)]
+struct MutationFields {
+    idempotency_key: Option<String>,
+    expected_revision: Option<u64>,
+}
+type MutateRequest = HttpCall<MutationFields>;
+
+#[derive(serde::Deserialize)]
+struct WatchFields {
+    #[serde(default)]
+    deltas: bool,
+}
+type WatchRequest = HttpCall<WatchFields>;
+
+impl<Extra> HttpCall<Extra> {
+    fn options(&self, trust: &Trust) -> Result<CallOptions, ApiError> {
         trust.call_options(
             self.principal.as_ref(),
             self.timestamp_ms,
@@ -912,12 +939,6 @@ impl CallWire for CallRequest {
         )
     }
 }
-
-/// A query request.
-type QueryRequest = CallRequest;
-
-/// A mutation request.
-type MutateRequest = flower_protocol::request::MutationRequest;
 
 /// HTTP wrapper over the shared wire envelope.
 #[derive(serde::Serialize, Clone, Debug)]
@@ -979,13 +1000,38 @@ fn args_from_json(json: &serde_json::Value) -> Result<Option<Value>, ApiError> {
     if json.is_null() {
         return Ok(None);
     }
-    let text = serde_json::to_string(json)
-        .map_err(|error| ApiError::BadRequest(format!("args encode: {error}")))?;
-    let canonical = canonicalize(text.as_bytes())
-        .map_err(|error| ApiError::BadRequest(format!("args canonicalize: {error}")))?;
-    parse_value(&canonical)
+    flower_protocol::json::from_json(json)
         .map(Some)
         .map_err(|error| ApiError::BadRequest(format!("args parse: {error}")))
+}
+
+/// Decode directly from the body buffer. Only an integer whose exactness
+/// depends on the active schema needs an owned copy of its source arguments.
+#[derive(Default)]
+struct HttpArgs {
+    value: Value,
+    source: Option<Arc<str>>,
+}
+
+impl<'de> serde::Deserialize<'de> for HttpArgs {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        let raw = <&serde_json::value::RawValue>::deserialize(de)?.get();
+        let (value, needs_source) =
+            flower_protocol::json::parse_args(raw.as_bytes()).map_err(serde::de::Error::custom)?;
+        Ok(Self {
+            value,
+            source: needs_source.then(|| Arc::from(raw)),
+        })
+    }
+}
+
+impl HttpArgs {
+    fn for_call(self, db: &str, options: &mut CallOptions) -> Value {
+        if let Some(raw) = self.source {
+            options.numeric_inputs.insert(db.as_bytes().to_vec(), raw);
+        }
+        self.value
+    }
 }
 
 /// A render failure as a host failure.
@@ -1018,8 +1064,7 @@ fn value_response(value: &Encoded) -> Response {
 
 /// Convert an engine value to response JSON.
 pub(crate) fn value_to_json(value: &Value) -> Result<serde_json::Value, ApiError> {
-    let bytes = render(value).map_err(render_failure)?;
-    serde_json::from_slice(&bytes).map_err(render_failure)
+    flower_protocol::json::to_json(value).map_err(render_failure)
 }
 
 /// Map a patch/mutation write response to the call contract.
@@ -1029,7 +1074,9 @@ pub(crate) fn response_from(
     use flower_cluster::types::ResponseOutcome;
     match &response.outcome {
         ResponseOutcome::Value(bytes) => {
-            let value: serde_json::Value = serde_json::from_slice(bytes).map_err(render_failure)?;
+            // Receipt values use storage JSON. Apply the same numeric decoding
+            // and compact wire representation as a query, including signed zero.
+            let value = value_to_json(&parse_value(bytes).map_err(render_failure)?)?;
             Ok(CallResponse(flower_protocol::CallEnvelope {
                 ok: true,
                 value: Some(value),
@@ -1134,8 +1181,8 @@ async fn post_query(
     headers: HeaderMap,
     TimedJson(body): TimedJson<QueryRequest>,
 ) -> Result<Response, ApiError> {
-    let args = args_from_json(&body.args)?.unwrap_or(Value::Null);
-    let options = body.call_options(&state.trust(&headers))?;
+    let mut options = body.options(&state.trust(&headers))?;
+    let args = body.args.for_call(&body.db, &mut options);
     let mut read = read_options(&headers)?;
     read.at_least = headers
         .get(flower_protocol::AT_LEAST_HEADER)
@@ -1200,28 +1247,28 @@ async fn post_query(
 }
 
 /// Run a mutation through consensus.
-#[tracing::instrument(skip(state, headers, body), fields(db = %body.call.db, module = %body.call.module, name = %body.call.name))]
+#[tracing::instrument(skip(state, headers, body), fields(db = %body.db, module = %body.module, name = %body.name))]
 async fn post_mutate(
     State(state): State<AppState>,
     headers: HeaderMap,
     TimedJson(body): TimedJson<MutateRequest>,
 ) -> Result<CallResponse, ApiError> {
-    let args = args_from_json(&body.call.args)?.unwrap_or(Value::Null);
-    let call = body.call.call_options(&state.trust(&headers))?;
+    let mut call = body.options(&state.trust(&headers))?;
+    let args = body.args.for_call(&body.db, &mut call);
     // An `f1:`/`f2:` request ID is a scoped retry identity, whose
     // receipt pins the call's business intent; any other key is the
     // caller's own.
-    let (retry, idempotency_key) = match body.idempotency_key {
+    let (retry, idempotency_key) = match body.extra.idempotency_key {
         None => (None, None),
         Some(key) => match flower_engine::retention::parse_request_id(&key) {
             None => (None, Some(key.into_bytes())),
             Some(identity) => {
                 let identity = identity.map_err(|failure| ApiError::BadRequest(failure.message))?;
                 let fingerprint = flower_engine::retention::request_fingerprint(
-                    &body.call.module,
-                    &body.call.name,
+                    &body.module,
+                    &body.name,
                     &args,
-                    body.expected_revision,
+                    body.extra.expected_revision,
                 )
                 .map_err(|failure| ApiError::BadRequest(failure.message))?;
                 let retry = flower_engine::engine::RetryIdentity {
@@ -1236,14 +1283,14 @@ async fn post_mutate(
         call,
         retry,
         idempotency_key,
-        expected_revision: body.expected_revision,
+        expected_revision: body.extra.expected_revision,
     };
     let response = state
         .node
         .mutate(
-            body.call.db.as_bytes(),
-            &body.call.module,
-            &body.call.name,
+            body.db.as_bytes(),
+            &body.module,
+            &body.name,
             &args,
             &options,
         )
@@ -1253,7 +1300,7 @@ async fn post_mutate(
     result.read_token = state
         .node
         .read_token(
-            body.call.db.as_bytes(),
+            body.db.as_bytes(),
             response.revision,
             if response.duplicate {
                 0
@@ -1267,7 +1314,9 @@ async fn post_mutate(
 }
 
 /// A multi-database transaction request.
-type TransactionRequest = flower_protocol::request::TransactionRequest;
+type TransactionRequest = flower_protocol::request::TransactionRequest<
+    Vec<flower_protocol::request::TransactionStep<HttpArgs>>,
+>;
 
 /// Run a multi-database transaction through consensus.
 #[tracing::instrument(skip(state, headers, body), fields(steps = %body.steps.len()))]
@@ -1276,21 +1325,21 @@ async fn post_transaction(
     headers: HeaderMap,
     TimedJson(body): TimedJson<TransactionRequest>,
 ) -> Result<CallResponse, ApiError> {
-    let mut steps = Vec::with_capacity(body.steps.len());
-    for step in &body.steps {
-        let args = args_from_json(&step.args)?.unwrap_or(Value::Null);
-        steps.push(flower_engine::engine::MultiStep {
-            db: step.db.as_bytes().to_vec(),
-            module: step.module.clone(),
-            method: step.method.clone(),
-            args,
-        });
-    }
-    let call = state.trust(&headers).call_options(
+    let mut call = state.trust(&headers).call_options(
         body.principal.as_ref(),
         body.timestamp_ms,
         body.credentials.as_ref(),
     )?;
+    let mut steps = Vec::with_capacity(body.steps.len());
+    for step in body.steps {
+        let args = step.args.for_call(&step.db, &mut call);
+        steps.push(flower_engine::engine::MultiStep {
+            db: step.db.into_bytes(),
+            module: step.module,
+            method: step.method,
+            args,
+        });
+    }
     let options = MutationOptions {
         call,
         retry: None,
@@ -1402,10 +1451,6 @@ type SyncEntryDto = flower_protocol::SyncEntry<serde_json::Value>;
 type SyncSnapshotDto = flower_protocol::SyncSnapshot;
 type SyncDto = flower_protocol::SyncBatch<serde_json::Value>;
 
-/// A watch: a query's call fields, plus whether the client applies
-/// `patch` events.
-type WatchRequest = flower_protocol::request::WatchRequest;
-
 /// Stream query snapshots as server-sent events: one `snapshot`
 /// immediately, then one per change to the result, plus keepalive
 /// comments. The body is a query's (`{db, module, name, args,
@@ -1422,24 +1467,23 @@ async fn post_watch(
     TimedJson(body): TimedJson<WatchRequest>,
 ) -> Result<Sse<impl futures_util::Stream<Item = Result<Event, std::convert::Infallible>>>, ApiError>
 {
-    let args = args_from_json(&body.call.args)?.unwrap_or(Value::Null);
-    let options = body.call.call_options(&state.trust(&headers))?;
-    let call = &body.call;
+    let mut options = body.options(&state.trust(&headers))?;
+    let args = body.args.for_call(&body.db, &mut options);
     let (initial, rx) = state
         .hub
         .subscribe_with(
-            call.db.as_bytes(),
-            &call.module,
-            &call.name,
+            body.db.as_bytes(),
+            &body.module,
+            &body.name,
             &args,
             &options,
-            body.deltas,
+            body.extra.deltas,
         )
         .await
         .map_err(ApiError::node)?;
     let history = state
         .node
-        .read_token(call.db.as_bytes(), initial.revision, 0)
+        .read_token(body.db.as_bytes(), initial.revision, 0)
         .await
         .map_err(ApiError::node)?
         .map(|token| flower_protocol::WatchHistory {
@@ -1454,7 +1498,7 @@ async fn post_watch(
     // drops, however it ends.
     let watched = state
         .activity
-        .watch(&call.db, &call.module, &call.name, initial.revision);
+        .watch(&body.db, &body.module, &body.name, initial.revision);
     let rest = tokio_stream::wrappers::ReceiverStream::new(rx).map(move |message| {
         if let HubMessage::Snapshot(event) = &message {
             watched.update(event.revision);
@@ -1537,7 +1581,7 @@ async fn get_sync(
         bytes_b64: base64::prelude::BASE64_STANDARD.encode(&snapshot.bytes),
     });
     Ok(Json(SyncDto {
-        version: flower_protocol::VERSION,
+        version: u32::from(flower_protocol::VALUE_FORMAT),
         since: batch.since,
         entries,
         current: batch.current,
@@ -2173,6 +2217,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn transaction_steps_keep_only_the_numeric_source_needed_by_their_database() {
+        let wire = br#"{"steps":[
+            {"db":"first","module":"m","method":"put","args":{"key":[-0,1.9999999999999996170]}},
+            {"db":"second","module":"m","method":"put","args":{"key":1.999999999999999999}},
+            {"db":"third","module":"m","method":"clear"}
+        ]}"#;
+        let request: TransactionRequest = serde_json::from_slice(wire).unwrap();
+        let mut options = CallOptions::default();
+        let args: Vec<_> = request
+            .steps
+            .into_iter()
+            .map(|step| step.args.for_call(&step.db, &mut options))
+            .collect();
+        assert_eq!(
+            args[0].canonical_json().unwrap(),
+            r#"{"key":[-0,1.9999999999999996]}"#
+        );
+        assert_eq!(args[1].canonical_json().unwrap(), r#"{"key":2}"#);
+        assert_eq!(args[2], Value::Null);
+        assert_eq!(options.numeric_inputs.len(), 1);
+        assert_eq!(
+            &*options.numeric_inputs[b"second".as_slice()],
+            r#"{"key":1.999999999999999999}"#
+        );
+    }
+
+    #[test]
     fn identities_decode_hex_and_reject_non_ascii_without_panicking() {
         assert_eq!(decode_identity_hex(&"ab".repeat(32)).unwrap(), [0xab; 32]);
         assert_eq!(decode_identity_hex(&"AB".repeat(32)).unwrap(), [0xab; 32]);
@@ -2286,7 +2357,8 @@ mod tests {
             "overloaded",
         ] {
             let failure = flower_sdk::fail(code, "decided by the guest");
-            let bytes = render(&flower_sdk::abi::encode_err(&failure)).unwrap();
+            let bytes =
+                flower_engine::json::render(&flower_sdk::abi::encode_err(&failure)).unwrap();
             let mut response = WriteResponse::failure(bytes, 4, 17);
             for replay in [false, true] {
                 response.receipt_recorded = !replay;

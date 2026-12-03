@@ -103,19 +103,46 @@ pub struct StepWire {
     pub module: String,
     /// Its mutation (or HTTP alias).
     pub method: String,
-    /// Its arguments, canonical JSON text.
+    /// Canonical typed arguments or original JSON when integer precision is pending.
     pub args: String,
+    /// Recheck original number tokens against this participant's executing schema.
+    pub check_integer_input: bool,
 }
 
 impl StepWire {
-    /// The engine's step.
-    pub fn step(&self) -> Result<MultiStep, NodeError> {
+    fn from_step(
+        index: usize,
+        db: String,
+        step: &MultiStep,
+        call: &CallOptions,
+    ) -> Result<Self, NodeError> {
+        let raw = call.numeric_inputs.get(&step.db);
+        Ok(Self {
+            index,
+            db,
+            module: step.module.clone(),
+            method: step.method.clone(),
+            args: match raw {
+                Some(text) => text.to_string(),
+                None => render(&step.args)?,
+            },
+            check_integer_input: raw.is_some(),
+        })
+    }
+
+    /// The engine's step and any integer precision check pending on this group.
+    pub fn step(&self, options: &mut CallOptions) -> Result<MultiStep, NodeError> {
+        let args = parse(&self.args)?;
+        if self.check_integer_input {
+            options
+                .numeric_inputs
+                .insert(self.db.as_bytes().to_vec(), self.args.as_str().into());
+        }
         Ok(MultiStep {
             db: self.db.as_bytes().to_vec(),
             module: self.module.clone(),
             method: self.method.clone(),
-            args: flower_engine::json::parse_value(self.args.as_bytes())
-                .map_err(NodeError::engine)?,
+            args,
         })
     }
 }
@@ -197,6 +224,7 @@ impl CallWire {
             timestamp_ms: self.timestamp_ms,
             credentials: self.credentials.as_deref().map(parse).transpose()?,
             external: self.external,
+            numeric_inputs: Default::default(),
         })
     }
 }
@@ -392,8 +420,8 @@ pub(crate) async fn answer(
         } => {
             node.forward_unless_leading()?;
             node.read_barrier().await?;
-            let step = step.step()?;
-            let call = options.call_options()?;
+            let mut call = options.call_options()?;
+            let step = step.step(&mut call)?;
             node.with_reader(move |reader| {
                 let view = reader.view().map_err(NodeError::failure)?;
                 view.authorize_transaction_step(&step, &call)
@@ -704,13 +732,7 @@ impl Host {
                 .route(&db)
                 .ok_or_else(|| NodeError::coded("partition", "missing owner during retry"))?
                 .group;
-            let step = StepWire {
-                index,
-                db: db.into_owned(),
-                module: step.module.clone(),
-                method: step.method.clone(),
-                args: render(&step.args)?,
-            };
+            let step = StepWire::from_step(index, db.into_owned(), step, &options.call)?;
             if let ControlAnswer::Refused { code, message, .. } = self
                 .txn_request(
                     &owner,
@@ -850,6 +872,14 @@ impl Host {
                     // a transaction of another database that now routes here.
                     self.authorize_coordinator_retry(&record, steps, options)
                         .await?;
+                } else if !options.call.numeric_inputs.is_empty() {
+                    // A stored outcome does not prove that the retry's source
+                    // numbers satisfy each participant's current schema.
+                    let pending = steps
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, step)| options.call.numeric_inputs.contains_key(&step.db));
+                    self.authorize_retry_steps(pending, options, None).await?;
                 }
                 let mut response = self.finish_coordination(&coordinator_group, record).await?;
                 response.duplicate = true;
@@ -910,13 +940,12 @@ impl Host {
             for placed in &participant.dbs {
                 for index in &placed.steps {
                     let step = &steps[*index];
-                    wire.push(StepWire {
-                        index: *index,
-                        db: placed.db.clone(),
-                        module: step.module.clone(),
-                        method: step.method.clone(),
-                        args: render(&step.args)?,
-                    });
+                    wire.push(StepWire::from_step(
+                        *index,
+                        placed.db.clone(),
+                        step,
+                        &options.call,
+                    )?);
                 }
             }
             let request = PrepareRequest {
@@ -1515,4 +1544,31 @@ pub fn participant_groups(record: &CoordinatorRecord) -> BTreeSet<String> {
         .iter()
         .map(|participant| participant.group.clone())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_source_decimals_need_validation_at_the_participant() {
+        let step = MultiStep {
+            db: b"a".to_vec(),
+            module: "test".into(),
+            method: "write".into(),
+            args: Value::Number(1e30),
+        };
+        let mut call = CallOptions::default();
+        for check in [false, true] {
+            if check {
+                call.numeric_inputs.insert(step.db.clone(), "1e30".into());
+            }
+            let wire = StepWire::from_step(0, "a".into(), &step, &call).unwrap();
+            let wire: StepWire =
+                serde_json::from_slice(&serde_json::to_vec(&wire).unwrap()).unwrap();
+            let mut received = CallOptions::default();
+            assert_eq!(wire.step(&mut received).unwrap(), step);
+            assert_eq!(received.numeric_inputs, call.numeric_inputs);
+        }
+    }
 }

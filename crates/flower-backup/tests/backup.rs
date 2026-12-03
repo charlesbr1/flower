@@ -104,7 +104,7 @@ async fn backup_restore_roundtrip() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn restore_checks_the_sealed_value_format_and_preserves_unmarked_history() {
+async fn restore_requires_a_matching_sealed_value_format() {
     let dir = tempfile::tempdir().unwrap();
     let store = Driver::local_store(dir.path()).unwrap();
     let keystore = dir.path().join("keystore.json");
@@ -130,7 +130,7 @@ async fn restore_checks_the_sealed_value_format_and_preserves_unmarked_history()
         std::fs::write(dir.path().join(&backup.manifest), sealed).unwrap();
     };
     let local = flower_cluster::compat::compatibility().value_format;
-    let other = if local == 4 { 5 } else { 4 };
+    let other = 4;
     let mut manifest = read(&backup.manifest);
     assert_eq!(manifest["value_format"], local);
     manifest["value_format"] = other.into();
@@ -160,26 +160,23 @@ async fn restore_checks_the_sealed_value_format_and_preserves_unmarked_history()
     std::fs::rename(held, view).unwrap();
     manifest.as_object_mut().unwrap().remove("value_format");
     write(&manifest);
-    driver
+    let error = driver
         .restore_backup(&group, &backup.manifest)
         .await
-        .unwrap();
-    assert_eq!(
-        GroupStore::open(&group)
-            .unwrap()
-            .begin_read()
-            .unwrap()
-            .meta_u64(b"db", meta::REVISION)
-            .unwrap(),
-        2
+        .unwrap_err();
+    assert!(
+        matches!(error, BackupError::Refused(message) if message.contains("no value format marker"))
     );
+    assert_eq!(std::fs::read(&group).unwrap(), b"previous group");
+    manifest["value_format"] = local.into();
+    write(&manifest);
 
     key.rotate().unwrap();
     let offline = Driver::offline(store, &keystore, kek(), builder()).unwrap();
     assert_eq!(offline.reencrypt(1).await.unwrap().manifests, 1);
     let restored = offline.restore_latest(&group).await.unwrap();
     assert_ne!(restored.manifest, backup.manifest);
-    assert!(read(&restored.manifest).get("value_format").is_none());
+    assert_eq!(read(&restored.manifest)["value_format"], local);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -3505,7 +3502,7 @@ async fn recovery_fingerprints_recheck_old_views_controls_and_segments() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn distributed_bases_bind_the_index_value_format_and_accept_unmarked_history() {
+async fn distributed_bases_require_a_matching_index_value_format() {
     use flower_cluster::group::GroupId;
     use flower_crypto::hash::sha256;
 
@@ -3523,7 +3520,7 @@ async fn distributed_bases_bind_the_index_value_format_and_accept_unmarked_histo
         serde_json::from_slice(&key.open_sealed(&sealed).unwrap()).unwrap();
     let local = flower_cluster::compat::compatibility().value_format;
     assert_eq!(image["views"]["value_format"], local);
-    let other = if local == 4 { 5 } else { 4 };
+    let other = 4;
     let path = history.target("distributed-value-format");
     for marker in [Some(other), None] {
         let views = image["views"].as_object_mut().unwrap();
@@ -3541,26 +3538,12 @@ async fn distributed_bases_bind_the_index_value_format_and_accept_unmarked_histo
         let restored = driver
             .restore_recovery_group(&path, &base, &[], base.probe.index)
             .await;
-        if marker.is_some() {
-            for error in [verified.unwrap_err(), restored.unwrap_err()] {
-                assert!(
-                    matches!(error, BackupError::Refused(message) if message.contains(&format!("value format {other}")))
-                );
-            }
-            assert!(!path.exists());
-        } else {
-            verified.unwrap();
-            restored.unwrap();
-            let recovered = GroupStore::open(&path).unwrap();
+        for error in [verified.unwrap_err(), restored.unwrap_err()] {
             assert!(
-                recovered
-                    .begin_read()
-                    .unwrap()
-                    .meta_u64(b"db", meta::REVISION)
-                    .unwrap()
-                    > 0
+                matches!(error, BackupError::Refused(message) if message.contains("value format"))
             );
         }
+        assert!(!path.exists());
     }
 }
 

@@ -1337,6 +1337,7 @@ async fn sync_status_and_metrics() {
         .unwrap();
     assert_eq!(response.status(), 200);
     let batch: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(batch["version"], flower_protocol::VALUE_FORMAT);
     assert!(batch["entries"].as_array().unwrap().len() >= 2);
     let current = batch["current"].as_u64().unwrap();
     assert!(current >= 1);

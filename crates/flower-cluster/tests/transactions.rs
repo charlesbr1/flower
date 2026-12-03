@@ -144,6 +144,80 @@ async fn a_transaction_across_groups_commits_everywhere_or_nowhere() {
 /// principal it asserts, though the coordinator's own hook admits it; one
 /// every hook admits commits everywhere.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_coordinator_receipt_checks_numeric_tokens_at_the_participant() {
+    use flower_sdk::schema::{Schema, v};
+    const ARGS: Schema = v::object(&[
+        v::field("key", v::string().build()),
+        v::field("amount", v::int().build()),
+    ]);
+
+    let hosts = two_groups().await;
+    // Only the east participant knows that its argument promises an integer.
+    let mut manifest = flower_protocol::json::to_json(&counters::manifest()).unwrap();
+    let incr = manifest["definitions"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|def| def["name"] == "incr")
+        .unwrap();
+    incr["args"] = flower_protocol::json::to_json(&ARGS.to_value().unwrap()).unwrap();
+    hosts
+        .deploy_with(
+            "b",
+            [8; 32],
+            &flower_protocol::json::from_json(&manifest).unwrap(),
+        )
+        .await;
+    let host = hosts.host(1);
+    let mut steps = [step("a", "incr"), step("b", "incr")];
+    steps[1].args = obj(vec![("key", s("k")), ("amount", Value::Number(2.0))]);
+    let keyed = MutationOptions {
+        idempotency_key: Some(b"integer-step".to_vec()),
+        ..MutationOptions::default()
+    };
+    let first = host.distributed_transaction(&steps, &keyed).await.unwrap();
+    assert_eq!(
+        value(&first.outcome),
+        Value::Array(vec![Value::Number(1.0); 2])
+    );
+
+    // The binary arguments are identical. The retry's original decimal was
+    // fractional. Verify it against b's schema before answering the receipt.
+    let mut ambiguous = keyed.clone();
+    ambiguous.call.numeric_inputs.insert(
+        b"b".to_vec(),
+        r#"{"key":"k","amount":1.999999999999999999}"#.into(),
+    );
+    let refused = host
+        .distributed_transaction(&steps, &ambiguous)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(refused, NodeError::Failure { ref code, .. } | NodeError::Call { ref code, .. } if code == "INVALID_ARGUMENT"),
+        "{refused:?}"
+    );
+    assert!(
+        host.distributed_transaction(&steps, &keyed)
+            .await
+            .unwrap()
+            .duplicate
+    );
+
+    // A fresh prepare with the same fractional argument aborts the whole
+    // transaction, including the first group's staged increment.
+    ambiguous.idempotency_key = None;
+    let fresh = host
+        .distributed_transaction(&steps, &ambiguous)
+        .await
+        .unwrap();
+    assert_eq!(failure_code(&fresh).as_deref(), Some(TXN_ABORTED));
+    assert_eq!(read(&hosts.owner("a").await, "a").await, 1.0);
+    assert_eq!(read(&hosts.owner("b").await, "b").await, 1.0);
+    drop(host);
+    hosts.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_participant_authenticates_the_caller_itself() {
     let hosts = two_groups().await;
     let authorized = counters::manifest_authorized();
@@ -214,6 +288,7 @@ fn prepare_request(id: &str, db: &str, index: usize) -> PrepareRequest {
             steps: vec![index],
         }],
         steps: vec![StepWire {
+            check_integer_input: false,
             index,
             db: db.into(),
             module: "app".into(),

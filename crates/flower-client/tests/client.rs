@@ -1433,6 +1433,22 @@ async fn device_get(engine: &Arc<tokio::sync::Mutex<Engine>>, key: &str) -> Valu
 }
 
 #[tokio::test]
+async fn device_refuses_old_sync_before_applying_history_or_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let device = device_engine(dir.path(), "old-sync");
+    let sync = sync_client("http://127.0.0.1:9", device, device_builder());
+    let batch = serde_json::from_value(serde_json::json!({
+        "version": 1, "since": 0, "incarnation": 42,
+        "entries": [], "current": 3, "snapshot": null
+    }))
+    .unwrap();
+    assert!(matches!(sync.apply_batch(&batch).await,
+        Err(flower_client::FlowerError::Unsupported(message)) if message.contains("sync value format 1")));
+    assert_eq!(sync.position().await.unwrap(), 0);
+    assert_eq!(sync.incarnation().await.unwrap(), 0);
+}
+
+#[tokio::test]
 async fn sync_resumes_after_mid_batch_failure() {
     use flower_client::sync::WireWrite;
     let (dir, served) = serve_node(true).await;
@@ -1538,7 +1554,7 @@ async fn sync_resumes_interrupted_snapshot_install() {
     };
     let encoded = base64::prelude::BASE64_STANDARD.encode(serde_json::to_vec(&file).unwrap());
     let batch: flower_client::sync::WireBatch = serde_json::from_value(serde_json::json!({
-        "version": 1,
+        "version": flower_protocol::VALUE_FORMAT,
         "since": 0,
         "incarnation": 0,
         "entries": [],
@@ -1566,7 +1582,7 @@ async fn sync_resumes_interrupted_snapshot_install() {
     // Whatever arrives next, the interrupted install finishes first.
     unavailable.store(false, Ordering::SeqCst);
     let empty: flower_client::sync::WireBatch = serde_json::from_value(serde_json::json!({
-        "version": 1,
+        "version": flower_protocol::VALUE_FORMAT,
         "since": 0,
         "incarnation": 0,
         "entries": [],
@@ -2087,7 +2103,7 @@ async fn sync_reads_receipt_expiry_at_the_server_clock() {
         .map(|(offset, write)| serde_json::json!({"index": offset + 1, "write": write}))
         .collect();
     let batch: flower_client::sync::WireBatch = serde_json::from_value(serde_json::json!({
-        "version": 1,
+        "version": flower_protocol::VALUE_FORMAT,
         "since": 0,
         "incarnation": 0,
         "entries": entries,
@@ -2127,7 +2143,7 @@ async fn sync_moves_the_head_past_key_changes() {
         proposed_ms: 5_000,
     };
     let batch: flower_client::sync::WireBatch = serde_json::from_value(serde_json::json!({
-        "version": 1,
+        "version": flower_protocol::VALUE_FORMAT,
         "since": 0,
         "incarnation": 0,
         "entries": [{"index": 1, "write": keys}],
@@ -2211,7 +2227,7 @@ async fn sync_drops_derived_values_that_resolved_a_key() {
         proposed_ms: 5_000,
     };
     let batch: flower_client::sync::WireBatch = serde_json::from_value(serde_json::json!({
-        "version": 1,
+        "version": flower_protocol::VALUE_FORMAT,
         "since": 0,
         "incarnation": 0,
         "entries": [{"index": 1, "write": keys}],
@@ -2274,7 +2290,7 @@ async fn sync_adopts_the_server_incarnation_with_its_first_write() {
     };
     let encoded = base64::prelude::BASE64_STANDARD.encode(serde_json::to_vec(&file).unwrap());
     let snapshot: flower_client::sync::WireBatch = serde_json::from_value(serde_json::json!({
-        "version": 1,
+        "version": flower_protocol::VALUE_FORMAT,
         "since": 0,
         "incarnation": 0,
         "entries": [],
@@ -2794,7 +2810,7 @@ async fn sync_applies_module_removals_and_purge_pages_as_members_do() {
     };
     let encoded = base64::prelude::BASE64_STANDARD.encode(serde_json::to_vec(&file).unwrap());
     let batch: flower_client::sync::WireBatch = serde_json::from_value(serde_json::json!({
-        "version": 1,
+        "version": flower_protocol::VALUE_FORMAT,
         "since": 0,
                 "entries": [],
         "current": reached,

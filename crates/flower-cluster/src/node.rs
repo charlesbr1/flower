@@ -1137,13 +1137,13 @@ impl Node {
         }
         let group_path = dir.join(GROUP_FILE);
         let group = files(&group_path).map_err(|error| NodeError::coded("io", error))?;
-        let store =
-            GroupStore::from_database(group, Some(&group_path)).map_err(NodeError::engine)?;
-        // Files another contract wrote never open (see `crate::compat`).
-        let claimed = store
-            .claim_contract(compat::storage_contract())
-            .map_err(NodeError::engine)?;
-        compat::check_store(&group_path, claimed)
+        let claimed = GroupStore::from_database_with_contract(
+            group,
+            Some(&group_path),
+            compat::storage_contract(),
+        )
+        .map_err(NodeError::engine)?;
+        let store = compat::check_store(&group_path, claimed)
             .map_err(|message| NodeError::coded(compat::INCOMPATIBLE_STORE, message))?;
         Self::check_origin(&store, origin)?;
         let mut engine = Engine::new(store);
@@ -1544,7 +1544,11 @@ impl Node {
         // The writer slot is a place in the writer's queue, with its
         // bytes, until the write is answered.
         let queued = match self
-            .writer_place(self.writers.acquire(Class::Writer, db, input_bytes(args)))
+            .writer_place(self.writers.acquire(
+                Class::Writer,
+                db,
+                input_bytes(args) + options.call.numeric_input_bytes(db),
+            ))
             .await
         {
             Ok(queued) => queued,
@@ -1679,7 +1683,10 @@ impl Node {
         // The transaction's receipt lives under its first participant's
         // database, and its queue place in that database's lane.
         let db = steps.first().map(|step| step.db.as_slice()).unwrap_or(b"");
-        let bytes = steps.iter().map(|step| input_bytes(&step.args)).sum();
+        let bytes = steps
+            .iter()
+            .map(|step| input_bytes(&step.args) + options.call.numeric_input_bytes(&step.db))
+            .sum();
         let queued = self
             .writer_place(self.writers.acquire(Class::Writer, db, bytes))
             .await?;
@@ -2020,7 +2027,7 @@ impl Node {
         options: &CallOptions,
         form: Form,
     ) -> Result<(Reply, u64, Option<Lookup>), NodeError> {
-        let bytes = input_bytes(args) + module.len() + name.len();
+        let bytes = input_bytes(args) + options.numeric_input_bytes(db) + module.len() + name.len();
         let permit = self
             .observer
             .query_stage(

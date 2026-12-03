@@ -431,7 +431,7 @@
     "since": 12,
     "valid": true,
     "payload": {
-      "version": 7,
+      "version": 8,
       "since": 12,
       "entries": [],
       "current": 15,
@@ -445,7 +445,7 @@
     "since": 12,
     "valid": false,
     "payload": {
-      "version": 7,
+      "version": 8,
       "since": 11,
       "entries": [],
       "current": 15,
@@ -459,7 +459,7 @@
     "since": 12,
     "valid": false,
     "payload": {
-      "version": 7,
+      "version": 8,
       "since": 12,
       "entries": [
         {

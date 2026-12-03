@@ -1439,7 +1439,7 @@ async fn device_refuses_old_sync_before_applying_history_or_entries() {
     }))
     .unwrap();
     assert!(matches!(sync.apply_batch(&batch).await,
-        Err(flower_client::FlowerError::Unsupported(message)) if message.contains("sync value format 6, expected 7")));
+        Err(flower_client::FlowerError::Unsupported(message)) if message.contains("sync value format 6, expected 8")));
     assert_eq!(sync.position().await.unwrap(), 0);
     assert_eq!(sync.incarnation().await.unwrap(), 0);
 }

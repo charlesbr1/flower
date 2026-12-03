@@ -2,6 +2,7 @@ use super::*;
 use crate::access::{Folded, Rows};
 use crate::storage::SQL_ENTRY_OVERHEAD;
 
+mod page;
 mod write;
 
 struct SqlInput {
@@ -110,6 +111,12 @@ impl Host<'_> {
                     "SQL plan is not declared by the calling module",
                 ))
             })?;
+        if matches!(&args[2], Value::String(mode) if mode=="page") {
+            if let Some(request) = self.session.page_request.clone() {
+                return self.execute_page(plan, name, &args[1], request);
+            }
+            return self.execute_sql(plan, &args[1]);
+        }
         let explain = match args[2] {
             Value::Bool(explain) => explain,
             _ => {
@@ -210,6 +217,13 @@ impl Host<'_> {
     }
 
     fn execute_sql(&mut self, plan: &flower_sql::Plan, params: &Value) -> OpResult<Value> {
+        if plan.requires_pagination() {
+            return Err(fail(
+                "SQL_PAGE_REQUIRED",
+                "LIMIT ALL requires a paginated invocation",
+            )
+            .into());
+        }
         let access = plan.access(params)?;
         let module = self.session.module.clone();
         let name = plan.collection();

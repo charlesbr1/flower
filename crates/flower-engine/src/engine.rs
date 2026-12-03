@@ -1601,6 +1601,80 @@ impl ReadView {
         Ok((answer.into_value()?, certificate))
     }
 
+    /// Execute an explicitly pageable query on this pinned, authorized read.
+    /// The caller sets private navigation state; the guest still checks arguments
+    /// and identity and must return the actual SQL page unchanged.
+    pub fn sql_page(
+        &self,
+        db: &[u8],
+        authorized: &Authorized,
+        args: &Value,
+        options: &CallOptions,
+        request: crate::pagination::SqlPageRequest,
+    ) -> HostResult<(crate::pagination::SqlPage, Arc<Certificate>)> {
+        use crate::pagination::SqlPagePosition;
+        if !(1..=256).contains(&request.size)
+            || matches!(request.position, SqlPagePosition::Numbered(0))
+            || matches!(&request.position, SqlPagePosition::After{key:Some(key),..} if key.len()>crate::pagination::KEY_BYTES)
+        {
+            return Err(flower_sdk::fail(
+                flower_sdk::error::codes::INVALID_ARGUMENT,
+                "invalid SQL page request",
+            ));
+        }
+        serving(&self.read, db)?;
+        let timestamp = options.timestamp_ms.unwrap_or_else(now_ms);
+        let mut session = begin_invocation(
+            self.catalog
+                .modules(db)
+                .descriptors
+                .get(authorized.module()),
+            authorized.definition(),
+            options.deadline,
+            |fuel| {
+                Invocation::new(
+                    authorized.module().to_string(),
+                    db.to_vec(),
+                    CallerKind::Query,
+                    authorized.principal().cloned(),
+                    None,
+                    timestamp,
+                    fuel,
+                )
+            },
+        );
+        session.page_request = Some(request);
+        let target = Target {
+            kind: CallKind::Query,
+            module: authorized.module(),
+            name: authorized.definition(),
+            args,
+        };
+        let (value, cert) = lane::run_query_certified(
+            &self.shared.store,
+            &self.read,
+            &mut session,
+            &self.catalog.env(db),
+            target,
+            &|| self.shared.current(&self.catalog) && self.shared.keys.settled(self.mark.keys),
+        )?;
+        let page = session.page_result.ok_or_else(|| {
+            flower_sdk::fail(
+                "SQL_PAGE_UNSUPPORTED",
+                "query did not run a pageable SQL plan",
+            )
+        })?;
+        // Compare the rendered result as well as length: a wrapper which filters,
+        // reorders, masks, or changes the sign of a Number cannot expose native rows.
+        if render(&value)? != render(&Value::Array(page.rows.clone()))? {
+            return Err(flower_sdk::fail(
+                "SQL_PAGE_UNSUPPORTED",
+                "pageable query changed its SQL result",
+            ));
+        }
+        Ok((page, Arc::new(cert)))
+    }
+
     /// Where an evaluation of `db` on this view sits in the change
     /// journal, for [`EngineReader::unchanged`]; `None` when the
     /// journal cannot follow it (a chain broke since the snapshot).

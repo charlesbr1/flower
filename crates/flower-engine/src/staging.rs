@@ -949,14 +949,12 @@ impl StagedIndexes {
             if let Some(old) = &old
                 && let Some(components) = index_components(old, &index.fields)?
             {
-                let refs: Vec<&[u8]> = components.iter().map(Vec::as_slice).collect();
-                write.delete_index_entry(db, index.id, &refs, key)?;
+                crate::patch::apply_index(write, db, index.id, &components, key, false)?;
             }
             if let Some(new) = new
                 && let Some(components) = index_components(new, &index.fields)?
             {
-                let refs: Vec<&[u8]> = components.iter().map(Vec::as_slice).collect();
-                write.put_index_entry(db, index.id, &refs, key)?;
+                crate::patch::apply_index(write, db, index.id, &components, key, true)?;
             }
         }
         Ok(())

@@ -8,7 +8,9 @@ extern crate alloc;
 
 mod access;
 mod dynamic;
+mod pagination;
 mod parse;
+pub use pagination::PageOrder;
 mod write;
 pub use access::{Access, Index};
 pub use write::{WriteOperation, WritePlan, WriteSelector, write_collection};
@@ -279,6 +281,11 @@ impl Plan {
             ));
         }
         let mut ast = parse::parse(statement)?;
+        if ast.limit_all && (matches!(params, Parameters::Inferred(_)) || ast.join.is_some()) {
+            return Err(invalid(
+                "LIMIT ALL is available only in named single-collection plans",
+            ));
+        }
         match (&ast.join, right) {
             (Some(join), Some(right)) => {
                 let foreign_type = source_fields(value, true)
@@ -896,6 +903,14 @@ fn value_order(
 }
 
 impl Evaluator<'_> {
+    /// Number of visible matching rows retained from the current ordered walk.
+    pub fn page_len(&self) -> usize {
+        self.rows.len()
+    }
+    /// Finish an already ordered page whose caller proved the index order.
+    pub fn finish_page(self) -> Vec<Value> {
+        self.rows.into_iter().map(|r| r.row).collect()
+    }
     /// Supply one visible row, after the host applies row and field policy.
     pub fn push(&mut self, key: Value, row: Value) -> Result<()> {
         self.candidate(&key, &row)?;
@@ -908,24 +923,6 @@ impl JoinEvaluator<'_> {
     /// hidden key or value into the evaluator.
     pub fn reject_candidate(&mut self) -> Result<()> {
         self.count_candidate()
-    }
-
-    /// Retained input/cache bytes still available. A bounded right record read
-    /// must honor both this allowance and the invocation's remaining fuel.
-    pub fn remaining_input_bytes(&self) -> usize {
-        (self.plan.budget.bytes as usize)
-            .saturating_sub(self.bytes)
-            .min(self.work_limit.saturating_sub(self.work) as usize)
-    }
-
-    /// Charge input and cache entries, including refused/absent parent probes.
-    pub fn charge_input(&mut self, bytes: usize) -> Result<()> {
-        self.bytes = self.bytes.saturating_add(bytes);
-        self.spend(bytes.min(u32::MAX as usize) as u32)?;
-        if self.bytes > self.plan.budget.bytes as usize {
-            return Err(exhausted("bytes"));
-        }
-        Ok(())
     }
 
     /// Supply a visible left row whose reference is NULL, absent or redacted,
@@ -1034,6 +1031,24 @@ impl<S> Evaluator<'_, S> {
                 }
             }
         })
+    }
+
+    /// Retained input/cache bytes still available. A bounded right record read
+    /// must honor both this allowance and the invocation's remaining fuel.
+    pub fn remaining_input_bytes(&self) -> usize {
+        (self.plan.budget.bytes as usize)
+            .saturating_sub(self.bytes)
+            .min(self.work_limit.saturating_sub(self.work) as usize)
+    }
+
+    /// Charge input and cache entries, including refused/absent parent probes.
+    pub fn charge_input(&mut self, bytes: usize) -> Result<()> {
+        self.bytes = self.bytes.saturating_add(bytes);
+        self.spend(bytes.min(u32::MAX as usize) as u32)?;
+        if self.bytes > self.plan.budget.bytes as usize {
+            return Err(exhausted("bytes"));
+        }
+        Ok(())
     }
 
     fn candidate(&mut self, key: &Value, row: &Value) -> Result<()> {

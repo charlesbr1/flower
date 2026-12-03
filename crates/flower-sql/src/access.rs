@@ -48,7 +48,7 @@ pub(crate) enum Path {
     },
 }
 
-fn equality<'a>(
+pub(super) fn equality<'a>(
     plan: &Plan,
     predicate: &'a Predicate,
     field: &str,

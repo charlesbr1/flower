@@ -1251,6 +1251,11 @@ impl LogStore {
                 .map(|row| String::from_utf8_lossy(row.value()).into_owned());
             match stored {
                 Some(stored) if stored == contract => Ok(()),
+                Some(stored) if flower_engine::storage::upgradeable_contract(&stored, contract) => {
+                    meta.insert(CONTRACT_KEY, contract.as_bytes())
+                        .map_err(write_logs)?;
+                    Ok(())
+                }
                 Some(stored) => Err(Some(stored)),
                 None => {
                     let vote = write.open_table(VOTE).map_err(write_logs)?;

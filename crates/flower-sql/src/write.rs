@@ -129,6 +129,7 @@ impl WritePlan {
                 projection: Vec::new(),
                 star: false,
                 order: Vec::new(),
+                limit_all: false,
                 limit: Expr::literal(Value::Number(budget.candidates.into())),
             },
             key,

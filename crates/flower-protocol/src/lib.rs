@@ -1,6 +1,7 @@
 //! Runtime-independent wire contracts shared by clients and servers.
 //! Additive fields are allowed; versions and required fields are validated.
 pub mod json;
+pub mod pagination;
 pub mod request;
 
 use serde::{Deserialize, Serialize};
@@ -8,8 +9,8 @@ use serde_json::Value;
 
 pub const VERSION: u32 = 1;
 /// Stored value contract carried by sync batches and engine snapshots.
-/// Version 7 stores guests using typed host-call operands.
-pub const VALUE_FORMAT: u8 = 7;
+/// Version 8 adds counted pages to the index_entries table.
+pub const VALUE_FORMAT: u8 = 8;
 /// Framing of the group's sync snapshot, which contains per-database snapshots.
 pub const SYNC_SNAPSHOT_VERSION: u32 = 1;
 pub const TOKEN_HEADER: &str = "x-flower-read-token";
@@ -20,6 +21,7 @@ pub const CAPABILITIES: &[&str] = &[
     "scoped_commands",
     "watch_history",
     "sync_since",
+    "sql_pagination",
 ];
 pub const ACK_LIMIT: u64 = 256;
 
@@ -30,6 +32,7 @@ pub enum Capability {
     ScopedCommands,
     WatchHistory,
     SyncSince,
+    SqlPagination,
 }
 impl Capability {
     pub const fn as_str(self) -> &'static str {
@@ -38,6 +41,7 @@ impl Capability {
             Self::ScopedCommands => "scoped_commands",
             Self::WatchHistory => "watch_history",
             Self::SyncSince => "sync_since",
+            Self::SqlPagination => "sql_pagination",
         }
     }
     pub const ALL: &'static [Self] = &[
@@ -45,6 +49,7 @@ impl Capability {
         Self::ScopedCommands,
         Self::WatchHistory,
         Self::SyncSince,
+        Self::SqlPagination,
     ];
 }
 

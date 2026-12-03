@@ -18,6 +18,7 @@ pub mod codec;
 pub mod compact;
 pub mod keys;
 pub mod overlay;
+pub(crate) mod rank;
 
 use std::cell::Cell;
 use std::ops::Bound;
@@ -287,7 +288,13 @@ impl SnapshotTable {
 pub use flower_protocol::VALUE_FORMAT;
 
 /// Replicated execution semantics shared by cluster members and standalone replicas.
-pub const STATE_MACHINE_VERSION: u32 = 0x5715;
+pub const STATE_MACHINE_VERSION: u32 = 0x5716;
+
+/// The one directly upgradable build. Its record, row and patch codecs are
+/// identical and it never emitted a ranked companion index or format-8 snapshot.
+pub fn upgradeable_contract(stored: &str, requested: &str) -> bool {
+    requested == current_storage_contract() && stored == storage_contract(0x5715, 1, 7)
+}
 
 /// File marker recognized by every reader of group data, including recovery tools.
 pub fn storage_contract(state_machine: u32, snapshot: u32, value: u32) -> String {
@@ -404,6 +411,15 @@ impl GroupStore {
                 .map(|row| String::from_utf8_lossy(row.value()).into_owned());
             match stored {
                 Some(stored) if stored == contract => Ok(()),
+                Some(stored) if upgradeable_contract(&stored, contract) => {
+                    // The preceding build has the same ten tables and record
+                    // codecs. Upgrade the marker atomically before accepting
+                    // new manifests. Older binaries then refuse this store.
+                    table
+                        .insert(STORE_CONTRACT, contract.as_bytes())
+                        .map_err(storage)?;
+                    Ok(())
+                }
                 Some(stored) => Err(Some(stored)),
                 None => {
                     let mut empty = true;
@@ -765,6 +781,12 @@ impl ReadTxn {
     /// Where a table of this read records what it observes.
     fn recording(&self, table: SnapshotTable) -> Option<(&Mutex<ReadSet>, SnapshotTable)> {
         self.reads.as_deref().map(|set| (set, table))
+    }
+
+    pub(super) fn rank_node(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        with_table!(self, SnapshotTable::IndexEntries, |table| get_bytes(
+            &table, key
+        ))
     }
 
     /// Whether this is a plain pinned snapshot of committed state that
@@ -2312,7 +2334,8 @@ mod tests {
             drop(db);
             let error = GroupStore::open(&path).err().unwrap().to_string();
             assert!(
-                error.contains(old) && error.contains("expected state22293-snapshot1-value7"),
+                error.contains(old)
+                    && error.contains(&format!("expected {}", current_storage_contract())),
                 "{error}"
             );
         }

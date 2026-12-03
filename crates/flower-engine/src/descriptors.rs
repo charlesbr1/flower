@@ -959,6 +959,8 @@ fn load_collection(item: &Value) -> Result<CollectionDef> {
     if name.is_empty() {
         return Err(manifest_error("empty collection name"));
     }
+    let key_schema = load_schema(get(def, "key")?)?;
+    let value_schema = load_schema(get(def, "value")?)?;
     let mut indexes = Vec::new();
     for item in as_array(get(def, "indexes")?, "indexes is not an array")? {
         let index = as_object(item, "index is not an object")?;
@@ -969,8 +971,32 @@ fn load_collection(item: &Value) -> Result<CollectionDef> {
         if fields.is_empty() {
             return Err(manifest_error("index without fields"));
         }
+        let index_name = as_str(get(index, "name")?, "index without a name")?.to_string();
+        if index_name.starts_with(crate::pagination::INTERNAL)
+            || fields
+                .iter()
+                .any(|f| f.starts_with(crate::pagination::INTERNAL))
+        {
+            return Err(manifest_error("reserved pagination index identifier"));
+        }
+        match index.get("ranked") {
+            Some(Value::Bool(true)) => {
+                let ranked =
+                    crate::pagination::companion(&index_name, &fields, key_schema, value_schema)
+                        .map_err(manifest_error)?;
+                if indexes
+                    .iter()
+                    .any(|i: &IndexDescriptor| i.name == ranked.name)
+                {
+                    return Err(manifest_error("duplicate ranked index"));
+                }
+                indexes.push(ranked);
+            }
+            Some(Value::Bool(false)) | None => {}
+            _ => return Err(manifest_error("ranked must be boolean")),
+        }
         indexes.push(IndexDescriptor {
-            name: as_str(get(index, "name")?, "index without a name")?.to_string(),
+            name: index_name,
             fields,
         });
     }
@@ -988,8 +1014,8 @@ fn load_collection(item: &Value) -> Result<CollectionDef> {
         .transpose()?;
     Ok(CollectionDef {
         name,
-        key_schema: load_schema(get(def, "key")?)?,
-        value_schema: load_schema(get(def, "value")?)?,
+        key_schema,
+        value_schema,
         indexes,
         references,
         access,

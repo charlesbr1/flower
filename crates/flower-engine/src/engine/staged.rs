@@ -117,8 +117,7 @@ pub(crate) fn drain_in(
         for (key, json) in &page {
             for index in &added {
                 if let Some(components) = index_components(json, &index.fields)? {
-                    let refs: Vec<&[u8]> = components.iter().map(Vec::as_slice).collect();
-                    write.put_index_entry(db, index.id, &refs, key)?;
+                    crate::patch::apply_index(write, db, index.id, &components, key, true)?;
                 }
             }
             state.key_cursor = key.clone();
@@ -128,6 +127,11 @@ pub(crate) fn drain_in(
         // cursor row vanished; saturating ends the drain on schedule.
         remaining = remaining.saturating_sub(page.len());
         if page.len() + usize::from(skipped) < take {
+            for index in &added {
+                if index.name.starts_with(crate::pagination::INTERNAL) {
+                    write.finish_rank(db, index.id)?;
+                }
+            }
             state.plan_pos += 1;
             state.key_cursor.clear();
         }

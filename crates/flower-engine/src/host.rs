@@ -648,6 +648,9 @@ impl<'a> Host<'a> {
 
     /// Resolve an index to its ID plus arity.
     fn index_id(&self, module: &str, collection: &str, index: &str) -> OpResult<(u32, usize)> {
+        if index.starts_with(crate::pagination::INTERNAL) {
+            return Err(fail(codes::INVALID_VALUE, "private SQL index").into());
+        }
         let qualified = qualify_index(module, collection, index);
         let id = self
             .read
@@ -1616,6 +1619,39 @@ impl<'a> Host<'a> {
             else {
                 continue;
             };
+            if index.name.starts_with(crate::pagination::INTERNAL) {
+                let previous = old
+                    .map(|image| components(image, &index.fields))
+                    .transpose()?
+                    .flatten();
+                let next = new
+                    .map(|image| components(image, &index.fields))
+                    .transpose()?
+                    .flatten();
+                if let Some(fields) = &next {
+                    // Reject oversized or incompatible keys before the patch
+                    // reaches replication. Every applier can reproduce its edit.
+                    crate::pagination::total_key(
+                        fields
+                            .last()
+                            .ok_or_else(|| Error::corrupt("missing ranked sort field"))?,
+                        key,
+                    )?;
+                }
+                if previous != next {
+                    for (parts, present) in [(previous, false), (next, true)] {
+                        if let Some(parts) = parts {
+                            displaced(self.session.staged.replace_index(
+                                id,
+                                parts,
+                                key.to_vec(),
+                                present,
+                            ));
+                        }
+                    }
+                }
+                continue;
+            }
             for (image, present) in [(old, false), (new, true)] {
                 if let Some(image) = image
                     && let Some(parts) = components(image, &index.fields)?
@@ -2569,6 +2605,12 @@ pub(crate) fn index_parts<E: From<Error>>(
     capacity: usize,
     mut encode: impl FnMut(&Value) -> Result<Vec<u8>, E>,
 ) -> Result<Option<Vec<Vec<u8>>>, E> {
+    if let Some(marker) = fields
+        .first()
+        .and_then(|f| f.strip_prefix(crate::pagination::INTERNAL))
+    {
+        return crate::pagination::index_parts(value, marker, &fields[1..], encode);
+    }
     let map = match value {
         Value::Object(map) => map,
         Value::Null => return Ok(None),

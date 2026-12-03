@@ -67,6 +67,7 @@ pub(crate) struct Ast {
     pub predicate: Option<Predicate>,
     pub order: Vec<(Expr, bool)>,
     pub limit: Expr,
+    pub limit_all: bool,
 }
 #[derive(Clone, Debug, PartialEq)]
 enum Token {
@@ -554,7 +555,12 @@ pub(crate) fn parse(sql: &str) -> Result<Ast> {
             }
         }
         p.need("LIMIT")?;
-        let limit = p.expr(None)?;
+        let limit_all = p.word("ALL");
+        let limit = if limit_all {
+            Expr::literal(Value::Number(10_000.0))
+        } else {
+            p.expr(None)?
+        };
         let join = join.map(|(source, _)| Box::new(source));
         Ok(Ast {
             collection,
@@ -564,6 +570,7 @@ pub(crate) fn parse(sql: &str) -> Result<Ast> {
             predicate,
             order,
             limit,
+            limit_all,
         })
     })
 }

@@ -850,6 +850,8 @@ impl Timing {
 
 /// One guest invocation's session.
 pub struct Invocation {
+    pub(crate) page_request: Option<crate::pagination::SqlPageRequest>,
+    pub(crate) page_result: Option<crate::pagination::SqlPage>,
     /// Current module identity.
     pub module: String,
     /// Database identifier bytes.
@@ -905,6 +907,8 @@ impl Invocation {
         fuel: u64,
     ) -> Self {
         Invocation {
+            page_request: None,
+            page_result: None,
             module,
             db,
             kind,

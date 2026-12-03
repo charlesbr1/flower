@@ -13,7 +13,9 @@ use std::time::Duration;
 
 use flower_client::client::{FlowerClient, MutationOptions, RequestOptions};
 use flower_client::error::FlowerError;
-use flower_client::transport::{Credentials, StreamResponse, Transport, TransportResponse};
+use flower_client::transport::{
+    Credentials, HttpTransport, StreamResponse, Transport, TransportResponse,
+};
 use flower_client::watch::{MAX_GAPS, SubscribeOptions, Update, WatchEvent, WatchOptions};
 use flower_cluster::network::{InProcessFactory, Registry};
 use flower_cluster::node::Node;
@@ -156,6 +158,51 @@ async fn serve_node(dir: &std::path::Path) -> String {
     base
 }
 
+/// Capture the bytes of the actual native HTTP watch without changing them.
+struct RecordingHttp {
+    http: HttpTransport,
+    received: Arc<Mutex<Vec<u8>>>,
+}
+
+#[async_trait::async_trait]
+impl Transport for RecordingHttp {
+    async fn post(
+        &self,
+        path: &str,
+        body: &[u8],
+        credentials: Option<&Credentials>,
+    ) -> Result<TransportResponse, FlowerError> {
+        self.http.post(path, body, credentials).await
+    }
+
+    async fn get(
+        &self,
+        path: &str,
+        credentials: Option<&Credentials>,
+    ) -> Result<TransportResponse, FlowerError> {
+        self.http.get(path, credentials).await
+    }
+
+    async fn post_stream(
+        &self,
+        path: &str,
+        body: &[u8],
+        credentials: Option<&Credentials>,
+    ) -> Result<StreamResponse, FlowerError> {
+        let request: serde_json::Value = serde_json::from_slice(body).unwrap();
+        assert_eq!(path, "/v1/watch");
+        assert_eq!(request["deltas"], true);
+        let mut response = self.http.post_stream(path, body, credentials).await?;
+        let received = self.received.clone();
+        response.body = Box::pin(response.body.inspect(move |chunk| {
+            if let Ok(bytes) = chunk {
+                received.lock().unwrap().extend_from_slice(bytes);
+            }
+        }));
+        Ok(response)
+    }
+}
+
 #[tokio::test]
 async fn watches_apply_the_patches_a_live_server_sends() {
     let dir = tempfile::tempdir().unwrap();
@@ -178,20 +225,28 @@ async fn watches_apply_the_patches_a_live_server_sends() {
         }
     };
     put("a").await;
-    let mut subscription = client.subscribe::<serde_json::Value>(
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let watcher = FlowerClient::builder(&base)
+        .transport(Arc::new(RecordingHttp {
+            http: HttpTransport::new(&base, Duration::from_secs(5)).unwrap(),
+            received: received.clone(),
+        }))
+        .build()
+        .unwrap();
+    let mut subscription = watcher.subscribe::<Vec<String>>(
         "db",
         "app",
         "list",
         &serde_json::Value::Null,
         &SubscribeOptions::default(),
     );
-    let first: Update<serde_json::Value> =
+    let first: Update<Vec<String>> =
         tokio::time::timeout(Duration::from_secs(10), subscription.next())
             .await
             .unwrap()
             .unwrap()
             .unwrap();
-    assert_eq!(first.value, serde_json::json!([long]));
+    assert_eq!(first.value, [long]);
     let mut expected = vec![long];
     for key in ["b", "c", "d"] {
         put(key).await;
@@ -201,9 +256,24 @@ async fn watches_apply_the_patches_a_live_server_sends() {
             .unwrap()
             .unwrap()
             .unwrap();
-        assert_eq!(update.value, serde_json::json!(expected));
+        assert_eq!(update.value, expected);
+        let oracle = client
+            .query::<_, Vec<String>>(
+                "db",
+                "app",
+                "list",
+                &serde_json::Value::Null,
+                &RequestOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(update.value, oracle.value);
         assert!(!update.reset, "a patch resynced");
     }
+    let received = received.lock().unwrap();
+    let wire = std::str::from_utf8(&received).unwrap();
+    assert_eq!(wire.matches("event: snapshot\n").count(), 1, "{wire}");
+    assert!(wire.contains("event: patch\n"), "{wire}");
 }
 
 #[tokio::test]
@@ -333,7 +403,9 @@ fn scripted_response<F: Future<Output = StreamResponse> + Send + 'static>(
 }
 
 fn snapshot(revision: u64, id: u64, value: &str) -> String {
-    format!("event: snapshot\ndata: {{\"revision\":{revision},\"id\":{id},\"value\":{value}}}\n\n")
+    format!(
+        "event: snapshot\ndata: {{\"revision\":{revision},\"id\":{id},\"history\":null,\"value\":{value}}}\n\n"
+    )
 }
 
 fn patch(revision: u64, id: u64, base: u64, operations: &str) -> String {
@@ -396,9 +468,7 @@ async fn a_patch_for_another_base_resyncs_from_a_fresh_snapshot() {
     let paths = transport.paths.lock().unwrap().clone();
     assert_eq!(paths.len(), 2);
     assert!(
-        paths
-            .iter()
-            .all(|path| path.contains(r#""exact_deltas":true"#)),
+        paths.iter().all(|path| path.contains(r#""deltas":true"#)),
         "{paths:?}"
     );
 }
@@ -441,14 +511,14 @@ async fn patches_that_do_not_apply_resync_subscriptions_as_resets() {
 }
 
 #[tokio::test]
-async fn batched_frames_deliver_their_own_history_and_clear_legacy_metadata() {
+async fn batched_snapshots_change_or_clear_connection_history() {
     let (_transport, client) = scripted(|_| {
         let start = snapshot(30, 1, "1").replace(
-            r#""value":"#,
+            r#""history":null,"value":"#,
             r#""history":{"group":"g","incarnation":"1"},"value":"#,
         );
         let reset = snapshot(1, 3, "3").replace(
-            r#""value":"#,
+            r#""history":null,"value":"#,
             r#""history":{"group":"g","incarnation":"2"},"value":"#,
         );
         [
@@ -485,20 +555,18 @@ async fn batched_frames_deliver_their_own_history_and_clear_legacy_metadata() {
 }
 
 #[tokio::test]
-async fn conflicting_patch_history_or_duplicate_operations_discard_buffered_values() {
+async fn malformed_patch_operations_discard_buffered_values() {
     let (transport, client) = scripted(|connect| {
         let snapshot = snapshot(1, 1, "1");
         let patch = match connect {
-            0 => {
-                r#"{"revision":1,"id":2,"base":1,"history":{"group":"g","incarnation":"2"},"patch":[]}"#
-            }
+            0 => r#"{"revision":1,"id":2,"base":1,"patch":[{"op":"replace","path":"/"}]}"#,
             1 => {
                 r#"{"revision":1,"id":2,"base":1,"patch":[{"op":"replace","path":"","path":"/","value":2}]}"#
             }
             _ => return snapshot,
         };
         format!(
-            "{snapshot}event: patch\ndata: {patch}\n\nevent: snapshot\ndata: {{\"revision\":2,\"value\":999}}\n\n"
+            "{snapshot}event: patch\ndata: {patch}\n\nevent: snapshot\ndata: {{\"revision\":2,\"id\":2,\"history\":null,\"value\":999}}\n\n"
         )
     });
     let mut watch = client
@@ -556,7 +624,7 @@ async fn repeated_gaps_stop_asking_for_deltas() {
     assert_eq!(paths.len(), MAX_GAPS as usize + 1);
     for (connect, path) in paths.iter().enumerate() {
         assert_eq!(
-            path.contains(r#""exact_deltas":true"#),
+            path.contains(r#""deltas":true"#),
             connect < MAX_GAPS as usize,
             "connection {connect}: {path}"
         );
@@ -660,7 +728,7 @@ async fn a_snapshot_downgrade_survives_a_later_clean_eof() {
     assert_eq!(paths.len(), MAX_GAPS as usize + 2);
     for (index, path) in paths.iter().enumerate() {
         assert_eq!(
-            path.contains(r#""exact_deltas":true"#),
+            path.contains(r#""deltas":true"#),
             index < MAX_GAPS as usize,
             "connection {index}"
         );
@@ -693,7 +761,7 @@ async fn a_refusal_with_a_stalled_body_obeys_connect_timeout_and_status() {
 async fn monotonic_filter_preserves_the_reset_for_the_first_delivered_update() {
     fn same_history(revision: u64, id: u64) -> String {
         snapshot(revision, id, "5").replace(
-            r#""value":"#,
+            r#""history":null,"value":"#,
             r#""history":{"group":"g","incarnation":"1"},"value":"#,
         )
     }
@@ -727,7 +795,7 @@ async fn filtered_values_do_not_replenish_the_reconnect_budget() {
         // A later connection would eventually catch up if the budget were ignored.
         let revision = if connect == 0 || connect > 2 { 5 } else { 4 };
         let frame = snapshot(revision, 1, "1").replace(
-            r#""value":"#,
+            r#""history":null,"value":"#,
             r#""history":{"group":"g","incarnation":"1"},"value":"#,
         );
         let mut reply = response(String::new());

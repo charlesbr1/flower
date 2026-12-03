@@ -53,9 +53,8 @@ pub struct MutationRequest {
 pub struct WatchRequest {
     #[serde(flatten)]
     pub call: QueryRequest,
-    /// Current clients offer `exact_deltas` alone. Older v1 receivers ignore it
-    /// and default to snapshots. Deployed clients can still send `deltas`.
-    #[serde(default, rename = "exact_deltas", alias = "deltas")]
+    /// Accept patches against the last delivered frame on this connection.
+    #[serde(default)]
     pub deltas: bool,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]

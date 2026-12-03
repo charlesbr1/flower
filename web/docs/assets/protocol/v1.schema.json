@@ -427,6 +427,8 @@
       },
       "required": [
         "revision",
+        "id",
+        "history",
         "value"
       ]
     },
@@ -527,8 +529,10 @@
         }
       },
       "required": [
+        "ok",
         "code",
-        "message"
+        "message",
+        "problem"
       ]
     },
     "CommandContract": {
@@ -720,19 +724,10 @@
           "type": "object",
           "properties": {
             "deltas": {
-              "type": "boolean"
-            },
-            "exact_deltas": {
               "type": "boolean",
-              "description": "Offer snapshot-equivalent numbers in RFC 6902 watch updates. An older receiver ignores this field and defaults to full snapshots."
+              "default": false,
+              "description": "Allow a patch against the last delivered frame on this connection."
             }
-          },
-          "required": [],
-          "not": {
-            "required": [
-              "deltas",
-              "exact_deltas"
-            ]
           }
         }
       ]

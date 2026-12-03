@@ -1409,8 +1409,8 @@ type WatchRequest = flower_protocol::request::WatchRequest;
 /// Stream query snapshots as server-sent events: one `snapshot`
 /// immediately, then one per change to the result, plus keepalive
 /// comments. The body is a query's (`{db, module, name, args,
-/// credentials?, principal?}`) plus `exact_deltas` (legacy `deltas`). Every value
-/// carries an `id`. With either offer a change may arrive as a `patch` event
+/// credentials?, principal?}`) plus an optional `deltas` boolean. Every value
+/// carries an `id`. When enabled a change may arrive as a `patch` event
 /// instead, an RFC 6902 patch to the value whose `id` it names as
 /// `base`. A failed refresh sends one `error` event (`{code, message,
 /// details?}`, the details of a call's own failure as a query answers

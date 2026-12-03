@@ -50,6 +50,17 @@
     }
   },
   {
+    "name": "watch-request-snapshot-default",
+    "kind": "watch_request",
+    "valid": true,
+    "payload": {
+      "db": "db",
+      "module": "tasks",
+      "name": "list",
+      "args": {}
+    }
+  },
+  {
     "name": "watch-request-deltas",
     "kind": "watch_request",
     "valid": true,
@@ -59,43 +70,6 @@
       "name": "list",
       "args": {},
       "deltas": true
-    }
-  },
-  {
-    "name": "watch-request-exact-deltas",
-    "kind": "watch_request",
-    "valid": true,
-    "payload": {
-      "db": "db",
-      "module": "tasks",
-      "name": "list",
-      "args": {},
-      "exact_deltas": true
-    }
-  },
-  {
-    "name": "watch-request-malformed-exact-deltas",
-    "kind": "watch_request",
-    "valid": false,
-    "payload": {
-      "db": "db",
-      "module": "tasks",
-      "name": "list",
-      "args": {},
-      "exact_deltas": "true"
-    }
-  },
-  {
-    "name": "watch-request-conflicting-delta-offers",
-    "kind": "watch_request",
-    "valid": false,
-    "payload": {
-      "db": "db",
-      "module": "tasks",
-      "name": "list",
-      "args": {},
-      "deltas": false,
-      "exact_deltas": true
     }
   },
   {

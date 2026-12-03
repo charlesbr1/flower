@@ -24,6 +24,7 @@ version = "0.1.0"
 edition = "2024"
 [features]
 count-allocations = []
+candidate = ["serde_json/float_roundtrip", "serde_json/unbounded_depth"]
 [dependencies]
 serde = {{ version = "={versions['serde']}", features = ["derive"] }}
 serde_json = {{ version = "={versions['serde_json']}", features = ["raw_value"] }}
@@ -39,5 +40,10 @@ flower-sdk = {{ path = {json.dumps(str(repo / 'crates/flower-sdk'))} }}
     shutil.copyfile(here / "measure.rs", src / "main.rs")
     shutil.copyfile(here / "allocations.rs", src / "allocations.rs")
     shutil.copyfile(repo / "Cargo.lock", root / "Cargo.lock")
-    for options in ([], ["--features", "count-allocations"]):
-        subprocess.run(["cargo", "run", "--release", "--offline", "--quiet", *options], cwd=root, check=True)
+    # Build each sender with its release parser. A separate allocator build
+    # keeps the counting instrumentation out of the CPU measurements.
+    for build in ([], ["candidate"]):
+        for instrumentation in ([], ["count-allocations"]):
+            features = build + instrumentation
+            options = ["--features", ",".join(features)] if features else []
+            subprocess.run(["cargo", "run", "--release", "--offline", "--quiet", *options], cwd=root, check=True)

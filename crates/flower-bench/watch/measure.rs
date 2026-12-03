@@ -2,8 +2,12 @@
 #![allow(dead_code)]
 #[cfg(feature = "count-allocations")]
 mod allocations;
+#[cfg(not(feature = "candidate"))]
 mod baseline;
+#[cfg(feature = "candidate")]
 mod candidate;
+#[cfg(feature = "candidate")]
+use candidate::diff_rendered;
 
 use flower_sdk::Value;
 use std::hint::black_box;
@@ -26,7 +30,8 @@ fn rows() -> Vec<Value> {
         .collect()
 }
 
-fn baseline_delta(before: &[u8], after: &[u8]) -> Option<String> {
+#[cfg(not(feature = "candidate"))]
+fn diff_rendered(before: &[u8], after: &[u8]) -> Option<String> {
     if before == after {
         return None;
     }
@@ -79,6 +84,8 @@ fn main() {
     println!("case,stage,unit,value");
     #[cfg(feature = "count-allocations")]
     println!("case,stage,allocation_calls,bytes_requested,peak_extra_live,retained_output");
+    let candidate = cfg!(feature = "candidate");
+    let build = if candidate { "candidate" } else { "baseline" };
     let original = rows();
     let before = Value::Array(original.clone()).canonical_json().unwrap();
     for case in ["sparse", "dense", "reorder", "unchanged"] {
@@ -97,14 +104,13 @@ fn main() {
         }
         let value = Value::Array(edited);
         let after = value.canonical_json().unwrap();
-        measure(case, "render", || {
-            black_box(&value).canonical_json().unwrap()
-        });
-        measure(case, "baseline_diff", || {
-            baseline_delta(black_box(before.as_bytes()), black_box(after.as_bytes()))
-        });
-        measure(case, "candidate_diff", || {
-            candidate::diff_rendered(black_box(before.as_bytes()), black_box(after.as_bytes()))
+        if candidate {
+            measure(case, "render", || {
+                black_box(&value).canonical_json().unwrap()
+            });
+        }
+        measure(case, &format!("{build}_diff"), || {
+            diff_rendered(black_box(before.as_bytes()), black_box(after.as_bytes()))
         });
 
         // A Merge Patch for a changed top-level array is the entire array.
@@ -116,7 +122,9 @@ fn main() {
                     black_box(&after)
                 )
             };
-            measure(case, "merge_frame", frame);
+            if candidate {
+                measure(case, "merge_frame", frame);
+            }
             #[cfg(not(feature = "count-allocations"))]
             {
                 let snapshot = format!(
@@ -128,17 +136,18 @@ fn main() {
                     };
                     format!("event: patch\ndata: {{\"revision\":2,\"id\":12,\"base\":10,\"patch\":{ops}}}\n\n").len()
                 };
-                println!("{case},snapshot_frame,bytes,{}", snapshot.len());
-                println!("{case},merge_frame,bytes,{}", frame().len());
-                println!(
-                    "{case},baseline_frame,bytes,{}",
-                    bytes(baseline_delta(before.as_bytes(), after.as_bytes()))
-                );
-                println!(
-                    "{case},candidate_frame,bytes,{}",
-                    bytes(candidate::diff_rendered(before.as_bytes(), after.as_bytes()))
-                        .min(snapshot.len()) // Same full-frame comparison for this null-history subscriber.
-                );
+                if candidate {
+                    println!("{case},snapshot_frame,bytes,{}", snapshot.len());
+                    println!("{case},merge_frame,bytes,{}", frame().len());
+                }
+                let patch_bytes = bytes(diff_rendered(before.as_bytes(), after.as_bytes()));
+                // The current sender compares both complete frames for this subscriber.
+                let selected = if candidate {
+                    patch_bytes.min(snapshot.len())
+                } else {
+                    patch_bytes
+                };
+                println!("{case},{build}_frame,bytes,{selected}");
             }
         }
     }

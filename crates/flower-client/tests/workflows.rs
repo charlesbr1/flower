@@ -546,7 +546,10 @@ async fn causal_sessions_join_commit_tokens_and_keep_databases_separate() {
     );
     let mock = MockTransport::scripted([
         write,
-        query_reply("db", 4, "after"),
+        query_reply("db", 4, "after").with_header(
+            flower_protocol::AT_LEAST_HEADER,
+            &token("db", 3).encode().unwrap(),
+        ),
         query_reply("other", 1, "separate"),
     ]);
     let session = mock.client().causal_session();
@@ -586,7 +589,10 @@ async fn causal_sessions_join_commit_tokens_and_keep_databases_separate() {
 async fn causal_sessions_refuse_missing_bounds_and_incomparable_histories_without_resetting() {
     let mock = MockTransport::scripted([
         MockReply::ok(json!("unsupported")),
-        query_reply("db", 2, "too old"),
+        query_reply("db", 2, "too old").with_header(
+            flower_protocol::AT_LEAST_HEADER,
+            &token("db", 7).encode().unwrap(),
+        ),
     ]);
     let session = mock.client().causal_session();
     let scope = session.database("db").module("app");
@@ -652,7 +658,10 @@ async fn causal_locking_is_per_database_and_honors_cancellation_and_deadlines() 
             &token("db", 10).encode().unwrap(),
         ),
         query_reply("other", 1, "independent"),
-        query_reply("db", 11, "second"),
+        query_reply("db", 11, "second").with_header(
+            flower_protocol::AT_LEAST_HEADER,
+            &token("db", 10).encode().unwrap(),
+        ),
     ]);
     let session = mock.client().causal_session();
     let first = session.database("db").module("app");

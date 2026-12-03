@@ -230,7 +230,12 @@ export function encodeReadBound(value: ReadToken, database: string) {
     .replace(/=/g, "")
     .replace(/\+/g, "-")
     .replace(/\//g, "_");
-  return { header, revision: BigInt(token.revision) };
+  return {
+    header,
+    group: token.group,
+    revision: BigInt(token.revision),
+    position: BigInt(token.position),
+  };
 }
 
 function headerToken(encoded: string): ReadToken {

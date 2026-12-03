@@ -227,10 +227,17 @@ struct DecodedSnapshot {
     tables: Vec<(SnapshotTable, Vec<Row>)>,
 }
 
+/// Archive readers support only explicit migrations. A future format must
+/// decide whether its decoder can still consume an older stored value.
+pub fn supports_value_format(source: u32) -> bool {
+    let local = u32::from(SNAPSHOT_TAG);
+    source == local || matches!((source, local), (7 | 8, 9))
+}
+
 /// Check a database view's first byte before journaling a multi-view install.
 pub fn check_snapshot_format(tag: Option<u8>) -> Result<()> {
     let found = tag.ok_or_else(|| Error::corrupt("missing snapshot value format"))?;
-    if found != 7 && found != SNAPSHOT_TAG {
+    if !supports_value_format(u32::from(found)) {
         return Err(Error::corrupt(format!(
             "unsupported snapshot value format {found}, expected {SNAPSHOT_TAG}"
         )));
@@ -371,11 +378,9 @@ mod tests {
         local.set_meta_u64(b"db", b"sentinel", 42).unwrap();
         local.commit().unwrap();
         let error = apply_snapshot(&store, &meta, &old).unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("unsupported snapshot value format 6, expected 8")
-        );
+        assert!(error.to_string().contains(&format!(
+            "unsupported snapshot value format 6, expected {SNAPSHOT_TAG}"
+        )));
         assert_eq!(
             store
                 .begin_read()

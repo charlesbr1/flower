@@ -359,6 +359,8 @@ impl Driver {
         let (read, pin_wait_ns, pin_hold_ns) = self.pin_recovery_read(group).await?;
         let probe = probe(group, &read)?;
         let dbs = StateMachine::replicated_databases_in(&read).map_err(BackupError::engine)?;
+        let history_salt =
+            flower_engine::replication::history_salt(&read).map_err(BackupError::engine)?;
         let expiry_clock = StateMachine::expiry_clock_in(&read).map_err(BackupError::engine)?;
         let head = StateMachine::head_in(&read).map_err(BackupError::engine)?;
         let mut publication = self.publication();
@@ -372,6 +374,7 @@ impl Driver {
             )
             .await?;
         let views = BackupManifest {
+            history_salt,
             version: MANIFEST_VERSION,
             value_format: Some(flower_cluster::compat::compatibility().value_format),
             backup_id: new_id(),
@@ -1040,7 +1043,7 @@ impl Driver {
             views,
             image.views.expiry_clock,
             image.views.head,
-            Some(base.probe.incarnation),
+            Some((base.probe.incarnation, image.views.history_salt)),
         )?;
         let mut engine = Engine::new(store);
         for db in &dbs {

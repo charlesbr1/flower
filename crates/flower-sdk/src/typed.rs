@@ -39,6 +39,13 @@ pub use crate::ctx::{
 )]
 pub struct EntityVersion(pub String);
 
+impl EntityVersion {
+    /// Whether this opaque token fits the public wire and journal representation.
+    pub fn is_valid(&self) -> bool {
+        !self.0.is_empty() && self.0.len() <= 256
+    }
+}
+
 impl FlowerType for EntityVersion {
     const SCHEMA: Schema = String::SCHEMA;
     fn encode(&self) -> Result<Value> {

@@ -332,7 +332,7 @@
       "type": "object",
       "properties": {
         "version": {
-          "const": 8
+          "const": 9
         },
         "since": {
           "type": "integer",
@@ -716,7 +716,7 @@
               ]
             },
             "expected_entity_version": {
-              "$ref": "#/$defs/EntityVersion"
+              "type": "null"
             }
           },
           "required": []
@@ -761,7 +761,13 @@
         "method": {
           "type": "string"
         },
-        "args": {}
+        "args": {},
+        "expected_entity_version": {
+          "type": "null"
+        },
+        "expected_revision": {
+          "type": "null"
+        }
       },
       "required": [
         "db",
@@ -810,7 +816,13 @@
             }
           ]
         },
-        "credentials": {}
+        "credentials": {},
+        "expected_entity_version": {
+          "type": "null"
+        },
+        "expected_revision": {
+          "type": "null"
+        }
       },
       "required": [
         "steps"
@@ -845,7 +857,8 @@
       "type": "string",
       "minLength": 1,
       "maxLength": 256,
-      "description": "Opaque strong validator for one storage entity in one logical database history."
+      "description": "Opaque strong validator for one storage entity in one logical database history. Valid inputs occupy 1 to 256 UTF-8 bytes.",
+      "x-maxUtf8Bytes": 256
     },
     "Versioned": {
       "type": "object",
@@ -863,17 +876,31 @@
     "EntityMutationRequest": {
       "allOf": [
         {
-          "$ref": "#/$defs/MutationRequest"
+          "$ref": "#/$defs/QueryRequest"
         },
         {
-          "required": [
-            "expected_entity_version"
-          ],
+          "type": "object",
           "properties": {
+            "idempotency_key": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "expected_revision": {
               "type": "null"
+            },
+            "expected_entity_version": {
+              "$ref": "#/$defs/EntityVersion"
             }
-          }
+          },
+          "required": [
+            "expected_entity_version"
+          ]
         }
       ]
     },
@@ -899,9 +926,59 @@
         },
         "receipt_recorded": {
           "type": "boolean"
+        },
+        "problem": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/Problem"
+            },
+            {
+              "properties": {
+                "status": {
+                  "const": 422
+                },
+                "code": {
+                  "const": "stale_entity"
+                },
+                "message": {
+                  "type": "string"
+                },
+                "origin": {
+                  "const": "application"
+                },
+                "execution": {
+                  "const": "decided"
+                },
+                "retryable": {
+                  "const": false
+                }
+              },
+              "additionalProperties": false
+            }
+          ]
         }
       },
-      "additionalProperties": false
+      "additionalProperties": false,
+      "if": {
+        "properties": {
+          "duplicate": {
+            "const": true
+          }
+        },
+        "required": [
+          "duplicate"
+        ]
+      },
+      "then": {
+        "properties": {
+          "receipt_recorded": {
+            "const": true
+          }
+        },
+        "required": [
+          "receipt_recorded"
+        ]
+      }
     },
     "EntityMutationEnvelope": {
       "oneOf": [

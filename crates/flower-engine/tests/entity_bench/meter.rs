@@ -80,7 +80,7 @@ pub fn database(path: &Path) -> (Database, Arc<Io>) {
 
 // ISO C clock() measures process CPU; POSIX defines 10^6 ticks per second.
 #[cfg(unix)]
-fn cpu_us() -> Option<u64> {
+pub(super) fn cpu_us() -> Option<u64> {
     unsafe extern "C" {
         fn clock() -> std::ffi::c_long;
     }
@@ -88,7 +88,7 @@ fn cpu_us() -> Option<u64> {
     u64::try_from(unsafe { clock() }).ok()
 }
 #[cfg(not(unix))]
-fn cpu_us() -> Option<u64> {
+pub(super) fn cpu_us() -> Option<u64> {
     None
 }
 

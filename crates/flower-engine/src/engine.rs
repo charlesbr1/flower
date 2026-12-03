@@ -382,7 +382,7 @@ fn purge_records(write: &WriteTxn, db: &[u8], collection: u32) -> Result<(), Err
     let mut after = None;
     loop {
         let (_, resume) =
-            write.delete_record_prefix(db, collection, after.as_deref(), STAGING_PAGE)?;
+            write.purge_record_prefix(db, collection, after.as_deref(), STAGING_PAGE)?;
         match resume {
             None => return Ok(()),
             Some(cursor) => after = Some(cursor),
@@ -3747,6 +3747,9 @@ impl Engine {
     ) -> HostResult<u64> {
         let (args, ambiguous) = flower_protocol::json::parse_args(raw.as_bytes())
             .map_err(|why| fail(codes::INVALID_ARGUMENT, why))?;
+        if expected_entity_version.is_some_and(|version| !version.is_valid()) {
+            return Err(fail(codes::INVALID_ARGUMENT, "invalid entity version"));
+        }
         let fingerprint = crate::retention::request_fingerprint_with_entity(
             module,
             name,
@@ -4446,19 +4449,11 @@ impl Engine {
         let revision = write
             .meta_u64(&patch.db, meta::REVISION)
             .map_err(Failure::from)?;
-        apply_journal(
-            write,
-            patch,
-            revision == patch.base_revision,
-            next_revision(revision).map_err(Failure::from)?,
-        )
-        .map_err(Failure::from)?;
+        let next = next_revision(revision).map_err(Failure::from)?;
+        apply_journal(write, patch, revision == patch.base_revision, next)
+            .map_err(Failure::from)?;
         write
-            .set_meta_u64(
-                &patch.db,
-                meta::REVISION,
-                next_revision(revision).map_err(Failure::from)?,
-            )
+            .set_meta_u64(&patch.db, meta::REVISION, next)
             .map_err(Failure::from)?;
         Ok(())
     }
@@ -4763,9 +4758,10 @@ fn begin_mutation_in(
             "retry identity has a different request fingerprint",
         ));
     }
+    let receipt_proof = request.map(crate::entity::outer_request_proof);
     let reauthorize = |target: Option<&crate::retry::EntityTarget>| -> HostResult<()> {
         let Some(target) = target else { return Ok(()) };
-        if Some(target.request) != request {
+        if Some(target.request) != receipt_proof {
             return Err(guarded_receipt_unavailable());
         }
         let env = catalog.env(db);
@@ -4855,7 +4851,7 @@ fn begin_mutation_in(
             )
         },
     ));
-    session.entity_request = request;
+    session.entity_request_proof = receipt_proof;
     session.expected_entity_version = options.expected_entity_version.clone();
     if system {
         session.enter_definer();

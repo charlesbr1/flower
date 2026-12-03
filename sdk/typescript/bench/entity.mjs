@@ -1,6 +1,7 @@
 // Measure local SDK CPU-path latency and real IndexedDB admission in Chromium.
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { readdir, readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { resolve } from "node:path";
 import { chromium } from "playwright-core";
@@ -8,6 +9,20 @@ import { chromium } from "playwright-core";
 const builds = { base: process.argv[2], candidate: process.argv[3] };
 if (!builds.base || !builds.candidate)
   throw new Error("Pass the base and candidate dist directories");
+// Identify the exact SDK code served to Chromium, including uncommitted builds.
+async function digestDist(directory) {
+  const digest = createHash("sha256");
+  for (const name of (await readdir(directory)).filter((file) => file.endsWith(".js")).sort()) {
+    const bytes = await readFile(resolve(directory, name));
+    digest.update(`${name}\0${bytes.length}\0`);
+    digest.update(bytes);
+  }
+  return digest.digest("hex");
+}
+const distDigests = {
+  base: await digestDist(builds.base),
+  candidate: await digestDist(builds.candidate),
+};
 const server = createServer(async (req, res) => {
   const match = /^\/(base|candidate)\/(?:([a-z-]+\.js))?$/.exec(req.url);
   if (!match) return res.writeHead(404).end();
@@ -48,7 +63,14 @@ try {
             endpoint: location.origin,
             db: "parcels",
             module: "edit",
-            fetch: async (_url, init) => {
+            fetch: async (url, init) => {
+              const route = guarded ? "/v1/mutate-entity" : "/v1/mutate";
+              if (
+                new URL(url).pathname !== route ||
+                JSON.parse(init.body).expected_entity_version !== options.expectedEntityVersion
+              ) {
+                throw new Error("The measured SDK sent a different precondition");
+              }
               requestBytes = enc.encode(init.body).length;
               return Response.json({ ok: true, value: null, revision: 1, position: 1 });
             },
@@ -61,26 +83,33 @@ try {
             session: () => ({ account: "operator" }),
           });
           queue.pause();
-          let storedRowBytes,
+          let insertedRow,
             rowAdds = 0;
           const original = IDBObjectStore.prototype.add;
           IDBObjectStore.prototype.add = function (row, ...args) {
             if (this.name === "records") {
-              storedRowBytes = enc.encode(JSON.stringify(row)).length;
+              insertedRow = row;
               rowAdds++;
             }
             return original.call(this, row, ...args);
           };
           try {
             const prepare = [],
-              enqueue = [];
+              enqueue = [],
+              rowBytes = [];
             for (let i = 0; i < 128; i++) {
               const start = performance.now();
               for (let j = 0; j < 32; j++) client.prepareMutation("save", payload, options);
               if (i >= 16) prepare.push(((performance.now() - start) * 1000) / 32);
               const begin = performance.now();
               await queue.enqueue("save", payload, options);
-              if (i >= 16) enqueue.push((performance.now() - begin) * 1000);
+              if (i >= 16) {
+                enqueue.push((performance.now() - begin) * 1000);
+                if (insertedRow.data.expectedEntityVersion !== options.expectedEntityVersion) {
+                  throw new Error("The measured journal stored a different precondition");
+                }
+                rowBytes.push(enc.encode(JSON.stringify(insertedRow)).length);
+              }
             }
             const result = await client.prepareMutation("save", payload, options).send();
             if (!result.ok) throw new Error(result.error.message);
@@ -93,7 +122,7 @@ try {
               prepare: stats(prepare),
               enqueue: stats(enqueue),
               requestBytes,
-              storedRowBytes,
+              storedRowBytes: rowBytes.sort((a, b) => a - b)[Math.ceil(rowBytes.length / 2) - 1],
               rowAdds,
             };
           } finally {
@@ -109,6 +138,7 @@ try {
             guarded,
             pass,
             browser: browser.version(),
+            distSha256: distDigests[build],
             ...result,
           }),
         );

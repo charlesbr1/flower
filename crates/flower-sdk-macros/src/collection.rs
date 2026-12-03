@@ -649,7 +649,8 @@ pub(crate) fn expand(
                 Self::SOURCE.get_versioned(__ctx, __key)
             }
 
-            /// Require the caller's version for the row this mutation edits.
+            /// Bind the outer mutation to this row before staging writes.
+            /// A Rust helper may use the same mutation context.
             pub fn require_version(
                 __ctx: &mut ::flower_sdk::MutationCtx<'_, '_>,
                 __key: &#key_ty,

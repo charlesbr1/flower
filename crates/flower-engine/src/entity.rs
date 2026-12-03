@@ -10,6 +10,18 @@ use crate::storage::{WriteTxn, meta};
 /// Internal apply signal. A submitting node must reauthorize before returning a guarded receipt.
 pub const REPLAY_REQUIRED: &str = "entity_replay_required";
 
+/// Earlier conditional receipts bound a request but could bind their target in
+/// a nested call, whose admission cannot be reconstructed on replay. Keep the
+/// public command fingerprint intact and distinguish the stricter proof here.
+pub(crate) fn outer_request_proof(request: [u8; 32]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::new()
+        .chain_update(b"flower/entity/outer-request/v1\0")
+        .chain_update(request)
+        .finalize()
+        .into()
+}
+
 /// An activated database's opaque, keyed validator. Neither the MAC nor a
 /// failed comparison grants access to the underlying row.
 pub(crate) fn validator(
@@ -178,12 +190,14 @@ pub(crate) const RESTORING_KEY: &[u8] = b"entity_version_key_before_restore";
 
 // A restored snapshot can predate the first version-aware write. In that case
 // the new history may be named before the first secret arrives, or vice versa.
-const RESTORED_INCARNATION: &[u8] = b"entity_version_activation_incarnation";
+// Retain the old metadata name. Its value is an eight-byte incarnation, plus
+// the independent 32-byte salt in histories established by current proposers.
+const RESTORED_HISTORY: &[u8] = b"entity_version_activation_incarnation";
 
-fn install_rotated(write: &WriteTxn, db: &[u8], secret: &[u8], incarnation: &[u8]) -> Result<()> {
+fn install_rotated(write: &WriteTxn, db: &[u8], secret: &[u8], history: &[u8]) -> Result<()> {
     let mut mac = hmac::Context::with_key(&mac_key(secret)?);
     mac.update(b"flower/entity/restore/v1\0");
-    mac.update(incarnation);
+    mac.update(history);
     write.set_meta(db, meta::ENTITY_SECRET, mac.sign().as_ref())
 }
 
@@ -192,9 +206,9 @@ pub(crate) fn activate(write: &WriteTxn, db: &[u8], candidate: &[u8]) -> Result<
         if pending.is_empty() {
             write.set_meta(db, RESTORING_KEY, candidate)?;
         }
-    } else if let Some(incarnation) = write.meta(db, RESTORED_INCARNATION)? {
-        install_rotated(write, db, candidate, &incarnation)?;
-        write.delete_meta(db, RESTORED_INCARNATION)?;
+    } else if let Some(history) = write.meta(db, RESTORED_HISTORY)? {
+        install_rotated(write, db, candidate, &history)?;
+        write.delete_meta(db, RESTORED_HISTORY)?;
     } else {
         write.set_meta(db, meta::ENTITY_SECRET, candidate)?;
     }
@@ -208,16 +222,28 @@ pub(crate) fn end_history(write: &WriteTxn, db: &[u8]) -> Result<()> {
     } else if write.meta(db, RESTORING_KEY)?.is_none() {
         write.set_meta(db, RESTORING_KEY, &[])?;
     }
-    write.delete_meta(db, RESTORED_INCARNATION)?;
+    write.delete_meta(db, RESTORED_HISTORY)?;
     Ok(())
 }
 
 pub(crate) fn resume_history(write: &WriteTxn, db: &[u8], incarnation: u64) -> Result<()> {
     if let Some(old) = write.meta(db, RESTORING_KEY)? {
+        // Old journals used the eight-byte incarnation. New histories include
+        // a separate replicated salt, even when two restores reuse that number.
+        let mut history = incarnation.to_be_bytes().to_vec();
+        if let Some(salt) = write.meta(
+            crate::replication::CLUSTER_DB,
+            crate::replication::HISTORY_SALT,
+        )? {
+            if salt.len() != 32 {
+                return Err(Error::corrupt("invalid entity history salt"));
+            }
+            history.extend_from_slice(&salt);
+        }
         if old.is_empty() {
-            write.set_meta_u64(db, RESTORED_INCARNATION, incarnation)?;
+            write.set_meta(db, RESTORED_HISTORY, &history)?;
         } else {
-            install_rotated(write, db, &old, &incarnation.to_be_bytes())?;
+            install_rotated(write, db, &old, &history)?;
         }
         write.delete_meta(db, RESTORING_KEY)?;
     }

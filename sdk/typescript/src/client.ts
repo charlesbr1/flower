@@ -499,7 +499,17 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
               intent,
               signal,
             );
-            if (!result.ok && previouslyUncertain && !result.error.duplicate) {
+            if (!result.ok && (previouslyUncertain || unknown || inFlight > 1)) {
+              const error = result.error;
+              const replay =
+                error.duplicate &&
+                (error.kind === "entity-conflict"
+                  ? error.receiptRecorded
+                  : error.kind === "business" && error.revision != null && error.position != null);
+              if (replay) {
+                unknown = false;
+                return result;
+              }
               unknown = true;
               if (result.error.kind === "entity-conflict" || result.error.kind === "business")
                 return {

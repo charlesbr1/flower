@@ -483,8 +483,9 @@ export function decodeFailure<E>(
     if (!oldMapping && (parsed.origin !== "application" || parsed.execution !== "decided"))
       throw new TypeError("Contradictory duplicate refusal");
   }
-  if (entityGuarded && code === "stale_entity" && response.status === 422) {
+  if (entityGuarded && code === "stale_entity") {
     if (
+      response.status !== 422 ||
       parsed.origin !== "application" ||
       parsed.execution !== "decided" ||
       info.revision != null ||
@@ -492,9 +493,15 @@ export function decodeFailure<E>(
       info.readToken != null ||
       info.revisions != null ||
       info.positions != null ||
-      body.value != null ||
-      body.details != null ||
-      problem?.details != null ||
+      Object.keys(body).some(
+        (key) =>
+          !["ok", "code", "message", "duplicate", "receipt_recorded", "problem"].includes(key),
+      ) ||
+      parsed.retryable ||
+      (problem &&
+        Object.keys(problem).some(
+          (key) => !["status", "code", "message", "origin", "execution", "retryable"].includes(key),
+        )) ||
       (info.duplicate === true && !recorded)
     )
       throw new TypeError("Invalid entity conflict");

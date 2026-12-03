@@ -127,10 +127,21 @@ fn entity_version_uses_one_lossless_author_and_client_contract() {
         Versioned::<String>::decode(json::from_json(&wire).unwrap()).unwrap(),
         shown
     );
-    let request: request::MutationRequest = serde_json::from_value(serde_json::json!({
+    let request: request::EntityMutationRequest = serde_json::from_value(serde_json::json!({
         "db":"depot", "module":"parcels", "name":"save", "args":{"key":"A"},
         "expected_entity_version":shown.version
     }))
     .unwrap();
-    assert_eq!(request.expected_entity_version.unwrap(), shown.version);
+    assert_eq!(request.expected_entity_version, shown.version);
+}
+
+#[test]
+fn guarded_request_retains_the_original_numeric_tokens() {
+    let source = r#"{"db":"depot","module":"parcels","name":"save","args":{"key":[-0,1.999999999999999999]},"expected_entity_version":"opaque"}"#;
+    let request: request::EntityMutationRequest<Box<serde_json::value::RawValue>> =
+        serde_json::from_str(source).unwrap();
+    assert_eq!(
+        request.call.args.get(),
+        r#"{"key":[-0,1.999999999999999999]}"#
+    );
 }

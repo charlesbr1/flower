@@ -13,7 +13,7 @@ use serde_json::Value;
 pub const VERSION: u32 = 1;
 /// Stored value contract carried by sync batches and engine snapshots.
 /// Version 8 adds write stamps to stored user records.
-pub const VALUE_FORMAT: u8 = 8;
+pub const VALUE_FORMAT: u8 = 9;
 /// Framing of the group's sync snapshot, which contains per-database snapshots.
 pub const SYNC_SNAPSHOT_VERSION: u32 = 1;
 pub const TOKEN_HEADER: &str = "x-flower-read-token";

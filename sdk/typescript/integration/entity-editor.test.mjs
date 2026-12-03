@@ -108,6 +108,7 @@ async function mount(page, parcel, session, expected = "Ready.") {
     },
     { parcel, session },
   );
+  if (expected === null) return;
   await page.waitForFunction(
     (text) => document.querySelector("output")?.textContent === text,
     expected,
@@ -463,5 +464,63 @@ test(
     assert.equal(await page.evaluate(() => window.journalTransactions), 0);
     assert.equal(await page.getByLabel("Delivery note").inputValue(), "");
     assert.equal(await page.getByRole("button", { name: "Save", exact: true }).isDisabled(), true);
+  },
+);
+
+test(
+  "reopening an unsent stale draft keeps its submitted text and token until explicit reload",
+  { timeout: 60_000 },
+  async (t) => {
+    const parcel = await fixture();
+    const version = (await open(alice, parcel)).version;
+    const proxy = await harness(t);
+    const browser = await profile(t, proxy.url);
+    await startQueue(browser.page, { contract: "parcel-editor-v1", paused: true });
+    const row = await enqueueNote(browser.page, parcel, version);
+    assert.equal(row.certainty, "never-sent");
+    await browser.close();
+    await replace(parcel, "New server address");
+
+    const barrier = proxy.delayNextMutation(tokens.actionAlice);
+    const page = await browser.open();
+    await mount(page, parcel, sessionAlice, null);
+    try {
+      await barrier.arrived;
+      assert.equal(await page.getByLabel("Delivery note").inputValue(), "Leave by door");
+      await page.getByText("This parcel changed on the server.").waitFor();
+    } finally {
+      barrier.release();
+    }
+    await page.getByText("Conflict. Your draft is here. Reload to resolve.").waitFor();
+    assert.equal(await page.getByLabel("Delivery note").inputValue(), "Leave by door");
+    assert.equal(await count(parcel), 0);
+    await page.getByRole("button", { name: "Reload current note" }).click();
+    await page.getByText("Ready.", { exact: true }).waitFor();
+    assert.equal(await page.getByLabel("Delivery note").inputValue(), "New server address");
+  },
+);
+
+test(
+  "the editor can reopen local storage and still clears its draft on revocation",
+  { timeout: 60_000 },
+  async (t) => {
+    const parcel = await fixture();
+    const proxy = await harness(t);
+    const { page } = await profile(t, proxy.url);
+    await page.evaluate(async () => {
+      const { actionStore } = await import("/sdk/action-store.js");
+      const head = actionStore.head;
+      actionStore.head = async () => {
+        actionStore.head = head;
+        throw new Error("local read interrupted");
+      };
+    });
+    await mount(page, parcel, sessionAlice, "Cannot open the local command queue.");
+    await page.getByRole("button", { name: "Reload current note" }).click();
+    await page.getByText("Ready.", { exact: true }).waitFor();
+    await page.getByLabel("Delivery note").fill("Private draft");
+    await grant(parcel, "Alice", false);
+    await page.getByText("Access denied.", { exact: true }).waitFor();
+    assert.equal(await page.locator("textarea").count(), 0);
   },
 );

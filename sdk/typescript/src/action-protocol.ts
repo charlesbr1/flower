@@ -402,7 +402,7 @@ export function classifyReply(
     previouslyUncertain &&
     !error.duplicate &&
     error.kind === "business" &&
-    !unrecorded(error.code)
+    (error.receiptRecorded || !unrecorded(error.code))
   )
     return { state: "verify", uncertain: true, reason: "outcome_unavailable" };
   const failureEnvelope = response.status === 422 || response.status === 200;

@@ -19,6 +19,8 @@ pub enum FlowerError {
     },
     /// A transport or peer cannot enforce a requested guarantee.
     Unsupported(String),
+    /// The request combined a database revision and an entity version.
+    IncompatiblePreconditions,
     /// Transport failure: connection, DNS, TLS or protocol.
     Transport(String),
     /// Attempt timeout elapsed.
@@ -97,6 +99,9 @@ impl std::fmt::Display for FlowerError {
             FlowerError::Transport(message) => write!(f, "transport: {message}"),
             FlowerError::Timeout => write!(f, "attempt timed out"),
             FlowerError::Business { code, message, .. } => write!(f, "{code}: {message}"),
+            Self::IncompatiblePreconditions => {
+                write!(f, "database and entity preconditions cannot be combined")
+            }
             Self::EntityConflict { .. } => write!(f, "entity version changed"),
             Self::UnconfirmedEntitySave => write!(f, "original save outcome unavailable"),
             FlowerError::Forward { leader } => write!(f, "forward to leader: {leader:?}"),
@@ -188,7 +193,9 @@ impl FlowerError {
                 Execution::NotStarted
             }
             Self::EntityConflict { .. } | Self::Business { .. } => Execution::Decided,
-            Self::Auth(_) | Self::Unsupported(_) => Execution::NotStarted,
+            Self::Auth(_) | Self::Unsupported(_) | Self::IncompatiblePreconditions => {
+                Execution::NotStarted
+            }
             _ => Execution::Unknown,
         }
     }
@@ -196,6 +203,7 @@ impl FlowerError {
     pub fn code(&self) -> Option<&str> {
         match self {
             Self::Business { code, .. } | Self::Server { code, .. } => Some(code),
+            Self::IncompatiblePreconditions => Some("incompatible_preconditions"),
             Self::EntityConflict { .. } => Some("stale_entity"),
             Self::UnconfirmedEntitySave => Some("outcome_unavailable"),
             Self::Http(problem) => Some(&problem.code),

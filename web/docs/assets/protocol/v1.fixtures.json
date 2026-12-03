@@ -50,6 +50,62 @@
     }
   },
   {
+    "name": "ordinary-mutation-refuses-entity-guard",
+    "kind": "mutation_request",
+    "valid": false,
+    "payload": {
+      "db": "parcels",
+      "module": "m",
+      "name": "save",
+      "args": {
+        "parcel": "A"
+      },
+      "expected_entity_version": "opaque"
+    }
+  },
+  {
+    "name": "conditional-mutation-requires-a-version",
+    "kind": "entity_mutation_request",
+    "valid": false,
+    "payload": {
+      "db": "parcels",
+      "module": "m",
+      "name": "save",
+      "args": {
+        "parcel": "A"
+      }
+    }
+  },
+  {
+    "name": "conditional-mutation-opaque-string",
+    "kind": "entity_mutation_request",
+    "valid": true,
+    "payload": {
+      "db": "parcels",
+      "module": "m",
+      "name": "save",
+      "args": {
+        "parcel": "A"
+      },
+      "expected_entity_version": "opaque-9007199254740993"
+    }
+  },
+  {
+    "name": "conditional-mutation-refuses-two-guards",
+    "kind": "entity_mutation_request",
+    "valid": false,
+    "payload": {
+      "db": "parcels",
+      "module": "m",
+      "name": "save",
+      "args": {
+        "parcel": "A"
+      },
+      "expected_entity_version": "opaque",
+      "expected_revision": 0
+    }
+  },
+  {
     "name": "watch-request-snapshot-default",
     "kind": "watch_request",
     "valid": true,
@@ -106,6 +162,56 @@
       "name": "list",
       "args": {},
       "deltas": "yes"
+    }
+  },
+  {
+    "name": "transaction-refuses-entity-guard",
+    "kind": "transaction_request",
+    "valid": false,
+    "payload": {
+      "steps": [
+        {
+          "db": "parcels",
+          "module": "m",
+          "method": "save"
+        }
+      ],
+      "expected_entity_version": "opaque"
+    }
+  },
+  {
+    "name": "transaction-step-refuses-database-guard",
+    "kind": "transaction_request",
+    "valid": false,
+    "payload": {
+      "steps": [
+        {
+          "db": "parcels",
+          "module": "m",
+          "method": "save",
+          "expected_revision": 0
+        }
+      ]
+    }
+  },
+  {
+    "name": "transaction-keeps-null-guards-and-extensions-compatible",
+    "kind": "transaction_request",
+    "valid": true,
+    "payload": {
+      "steps": [
+        {
+          "db": "parcels",
+          "module": "m",
+          "method": "save",
+          "expected_entity_version": null,
+          "extension": {
+            "x": 4
+          }
+        }
+      ],
+      "expected_revision": null,
+      "extension": "ok"
     }
   },
   {
@@ -426,12 +532,26 @@
     }
   },
   {
+    "name": "old-live-sync-requires-a-compatible-device",
+    "kind": "sync",
+    "since": 12,
+    "valid": false,
+    "payload": {
+      "version": 8,
+      "since": 12,
+      "entries": [],
+      "current": 15,
+      "snapshot": null,
+      "incarnation": 9
+    }
+  },
+  {
     "name": "empty-sync-coverage",
     "kind": "sync",
     "since": 12,
     "valid": true,
     "payload": {
-      "version": 8,
+      "version": 9,
       "since": 12,
       "entries": [],
       "current": 15,
@@ -445,7 +565,7 @@
     "since": 12,
     "valid": false,
     "payload": {
-      "version": 8,
+      "version": 9,
       "since": 11,
       "entries": [],
       "current": 15,
@@ -459,7 +579,7 @@
     "since": 12,
     "valid": false,
     "payload": {
-      "version": 8,
+      "version": 9,
       "since": 12,
       "entries": [
         {
@@ -486,6 +606,67 @@
         "read_tokens",
         "future_extension"
       ]
+    }
+  },
+  {
+    "name": "entity-recovered-conflict",
+    "kind": "entity_mutation",
+    "valid": true,
+    "payload": {
+      "ok": false,
+      "code": "stale_entity",
+      "message": "the edit is stale",
+      "duplicate": true,
+      "receipt_recorded": true,
+      "problem": {
+        "status": 422,
+        "code": "stale_entity",
+        "message": "the edit is stale",
+        "origin": "application",
+        "execution": "decided",
+        "retryable": false
+      }
+    }
+  },
+  {
+    "name": "entity-duplicate-needs-receipt",
+    "kind": "entity_mutation",
+    "valid": false,
+    "payload": {
+      "ok": false,
+      "code": "stale_entity",
+      "message": "the edit is stale",
+      "duplicate": true,
+      "receipt_recorded": false,
+      "problem": {
+        "status": 422,
+        "code": "stale_entity",
+        "message": "the edit is stale",
+        "origin": "application",
+        "execution": "decided",
+        "retryable": false
+      }
+    }
+  },
+  {
+    "name": "entity-conflict-has-no-ordering",
+    "kind": "entity_mutation",
+    "valid": false,
+    "payload": {
+      "ok": false,
+      "code": "stale_entity",
+      "message": "the edit is stale",
+      "duplicate": true,
+      "receipt_recorded": true,
+      "problem": {
+        "status": 422,
+        "code": "stale_entity",
+        "message": "the edit is stale",
+        "origin": "application",
+        "execution": "decided",
+        "retryable": false
+      },
+      "revision": 15
     }
   }
 ]

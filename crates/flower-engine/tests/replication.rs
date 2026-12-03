@@ -48,11 +48,15 @@ fn cells_manifest() -> Value {
                 definition("fail", "mutation"),
                 definition("get", "query"),
                 definition("edit", "query"),
+                definition("edit_fallback", "query"),
                 definition("save", "mutation"),
                 definition("wrong", "mutation"),
                 definition("recreate", "mutation"),
                 definition("noop", "mutation"),
                 definition("counterfeit", "mutation"),
+                definition("nested_save", "mutation"),
+                definition("outer_save", "mutation"),
+                definition("rollback_fee", "mutation"),
                 definition("late", "mutation"),
                 definition("pair", "mutation"),
                 definition("twin", "query"),
@@ -144,6 +148,14 @@ fn cells_runtime() -> ClosureRuntime<impl Guest> {
                 HostOp::GetVersioned,
                 vec![s(""), s("twins"), args.clone()],
             ),
+            (CallKind::Query, "edit_fallback") => match hc(
+                host,
+                HostOp::GetVersioned,
+                vec![s(""), s("cells"), args.clone()],
+            ) {
+                Err(failure) if failure.code == "entity_versions_inactive" => Ok(Value::Null),
+                other => other,
+            },
             (CallKind::Query, "edit") => hc(
                 host,
                 HostOp::GetVersioned,
@@ -174,6 +186,37 @@ fn cells_runtime() -> ClosureRuntime<impl Guest> {
                 };
                 set(host, "cells", &account, obj(vec![("v", n(charged + 10.0))]))?;
                 Ok(s("saved"))
+            }
+            (CallKind::Mutation, "nested_save" | "outer_save") => {
+                let inner = if name == "nested_save" {
+                    "save"
+                } else {
+                    hc(
+                        host,
+                        HostOp::RequireEntityVersion,
+                        vec![s(""), s("cells"), args.clone()],
+                    )?;
+                    "rollback_fee"
+                };
+                // Deliberately catch the inner result to exercise the savepoint.
+                let _ = hc(
+                    host,
+                    HostOp::Call,
+                    vec![s(""), s(inner), args.clone(), Value::Bool(true)],
+                );
+                let key = args.as_str().unwrap();
+                set(host, "cells", key, obj(vec![("v", n(3.0))]))?;
+                set(
+                    host,
+                    "cells",
+                    &format!("{key}-fees"),
+                    obj(vec![("v", n(10.0))]),
+                )?;
+                Ok(s("saved"))
+            }
+            (CallKind::Mutation, "rollback_fee") => {
+                set(host, "cells", "inner-fees", obj(vec![("v", n(20.0))]))?;
+                Err(fail("insufficient_funds", "the inner transfer failed"))
             }
             (CallKind::Mutation, "recreate") => {
                 hc(host, HostOp::Delete, vec![s(""), s("cells"), args.clone()])?;

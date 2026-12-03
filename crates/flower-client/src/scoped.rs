@@ -96,10 +96,17 @@ impl<T, E> PreparedCommand<T, E> {
         T: FlowerType,
         E: BusinessError,
     {
+        if self.expected_entity_version.is_some() && self.expected_revision.is_some() {
+            return Err(FlowerError::IncompatiblePreconditions);
+        }
         if self.version != crate::contract::COMMAND_VERSION
             || self.database.is_empty()
             || self.module.is_empty()
             || self.method.is_empty()
+            || self
+                .expected_entity_version
+                .as_ref()
+                .is_some_and(|version| !version.is_valid())
             || !self.request_id.starts_with("f1:")
         {
             return Err(FlowerError::Decode(
@@ -298,7 +305,26 @@ impl ModuleClient {
         command: &PreparedCommand<T, E>,
         options: &crate::CommandOptions,
     ) -> Result<CommandResult<T>, CommandError<E>> {
-        let result = self.execute_raw(command, options, false).await?;
+        self.execute_typed(command, options, false).await
+    }
+    /// Replay the same prepared command after a lost response or abandoned send.
+    /// A new guarded refusal cannot decide the earlier delivery.
+    pub async fn retry_uncertain<T: FlowerType, E: BusinessError>(
+        &self,
+        command: &PreparedCommand<T, E>,
+        options: &crate::CommandOptions,
+    ) -> Result<CommandResult<T>, CommandError<E>> {
+        self.execute_typed(command, options, true).await
+    }
+    async fn execute_typed<T: FlowerType, E: BusinessError>(
+        &self,
+        command: &PreparedCommand<T, E>,
+        options: &crate::CommandOptions,
+        previously_uncertain: bool,
+    ) -> Result<CommandResult<T>, CommandError<E>> {
+        let result = self
+            .execute_raw(command, options, previously_uncertain)
+            .await?;
         let value = json_value(&result.value)
             .and_then(|value| T::decode(value).map_err(|e| FlowerError::Decode(e.message)))
             .map_err(|error| CommandError {

@@ -224,6 +224,13 @@ pub struct Receipt {
 }
 
 impl Receipt {
+    /// Match the guarded request after the caller received an authorized acknowledgement.
+    pub fn matches_entity_request(&self, fingerprint: &[u8; HASH_LEN]) -> bool {
+        self.entity_target.as_ref().is_some_and(|target| {
+            target.request == crate::entity::outer_request_proof(*fingerprint)
+        })
+    }
+
     /// Content proof of the receipt as prepared, and its separately assigned commit stamp.
     /// The digest binds the encoded outcome, ownership/intent fingerprint and retention fields.
     pub fn replay_evidence(mut self) -> Result<([u8; HASH_LEN], Option<Committed>)> {

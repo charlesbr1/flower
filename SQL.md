@@ -624,11 +624,11 @@ rebinds named plans at deployment.
 ## Compatibility and deployment
 
 Read plans use host operation 35, scoped endpoints use operation 36 and bounded
-writes use operation `0x57`. All members require state machine `0x5716`, Raft
-wire 8 and value format 8. The engine requires correctly rounded binary64
+writes use operation `0x57`. All members require state machine `0x5717`, Raft
+wire 9 and value format 9. The engine requires correctly rounded binary64
 decoding in both standalone and workspace builds. Backups and recovery bases
-must identify a supported format (7 or 8). The upgrade accepts marked format 7
-stores and retains the exact-key semantics of that format. See the
+must identify a supported format (7, 8 or 9). The upgrade accepts marked format 7
+and 8 stores and preserves their exact-key semantics. See the
 [entity write contract](ENTITY-PRECONDITIONS.md) for cutover and activation.
 
 Schema redeployment within this format keeps existing keys and rows. Physical

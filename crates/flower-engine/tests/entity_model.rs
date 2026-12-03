@@ -93,7 +93,7 @@ impl Model {
             .map(|(_, generation)| (command.key, *generation));
         let result = if command.decline {
             Err("payment_declined".into())
-        } else if self.issued.get(&command.token.0).copied() != current {
+        } else if current.is_none() || self.issued.get(&command.token.0).copied() != current {
             Err("stale_entity".into())
         } else {
             self.put(command.key, Some(command.value));
@@ -305,5 +305,17 @@ fn generated_edits_match_model_of_rows_generations_and_scoped_decisions() {
             }
             commands.push(first);
         }
+
+        // Even a well-formed but unissued validator cannot match an absent target.
+        let mut unknown = model.draft(1_000, 0, 0, false);
+        let last = unknown.token.0.pop().unwrap();
+        unknown.token.0.push(if last == 'a' { 'b' } else { 'a' });
+        assert!(!model.issued.contains_key(&unknown.token.0));
+        harness.ordinary(&mut model, 0, None);
+        let prepared = harness.prepare(&unknown);
+        harness.check(&mut model, &unknown, prepared);
+        harness.ordinary(&mut model, 0, Some(0));
+        let replay = harness.prepare(&unknown);
+        harness.check(&mut model, &unknown, replay);
     }
 }

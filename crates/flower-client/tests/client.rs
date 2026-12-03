@@ -76,7 +76,17 @@ fn app_handler() -> Handler {
                 _ => return Err(fail("TYPE_MISMATCH", "args need a key")),
             };
             match (kind, name) {
-                (CallKind::Mutation, "put") => {
+                (CallKind::Query, "open") => {
+                    hc(host, HostOp::GetVersioned, vec![s(""), s("tasks"), s(&key)])
+                }
+                (CallKind::Mutation, "put" | "save") => {
+                    if name == "save" {
+                        hc(
+                            host,
+                            HostOp::RequireEntityVersion,
+                            vec![s(""), s("tasks"), s(&key)],
+                        )?;
+                    }
                     let title = map.get("title").cloned().unwrap_or(Value::Null);
                     hc(
                         host,
@@ -139,11 +149,15 @@ fn manifest() -> serde_json::Value {
             "references": []
         }],
         "definitions": [
+            {"name": "save", "kind": "mutation", "args": {"type": "json"}},
+            {"name": "open", "kind": "query", "args": {"type": "json"}},
             {"name": "put", "kind": "mutation", "args": {"type": "json"}},
             {"name": "get", "kind": "query", "args": {"type": "json"}}
         ],
         "triggers": [],
         "http": [
+            {"alias": "save", "definition": "save"},
+            {"alias": "open", "definition": "open"},
             {"alias": "put", "definition": "put"},
             {"alias": "get", "definition": "get"}
         ]
@@ -1433,15 +1447,51 @@ async fn device_refuses_old_sync_before_applying_history_or_entries() {
     let dir = tempfile::tempdir().unwrap();
     let device = device_engine(dir.path(), "old-sync");
     let sync = sync_client("http://127.0.0.1:9", device, device_builder());
+    for old in [6, 7, 8] {
+        let batch = serde_json::from_value(serde_json::json!({
+            "version": old, "since": 0, "incarnation": 42,
+            "entries": [], "current": 3, "snapshot": null
+        }))
+        .unwrap();
+        let expected = format!(
+            "sync value format {old}, expected {}",
+            flower_protocol::VALUE_FORMAT
+        );
+        assert!(matches!(sync.apply_batch(&batch).await,
+            Err(flower_client::FlowerError::Unsupported(message)) if message.contains(&expected)));
+        assert_eq!(sync.position().await.unwrap(), 0);
+        assert_eq!(sync.incarnation().await.unwrap(), 0);
+    }
+}
+
+#[tokio::test]
+async fn device_applies_the_same_salted_establishment_as_the_group() {
+    let dir = tempfile::tempdir().unwrap();
+    let device = device_engine(dir.path(), "salted-history");
+    let sync = sync_client("http://127.0.0.1:9", device.clone(), device_builder());
+    let first = [17; 32];
+    let entries: Vec<_> = [first, [18; 32]]
+        .into_iter()
+        .enumerate()
+        .map(|(i, salt)| {
+            serde_json::json!({"index": i + 1, "write": {"SaltedIncarnation": {
+                "incarnation": 42, "salt": salt, "proposed_ms": i + 1
+            }}})
+        })
+        .collect();
     let batch = serde_json::from_value(serde_json::json!({
-        "version": 6, "since": 0, "incarnation": 42,
-        "entries": [], "current": 3, "snapshot": null
+        "version": flower_protocol::VALUE_FORMAT, "since": 0, "incarnation": 42,
+        "entries": entries, "current": 2, "snapshot": null
     }))
     .unwrap();
-    assert!(matches!(sync.apply_batch(&batch).await,
-        Err(flower_client::FlowerError::Unsupported(message)) if message.contains("sync value format 6, expected 8")));
-    assert_eq!(sync.position().await.unwrap(), 0);
-    assert_eq!(sync.incarnation().await.unwrap(), 0);
+    sync.apply_batch(&batch).await.unwrap();
+    let read = device.lock().await.store().begin_read().unwrap();
+    assert_eq!(
+        flower_engine::replication::history_salt(&read).unwrap(),
+        Some(first)
+    );
+    assert_eq!(sync.position().await.unwrap(), 2);
+    assert_eq!(sync.incarnation().await.unwrap(), 42);
 }
 
 #[tokio::test]
@@ -2956,6 +3006,10 @@ async fn guarded_replica_intent_survives_reopen_and_retains_its_content_binding(
         .if_entity_unchanged(version.clone());
     let handle = {
         let queue = IntentQueue::new(client.clone(), device_engine(dir.path(), "guarded.redb"));
+        for invalid in [String::new(), "é".repeat(129)] {
+            let invalid = command.clone().if_entity_unchanged(EntityVersion(invalid));
+            assert!(queue.enqueue_command(&invalid).await.is_err());
+        }
         let handle = queue.enqueue_command(&command).await.unwrap();
         assert_eq!(queue.enqueue_command(&command).await.unwrap(), handle);
         let altered = command
@@ -2973,4 +3027,61 @@ async fn guarded_replica_intent_survives_reopen_and_retains_its_content_binding(
     assert_eq!(requests[0].path, flower_protocol::ENTITY_MUTATION_PATH);
     assert_eq!(requests[0].json()["expected_entity_version"], version.0);
     assert_eq!(requests[0].json()["idempotency_key"], handle.request_id);
+}
+
+#[tokio::test]
+async fn replica_sync_waits_for_authorized_replay_of_a_guarded_submission() {
+    use flower_client::EntityVersion;
+    use flower_engine::intent::IntentStatus;
+    use flower_sdk::MutationOp;
+    let (dir, served) = serve_node(true).await;
+    let client = admin_client(&served.base);
+    seed_rows(&client, &[("A", "first")]).await;
+    let device = device_engine(dir.path(), "guarded-sync.redb");
+    let queue = IntentQueue::new(client.clone(), device.clone());
+    initialize_queue(&served, &client, &queue).await;
+    let sync = sync_client(&served.base, device.clone(), device_builder());
+    let scope = client.database("db").module("app");
+    let view = client
+        .query_value(
+            "db",
+            "app",
+            "open",
+            &serde_json::json!({"key":"A"}),
+            &RequestOptions::default(),
+        )
+        .await
+        .unwrap();
+    let version = EntityVersion(view.value["version"].as_str().unwrap().into());
+    let op: MutationOp<Value, String> = MutationOp::new("save");
+    let args = obj(vec![("key", s("A")), ("title", s("changed"))]);
+    let command = scope
+        .prepare(&op, &args)
+        .await
+        .unwrap()
+        .if_entity_unchanged(version);
+    let intent = queue.enqueue_command(&command).await.unwrap();
+    device
+        .lock()
+        .await
+        .mark_intent(intent.identity(), IntentStatus::Submitted)
+        .unwrap();
+    // The effect and receipt are on the server, but the reply never reached this device.
+    let decided = scope
+        .execute(&command, &CommandOptions::new())
+        .await
+        .unwrap();
+    sync.sync_catch_up(64).await.unwrap();
+    assert_eq!(
+        queue.intent(&intent).await.unwrap().unwrap().status,
+        IntentStatus::Submitted
+    );
+    assert_eq!(queue.submit_pending(1).await.unwrap().submitted, 1);
+    sync.sync_catch_up(64).await.unwrap();
+    assert_eq!(
+        queue.intent(&intent).await.unwrap().unwrap().status,
+        IntentStatus::Committed {
+            revision: decided.revision.0
+        }
+    );
 }

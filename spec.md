@@ -748,7 +748,7 @@ report the accesses and their ceilings. A String primary-key lookup has a
 one-row bound. Each nonzero numeric key also takes one probe. A zero in a scalar or tuple
 requires one probe per combination of signs. Equality buckets have no proven cardinality.
 
-Named reads use host operation 35. Member and backup value formats 7 and 8 require
+Named reads use host operation 35. Member and backup value formats 7 through 9 require
 stable binary64 round trips and exact validation of decimal input under integer
 schemas. Incompatible and unmarked backup images are refused.
 
@@ -756,7 +756,7 @@ Named `SqlWrite<Params>` plans use host operation `0x57`. A mutation can
 UPDATE or DELETE rows selected by exact primary-key or complete index equality.
 The host freezes visible targets before staging changes. A successful statement
 returns the number of direct targets, and a recoverable failure rolls back the
-statement's writes. State machine `0x5715` introduced these writes, joins and typed keys. Contract `0x5716` preserves their key equality and stamps their logical writes.
+statement's writes. State machine `0x5715` introduced these writes, joins and typed keys. Entity-aware contracts preserve their key equality and stamp their logical writes.
 
 See [SQL.md](SQL.md) for exact semantics, compatibility and deferred features.
 
@@ -2117,7 +2117,7 @@ The replica holds one sync position: the cloud applied-log position consumed so 
 
 When the device's position has been purged from cloud logs, sync-down sends a snapshot at a newer position instead of effects. Snapshot installation follows the same generation-fenced publication as replica snapshot installation: newer local state never loses to an older snapshot, and an install is journaled before it starts, so an interrupted install finishes before any further sync-down applies; an installed database's modules reload from its installed rows alone, so a module removed since the device last synced leaves its memory too. Each synced entry commits together with the advanced sync position in one local transaction, a module removal and a removed module's purge pages included, which the device applies exactly as members do (see [Removing modules and purging their data](#removing-modules-and-purging-their-data)); a batch must be strictly increasing, past the position and no newer than the server's reported position, or it is refused before anything applies.
 
-The sync batch version and the database snapshot payload tag carry value format 8. Devices reject an incompatible live batch before journaling, applying entries or advancing their local position. The HTTP API and the outer snapshot-file framing remain version 1. Members negotiate state machine `0x5716` and claim `state22294-snapshot1-value8`. A stopped format-7 installation with the exact preceding marker `state22293-snapshot1-value7` can upgrade in place. Snapshot import accepts tags 7 and 8. Unmarked and other foreign formats remain unsupported. Stop the entire group for this upgrade. Keep original backups if a rollback is required.
+The sync batch version and the database snapshot payload tag carry value format 9. Devices reject an incompatible live batch before journaling, applying entries or advancing their local position. The HTTP API and the outer snapshot-file framing remain version 1. Members negotiate state machine `0x5717` and claim `state22295-snapshot1-value9`. A stopped installation with the exact marker `state22293-snapshot1-value7` or `state22294-snapshot1-value8` can upgrade in place. Snapshot import accepts tags 7, 8 and 9. Unmarked and other foreign formats remain unsupported. Stop the entire group for this upgrade. Keep original backups if a rollback is required.
 
 The [entity write contract](ENTITY-PRECONDITIONS.md) specifies author host operations `0x58` and `0x59`, token scope, activation, serialization, receipt ordering and the protected HTTP route.
 

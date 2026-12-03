@@ -1028,3 +1028,161 @@ async fn a_guarded_internal_retry_preserves_uncertainty_and_the_admission_code()
     assert_eq!(err.execution(), Execution::Unknown);
     assert_eq!(mock.requests().len(), 2);
 }
+
+#[tokio::test]
+async fn guarded_recovery_distinguishes_fresh_reserved_guest_refusals_from_replay_and_admission() {
+    for (recorded, duplicate, expected) in [
+        (true, false, "outcome_unavailable"),
+        (true, true, "epoch_retired"),
+        (false, false, "epoch_retired"),
+    ] {
+        let reply = json!({
+            "ok": false, "code":"epoch_retired", "message":"Refused",
+            "receipt_recorded": recorded, "duplicate": duplicate,
+            "revision": 3, "position": if recorded { 9 } else { 0 }
+        });
+        let mock = MockTransport::scripted([MockReply::hang(), MockReply::json(422, &reply)]);
+        let scope = mock.client().database("parcels").module("depot");
+        let command = prepare(&scope).if_entity_unchanged(EntityVersion("opaque".into()));
+        let outbox = CommandOutbox::new(Arc::new(MemoryCommandStore::default()));
+        let handle = outbox.enqueue(&scope, &PUT, &command).await.unwrap();
+        handle
+            .execute(&CommandOptions::new().timeout(Duration::from_millis(5)))
+            .await
+            .unwrap_err();
+        handle
+            .retry_uncertain(&CommandOptions::new())
+            .await
+            .unwrap_err();
+        let row = handle.status().await.unwrap();
+        assert_eq!(
+            row.status,
+            if duplicate {
+                CommandStatus::Rejected
+            } else {
+                CommandStatus::Unresolved
+            }
+        );
+        assert_eq!(row.failure.unwrap().source.code(), Some(expected));
+    }
+}
+
+#[tokio::test]
+async fn guarded_conflict_rejects_contradictory_or_unredacted_decorated_envelopes() {
+    let problem = json!({"status":422,"code":"stale_entity","message":"Changed","origin":"application","execution":"decided","retryable":false});
+    let valid = json!({"ok":false,"code":"stale_entity","message":"Changed","duplicate":true,"receipt_recorded":true, "problem":problem});
+    let mut cases = vec![(true, valid.clone())];
+    for key in ["value", "position", "details"] {
+        let mut reply = valid.clone();
+        reply[key] = json!(null);
+        cases.push((false, reply));
+    }
+    for (key, value) in [
+        ("status", json!(403)),
+        ("code", json!("other")),
+        ("message", json!("other")),
+        ("origin", json!("authorization")),
+        ("execution", json!("unknown")),
+        ("details", json!(null)),
+        ("details", json!({"parcel":"A"})),
+        ("extra_field", json!("other")),
+        ("retryable", json!(true)),
+    ] {
+        let mut reply = valid.clone();
+        reply["problem"][key] = value;
+        cases.push((false, reply.clone()));
+        reply["duplicate"] = json!(false);
+        reply["receipt_recorded"] = json!(false);
+        cases.push((false, reply));
+    }
+    for (is_valid, reply) in cases {
+        let mock = MockTransport::scripted([MockReply::json(422, &reply)]);
+        let error = mock
+            .client()
+            .mutate_value(
+                "db",
+                "app",
+                "save",
+                &json!({}),
+                &MutationOptions::new().expected_entity_version(EntityVersion("opaque".into())),
+            )
+            .await
+            .unwrap_err();
+        if is_valid {
+            assert!(matches!(
+                error,
+                FlowerError::EntityConflict {
+                    receipt_recorded: true
+                }
+            ));
+        } else {
+            assert!(matches!(error, FlowerError::Decode(_)), "{error:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn application_managed_replay_preserves_access_denial_and_original_uncertainty() {
+    let mock = MockTransport::scripted([
+        MockReply::error(403, "ACCESS_DENIED", "Access denied"),
+        MockReply::json(
+            422,
+            &json!({"ok":false, "code":"stale_entity", "message":"Changed", "receipt_recorded":true}),
+        ),
+        MockReply::error(400, "identity_conflict", "Another command"),
+    ]);
+    let scope = mock.client().database("parcels").module("depot");
+    let stored =
+        serde_json::to_vec(&prepare(&scope).if_entity_unchanged(EntityVersion("opaque".into())))
+            .unwrap();
+    let command = scope.restore(&PUT, &stored).unwrap();
+    let denied = scope
+        .retry_uncertain(&command, &CommandOptions::new())
+        .await
+        .unwrap_err();
+    assert!(denied.source.source().is_auth());
+    assert_eq!(denied.execution, Execution::Unknown);
+    let stale = scope
+        .retry_uncertain(&command, &CommandOptions::new())
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        stale.source.source(),
+        FlowerError::UnconfirmedEntitySave
+    ));
+    let outbox = CommandOutbox::new(Arc::new(MemoryCommandStore::default()));
+    let handle = outbox.enqueue(&scope, &PUT, &command).await.unwrap();
+    handle.execute(&CommandOptions::new()).await.unwrap_err();
+    let row = handle.status().await.unwrap();
+    assert_eq!(row.status, CommandStatus::Unresolved);
+    assert_eq!(
+        row.failure.unwrap().source.code(),
+        Some("identity_conflict")
+    );
+}
+
+#[tokio::test]
+async fn incompatible_guard_pair_is_refused_before_persistence_or_transport() {
+    let mock = MockTransport::scripted([]);
+    let client = mock.client();
+    let version = EntityVersion("opaque".into());
+    let opts = MutationOptions::new()
+        .expected_revision(3)
+        .expected_entity_version(version.clone());
+    let err = client
+        .mutate_value("db", "app", "save", &json!({}), &opts)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some("incompatible_preconditions"));
+    assert_eq!(err.execution(), Execution::NotStarted);
+    let scope = client.database("db").module("app");
+    let command = prepare(&scope)
+        .expected_revision(Revision(3))
+        .if_entity_unchanged(version);
+    let outbox = CommandOutbox::new(Arc::new(MemoryCommandStore::default()));
+    assert!(
+        matches!(outbox.enqueue(&scope,&PUT,&command).await,Err(OutboxError::Command(error)) if error.source.source().code()==Some("incompatible_preconditions"))
+    );
+    assert!(outbox.records().await.unwrap().is_empty());
+    assert!(mock.requests().is_empty());
+}

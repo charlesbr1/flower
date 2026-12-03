@@ -323,8 +323,8 @@ impl<K: FlowerType, V: FlowerType> Source<K, V> {
         ctx.get_versioned(self.reference(), &key.encode()?)
     }
 
-    /// Require the request's entity version before making any changes.
-    /// Use the same key for the subsequent edit.
+    /// Bind the outer mutation to this row before staging writes. A Rust helper
+    /// may share its context. Use the same key for the subsequent edit.
     pub fn require_version(&self, ctx: &mut crate::MutationCtx<'_, '_>, key: &K) -> Result<()> {
         ctx.require_version(self.reference(), &key.encode()?)
     }

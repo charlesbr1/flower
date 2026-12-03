@@ -745,6 +745,13 @@ impl<'a> Host<'a> {
         let args = expect_array(args, 3, "entity operation takes [module, collection, key]")?;
         let module = self.normalize(expect_str(&args[0], "entity module")?)?;
         let name = expect_str(&args[1], "entity collection")?;
+        if require && self.session.caller.is_some() {
+            return Err(fail(
+                codes::INVALID_INVOCATION,
+                "bind the entity in the outer mutation before calling another method",
+            )
+            .into());
+        }
         let key = &args[2];
         self.check_read(&module, name, false)?;
         Self::validate_record_key(self.collection_def(&module, name)?, key)?;
@@ -821,15 +828,19 @@ impl<'a> Host<'a> {
             },
             None => row,
         };
-        let secret = self
+        let Some(secret) = self
             .read
             .meta(&self.session.db, crate::storage::meta::ENTITY_SECRET)?
-            .ok_or_else(|| {
-                fail(
-                    "entity_versions_inactive",
-                    "commit a mutation to activate entity versions",
-                )
-            })?;
+        else {
+            // A query may catch this error and return a cacheable fallback.
+            // Any successful mutation, even a no-op, can finish activation.
+            self.session.record_volatile();
+            return Err(fail(
+                "entity_versions_inactive",
+                "commit a mutation to activate entity versions",
+            )
+            .into());
+        };
         let version =
             crate::entity::validator(&secret, &self.session.db, collection, &bytes, revision)?;
         Ok(Value::Object(

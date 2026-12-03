@@ -66,6 +66,9 @@ pub struct BackupManifest {
     /// segments.
     #[serde(default)]
     pub incarnation: u64,
+    /// Entropy of the source history, for replay before the restore forks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_salt: Option<[u8; 32]>,
     /// The group head at the cut (see [`flower_engine::batch`]): replay
     /// starts from it, so archived batches apply or go stale exactly as
     /// they did live. Absent in manifests from before batch entries.
@@ -82,7 +85,7 @@ impl BackupManifest {
     pub(crate) fn check_value_format(&self) -> Result<(), crate::BackupError> {
         let local = flower_cluster::compat::compatibility().value_format;
         match self.value_format {
-            Some(source) if source == local || (source == 7 && local == 8) => Ok(()),
+            Some(source) if flower_engine::snapshot::supports_value_format(source) => Ok(()),
             Some(source) => Err(crate::BackupError::Refused(format!(
                 "backup value format {source} does not match local value format {local}"
             ))),

@@ -53,8 +53,14 @@ unsafe impl GlobalAlloc for Meter {
     }
 }
 pub fn count<T>(call: impl FnOnce() -> T) -> (T, usize, isize) {
+    let (result, calls, peak, _) = count_retained(call);
+    (result, calls, peak)
+}
+
+/// Net allocations on this thread after the measured closure returns.
+pub fn count_retained<T>(call: impl FnOnce() -> T) -> (T, usize, isize, isize) {
     COUNT.with(|c| c.set(Some(Count::default())));
     let result = call();
     let count = COUNT.with(|c| c.take()).unwrap();
-    (result, count.calls, count.peak)
+    (result, count.calls, count.peak, count.live)
 }

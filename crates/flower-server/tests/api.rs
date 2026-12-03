@@ -227,6 +227,40 @@ async fn transaction_commits_two_databases() {
     deploy_db(&http, &served.base, "dba").await;
     deploy_db(&http, &served.base, "dbb").await;
 
+    // A caller cannot turn a guarded save into an unconditional transaction
+    // by putting the option on a participant or on the enclosing call.
+    let mut statement = serde_json::json!({"steps":[
+        {"db":"dba","module":"app","method":"put","args":{"key":"guard-test","title":"changed"}}
+    ]});
+    for field in ["expected_entity_version", "expected_revision"] {
+        let guard = if field == "expected_revision" {
+            serde_json::json!(0)
+        } else {
+            serde_json::json!("old-draft")
+        };
+        for step in [false, true] {
+            let at = if step {
+                &mut statement["steps"][0]
+            } else {
+                &mut statement
+            };
+            at[field] = guard.clone();
+            let refused = http
+                .post(format!("{}/v1/transaction", served.base))
+                .json(&statement)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(refused.status(), 400);
+            let at = if step {
+                &mut statement["steps"][0]
+            } else {
+                &mut statement
+            };
+            at.as_object_mut().unwrap().remove(field);
+        }
+    }
+
     let response = http
         .post(format!("{}/v1/transaction", served.base))
         .json(&serde_json::json!({

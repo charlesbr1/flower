@@ -49,6 +49,176 @@ fn seed(engine: &mut Engine, key: &str) {
 }
 
 #[test]
+fn an_inactive_fallback_expires_on_activation_and_active_reads_remain_row_scoped() {
+    let (mut engine, path) = setup("guard-activation-watch");
+    let write = engine.store().begin_write().unwrap();
+    let collection = write.intern_id(DB, b"app\0cells").unwrap().unwrap();
+    write
+        .put_record(DB, collection, br#""a""#, br#"{"v":1}"#)
+        .unwrap();
+    write.commit().unwrap();
+    // A replayed v7 commit anchors the change journal of this existing database.
+    let encoded = prepare(&mut engine, "noop", &Value::Null, &default_mutation());
+    let mut legacy = flower_engine::patch::decode_patch(&encoded).unwrap();
+    legacy.entity = Default::default();
+    let legacy = flower_engine::patch::encode_patch(&legacy).unwrap();
+    engine.apply_patch(&legacy, 1).unwrap().result.unwrap();
+
+    let args = s("a");
+    let call = CallOptions::default();
+    let reader = engine.reader();
+    let watch = || {
+        let view = reader.view().unwrap();
+        let admission = view
+            .authorize(DB, "app", "edit_fallback", &args, &call)
+            .unwrap();
+        let (value, certificate) = view.query_certified(DB, &admission, &args, &call).unwrap();
+        (value, view.anchor(DB).unwrap().unwrap(), certificate)
+    };
+    let (fallback, before, inactive) = watch();
+    assert_eq!(fallback, Value::Null);
+    let no_op = prepare(&mut engine, "noop", &Value::Null, &default_mutation());
+    engine.apply_patch(&no_op, 2).unwrap().result.unwrap();
+    let revision = reader.revision(DB).unwrap();
+    assert!(!reader.unchanged(DB, before, revision, &inactive));
+    let (row, active, exact) = watch();
+    assert!(row.as_object().unwrap()["version"].as_str().is_some());
+    let other = prepare(&mut engine, "put", &put_args("b", 2.0), &default_mutation());
+    engine.apply_patch(&other, 3).unwrap().result.unwrap();
+    assert!(reader.unchanged(DB, active, reader.revision(DB).unwrap(), &exact));
+    let hits = reader.query_cache_stats().hits;
+    assert_eq!(watch().0, row);
+    assert!(reader.query_cache_stats().hits > hits);
+    drop(reader);
+    teardown(engine, path);
+}
+
+#[test]
+fn direct_storage_deletion_invalidates_a_cached_versioned_query() {
+    let (mut engine, path) = setup("guard-storage-delete");
+    let patch = prepare(&mut engine, "put", &put_args("a", 1.0), &default_mutation());
+    engine.apply_patch(&patch, 1).unwrap().result.unwrap();
+    let reader = engine.reader();
+    let args = s("a");
+    let call = CallOptions::default();
+    let shown = || {
+        let view = reader.view().unwrap();
+        let admission = view
+            .authorize(DB, "app", "edit_fallback", &args, &call)
+            .unwrap();
+        view.query_certified(DB, &admission, &args, &call)
+            .unwrap()
+            .0
+    };
+    let original = shown();
+    let hits = reader.query_cache_stats().hits;
+    assert_eq!(shown(), original);
+    assert!(reader.query_cache_stats().hits > hits);
+
+    let write = engine.store().begin_write().unwrap();
+    let collection = write.intern_id(DB, b"app\0cells").unwrap().unwrap();
+    assert!(write.delete_record(DB, collection, br#""a""#).unwrap());
+    write.commit().unwrap();
+    assert_eq!(shown(), Value::Null);
+    let write = engine.store().begin_write().unwrap();
+    write
+        .put_record(DB, collection, br#""a""#, br#"{"v":1}"#)
+        .unwrap();
+    write.commit().unwrap();
+    assert_ne!(shown(), original);
+    drop(reader);
+    teardown(engine, path);
+}
+
+#[test]
+fn an_outer_guard_survives_nested_rollback_and_nested_binding_cannot_commit() {
+    let (mut engine, path) = setup("guard-outer-binding");
+    seed(&mut engine, "a");
+    let original = read_version(&engine, "a");
+    let options = MutationOptions {
+        expected_entity_version: Some(original.clone()),
+        ..Default::default()
+    };
+    let args = s("a");
+    for replicated in [false, true] {
+        let refusal = if replicated {
+            engine
+                .prepare_mutation(DB, "app", "nested_save", &args, &options)
+                .unwrap_err()
+        } else {
+            engine
+                .invoke_mutation(DB, "app", "nested_save", &args, &options)
+                .unwrap_err()
+        };
+        assert_eq!(refusal.code, "INVALID_INVOCATION");
+        assert_eq!(read_version(&engine, "a"), original);
+        assert_eq!(read_cell(&engine, "a-fees"), Value::Null);
+    }
+
+    let winner = prepare(&mut engine, "outer_save", &args, &options);
+    let competitor = prepare(&mut engine, "outer_save", &args, &options);
+    assert_eq!(
+        engine.apply_patch(&winner, 1).unwrap().result.unwrap(),
+        s("saved")
+    );
+    assert_eq!(
+        engine
+            .apply_patch(&competitor, 2)
+            .unwrap()
+            .result
+            .unwrap_err()
+            .code,
+        "stale_entity"
+    );
+    assert_eq!(read_cell(&engine, "a"), n(3.0));
+    assert_eq!(read_cell(&engine, "a-fees"), n(10.0));
+    assert_eq!(read_cell(&engine, "inner-fees"), Value::Null);
+    teardown(engine, path);
+}
+
+#[test]
+fn an_ambiguous_v1_receipt_applies_but_cannot_be_disclosed_or_reexecuted() {
+    let (mut engine, path) = setup("guard-old-receipt");
+    seed(&mut engine, "a");
+    let version = read_version(&engine, "a");
+    let options = conditional(&version, "a", 19);
+    let args = s("a");
+    let current = prepare(&mut engine, "save", &args, &options);
+    let mut legacy = flower_engine::patch::decode_patch(&current).unwrap();
+    // In 833c388 the last 32 bytes of an unredacted target's trailer were
+    // the public command fingerprint. Format and scoped identity are unchanged.
+    let encoded = &mut legacy.receipts[0].1;
+    let offset = encoded.len() - 32;
+    let public = options.retry.as_ref().unwrap().fingerprint;
+    assert_ne!(encoded[offset..], public);
+    encoded[offset..].copy_from_slice(&public);
+    let old = flower_engine::patch::encode_patch(&legacy).unwrap();
+    let result = engine.apply_patch(&old, 1).unwrap();
+    assert!(result.receipt_recorded);
+    assert_eq!(result.result.unwrap(), s("saved"));
+    for read_only in [false, true] {
+        let refusal = if read_only {
+            engine
+                .replay_entity_mutation(DB, "app", "save", &args, &options)
+                .unwrap_err()
+        } else {
+            engine
+                .invoke_mutation(DB, "app", "save", &args, &options)
+                .unwrap_err()
+        };
+        assert_eq!(refusal.code, "outcome_unavailable");
+    }
+    let duplicate = engine.apply_patch(&current, 2).unwrap();
+    assert!(duplicate.duplicate);
+    assert_eq!(
+        duplicate.result.unwrap_err().code,
+        flower_engine::entity::REPLAY_REQUIRED
+    );
+    assert_eq!(read_cell(&engine, "a-fees"), n(10.0));
+    teardown(engine, path);
+}
+
+#[test]
 fn apply_time_duplicates_require_current_admission_for_success_and_conflict() {
     for stale in [false, true] {
         let (mut engine, path) = setup(if stale {
@@ -402,6 +572,45 @@ fn restored_history_never_reactivates_its_old_first_proposal() {
     w.commit().unwrap();
     assert_ne!(original, read_version(&engine, "a"));
     teardown(engine, path);
+}
+
+#[test]
+fn sibling_restores_with_the_same_incarnation_and_revision_have_independent_versions() {
+    for active in [true, false] {
+        let (mut original, path) = setup("guard-sibling-source");
+        let patch = prepare(
+            &mut original,
+            "put",
+            &put_args("a", 1.0),
+            &default_mutation(),
+        );
+        if active {
+            original.apply_patch(&patch, 1).unwrap().result.unwrap();
+        }
+        let cut = snapshot::encode_snapshot(original.store(), DB).unwrap();
+        let mut versions = Vec::new();
+        // Two independent recoveries and a second member replaying the first.
+        for salt in [[1; 32], [2; 32], [1; 32]] {
+            let (mut branch, restored_path) = setup("guard-sibling");
+            snapshot::apply_snapshot(branch.store(), &cut.0, &cut.1).unwrap();
+            let write = branch.store().begin_write().unwrap();
+            flower_engine::replication::register(&write, DB).unwrap();
+            placement::forget_lineage(&write, DB).unwrap();
+            flower_engine::replication::establish_history(&write, 71, Some(&salt)).unwrap();
+            // The identical delayed activation from the source can reach every branch.
+            write.commit().unwrap();
+            if !active {
+                branch.apply_patch(&patch, 1).unwrap().result.unwrap();
+            }
+            assert_eq!(revision(&branch, DB), 1);
+            assert_eq!(read_cell(&branch, "a"), n(1.0));
+            versions.push(read_version(&branch, "a"));
+            teardown(branch, restored_path);
+        }
+        assert_ne!(versions[0], versions[1]);
+        assert_eq!(versions[0], versions[2]);
+        teardown(original, path);
+    }
 }
 
 #[test]

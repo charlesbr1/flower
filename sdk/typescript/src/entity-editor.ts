@@ -18,20 +18,12 @@ export function mountParcelEditor(
   if (signal.aborted) return;
   root.replaceChildren();
   const destination = { endpoint, db: "sdk", module: "routes" };
+  const editorContract = "parcel-editor-v1";
   const client = createClient<Queries, Mutations>({
     ...destination,
     credentials: () => (signal.aborted ? undefined : session.credentials),
   });
   let queue: ActionQueue<Mutations> | undefined;
-  function authorizedQueue() {
-    queue ??= createActionQueue<Mutations>({
-      ...destination,
-      contract: "parcel-editor-v1",
-      session: () => (signal.aborted ? undefined : session),
-      signal,
-    });
-    return queue;
-  }
   const form = document.createElement("form");
   const title = document.createElement("h1");
   title.textContent = `Parcel ${parcel}`;
@@ -111,28 +103,48 @@ export function mountParcelEditor(
     if (result.value === null) return unavailable();
     // Read a single indexed lane only after this login sees the row. A reopened
     // pending command retains its submitted draft and version across restarts.
-    const active = await authorizedQueue().head(parcel);
+    const reopening = !queue;
+    if (!queue) {
+      queue = createActionQueue<Mutations>({
+        ...destination,
+        contract: editorContract,
+        session: () => (signal.aborted ? undefined : session),
+        signal,
+      });
+      // Read the original draft before this instance can deliver its command.
+      queue.pause();
+    }
+    const active = await queue.head(parcel);
     if (owner.aborted || generation !== visibility) return;
     if (active) {
-      if (active.alias !== "save_note" || !active.argsJson || !active.expectedEntityVersion) {
+      const submitted =
+        active.contract === editorContract && active.alias === "save_note" && active.argsJson
+          ? JSON.parse(active.argsJson)
+          : undefined;
+      if (
+        !active.expectedEntityVersion ||
+        submitted?.parcel !== parcel ||
+        typeof submitted.note !== "string"
+      ) {
+        input.value = "";
+        draft = undefined;
         status.textContent = "An earlier command needs verification.";
         return;
       }
-      const submitted = JSON.parse(active.argsJson);
-      draft =
-        active.expectedEntityVersion === result.value.version
-          ? { value: submitted.note, version: active.expectedEntityVersion }
-          : undefined;
-      input.value = draft?.value ?? "";
+      draft = { value: submitted.note, version: active.expectedEntityVersion };
+      input.value = draft.value;
+      live.textContent =
+        draft.version === result.value.version ? "" : "This parcel changed on the server.";
       watchAction(active.id);
-      return;
+    } else {
+      reload.disabled = false;
+      draft = result.value;
+      input.value = draft.value;
+      live.textContent = "";
+      status.textContent = "Ready.";
+      enable(true);
     }
-    reload.disabled = false;
-    draft = result.value;
-    input.value = draft.value;
-    live.textContent = "";
-    status.textContent = "Ready.";
-    enable(true);
+    if (reopening) void queue.resume().catch(storageError);
   }
   function watchAction(id: string) {
     if (!queue) return;
@@ -156,12 +168,21 @@ export function mountParcelEditor(
         status.textContent =
           row.certainty === "unknown"
             ? "Save outcome unknown. Keep the original command."
-            : "Save queued.";
+            : row.status === "blocked"
+              ? "Save blocked. Verify the original command."
+              : "Save queued.";
       }
     });
   }
   function storageError() {
-    if (!owner.aborted) status.textContent = "Cannot open the local command queue.";
+    if (owner.aborted) return;
+    if (!busy) {
+      queue?.lock();
+      queue = undefined;
+      enable(false);
+      reload.disabled = false;
+    }
+    status.textContent = "Cannot open the local command queue.";
   }
   reload.onclick = () => void load().catch(storageError);
   form.onsubmit = async (event) => {
@@ -189,7 +210,7 @@ export function mountParcelEditor(
     }
   };
   async function open() {
-    await load();
+    await load().catch(storageError);
     if (owner.aborted) return;
     client.watch(
       "open_note",
@@ -205,7 +226,9 @@ export function mountParcelEditor(
           if (
             error.kind === "authorization" ||
             error.code === "ACCESS_DENIED" ||
-            error.code === "watch_scope_changed"
+            error.code === "watch_scope_changed" ||
+            error.code === "client_identity_changed" ||
+            error.code === "client_credentials_unavailable"
           )
             denied();
         },

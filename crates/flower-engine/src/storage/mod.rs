@@ -20,6 +20,7 @@ pub mod keys;
 pub mod overlay;
 
 use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
@@ -289,17 +290,23 @@ impl SnapshotTable {
 pub use flower_protocol::VALUE_FORMAT;
 
 /// Replicated execution semantics shared by cluster members and standalone replicas.
-pub const STATE_MACHINE_VERSION: u32 = 0x5716;
+pub const STATE_MACHINE_VERSION: u32 = 0x5717;
 
 /// File marker recognized by every reader of group data, including recovery tools.
 pub fn storage_contract(state_machine: u32, snapshot: u32, value: u32) -> String {
     format!("state{state_machine}-snapshot{snapshot}-value{value}")
 }
 
-/// Only the previous #17 file layout can upgrade without a rewrite. New
-/// decoders understand its unstamped rows and patches; old readers must stop.
+/// Upgrade known, readable predecessors. The previous #17 layout has unstamped
+/// rows, while the first guarded layout has unsalted history entries.
 pub fn upgrades_storage_contract(old: &str, new: &str) -> bool {
-    old == "state22293-snapshot1-value7" && new == current_storage_contract()
+    matches!(
+        (old, new),
+        (
+            "state22293-snapshot1-value7" | "state22294-snapshot1-value8",
+            "state22295-snapshot1-value9"
+        )
+    )
 }
 
 /// This build's marker for standalone, restored and replicated files.
@@ -480,6 +487,7 @@ impl GroupStore {
             deferred: DEFERRING.with(Cell::get),
             hook: self.hook.clone(),
             history_index: std::sync::atomic::AtomicU64::new(0),
+            direct_revisions: Mutex::new(BTreeMap::new()),
             log: Mutex::new(None),
         })
     }
@@ -1581,6 +1589,9 @@ pub struct WriteTxn {
     /// The log index receipts committed in this transaction record, when
     /// it is not the position the entry applies at; 0 when it is.
     history_index: std::sync::atomic::AtomicU64,
+    /// Revisions assigned to direct record API calls in this transaction.
+    /// The writer lane supplies its own commit stamps and never enters this map.
+    direct_revisions: Mutex<BTreeMap<Vec<u8>, u64>>,
     /// Every row put or deleted, in order, once [`StagedWrite::log_writes`]
     /// asked for it.
     log: Mutex<Option<Vec<Write>>>,
@@ -1981,6 +1992,20 @@ impl WriteTxn {
         after: Option<&[u8]>,
         budget: usize,
     ) -> Result<(usize, Option<Vec<u8>>)> {
+        self.edit_records(db, |_| {
+            let removed = self.purge_record_prefix(db, collection, after, budget)?;
+            Ok((removed.0 != 0, removed))
+        })
+    }
+
+    /// Physical purge of staged rows. The caller owns the surrounding decision.
+    pub(crate) fn purge_record_prefix(
+        &self,
+        db: &[u8],
+        collection: u32,
+        after: Option<&[u8]>,
+        budget: usize,
+    ) -> Result<(usize, Option<Vec<u8>>)> {
         let prefix = record_prefix(db, collection)?;
         self.delete_key_prefix(RECORDS, &prefix, after, budget)
     }
@@ -2055,17 +2080,37 @@ impl WriteTxn {
     /// Upsert one record. The value must be valid UTF-8 canonical JSON;
     /// canonicalization itself is the writer lane's contract.
     pub fn put_record(&self, db: &[u8], collection: u32, key: &[u8], json: &[u8]) -> Result<()> {
-        let stamp = if self.meta(db, meta::ENTITY_SECRET)?.is_some() {
-            let revision = crate::lane::next_revision(self.meta_u64(db, meta::REVISION)?)?;
-            Some(revision)
-        } else {
-            None
-        };
-        self.put_record_at(db, collection, key, json, stamp)?;
-        if let Some(revision) = stamp {
-            self.set_meta_u64(db, meta::REVISION, revision)?;
+        self.edit_records(db, |stamp| {
+            self.put_record_at(db, collection, key, json, stamp)?;
+            Ok((true, ()))
+        })
+    }
+
+    // Direct record edits have no enclosing patch to advance the database
+    // revision. Give them one revision per affected database per transaction.
+    fn edit_records<T>(
+        &self,
+        db: &[u8],
+        edit: impl FnOnce(Option<u64>) -> Result<(bool, T)>,
+    ) -> Result<T> {
+        if self.meta(db, meta::ENTITY_SECRET)?.is_none() {
+            return edit(None).map(|(_, value)| value);
         }
-        Ok(())
+        let mut revisions = self
+            .direct_revisions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let current = self.meta_u64(db, meta::REVISION)?;
+        if revisions.get(db) == Some(&current) {
+            return edit(Some(current)).map(|(_, value)| value);
+        }
+        let next = crate::lane::next_revision(current)?;
+        let (changed, value) = edit(Some(next))?;
+        if changed {
+            self.set_meta_u64(db, meta::REVISION, next)?;
+            revisions.insert(db.to_vec(), next);
+        }
+        Ok(value)
     }
 
     pub(crate) fn put_record_at(
@@ -2103,6 +2148,13 @@ impl WriteTxn {
 
     /// Delete one record, reporting whether it existed.
     pub fn delete_record(&self, db: &[u8], collection: u32, key: &[u8]) -> Result<bool> {
+        self.edit_records(db, |_| {
+            let removed = self.remove_record(db, collection, key)?;
+            Ok((removed, removed))
+        })
+    }
+
+    pub(crate) fn remove_record(&self, db: &[u8], collection: u32, key: &[u8]) -> Result<bool> {
         let mut table = self.table(RECORDS)?;
         let full = encode_record_key(db, collection, key)?;
         self.delete_row(&mut table, &full)
@@ -2359,6 +2411,49 @@ mod tests {
     }
 
     #[test]
+    fn direct_record_edits_assign_one_revision_per_database_and_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = GroupStore::create(dir.path().join("direct.redb")).unwrap();
+        let write = store.begin_write().unwrap();
+        for db in [b"left".as_slice(), b"right"] {
+            write.set_meta(db, meta::ENTITY_SECRET, &[1; 32]).unwrap();
+        }
+        for (db, key) in [
+            (b"left".as_slice(), b"a"),
+            (b"right", b"b"),
+            (b"left", b"c"),
+        ] {
+            write.put_record(db, 1, key, b"0").unwrap();
+            assert_eq!(write.record_stamp(db, 1, key).unwrap(), Some(1));
+        }
+        write.commit().unwrap();
+
+        let rollback = store.begin_write().unwrap();
+        assert_eq!(
+            rollback
+                .delete_record_prefix(b"left", 1, None, 4)
+                .unwrap()
+                .0,
+            2
+        );
+        drop(rollback);
+        let write = store.begin_write().unwrap();
+        assert!(!write.delete_record(b"left", 1, b"missing").unwrap());
+        assert_eq!(write.meta_u64(b"left", meta::REVISION).unwrap(), 1);
+        assert!(write.delete_record(b"left", 1, b"a").unwrap());
+        assert_eq!(
+            write.delete_record_prefix(b"left", 1, None, 4).unwrap().0,
+            1
+        );
+        write.put_record(b"left", 1, b"a", b"0").unwrap();
+        assert_eq!(write.record_stamp(b"left", 1, b"a").unwrap(), Some(2));
+        write.commit().unwrap();
+        let read = store.begin_read().unwrap();
+        assert_eq!(read.meta_u64(b"left", meta::REVISION).unwrap(), 2);
+        assert_eq!(read.meta_u64(b"right", meta::REVISION).unwrap(), 1);
+    }
+
+    #[test]
     fn standalone_store_refuses_unmarked_rows_and_old_member_formats() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("device.redb");
@@ -2404,37 +2499,38 @@ mod tests {
     #[test]
     fn exact_previous_contract_upgrades_without_rewriting_rows_and_fences_downgrade() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("v7.redb");
-        let old = "state22293-snapshot1-value7";
-        let db = redb::Database::create(&path).unwrap();
-        let full = encode_record_key(b"db", 1, b"k").unwrap();
-        let packed = pack_value(b"42");
-        let write = db.begin_write().unwrap();
-        write
-            .open_table(STORE)
-            .unwrap()
-            .insert(STORE_CONTRACT, old.as_bytes())
-            .unwrap();
-        write
-            .open_table(RECORDS)
-            .unwrap()
-            .insert(full.as_slice(), packed.as_slice())
-            .unwrap();
-        write.commit().unwrap();
-        drop(db);
-        let store = GroupStore::open(&path).unwrap();
-        assert_eq!(
-            store
-                .begin_read()
+        for old in ["state22293-snapshot1-value7", "state22294-snapshot1-value8"] {
+            let path = dir.path().join(old);
+            let db = redb::Database::create(&path).unwrap();
+            let full = encode_record_key(b"db", 1, b"k").unwrap();
+            let packed = pack_value(b"42");
+            let write = db.begin_write().unwrap();
+            write
+                .open_table(STORE)
                 .unwrap()
-                .get_stamped(b"db", 1, b"k")
-                .unwrap(),
-            Some((b"42".to_vec(), 0))
-        );
-        assert_eq!(
-            store.claim_contract(old).unwrap(),
-            Err(Some(current_storage_contract().to_owned()))
-        );
+                .insert(STORE_CONTRACT, old.as_bytes())
+                .unwrap();
+            write
+                .open_table(RECORDS)
+                .unwrap()
+                .insert(full.as_slice(), packed.as_slice())
+                .unwrap();
+            write.commit().unwrap();
+            drop(db);
+            let store = GroupStore::open(&path).unwrap();
+            assert_eq!(
+                store
+                    .begin_read()
+                    .unwrap()
+                    .get_stamped(b"db", 1, b"k")
+                    .unwrap(),
+                Some((b"42".to_vec(), 0))
+            );
+            assert_eq!(
+                store.claim_contract(old).unwrap(),
+                Err(Some(current_storage_contract().to_owned()))
+            );
+        }
     }
 
     #[test]

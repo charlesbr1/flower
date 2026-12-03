@@ -11,6 +11,10 @@ for (const parcel of ["A", "B"]) {
   for (const driver of ["Alice", "Karim"])
     await call(dispatch, "mutate", "parcel_editor", { parcel, driver, allowed: true });
 }
+const accounts = new Map([
+  [`Bearer ${tokens.alice}`, "Alice"],
+  [`Bearer ${tokens.karim}`, "Karim"],
+]);
 const proxy = await harness(
   {
     after(fn) {
@@ -19,6 +23,16 @@ const proxy = await harness(
   },
   undefined,
   (req, res) => {
+    if (req.method === "POST" && req.url === "/editor-account") {
+      const account = accounts.get(req.headers.authorization);
+      res
+        .writeHead(account ? 200 : 403, {
+          "content-type": "application/json",
+          "cache-control": "no-store",
+        })
+        .end(JSON.stringify(account ?? null));
+      return true;
+    }
     if (req.url !== "/edit") return false;
     res
       .writeHead(200, {
@@ -34,13 +48,18 @@ const proxy = await harness(
 import {mountParcelEditor} from "/sdk/entity-editor.js";
 const params = new URLSearchParams(location.hash.slice(1));
 history.replaceState(null,"",location.pathname);
-const session = {account:params.get("account"),organization:"depot",credentials:params.get("token")};
+const credentials = params.get("token");
 const parcel = params.get("parcel");
 const login = new AbortController();
 addEventListener("pagehide",()=>login.abort(),{once:true});
-if(session.credentials && session.account && parcel)
-  mountParcelEditor(document.querySelector("main"),{endpoint:new URL(location.origin),parcel,session,signal:login.signal});
-else document.querySelector("main").textContent="Open your session link from the terminal.";
+const root = document.querySelector("main");
+if(credentials && parcel) {
+  const identity = await fetch("/editor-account",{method:"POST",headers:{authorization:"Bearer "+credentials},signal:login.signal});
+  if(identity.ok) {
+    const session = {account:await identity.json(),organization:"depot",credentials};
+    mountParcelEditor(root,{endpoint:new URL(location.origin),parcel,session,signal:login.signal});
+  } else root.textContent="Access denied.";
+} else root.textContent="Open your session link from the terminal.";
 </script></html>`);
     return true;
   },
@@ -54,7 +73,7 @@ for (const [account, token] of [
 ]) {
   for (const parcel of ["A", "B"])
     console.log(
-      `${account} · ${parcel}    ${proxy.url}/edit#${new URLSearchParams({ account, parcel, token })}`,
+      `${account} · ${parcel}    ${proxy.url}/edit#${new URLSearchParams({ parcel, token })}`,
     );
 }
 const rl = createInterface({ input: process.stdin, output: process.stdout });

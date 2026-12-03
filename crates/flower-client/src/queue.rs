@@ -338,7 +338,12 @@ impl IntentQueue {
                     // Retain the original key and preserve delivery order.
                     break;
                 }
-                Err(FlowerError::UnconfirmedEntitySave) => {
+                Err(
+                    FlowerError::UnconfirmedEntitySave
+                    | FlowerError::EntityConflict {
+                        receipt_recorded: false,
+                    },
+                ) => {
                     self.mark(
                         &intent.identity,
                         IntentStatus::Unresolved {
@@ -351,7 +356,9 @@ impl IntentQueue {
                     .await?;
                     break;
                 }
-                Err(FlowerError::EntityConflict { .. }) => {
+                Err(FlowerError::EntityConflict {
+                    receipt_recorded: true,
+                }) => {
                     self.mark(
                         &intent.identity,
                         IntentStatus::Failed {
@@ -378,6 +385,22 @@ impl IntentQueue {
                     self.mark(&intent.identity, IntentStatus::Failed { failure })
                         .await?;
                     failed_business += 1;
+                }
+                Err(error)
+                    if intent.expected_entity_version.is_some()
+                        && error.code() == Some("identity_conflict") =>
+                {
+                    self.mark(
+                        &intent.identity,
+                        IntentStatus::Unresolved {
+                            failure: fail(
+                                "identity_conflict",
+                                "The scoped identity belongs to another command",
+                            ),
+                        },
+                    )
+                    .await?;
+                    break;
                 }
                 Err(error) => return Err(error),
             }

@@ -371,10 +371,13 @@ impl<T: FlowerType, E: BusinessError> CommandHandle<T, E> {
             }
             Err(error) => {
                 let source = error.source.source().clone();
-                sent.status = if error.execution == Execution::Unknown
-                    && source
-                        .code()
-                        .is_some_and(flower_protocol::unresolved_outcome)
+                let guarded_identity_conflict = self.command.expected_entity_version.is_some()
+                    && source.code() == Some("identity_conflict");
+                sent.status = if guarded_identity_conflict
+                    || (error.execution == Execution::Unknown
+                        && source
+                            .code()
+                            .is_some_and(flower_protocol::unresolved_outcome))
                 {
                     CommandStatus::Unresolved
                 } else {

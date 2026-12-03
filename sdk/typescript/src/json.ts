@@ -107,8 +107,15 @@ export interface Versioned<T> {
 }
 
 export function checkedEntityVersion(value: EntityVersion | undefined): EntityVersion | undefined {
-  if (value !== undefined && (typeof value !== "string" || !value || hasUnpairedSurrogate(value))) {
-    throw new TypeError("Expected a nonempty entity version string");
+  if (
+    value !== undefined &&
+    (typeof value !== "string" ||
+      !value ||
+      value.length > 256 ||
+      hasUnpairedSurrogate(value) ||
+      new TextEncoder().encode(value).length > 256)
+  ) {
+    throw new TypeError("Expected an entity version of 1 to 256 UTF-8 bytes");
   }
   return value;
 }

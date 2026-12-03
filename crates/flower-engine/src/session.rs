@@ -850,7 +850,7 @@ impl Timing {
 
 /// One guest invocation's session.
 pub struct Invocation {
-    pub(crate) entity_request: Option<[u8; 32]>,
+    pub(crate) entity_request_proof: Option<[u8; 32]>,
     pub(crate) entity_redaction: Option<[u8; 32]>,
     pub(crate) expected_entity_version: Option<flower_protocol::EntityVersion>,
     pub(crate) entity_guard: Option<crate::entity::Guard>,
@@ -909,7 +909,7 @@ impl Invocation {
         fuel: u64,
     ) -> Self {
         Invocation {
-            entity_request: None,
+            entity_request_proof: None,
             entity_redaction: None,
             expected_entity_version: None,
             entity_guard: None,
@@ -943,7 +943,7 @@ impl Invocation {
         Some(Box::new(crate::retry::EntityTarget {
             collection: guard.collection,
             key: guard.key.clone(),
-            request: self.entity_request?,
+            request: self.entity_request_proof?,
             redaction: self.entity_redaction,
         }))
     }

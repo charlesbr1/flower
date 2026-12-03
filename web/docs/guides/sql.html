@@ -67,4 +67,4 @@ cargo flower call --db demo --module tasks --name remove_tasks --mutation --args
 <p>SQL results on restored data follow the recovered database state. See <a href="backups.html#distributed">multi-group point-in-time recovery</a>.</p>
 
 <h2 id="compatibility">Compatibility</h2>
-<p>Exact numeric keys introduced in format 7 retain their identity in state-machine contract <code>0x5716</code>, Raft wire version 8 and value format 8. The server and workspace builds both require correctly rounded binary64. Integer schemas check the original decimal before accepting an integer. Backups and recovery bases must identify format 7 or 8. See the <a href="operations.html#upgrades">upgrade procedure</a>.</p>
+<p>Exact numeric keys introduced in format 7 retain their identity in state-machine contract <code>0x5717</code>, Raft wire version 9 and value format 9. The server and workspace builds both require correctly rounded binary64. Integer schemas check the original decimal before accepting an integer. Backups and recovery bases must identify format 7, 8 or 9. See the <a href="operations.html#upgrades">upgrade procedure</a>.</p>

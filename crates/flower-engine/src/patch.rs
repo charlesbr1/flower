@@ -438,7 +438,7 @@ pub(crate) fn apply_record(
 ) -> Result<()> {
     match value {
         Some(json) => write.put_record_at(db, collection, key, json, stamp),
-        None => write.delete_record(db, collection, key).map(drop),
+        None => write.remove_record(db, collection, key).map(drop),
     }
 }
 

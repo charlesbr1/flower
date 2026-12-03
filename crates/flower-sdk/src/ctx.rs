@@ -656,8 +656,8 @@ impl QueryCtx<'_, '_> {
 }
 
 impl MutationCtx<'_, '_> {
-    /// Bind the caller's version to the entity selected by this handler.
-    /// Call before staging a write. The host compares at commit.
+    /// Bind the outer mutation to this entity before staging a write. A Rust
+    /// helper may share its context. The host compares the version at commit.
     pub fn require_version(&mut self, collection: CollectionRef<'_>, key: &Value) -> Result<()> {
         <()>::decode(
             self.0

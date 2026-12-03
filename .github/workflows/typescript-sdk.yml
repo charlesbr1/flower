@@ -60,8 +60,11 @@ jobs:
       - name: Build the previous node and browser SDK for compatibility tests
         working-directory: .legacy-entity
         run: |
-          cargo build --locked -p cargo-flower --target-dir "$GITHUB_WORKSPACE/target"
-          cp "$GITHUB_WORKSPACE/target/debug/cargo-flower" "$RUNNER_TEMP/cargo-flower-v7"
+          # Keep the older checkout's workspace crates and procedural macros isolated.
+          legacy_target=$(mktemp -d "$RUNNER_TEMP/flower-legacy-target.XXXXXXXX")
+          cargo build --locked -p cargo-flower --target-dir "$legacy_target"
+          mv "$legacy_target/debug/cargo-flower" "$RUNNER_TEMP/cargo-flower-v7"
+          rm -rf "$legacy_target"
           npm ci --prefix sdk/typescript
           npm run --prefix sdk/typescript build
           echo "FLOWER_LEGACY_CLI=$RUNNER_TEMP/cargo-flower-v7" >> "$GITHUB_ENV"

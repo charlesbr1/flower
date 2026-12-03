@@ -35,3 +35,63 @@ fn allocation_cost() {
 fn warm_point_read_cost() {
     workload::hot_reads();
 }
+
+#[flower_sdk::mutation]
+pub fn remove(ctx: &mut flower_sdk::MutationCtx<'_, '_>, id: u32) -> flower_sdk::Result<()> {
+    workload::Parcels::delete(ctx, &id)
+}
+
+#[test]
+fn manual_comparator_binds_distinct_serials_and_rejects_recreated_rows() {
+    use flower_engine::engine::MutationOptions;
+    use flower_sdk::prelude::*;
+    use workload::*;
+
+    // Include a deletion in the comparator only for this correctness check.
+    static COMPARATOR: App = App::new(&[&Parcels, &Clock, &SEED, &READ, &MANUAL, &REMOVE]);
+    let mut f = Fixture::new(&COMPARATOR, 64, 64);
+    let reader = f.engine.reader();
+    let open_row = |key| open(&reader, "read", key, false).0;
+    let original = open_row(0);
+    let submit = |f: &mut Fixture, id, row| {
+        let (args, opts) = (MANUAL_MODE.prepare)(id, "x".repeat(64), row, 0);
+        f.submit("manual", &args, &opts).0
+    };
+    assert_eq!(
+        submit(&mut f, 0, open_row(1)).unwrap_err().code,
+        "manual_conflict"
+    );
+    let other = open_row(1);
+    submit(&mut f, 0, original.clone()).unwrap();
+    submit(&mut f, 1, other).unwrap();
+    let before_delete = open_row(0);
+    f.submit(
+        "remove",
+        &RemoveArgs { id: 0 }.encode().unwrap(),
+        &MutationOptions::default(),
+    )
+    .0
+    .unwrap();
+    let recreate = SeedArgs {
+        first: 0,
+        count: 1,
+        note: "x".repeat(64),
+    }
+    .encode()
+    .unwrap();
+    f.submit("seed", &recreate, &MutationOptions::default())
+        .0
+        .unwrap();
+    assert_eq!(
+        submit(&mut f, 0, original).unwrap_err().code,
+        "manual_conflict"
+    );
+    assert_eq!(
+        submit(&mut f, 0, before_delete).unwrap_err().code,
+        "manual_conflict"
+    );
+    submit(&mut f, 0, open_row(0)).unwrap();
+}
+
+#[path = "entity_bench/sql_control.rs"]
+mod sql_control;

@@ -2713,8 +2713,9 @@ impl Node {
         }
         // Zero means "none yet", so it is never proposed.
         let incarnation = rand::random_range(1..=u64::MAX);
-        self.propose(ClusterWrite::Incarnation {
+        self.propose(ClusterWrite::SaltedIncarnation {
             incarnation,
+            salt: rand::random(),
             proposed_ms: now_ms(),
         })
         .await?;

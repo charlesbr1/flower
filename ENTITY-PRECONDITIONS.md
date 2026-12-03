@@ -68,7 +68,7 @@ different collections, module namespaces and databases are not interchangeable.
 
 Upgrade the group together. Peers with the preceding state-machine contract
 cannot participate in the new group. The new executable can open a marked #17
-store, or import a format 7 backup. Before the first successful ordinary guest
+store, or import a format 7 or 8 backup. Before the first successful ordinary guest
 mutation on an old database, a versioned read of a visible legacy row returns
 `entity_versions_inactive`. A successful no-op mutation can perform activation.
 An unstamped row then starts at revision zero. Every later logical write carries
@@ -78,7 +78,15 @@ its zero marker. New formats fence an old executable from reopening the files.
 Partition copies carry both row frames and the database secret. Edits opened
 before a move remain usable if their rows stay untouched. Disaster recovery
 replays the archived history before ending it. At that boundary the previous
-key is suspended and the new replicated history incarnation rekeys the database.
+key is suspended. The leader proposes an independent random 256-bit salt in the
+same Raft entry that establishes its new numeric history. Every applier derives
+the new key from the suspended key, incarnation and salt. Two recoveries from
+the same backup stay distinct even if their numeric incarnations and revisions
+coincide. A restored database that predates activation retains this history
+binding until its first proposed secret arrives. Unsalted entries from earlier
+journals keep their original interpretation during archival replay. Raft wire
+9, state machine 0x5717 and sync value format 9 fence older live peers before
+they can apply or serve a salted history.
 After a restored group establishes its history, re-read even if the row and
 the numerical database revision are exactly the same as before the restore.
 A newly created database generates its own secret.
@@ -93,10 +101,14 @@ only the identified row. Revalidate cross-entity invariants in the existing
 transaction. An operation that depends on the entire database may keep using
 `expected_revision`.
 
-Call `Collection::require_version(ctx, &key)?` before staging any writes and
-edit that same key. All extra effects, including an accounting increment, share
-the decision. A supplied token requires the handler to bind its guard and
-actually write the target. An omitted token cannot execute a method that
+Call `Collection::require_version(ctx, &key)?` in the outer mutation before
+staging any writes, then edit that same key. A Rust helper receiving its
+`MutationCtx` may perform the binding. Nested Flower methods may stage work
+afterward. Attempting to bind the guard inside a nested Flower method aborts
+the invocation, even inside a recoverable savepoint. This keeps the receipt's
+target in the method whose admission is checked on replay. All extra effects,
+including an accounting increment, share the decision. A supplied token requires
+the handler to bind its guard and actually write the target. An omitted token cannot execute a method that
 requires one. No client-supplied collection or guard key is accepted. A token
 from B presented for a handler editing A cannot pass.
 
@@ -110,6 +122,13 @@ receipt at that point leaves the outcome unavailable. The same check applies
 to a replay that was staged before the receipt received its commit position.
 An ordinary single-row save adds no consensus round trip.
 
+The target proof identifies the outer binding independently of the public
+request fingerprint. Receipts from the development build `833c388` did not
+record whether a nested call bound the target. Reopening one after upgrade
+returns `outcome_unavailable` without executing the command again. Archived
+patches from that build remain readable during recovery. Existing unguarded
+receipts, offline command bytes and entity tokens retain their formats.
+
 The MAC covers one row. If a method returns sensitive data from **another
 entity**, its method access rule must authorize those data on every invocation,
 including replay. Reading the other row in the mutation body alone cannot
@@ -118,12 +137,20 @@ save can return an acknowledgement and let a new authorized query read the
 current joined view. The parcel example applies its assignment check in the
 method access rule and returns unit.
 
-A guarded client sends `POST /v1/mutate-entity` with `expected_entity_version`.
+The Rust protocol has separate `MutationRequest` and `EntityMutationRequest`
+DTOs. The ordinary DTO keeps its existing fields. Rust code constructing an
+exhaustive client or engine `MutationOptions` literal can add
+`expected_entity_version: None` or use `..Default::default()`. Existing
+builder calls retain their behavior. A guarded client sends
+`POST /v1/mutate-entity` with `expected_entity_version`.
 Unsupported servers refuse the path. Relays preserve the path and clients must
 never fall back to `/v1/mutate`. Combining the two guards returns
 `incompatible_preconditions` before execution. The ordinary route in this
-build also refuses an entity token. Keep the original value/version pair until
-explicit reload. Treat live activity as a prompt to review.
+build also refuses an entity token. On the multi-database transaction endpoint,
+a non-null caller guard on the request or any step is rejected before execution.
+Transaction participants still validate their prepared revisions. Keep the
+original value/version pair until explicit reload. Treat live activity as a
+prompt to review.
 
 | Result on the protected route | Meaning for the original edit |
 | --- | --- |
@@ -138,7 +165,12 @@ The fingerprint of an ordinary command retains its previous encoding. For a
 guarded scoped command it also covers the token. Plain idempotency keys retain
 their owner-scoped, time-limited contract. A new user choice after resolving a
 conflict gets a fresh identity. Retrying an uncertain save automatically under
-a new identity could charge twice.
+a new identity could charge twice. The scoped identity continues to carry Flower's
+64-bit incarnation. The additional restore salt belongs to entity validators.
+If two independent histories collide on the old incarnation and an authorized,
+matching receipt exists at their shared backup cut, replay can still recover
+that recorded decision. A pre-fork validator cannot authorize a fresh guarded
+write in either restored history.
 
 The [Rust client example](crates/flower-client/examples/edit_parcel.rs) opens
 the same parcel as the [browser editor](sdk/typescript/src/entity-editor.ts).
@@ -158,6 +190,7 @@ share the same redb transaction on every member.
 | Writer or boundary | Where the stamp is decided or preserved | Regression coverage |
 | --- | --- | --- |
 | Rust and Wasm mutation | The host binds the author's canonical key. Embedded commits use `lane::commit_mutation` and `apply_slice`. Replicated mutations carry `EntityPatch` to `patch::apply_journal`. Both store through `apply_record` and `put_record_at`. | Engine `batch_rechecks_prepared_competitors_and_preserves_receipts_on_a_second_member` and real Wasm `entity-editor.test.mjs` |
+| Direct storage record edits | On an active database, public `WriteTxn::put_record`, `delete_record` and `delete_record_prefix` advance one revision per affected database and transaction. A physical purge of staging data uses the internal unstamped path. | `direct_record_edits_assign_one_revision_per_database_and_commit`, `direct_storage_deletion_invalidates_a_cached_versioned_query` |
 | Named point and set SQL, foreign keys, deletion hooks and triggers | The SQL host stages ordinary record operations. Each round of `lane::rounds` contributes to the same committed journal. Statement or enclosing mutation rollback discards those effects. | `point_and_set_sql_writes_advance_only_affected_entity_versions`, `restrict_is_deferred_and_committed_cascades_and_hooks_do_not_inflate_the_count` and the signed-zero test in `sql_numeric_keys.rs` |
 | Transaction with multiple participants | Each participant's prepared patch uses its own database revision. `Engine::commit_multi` applies the journals inside the existing atomic decision. | Engine `multi_invoke_commits_both_databases` checks two validators, statement rollback and two same-value participant writes. Cluster tests exercise distributed commit and abort. |
 | Timers and scheduled tasks | `Engine::prepare_timer_fire` and `Engine::prepare_task_run` execute the handler. Changes to user rows follow the same journal as foreground calls. | `an_equal_value_written_by_a_timer_invalidates_an_open_edit`, `many_units_run_together_once_each` |

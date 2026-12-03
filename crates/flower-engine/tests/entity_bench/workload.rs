@@ -12,7 +12,7 @@ use flower_engine::{
     retry::ScopedIdentity,
     runtime::NativeRuntime,
 };
-use flower_sdk::{Component, SqlBudget, SqlWrite, Value, prelude::*};
+use flower_sdk::{Component, Failure, SqlBudget, SqlWrite, Value, prelude::*};
 use serde_json::json;
 
 use super::{allocations, meter};
@@ -124,6 +124,18 @@ pub struct Mode {
     pub fingerprint: fn(&str, &Value, &MutationOptions) -> [u8; 32],
 }
 
+impl Mode {
+    fn check_conflict(&self, failure: &Failure) {
+        let expected = match self.name {
+            "global" => "stale_revision",
+            "entity" => "stale_entity",
+            "manual" => "manual_conflict",
+            _ => panic!("{} refused a valid save: {failure:?}", self.name),
+        };
+        assert_eq!(failure.code, expected, "{failure:?}");
+    }
+}
+
 fn fingerprint(name: &str, args: &Value, opts: &MutationOptions) -> [u8; 32] {
     request_fingerprint(APP_NAME, name, args, opts.expected_revision).unwrap()
 }
@@ -166,15 +178,15 @@ pub const MANUAL_MODE: Mode = Mode {
     },
 };
 
-struct Fixture {
+pub(super) struct Fixture {
     _tmp: tempfile::TempDir,
     path: PathBuf,
-    engine: Engine,
-    counts: Arc<meter::Io>,
+    pub(super) engine: Engine,
+    pub(super) counts: Arc<meter::Io>,
     position: u64,
 }
 impl Fixture {
-    fn new(app: &'static App, rows: u32, size: usize) -> Self {
+    pub(super) fn new(app: &'static App, rows: u32, size: usize) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("store");
         let (db, counts) = meter::database(&path);
@@ -212,7 +224,7 @@ impl Fixture {
         }
         f
     }
-    fn submit(
+    pub(super) fn submit(
         &mut self,
         method: &str,
         args: &Value,
@@ -271,7 +283,7 @@ impl Fixture {
     }
 }
 
-fn open(
+pub(super) fn open(
     reader: &flower_engine::engine::EngineReader,
     method: &str,
     id: u32,
@@ -364,16 +376,7 @@ pub fn workload(app: &'static App, mode: &Mode, rows: u32, size: usize, clients:
                     }
                     Err(failure) => {
                         rejected.push(elapsed);
-                        assert!(
-                            [
-                                "stale_revision",
-                                "entity_conflict",
-                                "stale_entity",
-                                "manual_conflict"
-                            ]
-                            .contains(&failure.code.as_str()),
-                            "unexpected refusal: {failure:?}"
-                        );
+                        mode.check_conflict(&failure);
                         if hot && client > 0 {
                             true_conflicts += 1;
                         } else {
@@ -507,11 +510,7 @@ pub fn parallel(app: &'static App, mode: &Mode, hot: bool) {
                 patch_bytes += bytes;
                 match result {
                     Ok(_) => ok += 1,
-                    Err(failure) => assert!(
-                        ["stale_revision", "stale_entity", "manual_conflict"]
-                            .contains(&failure.code.as_str()),
-                        "unexpected refusal: {failure:?}"
-                    ),
+                    Err(failure) => mode.check_conflict(&failure),
                 }
             }
         }
@@ -600,7 +599,11 @@ pub fn full_allocation_cost(app: &'static App, modes: &[Mode]) {
             }
             let ((result, bytes, replayed), calls, peak) =
                 allocations::count(|| f.submit(mode.save, &args, &opts));
-            assert_eq!(result.is_err(), outcome == "conflict");
+            if outcome == "conflict" {
+                mode.check_conflict(&result.unwrap_err());
+            } else {
+                result.unwrap();
+            }
             assert_eq!(replayed, outcome == "replay");
             println!(
                 "ENTITY_BENCH {}",

@@ -6,7 +6,7 @@ use axum::response::{IntoResponse, Sse};
 use flower_protocol::{Incarnation, WatchHistory};
 
 async fn frame(message: HubMessage, history: &WatchHistory) -> String {
-    let events = tokio_stream::once(crate::api::hub_event(message, Some(history)));
+    let events = tokio_stream::once(crate::api::hub_event(message, &history.group));
     let body = Sse::new(events).into_response().into_body();
     let bytes = axum::body::to_bytes(body, 64 * 1024).await.unwrap();
     String::from_utf8(bytes.to_vec()).unwrap()
@@ -43,7 +43,9 @@ async fn shared_live_watch_frames_match_the_sender() {
     };
     let (mut deltas, mut patched) = subscriber(0, u64::MAX);
     deltas.deltas = true;
-    let (snapshots, mut whole) = subscriber(1, u64::MAX);
+    deltas.authorized_incarnation = history.incarnation.0;
+    let (mut snapshots, mut whole) = subscriber(1, u64::MAX);
+    snapshots.authorized_incarnation = history.incarnation.0;
     let mut entry = entry(vec![deltas, snapshots]);
     let mut frames = Vec::new();
     let mut oracle = Vec::new();
@@ -53,6 +55,7 @@ async fn shared_live_watch_frames_match_the_sender() {
         .enumerate()
     {
         let next = Arc::new(HubEvent {
+            incarnation: history.incarnation.0,
             id: first_id + 3 * i as u64,
             revision: revision + (i / 2) as u64,
             evaluated_ms: (i + 1) as u64,

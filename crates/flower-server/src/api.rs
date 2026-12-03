@@ -1409,8 +1409,8 @@ type WatchRequest = flower_protocol::request::WatchRequest;
 /// Stream query snapshots as server-sent events: one `snapshot`
 /// immediately, then one per change to the result, plus keepalive
 /// comments. The body is a query's (`{db, module, name, args,
-/// credentials?, principal?}`) plus `deltas`. Every value carries an
-/// `id`; with `deltas: true` a change may arrive as a `patch` event
+/// credentials?, principal?}`) plus `exact_deltas` (legacy `deltas`). Every value
+/// carries an `id`. With either offer a change may arrive as a `patch` event
 /// instead, an RFC 6902 patch to the value whose `id` it names as
 /// `base`. A failed refresh sends one `error` event (`{code, message,
 /// details?}`, the details of a call's own failure as a query answers
@@ -1437,18 +1437,9 @@ async fn post_watch(
         )
         .await
         .map_err(ApiError::node)?;
-    let history = state
-        .node
-        .read_token(call.db.as_bytes(), initial.revision, 0)
-        .await
-        .map_err(ApiError::node)?
-        .map(|token| flower_protocol::WatchHistory {
-            group: token.group,
-            incarnation: token.incarnation,
-        });
+    let group = state.node.group().to_string();
     let first = tokio_stream::once(Ok::<_, std::convert::Infallible>(snapshot_event(
-        &initial,
-        history.as_ref(),
+        &initial, &group,
     )));
     // Counted as a live watch from its first snapshot until the stream
     // drops, however it ends.
@@ -1461,7 +1452,7 @@ async fn post_watch(
             HubMessage::Delta(delta) => watched.update(delta.revision),
             HubMessage::Error { .. } => {}
         }
-        hub_event(message, history.as_ref())
+        hub_event(message, &group)
     });
     Ok(Sse::new(first.chain(rest)).keep_alive(
         KeepAlive::new()
@@ -1481,10 +1472,11 @@ fn value_event(kind: &str, data: std::fmt::Arguments<'_>) -> Event {
 }
 
 /// Render a hub event as a snapshot SSE event.
-fn snapshot_event(
-    event: &crate::watch::HubEvent,
-    history: Option<&flower_protocol::WatchHistory>,
-) -> Event {
+fn snapshot_event(event: &crate::watch::HubEvent, group: &str) -> Event {
+    let history = (event.incarnation != 0).then(|| flower_protocol::WatchHistory {
+        group: group.to_owned(),
+        incarnation: flower_protocol::Incarnation(event.incarnation),
+    });
     value_event(
         "snapshot",
         format_args!(
@@ -1500,10 +1492,10 @@ fn snapshot_event(
 /// Map a hub message into an infallible SSE result.
 pub(super) fn hub_event(
     message: HubMessage,
-    history: Option<&flower_protocol::WatchHistory>,
+    group: &str,
 ) -> Result<Event, std::convert::Infallible> {
     Ok(match message {
-        HubMessage::Snapshot(event) => snapshot_event(&event, history),
+        HubMessage::Snapshot(event) => snapshot_event(&event, group),
         HubMessage::Delta(delta) => value_event(
             "patch",
             format_args!(
@@ -2342,7 +2334,7 @@ mod tests {
                 message: "task is locked".into(),
                 details: Some(r#"{"owner":"ada"}"#.into()),
             },
-            None,
+            "root",
         );
         let response = Sse::new(tokio_stream::once(event)).into_response();
         let bytes = axum::body::to_bytes(response.into_body(), 16 * 1024)

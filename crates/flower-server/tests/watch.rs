@@ -177,6 +177,7 @@ fn manifest() -> serde_json::Value {
 }
 
 struct Served {
+    node: Arc<Node>,
     base: String,
     hub: Arc<Hub>,
     http: reqwest::Client,
@@ -248,7 +249,15 @@ async fn serve_bundle(
         .await
         .unwrap();
     assert_eq!(deployed.status(), 200);
-    (dir, Served { base, hub, http })
+    (
+        dir,
+        Served {
+            node,
+            base,
+            hub,
+            http,
+        },
+    )
 }
 
 impl Served {
@@ -589,6 +598,46 @@ async fn sse_streams_carry_identities_and_patches_when_asked() {
     for stream in watches["entries"].as_array().unwrap() {
         assert_eq!(stream["updates"], 2);
     }
+}
+
+#[tokio::test]
+async fn establishing_history_sends_a_full_snapshot_even_when_the_value_and_revision_hold() {
+    let (_dir, served) =
+        serve_node(|hub| hub.with_reauthorize_interval(Duration::from_millis(100))).await;
+    served.put("a", &"long title ".repeat(20)).await;
+    let mut stream = served
+        .http
+        .post(format!("{}/v1/watch", served.base))
+        .json(
+            &serde_json::json!({"db":"db","module":"app","name":"list","args":null,"deltas":true}),
+        )
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    async fn frame(stream: &mut reqwest::Response, kind: &str) -> serde_json::Value {
+        let event = fixtures::read_dispatch(stream).await;
+        assert!(event.starts_with(&format!("event: {kind}\n")), "{event}");
+        let json = event
+            .lines()
+            .find_map(|line| line.strip_prefix("data: "))
+            .unwrap();
+        serde_json::from_str(json).unwrap()
+    }
+    let initial = frame(&mut stream, "snapshot").await;
+    assert!(initial["history"].is_null());
+    let incarnation = served.node.establish_incarnation().await.unwrap();
+    let established = frame(&mut stream, "snapshot").await;
+    assert_eq!(initial["revision"], established["revision"]);
+    assert_eq!(initial["value"], established["value"]);
+    assert_ne!(initial["id"], established["id"]);
+    let history: flower_protocol::WatchHistory =
+        serde_json::from_value(established["history"].clone()).unwrap();
+    assert_eq!(history.group, served.node.group().to_string());
+    assert_eq!(history.incarnation.0, incarnation);
+    served.put("b", "next").await;
+    assert_eq!(frame(&mut stream, "patch").await["base"], established["id"]);
 }
 
 /// A separate owner's subscription witnesses the unrelated commit before the shared parent is renamed.

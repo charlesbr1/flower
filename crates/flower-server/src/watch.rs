@@ -94,8 +94,8 @@ use opentelemetry::trace::SpanContext;
 use tokio::sync::{Mutex, Notify, mpsc, watch};
 use tracing::Instrument;
 
-/// Subscriber queue depth: past this, the hub drops the lagged
-/// subscriber instead of buffering.
+/// Subscriber queue depth, including one reserved terminal slot. A slow
+/// subscriber that cannot accept the next data frame reconnects.
 const SUBSCRIBER_BUFFER: usize = 32;
 /// Idle sweep for entries whose subscribers all disconnected.
 const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
@@ -138,6 +138,8 @@ fn failed(failure: Failure) -> NodeError {
 pub struct HubEvent {
     /// Database revision at evaluation.
     pub revision: u64,
+    /// Database history on the authorized view. Zero denotes an uninitialized history.
+    pub(crate) incarnation: u64,
     /// Rendered JSON value bytes.
     pub value: Bytes,
     /// The value's identity on the stream that carries it: a later
@@ -282,10 +284,10 @@ struct QueryKey {
     name: String,
     external: bool,
     /// Canonical argument bytes.
-    args: Vec<u8>,
+    args: Bytes,
     /// Canonical bytes of the principal the call runs as, empty when
     /// anonymous.
-    principal: Vec<u8>,
+    principal: Bytes,
 }
 
 impl QueryKey {
@@ -303,8 +305,8 @@ impl QueryKey {
             module: module.to_string(),
             name: name.to_string(),
             external,
-            args: render(args).map_err(engine_error)?,
-            principal: principal_bytes(principal)?,
+            args: render(args).map_err(engine_error)?.into(),
+            principal: principal_bytes(principal)?.into(),
         })
     }
 }
@@ -408,6 +410,7 @@ struct Subscriber {
     options: Arc<CallOptions>,
     /// Revision its access was last decided at.
     authorized_at: u64,
+    authorized_incarnation: u64,
     /// What its latest access decision read.
     access: Observed,
     /// The value it holds, under the hub's identity for it.
@@ -478,9 +481,9 @@ impl Entry {
         if self.observed.as_ref().is_none_or(|observed| {
             missed(&mut observed.clone()) || observed.due_ms(Some(poll)).is_some_and(|at| at <= now)
         }) || self.last.as_ref().is_none_or(|last| {
-            self.subscribers
-                .iter()
-                .any(|subscriber| last.newer_than(&subscriber.last))
+            self.subscribers.iter().any(|subscriber| {
+                last.incarnation != subscriber.last.incarnation || last.newer_than(&subscriber.last)
+            })
         }) {
             return Some(Mode::Evaluate);
         }
@@ -525,17 +528,24 @@ impl Entry {
         // Streams holding the same hub value share the (possibly large) byte
         // comparison as well as the patch. A candidate already proved change.
         let latest = self.last.as_ref().map(|last| {
-            let unchanged =
-                !delta.is_some_and(|patch| patch.from == last.id) && event.value == last.value;
+            let unchanged = event.incarnation == last.incarnation
+                && !delta.is_some_and(|patch| patch.from == last.id)
+                && event.value == last.value;
             (last.id, unchanged)
         });
         self.subscribers.retain_mut(|subscriber| {
-            if !event.newer_than(&subscriber.last) {
+            if subscriber.tx.is_closed() {
+                report(subscriber.id, Delivery::Ended, 0);
+                return false;
+            }
+            let history_changed = event.incarnation != subscriber.last.incarnation;
+            if !history_changed && !event.newer_than(&subscriber.last) {
                 report(subscriber.id, Delivery::Unchanged, 0);
                 return true;
             }
-            if (subscriber.authorized_at, subscriber.access.evaluated_ms)
-                < (event.revision, event.evaluated_ms)
+            if subscriber.authorized_incarnation != event.incarnation
+                || (subscriber.authorized_at, subscriber.access.evaluated_ms)
+                    < (event.revision, event.evaluated_ms)
             {
                 held = true;
                 return true;
@@ -544,14 +554,15 @@ impl Entry {
                 Some((id, unchanged)) if id == subscriber.last.id => unchanged,
                 _ => event.value == subscriber.last.value,
             };
-            if unchanged {
+            if !history_changed && unchanged {
                 subscriber.last = event.clone();
                 report(subscriber.id, Delivery::Unchanged, 0);
                 return true;
             }
             let message = match delta {
                 Some(delta)
-                    if subscriber.deltas
+                    if !history_changed
+                        && subscriber.deltas
                         && delta.from == subscriber.last.id
                         && patch_fits(
                             delta.patch.len(),
@@ -572,7 +583,8 @@ impl Entry {
                 HubMessage::Delta(delta) => delta.patch.len(),
                 _ => event.value.len(),
             };
-            let sent = subscriber.tx.try_send(message).is_ok();
+            // The final slot always remains available for a terminal refusal.
+            let sent = subscriber.tx.capacity() > 1 && subscriber.tx.try_send(message).is_ok();
             if sent {
                 subscriber.last = event.clone();
                 subscriber.delivered = event.id;
@@ -585,7 +597,7 @@ impl Entry {
         if self
             .last
             .as_ref()
-            .is_none_or(|last| !last.newer_than(&event))
+            .is_none_or(|last| last.incarnation != event.incarnation || !last.newer_than(&event))
         {
             self.last = Some(event);
             if observed.is_some() {
@@ -696,7 +708,8 @@ struct Evaluation {
 /// One entry's refreshed state, all decided on one view.
 struct Refreshed {
     revision: u64,
-    verdicts: Vec<(u64, Verdict)>,
+    incarnation: u64,
+    verdicts: HashMap<u64, Verdict>,
     /// The new evaluation, unless the round only reauthorized or no
     /// subscriber kept access.
     evaluation: Option<Evaluation>,
@@ -769,9 +782,10 @@ impl Round {
         let timestamp = options.timestamp_ms.unwrap_or_else(now_ms);
         let view = reader.view().map_err(failed)?;
         let revision = view.revision(db).map_err(failed)?;
+        let incarnation = view.incarnation(db).map_err(failed)?;
         let mut decided = HashMap::new();
         let mut authorized = None;
-        let mut verdicts = Vec::with_capacity(self.presented.len());
+        let mut verdicts = HashMap::with_capacity(self.presented.len());
         let mut wants_delta = false;
         for (id, presented, eligible) in &self.presented {
             let memo = presentation_key(presented)?;
@@ -804,7 +818,7 @@ impl Round {
                 }
             };
             wants_delta |= *eligible && matches!(verdict, Verdict::Keep(_));
-            verdicts.push((*id, verdict.clone()));
+            verdicts.insert(*id, verdict.clone());
         }
         let result = authorized
             .filter(|_| self.mode == Mode::Evaluate)
@@ -821,7 +835,7 @@ impl Round {
                     delta: self
                         .previous
                         .as_deref()
-                        .filter(|_| wants_delta)
+                        .filter(|previous| wants_delta && previous.incarnation == incarnation)
                         .and_then(|previous| delta(previous, &value)),
                     value,
                     evaluated_ms: timestamp,
@@ -835,7 +849,7 @@ impl Round {
                 // A failed authorized evaluation can contain application details.
                 // Subscribers denied on this view retain their own terminal error.
                 let message = HubMessage::from_error(&error);
-                for (_, verdict) in &mut verdicts {
+                for verdict in verdicts.values_mut() {
                     if matches!(verdict, Verdict::Keep(_)) {
                         *verdict = Verdict::End(message.clone());
                     }
@@ -845,6 +859,7 @@ impl Round {
         };
         Ok(Refreshed {
             revision,
+            incarnation,
             verdicts,
             evaluation,
         })
@@ -977,6 +992,8 @@ fn presentation_key(options: &CallOptions) -> Result<Vec<u8>, NodeError> {
 
 /// A first subscription's decision and evaluation, on one view.
 struct First {
+    args: Arc<Value>,
+    incarnation: u64,
     authorized: Authorized,
     access: Observed,
     revision: u64,
@@ -1208,6 +1225,8 @@ impl Hub {
                     .query_certified(&db, &authorized, &args, &options)
                     .map_err(NodeError::application)?;
                 Ok(Some(First {
+                    args: Arc::new(args),
+                    incarnation: view.incarnation(&db).map_err(failed)?,
                     access: Observed::on(&view, &db, Arc::new(access), timestamp)?,
                     observed: Observed::on(&view, &db, certificate, timestamp)?,
                     authorized,
@@ -1283,6 +1302,8 @@ impl Hub {
             }
         };
         let First {
+            args: shared_args,
+            incarnation,
             authorized,
             mut access,
             revision,
@@ -1299,6 +1320,7 @@ impl Hub {
             authorized.principal(),
         )?;
         let event = Arc::new(HubEvent {
+            incarnation,
             revision,
             value: value.into(),
             id: self.event_id(),
@@ -1316,10 +1338,10 @@ impl Hub {
                     db: db.to_vec(),
                     module: module.to_string(),
                     name: name.to_string(),
-                    args: Arc::new(args.clone()),
+                    args: shared_args,
                     options: CallOptions {
-                        credentials: None,
-                        ..(*standing).clone()
+                        external: standing.external,
+                        ..CallOptions::default()
                     },
                 },
                 last: None,
@@ -1329,14 +1351,17 @@ impl Hub {
             // A refresh may have evaluated something newer while this
             // evaluation ran, without deciding this subscriber's access:
             // another round catches it up.
-            let behind = entry
-                .last
-                .as_ref()
-                .is_some_and(|last| last.newer_than(&event));
+            let behind = entry.last.as_ref().is_some_and(|last| {
+                last.incarnation != event.incarnation || last.newer_than(&event)
+            });
             // A value the entry already holds keeps the entry's identity
             // for it, so the entry's next delta applies to this stream
             // too; the stream itself names the value by the `id` it got.
-            let held = match &entry.last {
+            let held = match entry
+                .last
+                .as_ref()
+                .filter(|last| last.incarnation == event.incarnation)
+            {
                 Some(last) if last.value == event.value && behind => last.clone(),
                 Some(last) if last.value == event.value => Arc::new(HubEvent {
                     id: last.id,
@@ -1355,6 +1380,7 @@ impl Hub {
                 tx,
                 options: standing,
                 authorized_at: event.revision,
+                authorized_incarnation: incarnation,
                 access,
                 last: held,
                 delivered: event.id,
@@ -1637,35 +1663,58 @@ impl Hub {
         let mut entries = self.entries.lock().await;
         for (key, result) in results {
             match result {
-                Ok(refreshed) => {
+                Ok(mut refreshed) => {
                     let Some(entry) = entries.get_mut(&key) else {
                         continue;
                     };
-                    for (id, verdict) in refreshed.verdicts {
-                        let Some(at) = entry
-                            .subscribers
-                            .iter()
-                            .position(|subscriber| subscriber.id == id)
-                        else {
-                            continue;
-                        };
-                        match verdict {
-                            Verdict::Keep(mut access) => {
-                                if self.missed(&key.db, &mut access) {
-                                    behind.insert(key.clone());
-                                }
+                    // The pump processes commits and installs fresh rounds serially.
+                    // This view includes every already-noticed commit in its history.
+                    // A higher notice must belong to earlier state, even when no
+                    // subscriber from that history remains to witness the transition.
+                    if let Some(noticed) = self
+                        .noticed
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .get_mut(&key.db)
+                    {
+                        *noticed = (*noticed).min(refreshed.revision);
+                    }
+                    if refreshed.evaluation.is_none()
+                        && entry
+                            .last
+                            .as_ref()
+                            .is_some_and(|last| last.incarnation != refreshed.incarnation)
+                    {
+                        // Access-only rounds have no fresh read barrier. Reevaluate
+                        // before publishing the replacement history's full snapshot.
+                        entry.observed = None;
+                        behind.insert(key.clone());
+                    }
+                    let mut access_missed = false;
+                    // One linear pass, including the case where many subscriptions
+                    // end together. A late join has its own first access decision.
+                    entry.subscribers.retain_mut(|subscriber| {
+                        match refreshed.verdicts.remove(&subscriber.id) {
+                            Some(Verdict::Keep(mut access)) => {
+                                access_missed |= self.missed(&key.db, &mut access);
                                 self.schedule(access.due_ms(None));
-                                let subscriber = &mut entry.subscribers[at];
                                 subscriber.authorized_at = refreshed.revision;
+                                subscriber.authorized_incarnation = refreshed.incarnation;
                                 subscriber.access = access;
+                                true
                             }
-                            Verdict::End(message) => {
-                                let _ = entry.subscribers.remove(at).tx.try_send(message);
+                            Some(Verdict::End(message)) => {
+                                let _ = subscriber.tx.try_send(message);
                                 if let Some(deliveries) = deliveries.as_mut() {
-                                    deliveries.report(id, Delivery::Ended, 0, 0);
+                                    deliveries.report(subscriber.id, Delivery::Ended, 0, 0);
                                 }
+                                false
                             }
+                            None => true,
                         }
+                    });
+                    if access_missed {
+                        behind.insert(key.clone());
                     }
                     if let Some(evaluation) = refreshed.evaluation {
                         self.evaluations.fetch_add(1, Ordering::Relaxed);
@@ -1680,6 +1729,7 @@ impl Hub {
                         }
                         self.schedule(observed.due_ms(Some(self.poll)));
                         let event = Arc::new(HubEvent {
+                            incarnation: refreshed.incarnation,
                             revision: refreshed.revision,
                             value: value.into(),
                             id: self.event_id(),
@@ -1715,9 +1765,16 @@ impl Hub {
             }
         }
         entries.retain(|_, entry| {
-            entry
-                .subscribers
-                .retain(|subscriber| !subscriber.tx.is_closed());
+            entry.subscribers.retain(|subscriber| {
+                if subscriber.tx.is_closed() {
+                    if let Some(deliveries) = deliveries.as_mut() {
+                        deliveries.report(subscriber.id, Delivery::Ended, 0, 0);
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
             !entry.subscribers.is_empty()
         });
         drop(entries);
@@ -1804,6 +1861,7 @@ mod tests {
 
     fn event_with(revision: u64, value: &str, id: u64) -> Arc<HubEvent> {
         Arc::new(HubEvent {
+            incarnation: 0,
             revision,
             value: Bytes::copy_from_slice(value.as_bytes()),
             id,
@@ -1844,6 +1902,7 @@ mod tests {
             tx,
             options: Arc::new(CallOptions::default()),
             authorized_at,
+            authorized_incarnation: last.incarnation,
             access: observed(),
             delivered: last.id,
             last,
@@ -1985,6 +2044,59 @@ mod tests {
         entry.subscribers[0].access.evaluated_ms = 10;
         assert!(!entry.publish(next, None, None));
         assert!(matches!(rx.try_recv(), Ok(HubMessage::Snapshot(_))));
+    }
+
+    #[test]
+    fn history_replacement_requires_a_fresh_decision_and_a_full_value() {
+        let (mut only, mut rx) = subscriber(1, 100);
+        only.last = Arc::new(HubEvent {
+            incarnation: 7,
+            ..(*event(100, "same")).clone()
+        });
+        only.authorized_incarnation = 7;
+        only.deltas = true;
+        let mut entry = entry(vec![only]);
+        entry.last = Some(entry.subscribers[0].last.clone());
+        let next = Arc::new(HubEvent {
+            incarnation: 9,
+            ..(*event(2, "same")).clone()
+        });
+        assert!(entry.publish(next.clone(), None, None));
+        assert!(
+            rx.try_recv().is_err(),
+            "an old history's decision cannot authorize the next history"
+        );
+        entry.subscribers[0].authorized_incarnation = 9;
+        entry.subscribers[0].authorized_at = 2;
+        assert!(!entry.publish(next, None, None));
+        let Ok(HubMessage::Snapshot(frame)) = rx.try_recv() else {
+            panic!("expected full reset snapshot")
+        };
+        assert_eq!((frame.revision, frame.incarnation), (2, 9));
+    }
+
+    #[test]
+    fn terminal_refusal_fits_after_every_available_data_slot_is_occupied() {
+        let (only, mut rx) = subscriber(1, u64::MAX);
+        let mut entry = entry(vec![only]);
+        for sequence in 0..SUBSCRIBER_BUFFER - 1 {
+            entry.publish(
+                event(2 + sequence as u64, &sequence.to_string()),
+                None,
+                None,
+            );
+        }
+        assert_eq!(rx.len(), SUBSCRIBER_BUFFER - 1);
+        let refused = HubMessage::denied(&flower_sdk::fail("unauthorized", "session ended"));
+        entry.fail(&refused);
+        for _ in 0..SUBSCRIBER_BUFFER - 1 {
+            assert!(matches!(rx.try_recv(), Ok(HubMessage::Snapshot(_))));
+        }
+        assert_eq!(rx.try_recv().unwrap(), refused);
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Disconnected)
+        ));
     }
 
     #[test]

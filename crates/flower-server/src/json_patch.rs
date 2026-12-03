@@ -116,12 +116,14 @@ struct Diff<'a> {
 }
 
 impl<'a> Diff<'a> {
-    fn children<'d>(&mut self, value: &'d RawValue) -> Option<Children<'d>> {
-        let text = value.get();
-        self.scan_left = self.scan_left.checked_sub(text.len())?;
-        serde_json::Deserializer::from_str(text)
+    fn children<'d>(&mut self, json: &'d [u8]) -> Option<Children<'d>> {
+        self.scan_left = self.scan_left.checked_sub(json.len())?;
+        let mut decoder = serde_json::Deserializer::from_slice(json);
+        let children = decoder
             .deserialize_any(ReadChildren(&mut self.work_left))
-            .ok()
+            .ok()?;
+        decoder.end().ok()?;
+        Some(children)
     }
 
     fn push(&mut self, operation: Operation<'a, RawValue>) -> Option<()> {
@@ -140,10 +142,16 @@ impl<'a> Diff<'a> {
 
     /// The pointer of `parent`'s child `key`, escaped within both byte budgets.
     fn path(&mut self, parent: &str, key: &str) -> Option<String> {
-        if parent.len() + key.len() + 1 > MAX_PATH_BYTES {
+        let unescaped = parent.len() + key.len() + 1;
+        if unescaped > MAX_PATH_BYTES {
             return None;
         }
-        let mut path = String::with_capacity(parent.len() + key.len() + 1);
+        let bytes = unescaped + key.bytes().filter(|b| matches!(b, b'~' | b'/')).count();
+        self.traversed += bytes;
+        if bytes > MAX_PATH_BYTES || self.traversed > MAX_TRAVERSED_PATH_BYTES {
+            return None;
+        }
+        let mut path = String::with_capacity(bytes);
         path.push_str(parent);
         path.push('/');
         for c in key.chars() {
@@ -153,24 +161,17 @@ impl<'a> Diff<'a> {
                 c => path.push(c),
             }
         }
-        self.traversed += path.len();
-        (path.len() <= MAX_PATH_BYTES && self.traversed <= MAX_TRAVERSED_PATH_BYTES).then_some(path)
+        Some(path)
     }
 
-    fn walk(
-        &mut self,
-        left: &RawValue,
-        right: &'a RawValue,
-        path: String,
-        depth: usize,
-    ) -> Option<()> {
+    fn walk(&mut self, left: &[u8], right: &'a [u8], path: String, depth: usize) -> Option<()> {
         if depth > 128 {
             return None;
         }
-        if left.get() == right.get() {
+        if left == right {
             return Some(());
         }
-        match (left.get().as_bytes()[0], right.get().as_bytes()[0]) {
+        match (*left.first()?, *right.first()?) {
             (b'{', b'{') => {
                 let (Children::Object(left), Children::Object(right)) =
                     (self.children(left)?, self.children(right)?)
@@ -188,7 +189,12 @@ impl<'a> Diff<'a> {
                         Some(previous) if previous.get() == value.get() => {}
                         Some(previous) => {
                             let child = self.path(&path, &key)?;
-                            self.walk(previous, value, child, depth + 1)?;
+                            self.walk(
+                                previous.get().as_bytes(),
+                                value.get().as_bytes(),
+                                child,
+                                depth + 1,
+                            )?;
                         }
                         None => {
                             let child = self.path(&path, &key)?;
@@ -221,7 +227,12 @@ impl<'a> Diff<'a> {
                 for index in head..old_end.min(new_end) {
                     if left[index].get() != right[index].get() {
                         let child = self.path(&path, &index.to_string())?;
-                        self.walk(left[index], right[index], child, depth + 1)?;
+                        self.walk(
+                            left[index].get().as_bytes(),
+                            right[index].get().as_bytes(),
+                            child,
+                            depth + 1,
+                        )?;
                     }
                 }
                 for index in (new_end..old_end).rev() {
@@ -233,7 +244,17 @@ impl<'a> Diff<'a> {
                     self.push(Operation::Add { path: child, value })?;
                 }
             }
-            _ => self.push(Operation::Replace { path, value: right })?,
+            _ => {
+                // Parent container decoding already validated its children.
+                // A root replacement can also be requested by the decoded-value API.
+                if depth == 0 {
+                    serde_json::from_slice::<&RawValue>(left).ok()?;
+                }
+                self.push(Operation::Replace {
+                    path,
+                    value: serde_json::from_slice(right).ok()?,
+                })?;
+            }
         }
         Some(())
     }
@@ -250,12 +271,9 @@ fn operations<'a>(left: &[u8], right: &'a [u8]) -> Option<Vec<Operation<'a, RawV
         path_bytes: 0,
         traversed: 0,
     };
-    diff.walk(
-        serde_json::from_slice(left).ok()?,
-        serde_json::from_slice(right).ok()?,
-        String::new(),
-        0,
-    )?;
+    // Decode the root container while collecting its child slices. Parsing
+    // both whole documents as RawValue first would scan each of them twice.
+    diff.walk(left, right, String::new(), 0)?;
     Some(diff.operations)
 }
 
@@ -303,11 +321,30 @@ pub fn diff_rendered(left: &[u8], right: &[u8]) -> Option<String> {
     String::from_utf8(encode_bounded(&operations, limit)?).ok()
 }
 
+// Callers of the decoded-value API can construct trees deeper than a Flower
+// result. Bound both the walk and serde's recursion before rendering those trees.
+fn encode_decoded(value: &Value) -> Option<Vec<u8>> {
+    fn check(value: &Value, depth: usize, work: &mut usize) -> Option<()> {
+        *work = work.checked_sub(1)?;
+        if depth > 128 {
+            return None;
+        }
+        match value {
+            Value::Array(values) => values.iter().try_for_each(|v| check(v, depth + 1, work)),
+            Value::Object(values) => values.values().try_for_each(|v| check(v, depth + 1, work)),
+            _ => Some(()),
+        }
+    }
+    let mut work = MAX_WORK;
+    check(value, 0, &mut work)?;
+    encode_bounded(value, MAX_INPUT_BYTES)
+}
+
 /// Compute operations on decoded values. The watch uses [`diff_rendered`]
 /// directly to preserve the original numeric lexemes and borrow subtrees.
 pub fn diff<'a>(left: &Value, right: &'a Value) -> Option<Vec<Operation<'a>>> {
-    let before = encode_bounded(left, MAX_INPUT_BYTES)?;
-    let after = encode_bounded(right, MAX_INPUT_BYTES)?;
+    let before = encode_decoded(left)?;
+    let after = encode_decoded(right)?;
     operations(&before, &after)?
         .into_iter()
         .map(|op| {
@@ -435,8 +472,17 @@ mod tests {
         let after = format!(r#"{{"a":"{pad}","pad":"{pad}"}}"#);
         assert!(diff_rendered(before.as_bytes(), after.as_bytes()).is_none());
         assert!(diff_rendered(before.as_bytes(), b"{").is_none());
+        let trailing = format!("{before} invalid");
+        assert!(diff_rendered(trailing.as_bytes(), after.as_bytes()).is_none());
         let ambiguous = format!(r#"{{"a":1,"a":2,"pad":"{pad}"}}"#);
         assert!(diff_rendered(before.as_bytes(), ambiguous.as_bytes()).is_none());
+    }
+
+    #[test]
+    fn decoded_inputs_are_depth_bounded_before_serialization() {
+        let deep = (0..140).fold(Value::Null, |v, _| Value::Array(vec![v]));
+        assert!(diff(&Value::Null, &deep).is_none());
+        assert!(diff(&deep, &Value::Null).is_none());
     }
 
     #[test]

@@ -29,7 +29,7 @@ export type OfflineView<T> =
   | { readonly kind: "empty" }
   | (({ readonly kind: "cached" } | { readonly kind: "confirmed" }) & StoredView<T>);
 
-export interface OfflineWatchOptions<T, E> {
+export interface OfflineWatchOptions<T, E> extends Pick<WatchOptions<T, E>, "deltas"> {
   scope: OfflineScope;
   version: string;
   onState: (state: OfflineView<T>) => void;
@@ -151,7 +151,7 @@ export function startOfflineWatch<T, E>(
   }
 
   function rememberOrder(snapshot: WatchSnapshot<T>) {
-    order.history = snapshot.history ?? null;
+    order.history = snapshot.history ? { ...snapshot.history } : null;
     order.revision = snapshot.revision;
   }
 

@@ -26,6 +26,7 @@ export async function checkTypes(endpoint: string) {
   app.prepareMutation("pizza.tip", { shop: ["a", "b"], amount: "1" });
 
   const watch = app.watch("pizza.shop", ["tenant-1", "store-0"], {
+    deltas: true,
     onSnapshot({ value, revision, reset }) {
       const current: [number, bigint, boolean] = [value.tips, revision, reset];
       void current;
@@ -87,6 +88,7 @@ export async function checkTypes(endpoint: string) {
   }
 
   const offline = app.watchOffline("pizza.shop", ["tenant-1", "store-0"], {
+    deltas: true,
     scope: { account: "account-a", organization: "org-1" },
     version: "shop-v1",
     onState(state) {

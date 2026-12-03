@@ -505,15 +505,19 @@ test("explicit identity invalidation clears every active watch and drops queued 
     fetch: async () => streams[opens++].response,
   });
   const received = [];
-  const options = { onSnapshot: ({ value }) => received.push(value), onError: assert.fail };
+  const options = {
+    deltas: true,
+    onSnapshot: ({ value }) => received.push(value),
+    onError: assert.fail,
+  };
   const a = client.watch("private", {}, options);
   const b = client.watch("private", {}, options);
   streams[0].send(snapshot(1, "visible"));
-  streams[1].send(snapshot(1, "visible"));
+  streams[1].send(identified(1, '"visible"'));
   await settled();
   assert.equal(a.latest.value, "visible");
   assert.equal(b.latest.value, "visible");
-  streams[1].send(snapshot(2, "stale"));
+  streams[1].send(patch(2, 1, '[{"op":"replace","path":"","value":"stale"}]'));
   client.invalidateIdentity();
   assert.equal(a.latest, undefined);
   assert.equal(b.latest, undefined);
@@ -607,10 +611,13 @@ test("new watch histories establish fresh baselines even within one stream", asy
     send(28, { group: "east", incarnation: "1" });
     send(0, { group: "east", incarnation: "2" });
     send(1, { group: "west", incarnation: "2" });
+    send(0, undefined);
+    send(0, null);
+    send(2, { group: "west", incarnation: "2" });
     await settled();
     assert.deepEqual(
       values.map(({ reset }) => reset),
-      [true, false, true, true],
+      [true, false, true, true, true, false, true],
     );
   } finally {
     sub.cancel();
@@ -855,4 +862,218 @@ test("a credential provider failure on reconnect retires active watches and repo
     assert.equal(sub.latest, undefined);
   }
   assert.equal(sibling.canceled, true);
+});
+
+const identified = (id, value) =>
+  `event: snapshot\ndata: {"revision":7,"id":${id},"history":{"group":"tasks","incarnation":"1"},"value":${value}}\n\n`;
+const patch = (id, base, operations) =>
+  `event: patch\ndata: {"revision":7,"id":${id},"base":${base},"patch":${operations.replaceAll("\n", "\ndata: ")}}\n\n`;
+
+test("matches independent full server frames for every retained result", async (t) => {
+  const { frames, oracle } = JSON.parse(
+    await readFile(
+      new URL("../../../crates/flower-protocol/fixtures/live-watch.json", import.meta.url),
+      "utf8",
+    ),
+  );
+  assert.ok(frames.some((frame) => frame.startsWith("event: patch")));
+  assert.equal(oracle.length, frames.length);
+  const runs = [false, true].map((deltas) => {
+    const source = stream();
+    const values = [];
+    const watch = startWatch(async () => source.response, new AbortController().signal, {
+      deltas,
+      onSnapshot: (s) => values.push(s),
+      onError: assert.fail,
+    });
+    t.after(() => watch.cancel());
+    source.send((deltas ? frames : oracle).join(""));
+    return values;
+  });
+  await settled();
+  assert.equal(runs[0].length, oracle.length);
+  assert.deepEqual(runs[1], runs[0]);
+});
+
+test("isolates live values and metadata and preserves the snapshot consumer's JSON semantics", async (t) => {
+  const source = stream();
+  const values = [];
+  const watch = startWatch(async () => source.response, new AbortController().signal, {
+    deltas: true,
+    onSnapshot(s) {
+      values.push(s);
+      if (s.reset) {
+        s.value["a/b"]["~1"][0] = "changed by app";
+        s.history.group = "other";
+        s.id = 0n;
+      }
+    },
+    onError: assert.fail,
+  });
+  t.after(() => watch.cancel());
+  const first = 9007199254740993n;
+  source.send(identified(first, '{"a/b":{"~1":[-0,1.9999999999999998]},"z":null,"🪴":2}'));
+  source.send(
+    `id: 300\n${patch(
+      first + 3n,
+      first,
+      `[
+    {"op":"add","path":"/a~1b/~01/1","value":null},
+    {"op":"add","path":"/a~1b/~01/-","value":true},
+    {"op":"add","path":"/__proto__","value":{"constructor":1}},
+    {"op":"replace","path":"/__proto__/constructor","value":2},
+    {"op":"add","path":"/","value":0},
+    {"op":"add","path":"/","value":false},
+    {"op":"remove","path":"/z"}
+  ]`,
+    )}`,
+  );
+  source.send(patch(first + 8n, first + 3n, '[{"op":"remove","path":"/a~1b/~01/2"}]'));
+  source.send(patch(first + 10n, first + 8n, '[{"op":"replace","path":"","value":null}]'));
+  await settled();
+  assert.equal(values.length, 4);
+  const second = values[1];
+  assert.equal(second.reset, false);
+  assert.equal(second.id, first + 3n);
+  assert.equal(second.revision, 7n);
+  assert.equal(second.history.group, "tasks");
+  assert.deepEqual(second.value["a/b"]["~1"], [-0, null, 1.9999999999999998, true]);
+  assert.deepEqual(Object.keys(second.value), ["", "__proto__", "a/b", "", "🪴"]);
+  assert.equal(second.value.__proto__.constructor, 2);
+  assert.equal(Object.getPrototypeOf(second.value), Object.prototype);
+  assert.deepEqual(values[2].value["a/b"]["~1"], [-0, null, true]);
+  assert.equal(values[3].value, null);
+  assert.equal(values[0].value["a/b"]["~1"][0], "changed by app");
+});
+
+test("an invalid patch never publishes a partial value and reopens for a fresh snapshot", async () => {
+  const first = 9007199254740993n;
+  const edited = '{"op":"replace","path":"/rows/0","value":"partial"}';
+  const attempts = [
+    patch(first + 1n, first - 1n, "[]"),
+    patch(first, first, "[]"),
+    patch(first + 1n, first, "[]").replace('"revision":7', '"revision":6'),
+    patch(first + 1n, first, "{}"),
+    patch(first + 1n, first, '[{"op":"replace","op":"add","path":"/new","value":5}]'),
+    patch(first + 1n, first, `[${Array(257).fill(edited).join(",")}]`),
+    patch(18446744073709551616n, first, "[]"),
+    patch(first + 1n, '"9007199254740993"', "[]"),
+    ...[
+      { op: "move", path: "/rows" },
+      { op: "replace", path: "/rows/0" },
+      { op: "remove", path: "/absent" },
+      { op: "remove", path: "" },
+      { op: "remove", path: "/rows/01" },
+      { op: "add", path: "/rows/+0", value: 1 },
+      { op: "replace", path: "/rows/-", value: "bad" },
+      { op: "remove", path: "/rows/1" },
+      { op: "remove", path: "/rows/0/0" },
+      { op: "remove", path: "/toString" },
+      { op: "add", path: "/__proto__/test", value: "bad" },
+      { op: "add", path: "/x~", value: false },
+      { op: "add", path: "/x~2", value: null },
+      { op: "add", path: "#/rows/1", value: null },
+      { op: "add", path: `/${"ä".repeat(8192)}`, value: null },
+    ].map((op) => patch(first + 1n, first, `[${edited},${JSON.stringify(op)}]`)),
+  ];
+  for (const invalid of attempts) {
+    const sources = [stream(), stream()];
+    let opens = 0;
+    const values = [];
+    const errors = [];
+    const watch = startWatch(async () => sources[opens++].response, new AbortController().signal, {
+      deltas: true,
+      onSnapshot: (value) => values.push(value),
+      onError: (error, reconnecting) => errors.push([error.kind, reconnecting]),
+    });
+    try {
+      sources[0].send(
+        identified(first, '{"rows":["original"]}') + invalid + identified(103, '"stale"'),
+      );
+      sources[1].send(identified(1, '"recovered"'));
+      await settled();
+      assert.equal(opens, 2);
+      assert.deepEqual(errors, [["invalid-response", true]]);
+      assert.deepEqual(
+        values.map(({ value, reset }) => [value, reset]),
+        [
+          [{ rows: ["original"] }, true],
+          ["recovered", true],
+        ],
+      );
+      assert.equal(sources[0].canceled, true);
+    } finally {
+      watch.cancel();
+    }
+  }
+});
+
+test("negotiates on each public open, resets the gap budget only on a patch and bounds recovery", async (t) => {
+  const sources = Array.from({ length: 6 }, () => stream());
+  const modes = [];
+  const app = createClient({
+    endpoint: "https://flower.test",
+    db: "db",
+    module: "test",
+    fetch: async (_url, init) => {
+      assert.equal(new Headers(init.headers).has("last-event-id"), false);
+      modes.push(JSON.parse(init.body).deltas);
+      return sources[modes.length - 1].response;
+    },
+  });
+  const errors = [],
+    values = [];
+  const watch = app.watch(
+    "view",
+    {},
+    {
+      deltas: true,
+      onSnapshot: ({ value, reset }) => values.push([value, reset]),
+      onError: (error, reconnecting) => errors.push([error.kind, reconnecting]),
+    },
+  );
+  t.after(() => watch.cancel());
+  const gap = patch(20, 9, "[]");
+  sources[0].send(gap);
+  sources[1].send(identified(14, "1") + gap);
+  sources[2].send(
+    identified(1, "2") + patch(9, 1, '[{"op":"add","path":"","value":3}]') + patch(10, 8, "[]"),
+  );
+  // The new connection cannot use even an exactly matching ID from the previous stream.
+  sources[3].send(gap);
+  sources[4].send(gap);
+  sources[5].send(snapshot(1, "legacy") + gap);
+  await settled();
+  assert.deepEqual(modes, [true, true, true, true, true, false]);
+  assert.deepEqual(values, [
+    [1, true],
+    [2, true],
+    [3, false],
+    ["legacy", true],
+  ]);
+  assert.deepEqual(errors, [
+    ...Array(5).fill(["invalid-response", true]),
+    ["invalid-response", false],
+  ]);
+});
+
+test("a refusal retires a patched view and ignores buffered frames", async (t) => {
+  const source = stream(),
+    values = [],
+    errors = [];
+  const watch = startWatch(async () => source.response, new AbortController().signal, {
+    deltas: true,
+    onSnapshot: ({ value }) => values.push(value),
+    onError: (error, reconnecting) => errors.push([error.kind, reconnecting, watch.latest]),
+  });
+  t.after(() => watch.cancel());
+  source.send(
+    identified(1, "null") +
+      patch(3, 1, '[{"op":"add","path":"","value":"visible"}]') +
+      'event: error\ndata: {"code":"unauthorized","message":"revoked"}\n\n' +
+      identified(4, '"stale"'),
+  );
+  await settled();
+  assert.deepEqual(values, [null, "visible"]);
+  assert.deepEqual(errors, [["authorization", false, undefined]]);
 });

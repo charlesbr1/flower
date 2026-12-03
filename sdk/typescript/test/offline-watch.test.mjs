@@ -1109,6 +1109,7 @@ test("rotating a credential reuses the same local view and the exact serialized 
   };
   const first = client.watchOffline("routes", args, {
     ...options,
+    deltas: true,
     onState: (state) => firstStates.push(state),
     onStorageError: assert.fail,
   });
@@ -1131,6 +1132,10 @@ test("rotating a credential reuses the same local view and the exact serialized 
   t.after(() => second.cancel());
   await settled();
   assert.deepEqual(watched[1].credentials, { bearer });
+  assert.deepEqual(
+    watched.map((request) => request.deltas),
+    [true, false],
+  );
   assert.equal(firstStates.at(-1)?.kind, "empty");
   assert.deepEqual(reopened.at(-1)?.snapshot.value, ["stop"]);
   assert.equal(reopened.at(-1)?.kind, "cached");
@@ -1142,4 +1147,76 @@ test("rotating a credential reuses the same local view and the exact serialized 
   ]);
   assert.deepEqual(firstAddress, repeatedAddress);
   assert.doesNotMatch(JSON.stringify(claimCalls[0].arguments), /credential/);
+});
+
+test("an opted-in offline watch persists complete views and never uses a disk ID as a live base", async (t) => {
+  const cached = { snapshot: snapshot(["disk"]), confirmedAt: 0 };
+  const store = memoryStore(cached);
+  for (const [name, method] of Object.entries(store)) {
+    if (typeof method === "function") t.mock.method(offlineStore, name, method.bind(store));
+  }
+  const sources = [];
+  const modes = [];
+  const app = createClient({
+    endpoint: "https://flower.test",
+    db: "db",
+    module: "test",
+    fetch: async (_url, init) => {
+      modes.push(JSON.parse(init.body).deltas);
+      return new Response(
+        new ReadableStream({
+          start(controller) {
+            sources.push((text) => controller.enqueue(new TextEncoder().encode(text)));
+          },
+        }),
+        { headers: { "content-type": "text/event-stream" } },
+      );
+    },
+  });
+  const errors = [],
+    states = [];
+  const sub = app.watchOffline(
+    "rows",
+    {},
+    {
+      scope: { account: "test" },
+      version: "v1",
+      deltas: true,
+      onState: (state) => states.push(state),
+      onError: (error, retry) => errors.push([error.kind, retry]),
+      onStorageError: assert.fail,
+    },
+  );
+  t.after(() => sub.cancel());
+  await settled();
+  assert.equal(sub.latest.kind, "cached");
+  sources[0](
+    'event: patch\ndata: {"revision":1,"id":2,"base":18446744073709551615,"patch":[{"op":"add","path":"/-","value":"forbidden"}]}\n\n',
+  );
+  await settled();
+  assert.deepEqual(errors, [["invalid-response", true]]);
+  assert.deepEqual(modes, [true, true]);
+  assert.equal(sub.latest.kind, "cached");
+  assert.deepEqual(store.entry, cached);
+  sources[1](
+    'event: snapshot\ndata: {"revision":2,"id":7,"history":{"group":"routes","incarnation":"1"},"value":["full"]}\n\n',
+  );
+  await settled();
+  assert.deepEqual(sub.latest.snapshot.value, ["full"]);
+  sources[1](
+    'event: patch\ndata: {"revision":2,"id":9,"base":7,"patch":[{"op":"add","path":"/-","value":"delta"}]}\n\n',
+  );
+  await settled();
+  assert.equal(sub.latest.kind, "confirmed");
+  assert.deepEqual(store.entry.snapshot, {
+    value: ["full", "delta"],
+    id: 9n,
+    revision: 2n,
+    reset: false,
+    history: { group: "routes", incarnation: "1" },
+  });
+  assert.deepEqual(
+    states.filter((s) => s.kind === "confirmed").map((s) => s.snapshot.value),
+    [["full"], ["full", "delta"]],
+  );
 });

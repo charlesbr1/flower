@@ -9,6 +9,7 @@ import {
   transportError,
 } from "./protocol.js";
 import { InvalidEventStream, readErrorText, readEvents } from "./sse.js";
+import { applyWatchPatch } from "./watch-patch.js";
 
 export const credentialsChanged = Symbol("credentialsChanged");
 export const credentialsUnavailable = Symbol("credentialsUnavailable");
@@ -23,6 +24,8 @@ export interface WatchSnapshot<T> {
 }
 
 export interface WatchOptions<T, E> {
+  /** Accept connection-local patches. Callbacks always receive complete values. Defaults to false. */
+  deltas?: boolean;
   onSnapshot: (snapshot: WatchSnapshot<T>) => void;
   onError?: (error: CallError<E>, reconnecting: boolean) => void;
   signal?: AbortSignal;
@@ -103,8 +106,9 @@ function eventError<E>(text: string, headers: Headers): CallError<E> {
 async function consume<T, E>(
   response: Response,
   signal: AbortSignal,
-  deliver: (update: WatchSnapshot<T>) => void,
-): Promise<CallError<E>> {
+  deltas: boolean,
+  deliver: (update: WatchSnapshot<T>, patched: boolean) => void,
+): Promise<CallError<E> | { gap: CallError<E> }> {
   try {
     if (typeof response?.status !== "number" || typeof response.headers?.get !== "function") {
       return invalidResponse("Watch fetch did not return an HTTP response");
@@ -130,6 +134,7 @@ async function consume<T, E>(
       return invalidResponse("Watch requires a text/event-stream body", response);
     }
     let first = true;
+    let baseline: WatchSnapshot<T> | undefined;
     let history: WatchSnapshot<T>["history"];
     for await (const frame of readEvents(response.body, signal)) {
       let update: WatchSnapshot<T>;
@@ -138,7 +143,10 @@ async function consume<T, E>(
           case "error":
             return eventError<E>(frame.data, response.headers);
           case "patch":
-            return invalidResponse("Unexpected patch on a snapshot-only watch", response);
+            if (!deltas)
+              return invalidResponse("Unexpected patch on a snapshot-only watch", response);
+            update = applyWatchPatch(frame.data, baseline);
+            break;
           case "snapshot":
           case "reset":
             update = snapshot<T>(frame.data, first || frame.type === "reset");
@@ -146,21 +154,24 @@ async function consume<T, E>(
           default:
             continue; // Ignore future SSE event types.
         }
+        const current = update.history;
+        if (current?.group !== history?.group || current?.incarnation !== history?.incarnation) {
+          update = { ...update, reset: true };
+          history = current ? { ...current } : current;
+        }
+        first = false;
+        // The app may mutate every field of its callback argument. Keep exactly
+        // one private tree on an identified delta stream and copy once at delivery.
+        baseline = deltas && update.id !== undefined ? update : undefined;
+        if (baseline) update = structuredClone(update);
       } catch (cause) {
-        return invalidResponse(
+        const error = invalidResponse(
           cause instanceof Error ? cause.message : "Invalid watch event",
           response,
         );
+        return deltas && frame.type === "patch" ? { gap: { ...error, retryable: true } } : error;
       }
-      if (update.history) {
-        const { group, incarnation } = update.history;
-        if (group !== history?.group || incarnation !== history.incarnation) {
-          update = { ...update, reset: true };
-          history = { group, incarnation };
-        }
-      }
-      first = false;
-      deliver(update);
+      deliver(update, frame.type === "patch");
     }
     return transportError(new Error("Watch stream ended"), "unknown", response);
   } catch (cause) {
@@ -185,6 +196,7 @@ function pause(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
+const MAX_GAPS = 3; // Same downgrade threshold as the Rust client.
 const INITIAL_DELAY = 250;
 const MAX_DELAY = 10_000;
 
@@ -233,11 +245,12 @@ export function unavailableCredentialsError(): CallError<never> {
 }
 
 export function startWatch<T, E>(
-  open: (signal: AbortSignal) => Promise<Response>,
+  open: (signal: AbortSignal, deltas: boolean) => Promise<Response>,
   identity: AbortSignal,
   options: WatchOptions<T, E>,
   onAccessRefused?: () => void,
 ): WatchSubscription<T> {
+  let deltas = options.deltas === true;
   let latest: WatchSnapshot<T> | undefined;
   let observer: WatchOptions<T, E> | undefined = options;
   let connect: typeof open | undefined = open;
@@ -292,6 +305,7 @@ export function startWatch<T, E>(
 
   async function run() {
     let delay = INITIAL_DELAY;
+    let gaps = 0;
     while (!signal.aborted && connect) {
       let error: CallError<E>;
       // Fetch can hang before a response body exists. Flower's native client
@@ -300,7 +314,7 @@ export function startWatch<T, E>(
       const abort = () => request.abort(signal.reason);
       signal.addEventListener("abort", abort, { once: true });
       try {
-        const response = await waitForHeaders(connect(request.signal), request);
+        const response = await waitForHeaders(connect(request.signal, deltas), request);
         if (request.signal.aborted) {
           void response?.body?.cancel().catch(() => {});
           throw request.signal.reason;
@@ -309,12 +323,19 @@ export function startWatch<T, E>(
           latest = undefined;
           onAccessRefused?.();
         }
-        error = await consume<T, E>(response, request.signal, (update) => {
+        const result = await consume<T, E>(response, request.signal, deltas, (update, patched) => {
           if (signal.aborted) return;
+          if (patched) gaps = 0;
           latest = update;
           delay = INITIAL_DELAY;
           notify((listener) => listener.onSnapshot(update));
         });
+        if ("gap" in result) {
+          if (++gaps >= MAX_GAPS) deltas = false;
+          notify((listener) => listener.onError?.(result.gap, true));
+          continue; // Reopen immediately with fresh authorization and no private baseline.
+        }
+        error = result;
       } catch (cause) {
         error = transportError(cause);
       } finally {

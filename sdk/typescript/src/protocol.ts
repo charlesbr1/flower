@@ -88,7 +88,13 @@ function stringEnd(text: string, start: number): number {
 
 // Inspect only direct fields of a protocol object. A nested application value
 // stays under the normal JSON decoder, including its number and object semantics.
-function captureFields(text: string, body: WireObject, start: number, root = true) {
+function captureFields(
+  text: string,
+  body: WireObject | undefined,
+  start: number,
+  root = true,
+  patch = false,
+): number {
   const boundary = /["[\]{},]/g;
   const nested = /["[\]{}]/g;
   const seen = new Set<string>();
@@ -113,13 +119,18 @@ function captureFields(text: string, body: WireObject, start: number, root = tru
         while (text.charCodeAt(valueStart) <= 32) valueStart++;
       }
     } else if (mark === "{" || mark === "[") {
+      // Each operation must have unambiguous fields (RFC 6902, Appendix A.13).
+      if (patch && key === "patch" && depth === 1 && mark === "{") {
+        cursor = captureFields(text, undefined, token.index, false);
+        continue;
+      }
       depth++;
     } else if (depth > 0) {
       depth--;
     } else {
       if (key !== undefined) {
-        const value = body[key];
-        if (typeof value === "number" && Number.isInteger(value)) {
+        const value = body?.[key];
+        if (body && typeof value === "number" && Number.isInteger(value)) {
           const raw = text.slice(valueStart, token.index).trimEnd();
           if (!Number.isSafeInteger(value) || raw !== String(value)) {
             let sources = numberSources.get(body);
@@ -138,9 +149,10 @@ function captureFields(text: string, body: WireObject, start: number, root = tru
         }
         key = undefined;
       }
-      if (mark === "}") return;
+      if (mark === "}") return cursor;
     }
   }
+  throw new TypeError("Unterminated protocol object");
 }
 
 // Unicode-mode character classes match scalar pairs as one code point.
@@ -148,7 +160,7 @@ export function hasUnpairedSurrogate(text: string): boolean {
   return /[\uD800-\uDFFF]/u.test(text);
 }
 
-export function parseWireObject(text: string): WireObject {
+export function parseWireObject(text: string, patch = false): WireObject {
   const body = object(
     JSON.parse(text, (key, value: unknown) => {
       if (hasUnpairedSurrogate(key) || (typeof value === "string" && hasUnpairedSurrogate(value))) {
@@ -160,7 +172,7 @@ export function parseWireObject(text: string): WireObject {
       return value;
     }),
   );
-  captureFields(text, body, text.indexOf("{"));
+  captureFields(text, body, text.indexOf("{"), true, patch);
   return body;
 }
 

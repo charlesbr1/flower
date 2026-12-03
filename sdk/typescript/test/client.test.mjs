@@ -51,11 +51,13 @@ test("causal queries forward only the supplied database token and preserve its e
     ...address,
     db: token.database,
     fetch: async (_url, init) => {
-      sent.push(new Headers(init.headers).get("x-flower-at-least"));
+      const bound = new Headers(init.headers).get("x-flower-at-least");
+      sent.push(bound);
       return Response.json(
         { ok: true, value: null },
         {
           headers: {
+            ...(bound && { "x-flower-at-least": bound }),
             "x-flower-read-token": Buffer.from(
               JSON.stringify({ ...token, group: "moved", incarnation: "2", position: "0" }),
             ).toString("base64url"),
@@ -93,36 +95,47 @@ test("causal queries forward only the supplied database token and preserve its e
   assert.equal(sent.length, 2);
 });
 
-test("causal reads require a response header meeting the original revision", async () => {
+test("causal reads require the exact bound and both comparable counters", async () => {
   const minimum = {
     version: 1,
     database: address.db,
-    group: "0",
+    group: "root",
     incarnation: "1",
     revision: "9007199254740993",
-    position: "0",
+    position: "19",
   };
+  const encode = (token) => Buffer.from(JSON.stringify(token)).toString("base64url");
+  const bound = encode(minimum);
   const old = { ...minimum, revision: "9007199254740992" };
-  const withoutHeader = Response.json({ ok: true, value: "old", read_token: minimum });
-  const belowMinimum = Response.json(
-    { ok: true, value: "old" },
-    {
-      headers: { "x-flower-read-token": Buffer.from(JSON.stringify(old)).toString("base64url") },
-    },
-  );
-  const replies = [withoutHeader, belowMinimum];
-  const app = createClient({
-    ...address,
-    fetch: async () => {
-      minimum.revision = "0";
-      return replies.shift();
-    },
-  });
-  for (let i = 0; i < 2; i++) {
-    minimum.revision = "9007199254740993";
-    const result = await app.query("count", {}, { atLeast: minimum });
-    assert.equal(result.ok, false);
-    assert.equal(result.error.kind, "invalid-response");
+  const behind = { ...minimum, revision: "9007199254740994", position: "18" };
+  for (const [label, observed, ack, ok] of [
+    ["position below bound", behind, bound, false],
+    ["revision below bound", old, bound, false],
+    ["ordinary query", minimum, undefined, false],
+    ["another request's bound", minimum, encode(old), false],
+    ["missing response token header", undefined, bound, false],
+    ["both counters reached", minimum, bound, true],
+  ]) {
+    const requested = { ...minimum };
+    const app = createClient({
+      ...address,
+      fetch: async () => {
+        requested.revision = "0";
+        requested.position = "0";
+        return Response.json(
+          { ok: true, value: null, ...(!observed && { read_token: minimum }) },
+          {
+            headers: {
+              ...(observed && { "x-flower-read-token": encode(observed) }),
+              ...(ack && { "x-flower-at-least": ack }),
+            },
+          },
+        );
+      },
+    });
+    const result = await app.query("count", {}, { atLeast: requested });
+    assert.equal(result.ok, ok, label);
+    if (!ok) assert.equal(result.error.kind, "invalid-response", label);
   }
 });
 

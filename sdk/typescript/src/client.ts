@@ -25,6 +25,7 @@ import {
   type WriteResult,
 } from "./protocol.js";
 import {
+  credentialsChanged,
   credentialsUnavailable,
   startWatch,
   type WatchOptions,
@@ -182,8 +183,9 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
       const snapshot = snapshotCredentials(provided);
       // A provider or toJSON hook can sign out while producing its snapshot.
       if (before.aborted) return { credential: snapshot, owner: before };
-      const encoded = JSON.stringify(snapshot);
-      const owner = encoded === lastCredentials ? before : replaceIdentity(encoded);
+      const encoded = snapshot === undefined ? undefined : serialize(snapshot);
+      const owner =
+        encoded === lastCredentials ? before : replaceIdentity(encoded, credentialsChanged);
       return { credential: snapshot, owner };
     } catch (cause) {
       if (!before.aborted) replaceIdentity(undefined, credentialsUnavailable);
@@ -318,13 +320,20 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
         };
       }
       if (result.ok && atLeast) {
-        if (!reply.headers.has("x-flower-read-token") || !token) {
+        if (
+          reply.headers.get("x-flower-at-least") !== atLeast.header ||
+          !reply.headers.has("x-flower-read-token") ||
+          !token
+        ) {
           return { ok: false, error: invalidResponse("Missing causal read acknowledgment", reply) };
         }
-        if (BigInt(token.revision) < atLeast.revision) {
+        if (
+          BigInt(token.revision) < atLeast.revision ||
+          (token.group === atLeast.group && BigInt(token.position) < atLeast.position)
+        ) {
           return {
             ok: false,
-            error: invalidResponse("Read token is below the requested revision", reply),
+            error: invalidResponse("Read token is below the requested causal bound", reply),
           };
         }
       }

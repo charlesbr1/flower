@@ -64,6 +64,7 @@ test("view keys normalize wire objects while preserving arrays, types and data p
     ["{}", '{"__proto__":null}'],
     ['{"toJSON":2}', '{"toJSON":"2"}'],
     ["[]", "null"],
+    ['{"keys":[-0]}', '{"keys":[0]}'],
     ['["null"]', "[null]"],
   ]) {
     assert.notEqual(key(left), key(right));

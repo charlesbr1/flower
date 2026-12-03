@@ -831,17 +831,18 @@ impl FlowerClient {
             .map(|bound| (MAX_STALENESS_HEADER, bound.as_millis().to_string()))
             .into_iter()
             .collect();
-        if let Some(token) = &options.at_least {
+        let bound = if let Some(token) = &options.at_least {
             if token.database != db {
                 return Err(FlowerError::Decode(
                     "read token belongs to another database".into(),
                 ));
             }
-            headers.push((
-                flower_protocol::AT_LEAST_HEADER,
-                token.encode().map_err(FlowerError::Decode)?,
-            ));
-        }
+            let header = token.encode().map_err(FlowerError::Decode)?;
+            headers.push((flower_protocol::AT_LEAST_HEADER, header.clone()));
+            Some((token, header))
+        } else {
+            None
+        };
         let reply = self
             .send_with(Method::Post, "/v1/query", Some(&body), &headers, options)
             .await?;
@@ -866,11 +867,23 @@ impl FlowerClient {
                 flower_protocol::ReadToken::decode(value).map_err(FlowerError::Decode)
             })
             .transpose()?;
-        if let Some(minimum) = &options.at_least {
+        if let Some((minimum, header)) = bound {
+            if !reply
+                .headers
+                .iter()
+                .any(|(name, value)| name == flower_protocol::AT_LEAST_HEADER && *value == header)
+            {
+                return Err(FlowerError::Unsupported(
+                    "peer did not acknowledge the requested causal bound".into(),
+                ));
+            }
             let observed = read_token.as_ref().ok_or_else(|| {
                 FlowerError::Unsupported("peer did not acknowledge a causal read".into())
             })?;
-            if observed.database != minimum.database || observed.revision < minimum.revision {
+            if observed.database != minimum.database
+                || observed.revision < minimum.revision
+                || (observed.group == minimum.group && observed.position < minimum.position)
+            {
                 return Err(FlowerError::Decode(
                     "peer violated causal read bound".into(),
                 ));

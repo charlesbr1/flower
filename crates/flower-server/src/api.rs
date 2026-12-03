@@ -1173,6 +1173,11 @@ async fn post_query(
                 })?,
         );
     }
+    if let Some(bound) = headers.get(flower_protocol::AT_LEAST_HEADER) {
+        response
+            .headers_mut()
+            .insert(flower_protocol::AT_LEAST_HEADER, bound.clone());
+    }
     let consistency = if matches!(served, Served::Fresh) {
         "linearizable"
     } else {

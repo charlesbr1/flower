@@ -32,6 +32,10 @@ async function firefoxPath(directory) {
   return join(copy, "Contents/MacOS/firefox");
 }
 
+export function portableTargets() {
+  return (process.env.FLOWER_MATRIX_TARGETS ?? "chrome").split(",").map((target) => target.trim());
+}
+
 /** Reopening terminates the browser and reuses only this target's temporary profile. */
 export async function launchPlaywright(target, url) {
   if (!playwrightTargets.includes(target)) throw new Error(`Unknown browser target: ${target}`);

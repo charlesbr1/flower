@@ -1,11 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { harness } from "./harness.mjs";
-import { launchPlaywright } from "./matrix-playwright.mjs";
+import { launchPlaywright, portableTargets } from "./matrix-playwright.mjs";
 
-for (const target of (process.env.FLOWER_MATRIX_TARGETS ?? "chrome")
-  .split(",")
-  .map((s) => s.trim())) {
+for (const target of portableTargets()) {
   test(
     `live, recovered, cancelled and forbidden watches on ${target}`,
     { timeout: 60_000 },

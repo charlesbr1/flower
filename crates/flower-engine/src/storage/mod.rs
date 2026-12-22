@@ -1048,6 +1048,41 @@ impl ReadTxn {
         ))
     }
 
+    /// Seek past the last full primary key. Reject excessive key sizes
+    /// before copying them out of the index.
+    pub(crate) fn projection_keys(
+        &self,
+        db: &[u8],
+        index: u32,
+        components: &[&[u8]],
+        after: Option<&[u8]>,
+        limit: usize,
+        max_key: usize,
+    ) -> Result<Vec<Vec<u8>>> {
+        let scope = index_prefix(db, index, components)?;
+        let mut start = scope.clone();
+        if let Some(key) = after {
+            keys::push_sized(&mut start, key)?;
+            start.push(0);
+        }
+        let mut keys = Vec::new();
+        with_table!(self, SnapshotTable::IndexEntries, |table| {
+            table.walk(
+                &start,
+                prefix_end(&scope).as_deref(),
+                false,
+                &mut |key, _| {
+                    if key.len() > scope.len() + 4 + max_key {
+                        return Err(Error::Budget);
+                    }
+                    keys.push(decode_record_suffix(key, scope.len())?);
+                    Ok(keys.len() < limit)
+                },
+            )
+        })?;
+        Ok(keys)
+    }
+
     /// Scan one index below an encoded component prefix:
     /// `(index components, primary key)`, within `range`.
     pub fn scan_index(

@@ -254,7 +254,7 @@ async fn deployment_rejects_unprovable_slices() {
             .replace("\"route\"", &format!("\"{name}\""));
         let bad = serde_json::from_str(&renamed).unwrap();
         let err = node
-            .deploy(DB, MODULE, None, &routes().0, &bad, &admin_options())
+            .deploy(DB, MODULE, None, &routes().0, &bad, &deploy_options())
             .await
             .unwrap_err();
         assert!(err.to_string().contains("reserved projection"), "{err}");
@@ -458,6 +458,26 @@ async fn pages_reauthorize_and_slow_clients_cannot_pin_history() {
         "invalid"
     );
 
+    // A move needs the large preimage only in the old bucket, regardless
+    // of which side sorts first. Neither cursor should lose coverage.
+    let label = "w".repeat(48 << 10);
+    node.commit(parcel("wide", "Alice", &label, None, true))
+        .await;
+    for (from, to) in [("Alice", "Karim"), ("Karim", "Alice")] {
+        let old = node.page(from, &Value::Null).await;
+        let new = node.page(to, &Value::Null).await;
+        node.commit(parcel("wide", to, &label, None, true)).await;
+        assert_eq!(
+            node.page(from, &old["cursor"]).await["changes"],
+            json!([["wide", null]])
+        );
+        assert_eq!(
+            node.page(to, &new["cursor"]).await["changes"],
+            old["changes"]
+        );
+    }
+    node.commit(json!({"parcel":"wide"})).await;
+
     node.write(
         "assign_batch",
         &json!({"parcels":["a","b","c"],"driver":"Alice","label":"personal"}),
@@ -542,6 +562,9 @@ async fn pages_reauthorize_and_slow_clients_cannot_pin_history() {
     assert_eq!(stream.status, 200);
     let ready = event(&mut stream.body, "projection").await;
     assert_eq!(ready["base"], *cursor);
+    // A deployment without a journal entry in another database must
+    // leave this stream idle. The next event is the local edit.
+    deploy_wasm(&cluster, "other", &routes().0, &manifest).await;
     let (revision, _) = node
         .commit(parcel("a", "Alice", "live", Some("classified"), false))
         .await;
@@ -643,5 +666,17 @@ async fn pages_reauthorize_and_slow_clients_cannot_pin_history() {
         .post(PATH, request("Karim", &Value::Null), None, 422)
         .await;
     assert_eq!(refused["code"], "projection_row_limit");
+
+    // A code change reuses the last data revision. Do not wait for the
+    // periodic access check to invalidate an unrelated bucket.
+    node.grant("alice", Some("Alice")).await;
+    let mut stream = node.live(&node.bootstrap_alice().await).await;
+    event(&mut stream.body, "projection").await;
+    manifest["projections"][0]["version"] = json!(2);
+    deploy_wasm(&cluster, DB, &routes().0, &manifest).await;
+    assert_eq!(
+        event(&mut stream.body, "projection").await["reason"],
+        "scope"
+    );
     cluster.shutdown().await;
 }

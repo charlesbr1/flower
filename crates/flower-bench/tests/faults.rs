@@ -224,6 +224,11 @@ async fn launch(label: &str, tls: Option<TlsFiles>, projections: bool) -> Cluste
     .unwrap()
 }
 
+// Cold Wasm compilation also runs on the deployment rejection path.
+fn deploy_options() -> RequestOptions {
+    RequestOptions::new().timeout(Duration::from_secs(120))
+}
+
 /// Deploy the tasks guest in database `db`, through whichever member
 /// takes it.
 async fn deploy(cluster: &Cluster, db: &str) {
@@ -241,14 +246,7 @@ async fn deploy_wasm(cluster: &Cluster, db: &str, wasm: &[u8], manifest: &Value)
     let mut last = String::new();
     for attempt in 0..40 {
         match routed(cluster, attempt % 3)
-            .deploy(
-                db,
-                MODULE,
-                None,
-                wasm,
-                manifest,
-                &RequestOptions::new().timeout(Duration::from_secs(120)),
-            )
+            .deploy(db, MODULE, None, wasm, manifest, &deploy_options())
             .await
         {
             Ok(_) => return,

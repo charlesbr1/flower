@@ -2676,6 +2676,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "offline-projections"
+version = "0.1.0"
+dependencies = [
+ "flower-sdk",
+]
+
+[[package]]
 name = "oid-registry"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

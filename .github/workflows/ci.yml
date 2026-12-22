@@ -10,6 +10,11 @@ on:
 permissions:
   contents: read
 
+# Supersede older PR checks. Keep manual runs, reruns and releases independent.
+concurrency:
+  group: flower-ci-${{ github.event_name }}-${{ github.run_attempt == 1 && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 }}
+
 env:
   RUST_VERSION: 1.99.1
   CARGO_TERM_COLOR: always

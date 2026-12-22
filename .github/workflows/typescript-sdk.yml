@@ -21,6 +21,11 @@ on:
 permissions:
   contents: read
 
+# Supersede older PR checks. Keep manual runs, reruns and releases independent.
+concurrency:
+  group: flower-typescript-sdk-${{ github.event_name }}-${{ github.run_attempt == 1 && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 }}
+
 jobs:
   browser-client:
     runs-on: ubuntu-24.04

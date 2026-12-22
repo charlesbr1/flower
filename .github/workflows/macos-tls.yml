@@ -17,9 +17,16 @@ on:
 permissions:
   contents: read
 
+# Supersede older PR checks. Keep manual runs, reruns and releases independent.
+concurrency:
+  group: flower-macos-tls-${{ github.event_name }}-${{ github.run_attempt == 1 && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 }}
+
 jobs:
   tls:
-    runs-on: macos-15
+    # Use the Intel pool for PRs when hosted ARM runners are scarce.
+    # Manual runs still exercise the native verifier on Apple Silicon.
+    runs-on: ${{ github.event_name == 'pull_request' && 'macos-15-intel' || 'macos-15' }}
     timeout-minutes: 75
     env:
       RUSTUP_TOOLCHAIN: 1.99.1

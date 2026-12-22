@@ -14,7 +14,9 @@ use std::time::Duration;
 
 use flower_cluster::compat::contract;
 use flower_cluster::logstore::LogStore;
-use flower_cluster::network::{InProcessFactory, PeerConfig, PeerFactory, Registry, TcpFactory};
+use flower_cluster::network::{
+    InProcessFactory, PeerConfig, PeerFactory, Registry, TcpFactory, TransferRequest,
+};
 use flower_cluster::node::{
     MEMBERSHIP, MembershipChange, Node, NodeError, TRANSFER_FAILED, TRANSFERRING,
 };
@@ -555,6 +557,36 @@ async fn peer_tls_refuses_untrusted_and_misnamed_certificates_and_plaintext() {
 }
 
 // ----------------------------------------------------- leadership transfer
+
+#[tokio::test]
+async fn the_transfer_target_waits_for_its_log_metrics() {
+    let dir = tempfile::tempdir().unwrap();
+    let (registry, nodes) = cluster(dir.path(), 2).await;
+    let from = wait_leader(&nodes).await;
+    let target = nodes.iter().find(|node| node.id() != from).unwrap();
+    let status = target.status();
+    let peers = InProcessFactory::new(registry).peers();
+    let request = TransferRequest {
+        from,
+        to: status.id,
+        term: status.term,
+        last_log_index: Some(status.last_log.unwrap() + 1),
+    };
+    let transfer = || peers.transfer(status.id, "", request.clone(), lease());
+    // A genuinely missing entry must still prevent a campaign.
+    assert!(transfer().await.unwrap_err().contains("holds the log"));
+    // Poll the target before the next index is visible. With two voters
+    // the write needs its acknowledgement to commit.
+    let pending = transfer();
+    tokio::pin!(pending);
+    tokio::select! {
+        biased;
+        result = &mut pending => panic!("premature transfer: {result:?}"),
+        _ = std::future::ready(()) => {}
+    }
+    put(leader_of(&nodes, from), "next").await.unwrap();
+    pending.await.unwrap();
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn leadership_moves_to_a_caught_up_voter() {

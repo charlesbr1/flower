@@ -299,7 +299,22 @@ impl PeerService {
                 self.id
             ));
         }
-        let metrics = self.raft.metrics().borrow().clone();
+        let mut watch = self.raft.metrics();
+        let mut metrics = watch.borrow().clone();
+        // AppendEntries can be acknowledged before the core publishes
+        // its metrics. Only the campaign target needs the whole log.
+        if request.to == self.id && metrics.last_log_index < request.last_log_index {
+            let heartbeat = Duration::from_millis(self.raft.config().heartbeat_interval);
+            let ready = watch.wait_for(|m| {
+                m.last_log_index >= request.last_log_index
+                    || m.current_term > request.term
+                    || (m.current_term == request.term
+                        && m.current_leader.is_some_and(|id| id != request.from))
+            });
+            if let Ok(updated) = tokio::time::timeout(heartbeat, ready).await {
+                metrics = updated.map_err(|_| "Raft stopped")?.clone();
+            }
+        }
         if metrics.current_leader != Some(request.from) || metrics.current_term != request.term {
             return Err(format!(
                 "node {} follows {:?} in term {}, not node {} in term {}",

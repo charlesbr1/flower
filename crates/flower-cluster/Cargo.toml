@@ -10,7 +10,7 @@ description = "Flower replication layer: Raft ordering, sync serving and intent 
 
 [dependencies]
 flower-protocol = { version = "0.0.20261105", path = "../flower-protocol" }
-flower-engine = { version = "0.0.20261105", path = "../flower-engine" }
+flower-engine = { version = "0.0.20261105", path = "../flower-engine", features = ["snapshot-transport"] }
 flower-crypto = { version = "0.0.20261105", path = "../flower-crypto" }
 flower-sdk = { version = "0.0.20261105", path = "../flower-sdk" }
 openraft = { package = "flower-openraft", version = "=0.9.25-flower.1", default-features = false, features = ["serde", "storage-v2", "loosen-follower-log-revert"] }
@@ -23,8 +23,11 @@ redb = { package = "flower-redb", version = "=4.4.0-flower.1" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "fs"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+zstd = "0.14"
+ciborium = "0.2"
+postcard = { version = "1", default-features = false, features = ["use-std"] }
 # Leader-chosen queue claim tokens.
-rand = "0.9"
+rand = "0.10"
 # Peer TLS: rustls with the AWS-LC provider (needs clang to build on Windows
 # ARM64), and private key bytes wiped once loaded.
 tokio-rustls = { version = "0.26.5", default-features = false, features = ["aws-lc-rs", "tls12"] }
@@ -48,7 +51,7 @@ tracing-opentelemetry = { version = "0.34", default-features = false }
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_Storage_FileSystem", "Wdk_System_SystemInformation"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_Storage_FileSystem", "Wdk_System_SystemInformation"] }
 
 [dev-dependencies]
 # `test-util`: admission and deadline tests run on paused time.

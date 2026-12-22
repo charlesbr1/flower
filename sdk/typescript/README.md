@@ -18,7 +18,9 @@ import { createClient } from "@flower-local/browser";
 import type { Queries, Mutations } from "./goblin-pizza.js";
 
 const app = createClient<Queries, Mutations>({
-  endpoint: location.origin, db: "sdk", module: "pizza",
+  endpoint: location.origin,
+  db: "sdk",
+  module: "pizza",
   credentials: () => ({ bearer: userToken() }),
 });
 const shop: [string, string] = ["garden", "store-0"];
@@ -88,11 +90,11 @@ async function leaveAccount() {
 
 ### Display the result
 
-| `onState` / `board.latest` | What it means |
-| --- | --- |
-| `empty` | No usable result for this view. This includes a first visit and a view cleared after an access refusal. |
-| `cached` | A full result restored from this device or retained after the stream disconnected. Show its last confirmation time. |
-| `confirmed` | Flower returned a complete result for this subscription. Replace the displayed value, including any removed rows or fields. An empty array and a valid `null` are results. |
+| `onState` / `board.latest` | What it means                                                                                                                                                              |
+| -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `empty`                    | No usable result for this view. This includes a first visit and a view cleared after an access refusal.                                                                    |
+| `cached`                   | A full result restored from this device or retained after the stream disconnected. Show its last confirmation time.                                                        |
+| `confirmed`                | Flower returned a complete result for this subscription. Replace the displayed value, including any removed rows or fields. An empty array and a valid `null` are results. |
 
 Both populated states carry `snapshot` and `confirmedAt`. The timestamp is the device time when the SDK received the snapshot, in milliseconds since the Unix epoch. Restoring it preserves that timestamp and the exact `bigint` protocol counters. During a network outage the saved result reflects the permissions in force when Flower last returned it. Flower applies current permissions when it delivers the next result. A slow disk read cannot overwrite a fresh result.
 
@@ -112,13 +114,13 @@ On sign-out or an account or organization switch, run `leaveAccount()` above **b
 
 ### Handle refusals and interrupted watches
 
-| Event | Watch behavior and application action |
-| --- | --- |
-| Network interruption | A displayed result becomes `cached`. Use `onError(error, reconnecting)` to show whether the transport will retry. |
-| HTTP 401 or 403, or an authorization refusal in the stream | The SDK clears the view and starts erasing its saved result. HTTP headers trigger this immediately. A delayed error body can be discarded if the original account can no longer be verified. |
-| Flower reports `watch_scope_changed` for a changed principal | The watch stops and invalidates the whole old scope. Open a new subscription for the signed-in principal. |
-| Credentials become unavailable on an active watch | The watch clears the screen and reports `client_credentials_unavailable` once. When credentials recover, the same account can reopen its saved view. |
-| Startup reports `client_offline_view_changed` | The SDK emitted `empty` and stopped because it could not rule out a concurrent invalidation. Verify the current identity and open a fresh watch. |
+| Event                                                        | Watch behavior and application action                                                                                                                                                        |
+| ------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Network interruption                                         | A displayed result becomes `cached`. Use `onError(error, reconnecting)` to show whether the transport will retry.                                                                            |
+| HTTP 401 or 403, or an authorization refusal in the stream   | The SDK clears the view and starts erasing its saved result. HTTP headers trigger this immediately. A delayed error body can be discarded if the original account can no longer be verified. |
+| Flower reports `watch_scope_changed` for a changed principal | The watch stops and invalidates the whole old scope. Open a new subscription for the signed-in principal.                                                                                    |
+| Credentials become unavailable on an active watch            | The watch clears the screen and reports `client_credentials_unavailable` once. When credentials recover, the same account can reopen its saved view.                                         |
+| Startup reports `client_offline_view_changed`                | The SDK emitted `empty` and stopped because it could not rule out a concurrent invalidation. Verify the current identity and open a fresh watch.                                             |
 
 The initial `watchOffline(...)` call throws synchronously if the credentials provider fails before a subscription exists.
 

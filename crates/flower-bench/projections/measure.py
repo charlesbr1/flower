@@ -158,7 +158,7 @@ def measure(nodes, args, mode, size):
     record = dict(mode=mode, rows=size, changed=args.changed, others=args.others, slow=args.slow,
                   boot_examined=examined, boot_ms=round(boot_ms, 3),
                   boot_bytes=boot_bytes, boot_cpu_ms=round(init["cpu_ms"] - before["cpu_ms"], 3),
-                  boot_rss_change=init["rss_bytes"] - before["rss_bytes"])
+                  rss_before_boot=before["rss_bytes"], boot_rss_change=init["rss_bytes"] - before["rss_bytes"])
     if mode == "failover":
         assign((size - args.changed) // 2, args.changed, "offline")
         start = NANO()

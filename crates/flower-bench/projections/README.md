@@ -47,6 +47,8 @@ Changing all 100 labels in one mutation and reconnecting read 100 candidates and
 
 ## Integration server check
 
+The [upstream port](https://github.com/ipsomachina/flower/pull/37) repeats the comparison on main with the field dictionary from #35. The harness records RSS before bootstrap so the initial cost can be separated from memory retained during updates.
+
 After lazy listener initialization, stricter index validation and live error handling, I repeated the 10,000-row cases on `97de698` (CLI SHA-256 `fad07f8c66a8ffcac959627b8781a3fac52284a8287dd383e225f5625ebef9af`). The same three-trial method used mode order `live resume write` and its reverse, then separate disabled, pressure and failover runs. The original watch controls above are unchanged.
 
 | Path | Write p95 / p99 ms | Delivery p95 / p99 ms | CPU ms | Peak sampled RSS MiB | Disk KiB | Rows | Body B |

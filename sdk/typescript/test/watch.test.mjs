@@ -4,7 +4,7 @@ import test from "node:test";
 import { setImmediate as settled } from "node:timers/promises";
 import { createClient } from "@flower-local/browser";
 import { readEvents } from "../dist/sse.js";
-import { startWatch } from "../dist/watch.js";
+import { credentialsChanged, startWatch } from "../dist/watch.js";
 
 const encoder = new TextEncoder();
 const headers = { "content-type": "text/event-stream; charset=utf-8" };
@@ -46,6 +46,20 @@ function observe(open, signal = new AbortController().signal) {
 function jsonError(status, code) {
   return Response.json({ ok: false, code, message: code }, { status });
 }
+
+test("rotating credentials in a terminal callback does not report a second failure", async () => {
+  const identity = new AbortController();
+  const errors = [];
+  startWatch(async () => jsonError(401, "unauthorized"), identity.signal, {
+    onSnapshot: assert.fail,
+    onError(error, retry) {
+      errors.push([error.code, retry]);
+      identity.abort(credentialsChanged);
+    },
+  });
+  await settled();
+  assert.deepEqual(errors, [["unauthorized", false]]);
+});
 
 test("cancelling after one frame stops decoding the rest of the same chunk", async () => {
   const source = stream();

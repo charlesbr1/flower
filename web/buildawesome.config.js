@@ -8,7 +8,7 @@ export default function(config) {
   config.ignores.add("tools/**");
   config.ignores.add("_lib/**");
 
-  for (const asset of ["styles.css", "favicon.svg", "social.svg", "social.png", "fonts",
+  for (const asset of ["styles.css", "favicon.svg", "social.svg", "social.png", "fonts", "data-flow/assets",
     "docs/assets/docs.css", "docs/assets/docs.js", "docs/assets/protocol"]) {
     config.addPassthroughCopy(asset);
   }

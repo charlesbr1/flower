@@ -563,16 +563,18 @@ async fn the_transfer_target_waits_for_its_log_metrics() {
     let dir = tempfile::tempdir().unwrap();
     let (registry, nodes) = cluster(dir.path(), 2).await;
     let from = wait_leader(&nodes).await;
+    let old = leader_of(&nodes, from);
     let target = nodes.iter().find(|node| node.id() != from).unwrap();
-    let status = target.status();
+    let next = put(old, "before").await.unwrap() + 1;
+    let term = old.status().term;
     let peers = InProcessFactory::new(registry).peers();
     let request = TransferRequest {
         from,
-        to: status.id,
-        term: status.term,
-        last_log_index: Some(status.last_log.unwrap() + 1),
+        to: target.id(),
+        term,
+        last_log_index: Some(next),
     };
-    let transfer = || peers.transfer(status.id, "", request.clone(), lease());
+    let transfer = || peers.transfer(target.id(), "", request.clone(), lease());
     // A genuinely missing entry must still prevent a campaign.
     assert!(transfer().await.unwrap_err().contains("holds the log"));
     // Poll the target before the next index is visible. With two voters
@@ -584,8 +586,9 @@ async fn the_transfer_target_waits_for_its_log_metrics() {
         result = &mut pending => panic!("premature transfer: {result:?}"),
         _ = std::future::ready(()) => {}
     }
-    put(leader_of(&nodes, from), "next").await.unwrap();
+    assert_eq!(put(old, "next").await.unwrap(), next);
     pending.await.unwrap();
+    wait_until(|| target.status().term > term, "the target to campaign").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

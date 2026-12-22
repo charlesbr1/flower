@@ -22,7 +22,7 @@ fn projection_fixtures() {
         (
             None,
             "page",
-            start,
+            start - 1, // The unscanned second stop disappears before continuation.
             Some(json!({"label":"One","note":null})),
         ),
         (Some("page"), "a", start, None),
@@ -38,7 +38,7 @@ fn projection_fixtures() {
         };
         let page = Page {
             version: VERSION,
-            kind: if revision == start {
+            kind: if revision <= start {
                 Kind::Bootstrap
             } else {
                 Kind::Delta

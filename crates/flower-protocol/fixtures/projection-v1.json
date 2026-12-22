@@ -1,7 +1,7 @@
 [
   {"request":{"args":{"driver":"Alice"},"credentials":"test-token","cursor":null,"db":"demo","limit":1,"live":false,"module":"routes","name":"route","projection_version":1,"version":1}},
   {"invalid_request":{"args":{"driver":"Alice"},"credentials":"test-token","cursor":null,"db":"demo","limit":1,"live":false,"module":"routes","name":"route","projection_version":1,"version":2}},
-  {"response":{"base":null,"changes":[["p1",{"label":"One","note":null}]],"complete":false,"cursor":"page","examined":1,"kind":"bootstrap","revision":"18446744073709551611","version":1}},
+  {"response":{"base":null,"changes":[["p1",{"label":"One","note":null}]],"complete":false,"cursor":"page","examined":1,"kind":"bootstrap","revision":"18446744073709551610","version":1}},
   {"response":{"base":"page","changes":[],"complete":true,"cursor":"a","examined":0,"kind":"bootstrap","revision":"18446744073709551611","version":1}},
   {"response":{"base":"a","changes":[["p1",{"label":"One"}]],"complete":true,"cursor":"b","examined":1,"kind":"delta","revision":"18446744073709551612","version":1}},
   {"response":{"base":"a","changes":[["p1",{"label":"One"}]],"complete":true,"cursor":"b2","examined":1,"kind":"delta","revision":"18446744073709551612","version":1}},

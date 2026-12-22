@@ -757,7 +757,7 @@ UPDATE or DELETE rows selected by exact primary-key or complete index equality.
 The host freezes visible targets before staging changes. A successful statement
 returns the number of direct targets, and a recoverable failure rolls back the
 statement's writes. The standalone write contract is `0x5706`, and the
-standalone JOIN contract is 17. The combined build requires `0x5713`.
+standalone JOIN contract is 17. The combined build with [projections](PROJECTIONS.md) requires `0x5714`.
 
 See [SQL.md](SQL.md) for exact semantics, compatibility and deferred features.
 

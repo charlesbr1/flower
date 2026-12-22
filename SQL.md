@@ -562,7 +562,7 @@ rebinds named plans at deployment.
 Read plans use host operation 35 and scoped endpoints use operation 36. Bounded
 writes use operation `0x57`. The standalone write contract is `0x5706` and
 the standalone JOIN contract is 17. The combined build requires state-machine
-contract `0x5713` and Raft wire version 7. Peers must agree on their contract. To upgrade a store
+contract `0x5714` and Raft wire version 7. Peers must agree on their contract. To upgrade a store
 with a different contract, back it up and restore into a fresh directory.
 
 The member and backup `value_format` identifies the JSON decoder that produced

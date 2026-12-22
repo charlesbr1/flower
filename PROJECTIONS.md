@@ -15,11 +15,13 @@ disabled. Embedded servers set `AppState.projections` to an
 `Arc<projection::Service>`. Rotate the key across members together.
 Rotation invalidates outstanding cursors. Use TLS outside loopback.
 
-Install projection-aware binaries across the group before deploying a
-declaration. Older binaries may ignore the declaration and cannot furnish
-replay evidence. The declaration activates history at apply, independently
-of which members expose HTTP. A database without declarations writes no
-projection metadata.
+**Storage upgrade required.** State machine contract `0x5714` covers manifest
+validation and the replicated journal, even if the HTTP key is unset. Earlier
+members cannot join or open these stores. Back up the group and [restore a
+compatible backup into fresh directories](web/docs/guides/operations.html#upgrades)
+before switching clients. Keep the old directories until verification finishes.
+A declaration activates history on every member at apply. Databases without
+declarations write no projection metadata.
 
 Add this component beside the collection, query and authorization component
 in `App::new`. The [compiled module](examples/offline-projections/src/lib.rs)
@@ -49,11 +51,15 @@ includes the dispatcher, driver login, list and separate detail query.
   unsigned UTF-8 bytes, matching Flower's length-prefixed index. Clients
   maintain this order after keyed replacements. Moving between filters is
   a deletion on one route and an insertion on the other.
-* Read rules may use row, key, principal and literals. Put external
-  permission checks and time deadlines in the authorization hook. Expose
-  changing field entitlements through principal claims referenced by the
-  field rules. Deployment rejects clock and collection lookups in row and
-  field read rules because their past truth cannot be reconstructed locally.
+* Row access and read rules for index fields must be decidable for the
+  whole bucket using its equality fields, the principal and literals.
+  The server checks these rules before looking up candidates. Denial
+  returns 403 even for an empty bucket, so page lengths, counters and
+  wakeups cannot disclose hidden membership. Other field masks can also
+  depend on the row and its key. Deployment rejects ambiguous fields,
+  clock reads and external lookups in these rules. Put time deadlines
+  and external permission checks in the authorization hook. Expose changing
+  field entitlements through principal claims referenced by the field rules.
 
 ## Browser contract
 
@@ -68,7 +74,9 @@ The two versions select the wire format and the module declaration independently
 Omit `cursor` or send null to bootstrap. Otherwise echo the previous
 opaque cursor exactly. The limit bounds candidates per page (1–256,
 default 128), so an empty page can still require continuation. The request
-body is limited to 32 KiB. Only a trusted gateway can assert a principal.
+body is limited to 32 KiB including the cursor. Reserve 8 KiB for the
+cursor value and space for its JSON field when sizing a request.
+Only a trusted gateway can assert a principal.
 All reads use the member's clock and a fresh cluster read barrier.
 
 With `live:false` (default), read one JSON page and repeat until complete.
@@ -93,7 +101,7 @@ an SSE event ID for recovery.
    map. Each pair is a stable string key and a **whole replacement**
    object or null for removal. Discard missing fields, including previously
    visible ones. An explicit null field remains present. `examined` counts
-   candidate keys evaluated, including denied or unchanged candidates.
+   authorized candidate keys evaluated, including unchanged candidates.
 3. On `complete:false`, keep changes private and chain the returned cursor.
    Repairs can revisit keys. An interrupted client can resume with the
    matching staging state or discard it and retry from its durable cut.
@@ -129,7 +137,7 @@ This includes each patch in a batch or distributed commit. Failed patches,
 duplicates and scratch preparation never advance coverage. The index journal
 names both sides of a reassignment and includes an entry for a field-only
 edit. Each affected declared index bucket contributes a SHA-256 routing
-digest, primary key and pre-write canonical row. Shared indexes are recorded
+digest, final membership flag, primary key and pre-write canonical row. Shared indexes are recorded
 once. Preimages are sensitive database data and follow the same backup
 and disk protections as source records.
 
@@ -142,8 +150,8 @@ and disk protections as source records.
 * Each read checks every required slot's exact revision. For each changed
   key, the earliest preimage after its covered revision determines previous
   membership and selected fields. Compare with the **current** row under
-  current authorization, including filter-field masking. Emit only net
-  differences. Transient assignments invisible at both ends send nothing.
+  current authorization. If the last change removed the key from the
+  bucket, skip the new owner's row entirely. Emit only net differences. Transient assignments invisible at both ends send nothing.
   The server never returns preimages. It walks at most the bounded interval
   per page and keeps only the smallest page of keys plus one lookahead.
 * Bootstrap seeks the next index keys after the scanned prefix. The cursor
@@ -159,9 +167,13 @@ and disk protections as source records.
   lookahead. Rows outside the supported size fail the read. A cursor is
   capped at 8 KiB. Reads run under query admission. Live streams are
   limited to 128 per service with one coalescing change signal per bucket.
+  Initial calls account for decoded inputs under query admission. Subsequent
+  pages on a stream use the refresh budget shared with watches.
   HTTP demand drives evaluation. A blocked receiver holds no queued batches
   or read transaction. Cancellation releases its permit. An idle connected
   stream checks access and advances progress every 15 seconds when writable.
+  Even a connected stream can expire after more than 256 other database writes
+  between checks. Resume or bootstrap using the same reset rules.
 * The encrypted, authenticated cursor binds the group, database, history
   incarnation, placement, code era, projection, index components, subject,
   tenant and claim inputs to read rules. Every page authorizes the query

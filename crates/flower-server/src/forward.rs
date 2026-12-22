@@ -328,24 +328,98 @@ impl Forwarder for RouterForwarder {
                 });
             }
             let status = response.status().as_u16();
-            let headers = RESPONSE_HEADERS
+            let headers: Vec<_> = RESPONSE_HEADERS
                 .iter()
                 .filter_map(|name| {
                     let value = response.headers().get(*name)?.to_str().ok()?;
                     Some((name.to_string(), value.to_string()))
                 })
                 .collect();
-            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-                .await
-                .map_err(|error| MemberError::Failed {
-                    code: "render".to_string(),
-                    message: format!("leader response body: {error}"),
-                })?;
-            Ok(ForwardedResponse {
-                status,
-                headers,
-                body: body.to_vec(),
-            })
+            // Back on the peer task, with its own frame limit. Stop the
+            // snapshot producer as soon as the reply cannot fit.
+            let limit = flower_cluster::network::forwarded_body_limit(status, &headers);
+            collect_response(status, headers, response.into_body(), limit).await
         })
+    }
+}
+
+fn sync_too_large() -> ForwardedResponse {
+    ForwardedResponse {
+        status: StatusCode::BAD_GATEWAY.as_u16(),
+        headers: vec![("content-type".into(), "application/json".into())],
+        body: serde_json::json!({
+            "ok": false,
+            "code": "sync_too_large",
+            "message": "Sync exceeds the peer frame limit. Contact a member of this group directly.",
+        })
+        .to_string()
+        .into_bytes(),
+    }
+}
+
+async fn collect_response(
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Body,
+    limit: Option<usize>,
+) -> Result<ForwardedResponse, MemberError> {
+    let Some(limit) = limit else {
+        return Ok(sync_too_large());
+    };
+    match axum::body::to_bytes(body, limit).await {
+        Ok(body) => Ok(ForwardedResponse {
+            status,
+            headers,
+            // Reuse the collected allocation when uniquely owned.
+            body: body.into(),
+        }),
+        Err(error)
+            if limit != usize::MAX
+                && std::error::Error::source(&error)
+                    .is_some_and(|e| e.is::<http_body_util::LengthLimitError>()) =>
+        {
+            Ok(sync_too_large())
+        }
+        Err(error) => Err(MemberError::Failed {
+            code: "render".to_string(),
+            message: format!("leader response body: {error}"),
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn forwarded_sync_stops_at_the_first_chunk_over_budget() {
+        for size in [7, 8, 9, 10] {
+            let chunks = futures_util::stream::iter((0..size).map(|i| {
+                assert!(i < 9, "read beyond the first oversized chunk");
+                Ok::<_, std::io::Error>(vec![42u8])
+            }));
+            let reply = collect_response(200, vec![], Body::from_stream(chunks), Some(8))
+                .await
+                .unwrap();
+            if size <= 8 {
+                assert_eq!(reply.status, 200);
+                assert_eq!(reply.body, vec![42; size]);
+            } else {
+                assert_eq!(reply.status, 502);
+                let error: serde_json::Value = serde_json::from_slice(&reply.body).unwrap();
+                assert_eq!(error["code"], "sync_too_large");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn forwarded_sync_does_not_mask_a_stream_failure() {
+        let chunks = futures_util::stream::iter([Err::<Vec<u8>, _>(std::io::Error::other(
+            "snapshot failed",
+        ))]);
+        assert!(matches!(
+            collect_response(200, vec![], Body::from_stream(chunks), Some(8)).await,
+            Err(MemberError::Failed { code, .. }) if code == "render"
+        ));
     }
 }

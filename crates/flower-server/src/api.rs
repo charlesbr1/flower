@@ -1487,7 +1487,7 @@ async fn get_sync(
     let (prefix, image) = tokio::task::spawn_blocking(move || {
         let batch = state
             .node
-            .sync_since(params.since, params.limit.unwrap_or(512))
+            .open_sync(params.since, params.limit.unwrap_or(512))
             .map_err(ApiError::node)?;
         let dto = flower_protocol::SyncBatch {
             version: flower_protocol::VERSION,
@@ -1501,21 +1501,24 @@ async fn get_sync(
                 })
                 .collect(),
             current: batch.current,
-            snapshot: batch.snapshot.map(|s| flower_protocol::SyncSnapshot {
-                last_index: s.last_index,
-                bytes: s.bytes,
-            }),
+            snapshot: batch
+                .snapshot
+                .as_ref()
+                .map(|s| flower_protocol::SyncSnapshot {
+                    last_index: s.last_index(),
+                    bytes: Vec::new(),
+                }),
             incarnation: batch.incarnation,
         };
         let prefix = transport::batch_prefix(&dto).map_err(render_failure)?;
-        Ok::<_, ApiError>((prefix, dto.snapshot.map(|s| s.bytes)))
+        Ok::<_, ApiError>((prefix, batch.snapshot))
     })
     .await
     .map_err(render_failure)??;
-    let parts = std::iter::once(prefix)
-        .chain(image)
-        .map(Ok::<_, std::convert::Infallible>);
-    let body = axum::body::Body::from_stream(futures_util::stream::iter(parts));
+    let body = match image {
+        None => axum::body::Body::from(prefix),
+        Some(image) => crate::sync_body::snapshot(prefix, move |out| image.write_to(out))?,
+    };
     Ok(([(axum::http::header::CONTENT_TYPE, transport::MIME)], body).into_response())
 }
 

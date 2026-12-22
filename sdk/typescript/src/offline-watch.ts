@@ -42,7 +42,6 @@ interface ErasureReceipt {
   order: string | null | undefined;
   stamp: string | undefined;
   fence: string | undefined;
-  inTransaction: boolean;
 }
 
 export interface OfflineSubscription<T> {
@@ -169,6 +168,12 @@ export function startOfflineWatch<T, E>(
     publish({ kind: "empty" });
   }
 
+  // A read, save or generation check can finish after the refusal headers
+  // erased its own lease. The refusal's receipt now arbitrates its diagnostic.
+  function clearStaleLease() {
+    if (!refused) clear();
+  }
+
   function retire() {
     if (!active) return;
     if (external?.aborted) return cancel();
@@ -213,8 +218,9 @@ export function startOfflineWatch<T, E>(
             () => {},
             stamp === undefined ? observedOrder : undefined,
           );
-      if (!current) clear();
+      if (!current) clearStaleLease();
     } catch (error) {
+      if (refused) return;
       storageError(error);
       if (!unchangedOnResume()) clear();
     }
@@ -244,7 +250,7 @@ export function startOfflineWatch<T, E>(
               publishIfActive,
               stamp === undefined ? observedOrder : undefined,
             );
-        if (!current) clear();
+        if (!current) clearStaleLease();
         return;
       } catch (error) {
         if (delay === 100) storageError(error);
@@ -276,7 +282,7 @@ export function startOfflineWatch<T, E>(
     try {
       if (lease) entry = await store.read<T>(lease);
     } catch (error) {
-      if (error instanceof StaleView) return clear();
+      if (error instanceof StaleView) return clearStaleLease();
       storageError(error);
     }
     if (!active || refused || !show()) return;
@@ -310,12 +316,12 @@ export function startOfflineWatch<T, E>(
         try {
           if (lease && !(await store.save(lease, entry, reset))) {
             missingPeerBaseline = true;
-            if (active) await restore(() => !pending);
+            if (active && !refused) await restore(() => !pending);
             continue;
           }
         } catch (error) {
           resetBaseline ||= reset;
-          if (error instanceof StaleView) return clear();
+          if (error instanceof StaleView) return clearStaleLease();
           storageError(error);
           // A peer already rejected this stream's ordinary frames and its
           // authoritative replacement could not be read. A failed put cannot
@@ -353,7 +359,6 @@ export function startOfflineWatch<T, E>(
         order: published === undefined ? (order ?? observedOrder) : undefined,
         stamp: published,
         fence: published === undefined && recordUnpublished ? recordUnpublished() : fence,
-        inTransaction,
       };
       // The writer may close immediately after commit. Send any available
       // targeted notice while readers still serialize behind the erase.
@@ -428,12 +433,9 @@ export function startOfflineWatch<T, E>(
             receipt.order,
           );
         } catch (cause) {
+          // A peer can commit a logout even when it cannot update Web Storage.
+          // Keep the view empty if the database cannot verify the denial body.
           storageError(cause);
-          // When the refusal itself was queued because IndexedDB was down,
-          // its published stamp remains the fallback while that outage lasts.
-          if (!receipt.inTransaction && checking !== undefined && checking === revocationStamp()) {
-            finish(true);
-          }
         }
       }
       finish(false);

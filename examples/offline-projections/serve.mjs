@@ -15,14 +15,15 @@ build("-p", "offline-projections", "--target", "wasm32-unknown-unknown");
 const { target_directory: target } = JSON.parse(execFileSync("cargo", ["metadata", "--no-deps", "--format-version=1"]));
 const cli = join(target, "release/cargo-flower");
 const wasm = join(target, "wasm32-unknown-unknown/release/offline_projections.wasm");
-const admin = randomUUID();
+const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^FLOWER_/i.test(name)));
+env.FLOWER_ADMIN_TOKEN = randomUUID();
 const dir = mkdtempSync(join(tmpdir(), "flower-demo-"));
 const node = spawn(cli, ["serve", "--dir", dir, "--id", "1", "--bootstrap", "1",
   "--http", "127.0.0.1:0", "--raft", "127.0.0.1:0"], {
   stdio: ["ignore", "pipe", "inherit"],
-  env: { ...process.env, FLOWER_ADMIN_TOKEN: admin, FLOWER_PROJECTION_KEY: randomBytes(32).toString("hex") },
+  env: { ...env, FLOWER_PROJECTION_KEY: randomBytes(32).toString("hex") },
 });
-const closed = once(node, "close");
+const closed = once(node, "close").catch(error => console.error(error.message));
 for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, () => node.kill());
 
 try {
@@ -37,14 +38,14 @@ try {
   const signal = AbortSignal.timeout(30_000);
   while (!(await fetch(endpoint + "/health/ready", { signal })).ok) await sleep(100);
   execFileSync(cli, ["deploy", "--db", "demo", "--module", "routes", "--wasm", wasm], {
-    env: { ...process.env, FLOWER_ADMIN_TOKEN: admin, FLOWER_ENDPOINT: endpoint },
+    env: { ...env, FLOWER_ENDPOINT: endpoint },
     stdio: "inherit",
   });
 
   async function seed(name, args) {
     const response = await fetch(endpoint + "/v1/mutate", {
       method: "POST",
-      headers: { authorization: "Bearer " + admin, "content-type": "application/json" },
+      headers: { authorization: "Bearer " + env.FLOWER_ADMIN_TOKEN, "content-type": "application/json" },
       body: JSON.stringify({ db: "demo", module: "routes", name, args, principal: { subject: "dispatcher" } }),
       signal,
     });

@@ -387,6 +387,10 @@ impl Cluster {
             .kill_on_drop(true);
         if let Some(key) = &self.projection_key {
             command
+                .env_remove("FLOWER_BACKUP_DIR")
+                .env_remove("FLOWER_BACKUP_URL")
+                .env_remove("FLOWER_BACKUP_KEYSTORE")
+                .env_remove("FLOWER_BACKUP_KEK_FILE")
                 .env("FLOWER_PROJECTION_KEY", key)
                 .env("FLOWER_RAFT_SNAPSHOT_LOGS", "4")
                 .env("FLOWER_RAFT_KEEP_LOGS", "1");

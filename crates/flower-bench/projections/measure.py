@@ -254,6 +254,8 @@ def main():
             for mode in args.modes[::1 if trial % 2 == 0 else -1]:
                 with tempfile.TemporaryDirectory() as root:
                     nodes = Members(args.server, Path(root) / "nodes", 3 if mode == "failover" else 1)
+                    tuning = {"FLOWER_APPLY_FLUSH_MS", "FLOWER_PROJECTION_MAX_STREAMS", "FLOWER_ADMIN_TOKEN", "FLOWER_PEER_TOKEN"}
+                    nodes.env = {k: v for k, v in nodes.env.items() if not k.startswith("FLOWER_") or k in tuning}
                     if mode in ("live", "resume", "failover"):
                         nodes.env["FLOWER_PROJECTION_KEY"] = secrets.token_hex(32)
                     try:

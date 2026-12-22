@@ -14,6 +14,8 @@ the removal in the browser's network panel. Assign P01 back to reverse the move.
 
 The page keeps each account's rows and cursor together in memory. It requests
 [one-time catch-up](../../PROJECTIONS.md) on connect and after each dispatch.
+Each card and browser tab refreshes independently. Concurrent dispatches can
+leave them showing different revisions until the next refresh.
 Network interruptions, HTTP 503 and a `retry` reset preserve the last complete
 batch. Denial and other resets clear the account. Reconnect to resume or
 bootstrap again. Reloading the tab starts fresh.

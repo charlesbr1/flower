@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Route handoff · Flower</title>
+<style>
+  body { margin: 8vh auto; padding: 0 1rem; max-width: 46rem; font: 1rem/1.5 system-ui; color: #183f3b; background: #edf4ee }
+  h1 { font-size: 2.4rem; letter-spacing: -.05em; margin: 0 }
+  h2 { margin: 0; font-size: 1.3rem }
+  fieldset { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(18rem,100%),1fr)); gap: 1rem; border: 0; padding: 0; margin: 2rem 0 }
+  section { background: white; border-radius: 1rem; padding: 1.25rem }
+  button { font: inherit; border: 0; border-radius: .5rem; padding: .5em .9em; cursor: pointer; color: white; background: #15574b }
+  section > button { float: right; padding: .3em .6em; background: #e4f2e7; color: inherit }
+  button:hover { filter: brightness(.9) }
+  ul { clear: both; list-style: none; padding: 0 }
+  li button { text-align: left; background: none; color: inherit; width: 100%; padding-left: 0; border-bottom: 1px solid #dfece4; border-radius: 0 }
+  li button:hover { text-decoration: underline }
+  output { display: block; font-size: .9rem; margin-top: 1rem; color: #46615d }
+  section.offline { border: 2px dashed #9b550a }
+  section.offline output, #error { color: #9b410a }
+</style>
+<h1>Route handoff</h1>
+<p>Take Alice offline, assign P01 to Karim, then reconnect Alice. Select a stop to fetch its details.</p>
+<fieldset id="controls" disabled>
+  <button data-driver="Alice">Assign P01 to Alice</button>
+  <button data-driver="Karim">Assign P01 to Karim</button>
+</fieldset>
+<p id="error" role="alert"></p>
+<template>
+  <section>
+    <button>Go offline</button>
+    <h2></h2>
+    <output></output>
+    <ul></ul>
+    <aside aria-live="polite"></aside>
+  </section>
+</template>
+<script type="module">
+const controls = document.querySelector("#controls");
+const error = document.querySelector("#error");
+const [tokens, protocol] = await Promise.all(
+  ["/accounts", "/v1/protocol"].map(path => fetch(path).then(r => r.json())),
+);
+if (protocol.version !== 1 || !protocol.capabilities.includes("projection_v1")) {
+  error.textContent = "This server does not support projection v1.";
+  throw Error(error.textContent);
+}
+
+async function post(path, account, name, args, options) {
+  const response = await fetch("/v1/" + path, {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ db: "demo", module: "routes", name, args, credentials: tokens[account], ...options }),
+    signal: AbortSignal.timeout(10_000),
+  });
+  const reply = await response.json();
+  if (!response.ok || reply.ok === false) throw Error(reply.message ?? "Request failed");
+  return reply;
+}
+
+// Serialize gestures so earlier replies cannot overwrite a more recent route.
+async function run(action) {
+  controls.disabled = true;
+  error.textContent = "";
+  try { await action(); }
+  catch (e) { error.textContent = e.message; }
+  finally { controls.disabled = false; }
+}
+
+// Flower indexes a string key by length, then by its canonical JSON bytes.
+function orderedKeys(rows) {
+  const utf8 = new TextEncoder();
+  const keys = Array.from(rows.keys(), key => ({ key, bytes: utf8.encode(JSON.stringify(key)) }));
+  return keys.sort(({ bytes: a }, { bytes: b }) => {
+    if (a.length !== b.length) return a.length - b.length;
+    for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return a[i] - b[i];
+    return 0;
+  });
+}
+
+function route(driver) {
+  const card = document.querySelector("template").content.firstElementChild.cloneNode(true);
+  card.querySelector("h2").textContent = driver;
+  controls.append(card);
+  const toggle = card.querySelector("button");
+  const status = card.querySelector("output");
+  const stops = card.querySelector("ul");
+  const detail = card.querySelector("aside");
+  let saved = { rows: new Map() };
+  let online = true;
+
+  function draw(message) {
+    status.textContent = message;
+    detail.textContent = "";
+    stops.replaceChildren();
+    for (const { key: parcel } of orderedKeys(saved.rows)) {
+      const button = document.createElement("button");
+      button.textContent = parcel + " · " + saved.rows.get(parcel).label;
+      button.disabled = !online;
+      button.onclick = () => run(async () => {
+        const reply = await post("query", driver, "detail", { parcel }).catch(disconnect);
+        if (!reply) return;
+        const { value } = reply;
+        if (!value) return sync();
+        const note = Object.hasOwn(value, "note") ? value.note ?? "No note" : "Note withheld";
+        detail.textContent = [parcel, value.driver, note].join(" · ");
+      });
+      stops.appendChild(document.createElement("li")).append(button);
+    }
+    toggle.textContent = online ? "Go offline" : "Reconnect";
+    card.classList.toggle("offline", !online);
+  }
+
+  function disconnect(e) {
+    // Keep only the last complete batch on network loss. Purge on refusal or reset.
+    if (!(e instanceof TypeError || e.name === "TimeoutError")) saved = { rows: new Map() };
+    online = false;
+    draw(e.message);
+  }
+
+  async function sync() {
+    if (!online) return;
+    let { cursor, rows } = saved;
+    const pending = new Map(rows);
+    let count = 0;
+    try {
+      for (;;) {
+        const page = await post("projection", driver, "route", { driver }, {
+          version: 1, projection_version: 1, limit: 1, cursor,
+        });
+        if (page.version !== 1) throw Error("Unsupported projection version");
+        if (page.kind === "reset") throw Error("Reset required · " + page.reason);
+        if (page.base !== (cursor ?? null) || !page.cursor) throw Error("Interrupted cursor chain");
+        for (const [key, row] of page.changes) {
+          if (row === null) pending.delete(key);
+          else pending.set(key, row);
+          count++;
+        }
+        cursor = page.cursor;
+        if (page.complete) {
+          saved = { cursor, rows: pending };
+          draw(page.kind + " · " + count + (count === 1 ? " change" : " changes") + " · revision " + page.revision);
+          return;
+        }
+      }
+    } catch (e) {
+      disconnect(e);
+    }
+  }
+
+  toggle.onclick = () => run(() => {
+    online = !online;
+    if (online) return sync();
+    draw("Offline · last saved route");
+  });
+  return sync;
+}
+
+const routes = ["Alice", "Karim"].map(route);
+const refresh = () => Promise.all(routes.map(sync => sync()));
+for (const button of controls.querySelectorAll("[data-driver]")) {
+  button.onclick = () => run(async () => {
+    await post("mutate", "dispatcher", "put", {
+      driver: button.dataset.driver, parcel: "P01", label: "Rose Lane", public_note: true, note: "Side entrance",
+    });
+    await refresh();
+  });
+}
+await run(refresh);
+</script>
+</html>

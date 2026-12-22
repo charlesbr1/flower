@@ -45,7 +45,7 @@ cargo flower contract typescript --manifest M --out contracts.ts</code></pre>
 <p>Inspection and diff also include named SQL plans and scoped endpoints. <code>typescript</code> generates deterministic <code>Queries</code> and <code>Mutations</code> wire-type maps for public aliases, including argument, result and error contracts. Decimal integers remain strings; optional and nullable fields remain distinct. These static types require server validation for bounds, patterns and authorization.</p>
 <h3 id="sql-explain">sql-explain</h3>
 <pre><code class="language-bash">cargo flower sql-explain --manifest M --plan PLAN</code></pre>
-<p>Explains a named SQL plan offline, including its access path and budgets. For dynamic SQL, call the module's explain query. See <a href="../guides/sql.html">SQL queries</a>.</p>
+<p>Explains a named SQL plan offline, including its access paths and budgets. For a join, it reports the driving access and the right primary-key lookup. For dynamic SQL, call the module's explain query. See <a href="../guides/sql.html">SQL queries</a>.</p>
 
 <h2 id="deploying">Deploying</h2>
 
@@ -221,11 +221,12 @@ cargo flower backup restore --backup-url s3://BUCKET/PREFIX --keystore KS --kek-
     <tr><td><code>--guest-memory-bytes</code></td><td>128 MiB</td><td>Linear memory per instance.</td></tr>
     <tr><td><code>--guest-invocation-memory-bytes</code></td><td>1 GiB</td><td>Memory across an invocation's nested instances.</td></tr>
     <tr><td><code>--guest-table-elements</code></td><td>65536</td><td>Table elements per instance.</td></tr>
-    <tr><td><code>--max-transaction-bytes</code></td><td>32 MiB</td><td>Largest encoded effects one mutation or transaction may commit; larger ones fail <code>transaction_too_large</code> (413) before anything is proposed. Four times it must fit <code>--raft-max-frame-bytes</code>, here and on every peer.</td></tr>
+    <tr><td><code>--max-transaction-bytes</code></td><td>32 MiB</td><td>Largest encoded effects one mutation or transaction may commit; larger ones fail <code>transaction_too_large</code> (413) before anything is proposed. Four times this limit plus 1 MiB must fit <code>--raft-max-frame-bytes</code> on every peer.</td></tr>
     <tr><td><code>--deploy-max-bytes</code></td><td>64 MiB</td><td>Largest deployment request.</td></tr>
     <tr><td><code>--wasm-pool-slots</code></td><td>1000</td><td>Live guest instances, process-wide.</td></tr>
     <tr><td><code>--wasm-keep-resident-bytes</code></td><td>1 MiB</td><td>Guest memory a released slot keeps resident (Linux 6.7+).</td></tr>
     <tr><td><code>--image-cache-bytes</code>, <code>--code-cache-bytes</code></td><td>512 MiB, 64 MiB</td><td>Compiled module caches.</td></tr>
+    <tr><td><code>--storage-cache-bytes</code></td><td>64 MiB</td><td>Page cache per redb file. Each group has two files, one for state and one for the Raft log. Raise this for larger hot working sets.</td></tr>
     <tr><td><code>--query-cache-bytes</code>, <code>--query-flight-bytes</code></td><td>16 MiB, 512 KiB</td><td>Query result cache; joining identical queries in flight. 0 disables.</td></tr>
     <tr><td><code>--decision-memo-bytes</code></td><td>4 MiB</td><td>Authorization decision memo. 0 runs the hook on every call.</td></tr>
   </tbody>

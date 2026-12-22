@@ -18,7 +18,9 @@ import { createClient } from "@flower-local/browser";
 import type { Queries, Mutations } from "./goblin-pizza.js";
 
 const app = createClient<Queries, Mutations>({
-  endpoint: location.origin, db: "sdk", module: "pizza",
+  endpoint: location.origin,
+  db: "sdk",
+  module: "pizza",
   credentials: () => ({ bearer: userToken() }),
 });
 const shop: [string, string] = ["garden", "store-0"];
@@ -103,11 +105,11 @@ async function leaveAccount() {
 
 ### Display the result
 
-| `onState` / `board.latest` | What it means |
-| --- | --- |
-| `empty` | No usable result for this view. This includes a first visit and a view cleared after an access refusal. |
-| `cached` | A full result restored from this device or retained after the stream disconnected. Show its last confirmation time. |
-| `confirmed` | Flower returned a complete result for this subscription. Replace the displayed value, including any removed rows or fields. An empty array and a valid `null` are results. |
+| `onState` / `board.latest` | What it means                                                                                                                                                              |
+| -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `empty`                    | No usable result for this view. This includes a first visit and a view cleared after an access refusal.                                                                    |
+| `cached`                   | A full result restored from this device or retained after the stream disconnected. Show its last confirmation time.                                                        |
+| `confirmed`                | Flower returned a complete result for this subscription. Replace the displayed value, including any removed rows or fields. An empty array and a valid `null` are results. |
 
 Both populated states carry `snapshot` and `confirmedAt`. The timestamp is the device time when the SDK received the snapshot, in milliseconds since the Unix epoch. Restoring it preserves that timestamp and the exact `bigint` protocol counters. During a network outage the saved result reflects the permissions in force when Flower last returned it. Flower applies current permissions when it delivers the next result. A slow disk read cannot overwrite a fresh result.
 
@@ -127,13 +129,13 @@ On sign-out or an account or organization switch, run `leaveAccount()` above **b
 
 ### Handle refusals and interrupted watches
 
-| Event | Watch behavior and application action |
-| --- | --- |
-| Network interruption | A displayed result becomes `cached`. Use `onError(error, reconnecting)` to show whether the transport will retry. |
-| HTTP 401 or 403, or an authorization refusal in the stream | The SDK clears the view and starts erasing its saved result. HTTP headers trigger this immediately. A delayed error body can be discarded if the original account can no longer be verified. |
-| Flower reports `watch_scope_changed` for a changed principal | The watch stops and invalidates the whole old scope. Open a new subscription for the signed-in principal. |
-| Credentials become unavailable on an active watch | The watch clears the screen and reports `client_credentials_unavailable` once. When credentials recover, the same account can reopen its saved view. |
-| Startup reports `client_offline_view_changed` | The SDK emitted `empty` and stopped because it could not rule out a concurrent invalidation. Verify the current identity and open a fresh watch. |
+| Event                                                        | Watch behavior and application action                                                                                                                                                        |
+| ------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Network interruption                                         | A displayed result becomes `cached`. Use `onError(error, reconnecting)` to show whether the transport will retry.                                                                            |
+| HTTP 401 or 403, or an authorization refusal in the stream   | The SDK clears the view and starts erasing its saved result. HTTP headers trigger this immediately. A delayed error body can be discarded if the original account can no longer be verified. |
+| Flower reports `watch_scope_changed` for a changed principal | The watch stops and invalidates the whole old scope. Open a new subscription for the signed-in principal.                                                                                    |
+| Credentials become unavailable on an active watch            | The watch clears the screen and reports `client_credentials_unavailable` once. When credentials recover, the same account can reopen its saved view.                                         |
+| Startup reports `client_offline_view_changed`                | The SDK emitted `empty` and stopped because it could not rule out a concurrent invalidation. Verify the current identity and open a fresh watch.                                             |
 
 The initial `watchOffline(...)` call throws synchronously if the credentials provider fails before a subscription exists.
 
@@ -174,14 +176,23 @@ declare const readSession: () => ActionSession | undefined;
 declare const login: AbortController;
 declare const parcel: string;
 const queue = createActionQueue<Mutations>({
-  endpoint: new URL("/flower/", location.origin), db: "sdk", module: "routes",
-  contract: "routes-delivery-v1", session: readSession, signal: login.signal,
+  endpoint: new URL("/flower/", location.origin),
+  db: "sdk",
+  module: "routes",
+  contract: "routes-delivery-v1",
+  session: readSession,
+  signal: login.signal,
 });
 
 const intent = crypto.randomUUID(); // One ID per user gesture.
-const saved = await queue.enqueue("mark_delivered", { parcel, intent }, {
-  intentId: intent, orderKey: parcel,
-});
+const saved = await queue.enqueue(
+  "mark_delivered",
+  { parcel, intent },
+  {
+    intentId: intent,
+    orderKey: parcel,
+  },
+);
 // Show the pending state only after the IndexedDB write commits.
 const stop = queue.observe("mark_delivered", saved.id, (row) => {
   if (row?.receipt?.state === "confirmed") showDelivery(row.receipt.value);
@@ -202,15 +213,15 @@ Each gesture gets a random local `id`. An optional application `intentId` allows
 
 ### A delivery decision
 
-| Status | Meaning and UI action |
-| --- | --- |
-| `queued` | Saved locally, never sent. `awaiting-retry-identity` is possible on first use offline. Show the pending intention. |
-| `sending` | An ongoing or interrupted dispatch has a durable key and lease. Its effect is already uncertain. |
-| `auth` / `retry` | Wait for the session or the next eligible attempt. The `certainty` field preserves any uncertainty from an earlier attempt. |
-| `confirmed` / `rejected` | A recorded decision. Read the typed receipt. `proof` identifies an explicit business reconciliation. |
-| `verify` | “À vérifier”. Automatic delivery has stopped. Consult an authorized business record for this exact gesture. |
-| `blocked` | Inspect `reason` and `certainty`. A changed contract, invalid envelope or exhausted retry budget needs attention. |
-| `cancelled` / `retired` | The user closed a never-sent gesture, or explicitly retired a blocked action whose nonexecution was established. |
+| Status                   | Meaning and UI action                                                                                                       |
+| ------------------------ | --------------------------------------------------------------------------------------------------------------------------- |
+| `queued`                 | Saved locally, never sent. `awaiting-retry-identity` is possible on first use offline. Show the pending intention.          |
+| `sending`                | An ongoing or interrupted dispatch has a durable key and lease. Its effect is already uncertain.                            |
+| `auth` / `retry`         | Wait for the session or the next eligible attempt. The `certainty` field preserves any uncertainty from an earlier attempt. |
+| `confirmed` / `rejected` | A recorded decision. Read the typed receipt. `proof` identifies an explicit business reconciliation.                        |
+| `verify`                 | “À vérifier”. Automatic delivery has stopped. Consult an authorized business record for this exact gesture.                 |
+| `blocked`                | Inspect `reason` and `certainty`. A changed contract, invalid envelope or exhausted retry budget needs attention.           |
+| `cancelled` / `retired`  | The user closed a never-sent gesture, or explicitly retired a blocked action whose nonexecution was established.            |
 
 `certainty` distinguishes `never-sent`, `not-executed`, `unknown` and `decided`. A transport failure can leave `retry` with `unknown` certainty. A later receipt can resolve it. A later “not started” or access refusal leaves a prior possible execution outstanding. A log position on an admission refusal does not establish a business outcome. A zero-position response can establish an outcome only when Flower identifies a replayed receipt. A committed receipt includes the server's available revision, position, per-group positions, per-database revisions, read token and duplicate flag, including for a business rejection. Counter fields retain their full u64 precision as `bigint`. Optional per-alias `decoders` validate successful application payloads when presented. A decoder exception leaves the durable confirmation and metadata available with reason `application_decode_failed`. Restore a compatible decoder to read the result.
 
@@ -225,14 +236,23 @@ A guest can also return an error code that Flower uses for routing or admission.
 ```ts
 const checked = await app.query("delivery_proof", { intent });
 const pending = await queue.get("mark_delivered", saved.id);
-const history = checked.ok && checked.readToken
-  ? BigInt(checked.readToken.incarnation).toString(16).padStart(16, "0")
-  : undefined;
-if (checked.ok && checked.value?.parcel === parcel && checked.value.intent === intent &&
-    pending?.intentId === intent && pending.certainty === "unknown" &&
-    history && pending.requestId?.startsWith(`f1:${history}:`)) {
+const history =
+  checked.ok && checked.readToken
+    ? BigInt(checked.readToken.incarnation).toString(16).padStart(16, "0")
+    : undefined;
+if (
+  checked.ok &&
+  checked.value?.parcel === parcel &&
+  checked.value.intent === intent &&
+  pending?.intentId === intent &&
+  pending.certainty === "unknown" &&
+  history &&
+  pending.requestId?.startsWith(`f1:${history}:`)
+) {
   await queue.reconcile("mark_delivered", saved.id, {
-    actionId: saved.id, state: "confirmed", value: checked.value,
+    actionId: saved.id,
+    state: "confirmed",
+    value: checked.value,
     source: `routes.delivery_proof/${intent}`,
   });
 }
@@ -264,8 +284,11 @@ The package includes the compiled UI for the `routes` example module. Pass its a
 import { mountDeliveryScreen } from "@flower-local/browser/examples/mark-delivered";
 
 const screen = mountDeliveryScreen(document.getElementById("routes")!, {
-  endpoint: new URL("/flower/", location.origin), db: "sdk", module: "routes",
-  session: readSession, signal: login.signal,
+  endpoint: new URL("/flower/", location.origin),
+  db: "sdk",
+  module: "routes",
+  session: readSession,
+  signal: login.signal,
 });
 ```
 

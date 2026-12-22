@@ -23,16 +23,16 @@ use crate::error::{Error, Result};
 pub fn parse_value(text: &[u8]) -> Result<Value> {
     let json: serde_json::Value =
         serde_json::from_slice(text).map_err(|_| Error::corrupt("stored bytes are not JSON"))?;
-    convert(&json, 0)
+    convert(json, 0)
 }
 
-fn convert(json: &serde_json::Value, depth: usize) -> Result<Value> {
+fn convert(json: serde_json::Value, depth: usize) -> Result<Value> {
     if depth > MAX_VALUE_DEPTH {
         return Err(Error::corrupt("JSON exceeds depth bound"));
     }
     match json {
         serde_json::Value::Null => Ok(Value::Null),
-        serde_json::Value::Bool(flag) => Ok(Value::Bool(*flag)),
+        serde_json::Value::Bool(flag) => Ok(Value::Bool(flag)),
         serde_json::Value::Number(number) => {
             let value = number
                 .as_f64()
@@ -42,7 +42,7 @@ fn convert(json: &serde_json::Value, depth: usize) -> Result<Value> {
             }
             Ok(Value::Number(value))
         }
-        serde_json::Value::String(text) => Ok(Value::String(text.clone())),
+        serde_json::Value::String(text) => Ok(Value::String(text)),
         serde_json::Value::Array(items) => {
             let mut out = Vec::with_capacity(items.len());
             for item in items {
@@ -53,7 +53,7 @@ fn convert(json: &serde_json::Value, depth: usize) -> Result<Value> {
         serde_json::Value::Object(map) => {
             let mut out = std::collections::BTreeMap::new();
             for (key, item) in map {
-                out.insert(key.clone(), convert(item, depth + 1)?);
+                out.insert(key, convert(item, depth + 1)?);
             }
             Ok(Value::Object(out))
         }

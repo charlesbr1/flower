@@ -21,7 +21,7 @@ mod fields;
 pub mod keys;
 pub mod overlay;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
@@ -151,6 +151,12 @@ impl DurableHook {
 thread_local! {
     /// Set while [`deferring`] runs on this thread.
     static DEFERRING: Cell<bool> = const { Cell::new(false) };
+
+    // A staged row callback owns this store's only writer. A reader
+    // called from it may try to save a derived cache. Reject that nested
+    // write rather than waiting on our own thread. The hook identifies
+    // the store across its reader and writer handles.
+    static STAGED_CALLBACKS: RefCell<Vec<Arc<DurableHook>>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Run `work` with every write transaction this thread begins on a group
@@ -452,6 +458,11 @@ impl GroupStore {
 
     /// Begin a write transaction: commit or abort on drop.
     pub fn begin_write(&self) -> Result<WriteTxn> {
+        if STAGED_CALLBACKS
+            .with_borrow(|active| active.iter().any(|hook| Arc::ptr_eq(hook, &self.hook)))
+        {
+            return Err(Error::storage("nested write inside a staged row callback"));
+        }
         Ok(WriteTxn {
             field_ids: self.field_ids,
             txn: self.db.begin_write().map_err(storage)?,
@@ -525,6 +536,20 @@ fn scan_prefix<T: Rows>(
     reverse: bool,
     decode: impl Fn(&[u8]) -> Result<Vec<u8>>,
 ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    scan_prefix_map(table, scope, lower, upper, limit, reverse, |key, value| {
+        Ok((decode(key)?, value.to_vec()))
+    })
+}
+
+fn scan_prefix_map<T: Rows>(
+    table: &T,
+    scope: &[u8],
+    lower: Option<&[u8]>,
+    upper: Option<&[u8]>,
+    limit: Option<usize>,
+    reverse: bool,
+    mut decode: impl FnMut(&[u8], &[u8]) -> Result<Row>,
+) -> Result<Vec<Row>> {
     if let Some(lower) = lower
         && !lower.starts_with(scope)
     {
@@ -557,7 +582,7 @@ fn scan_prefix<T: Rows>(
         if !key.starts_with(scope) {
             return Ok(false);
         }
-        rows.push((decode(key)?, value.to_vec()));
+        rows.push(decode(key, value)?);
         Ok(rows.len() < take)
     })?;
     Ok(rows)
@@ -574,13 +599,21 @@ fn scan_records_in<T: Rows>(
     reverse: bool,
 ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
     let prefix = record_prefix(db, collection)?;
-    let rows = scan_prefix(table, &prefix, lower, upper, limit, reverse, |key| {
-        decode_record_suffix(key, prefix.len())
-    })?;
     let mut decoder = fields::Decoder::for_scan(fields, db);
-    rows.into_iter()
-        .map(|(key, packed)| Ok((key, decoder.unpack(&packed)?)))
-        .collect()
+    scan_prefix_map(
+        table,
+        &prefix,
+        lower,
+        upper,
+        limit,
+        reverse,
+        |key, packed| {
+            Ok((
+                decode_record_suffix(key, prefix.len())?,
+                decoder.unpack(packed)?,
+            ))
+        },
+    )
 }
 
 /// One derived outcome by definition and arguments.
@@ -880,6 +913,26 @@ impl ReadTxn {
         ))
     }
 
+    /// Stream one collection in key order without retaining a page of
+    /// decoded values. Validate the same key suffixes as scan_records.
+    pub(crate) fn visit_records(
+        &self,
+        db: &[u8],
+        collection: u32,
+        mut visit: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let prefix = record_prefix(db, collection)?;
+        let end = prefix_end(&prefix);
+        let mut decoder = fields::Decoder::for_scan(self, db);
+        with_table!(self, SnapshotTable::Records, |table| {
+            table.walk(&prefix, end.as_deref(), false, &mut |key, packed| {
+                keys::record_suffix(key, prefix.len())?;
+                visit(&decoder.unpack(packed)?)?;
+                Ok(true)
+            })
+        })
+    }
+
     /// SQL scan: enforce candidate and decoded byte ceilings before copying
     /// or decompressing a row. `None` means exhaustion, with no partial page.
     pub(crate) fn scan_records_bounded(
@@ -1166,15 +1219,67 @@ impl ReadTxn {
 
     /// Read one code artifact: Wasm bytes plus validated manifest.
     pub fn get_code(&self, db: &[u8], hash: &[u8; HASH_LEN]) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+        self.with_code(db, hash, |wasm, manifest| {
+            (wasm.to_vec(), manifest.to_vec())
+        })
+    }
+
+    /// Use a deployed artifact while its row is pinned. In particular,
+    /// reloading a module need not copy the full Wasm bundle.
+    pub fn with_code<T>(
+        &self,
+        db: &[u8],
+        hash: &[u8; HASH_LEN],
+        load: impl FnOnce(&[u8], &[u8]) -> T,
+    ) -> Result<Option<T>> {
         let key = encode_code_key(db, hash)?;
-        with_table!(
-            self,
-            SnapshotTable::Code,
-            |table| match get_bytes(&table, &key)? {
-                None => Ok(None),
-                Some(bytes) => Ok(Some(decode_code(&bytes)?)),
+        self.with_row(SnapshotTable::Code, &key, |row| {
+            let (wasm, manifest) = codec::code_slices(row)?;
+            Ok(load(wasm, manifest))
+        })?
+        .transpose()
+    }
+
+    fn with_row<T>(
+        &self,
+        table: SnapshotTable,
+        key: &[u8],
+        read: impl FnOnce(&[u8]) -> T,
+    ) -> Result<Option<T>> {
+        if let Source::Snapshot(txn) = &self.source
+            && self.reads.is_none()
+        {
+            let rows = txn.open_table(table.def()).map_err(storage)?;
+            return Ok(rows
+                .get(key)
+                .map_err(storage)?
+                .map(|guard| read(guard.value())));
+        }
+        // Staged, overlay and recording reads retain their usual semantics.
+        let bytes = with_table!(self, table, |rows| get_bytes(&rows, key))?;
+        let Some(bytes) = bytes else { return Ok(None) };
+        if let Source::Staged(write) = &self.source {
+            struct Restore;
+            impl Drop for Restore {
+                fn drop(&mut self) {
+                    STAGED_CALLBACKS.with_borrow_mut(|active| active.pop());
+                }
             }
-        )
+            STAGED_CALLBACKS.with_borrow_mut(|active| active.push(write.hook.clone()));
+            let _restore = Restore;
+            return Ok(Some(read(&bytes)));
+        }
+        Ok(Some(read(&bytes)))
+    }
+
+    /// Read a metadata value without copying it out of a pinned snapshot.
+    pub fn with_meta<T>(
+        &self,
+        db: &[u8],
+        name: &[u8],
+        read: impl FnOnce(&[u8]) -> T,
+    ) -> Result<Option<T>> {
+        self.with_row(SnapshotTable::Meta, &encode_meta_key(db, name)?, read)
     }
 
     /// Read a raw `meta` value.
@@ -1193,7 +1298,32 @@ impl ReadTxn {
 
     /// Count without decoding record fields or building an owned range.
     pub(crate) fn count_db_rows(&self, table: SnapshotTable, db: &[u8]) -> Result<u32> {
+        use redb::ReadableTableMetadata;
+
         let start = encode_db(db)?;
+        // All keys for a database form one contiguous interval. If both
+        // ends lie in it, redb's stored length is the exact prefix count.
+        // Never bypass overlay rows or a speculative read certificate.
+        if let Source::Snapshot(txn) = &self.source
+            && self.reads.is_none()
+        {
+            let rows = txn.open_table(table.def()).map_err(storage)?;
+            let len = rows.len().map_err(storage)?;
+            if len == 0 {
+                return Ok(0);
+            }
+            if rows
+                .first()
+                .map_err(storage)?
+                .is_some_and(|(k, _)| k.value().starts_with(&start))
+                && rows
+                    .last()
+                    .map_err(storage)?
+                    .is_some_and(|(k, _)| k.value().starts_with(&start))
+            {
+                return u32::try_from(len).map_err(|_| Error::corrupt("count too long"));
+            }
+        }
         let end = prefix_end(&start);
         let mut count = 0u32;
         with_table!(self, table, |handle| {
@@ -1431,27 +1561,36 @@ fn scan_with_key_prefix<T: Rows>(
     Ok(rows)
 }
 
-/// Raw `(name, value)` meta pairs whose name starts with `prefix`.
-/// Names are length-prefixed in keys, so this walks the database's
-/// whole `meta` range, which holds only well-known names, code
-/// identities and staging rows.
+// Prefix scans must see exactly the same names as point reads. A trailing
+// byte would otherwise let a second physical key impersonate a meta row.
+fn meta_name(key: &[u8]) -> Result<&[u8]> {
+    let mut reader = Reader::new(key);
+    let db_len = reader.u32()? as usize;
+    reader.skip(db_len)?;
+    let len = reader.u32()? as usize;
+    if reader.remaining() != len {
+        return Err(Error::corrupt("invalid metadata key length"));
+    }
+    Ok(&key[reader.pos()..])
+}
+
+/// Names are length-prefixed in keys. Walk the database's whole meta
+/// range, copying only the names and values that match the prefix.
 fn scan_meta_prefix_in<T: Rows>(
     table: &T,
     db: &[u8],
     prefix: &[u8],
 ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
     let scope = encode_db(db)?;
-    let rows = scan_prefix(table, &scope, None, None, None, false, |key| {
-        Ok(key.to_vec())
-    })?;
+    let end = prefix_end(&scope);
     let mut matched = Vec::new();
-    for (key, value) in rows {
-        let mut reader = Reader::new(&key[scope.len()..]);
-        let name = reader.sized()?;
+    table.walk(&scope, end.as_deref(), false, &mut |key, value| {
+        let name = meta_name(key)?;
         if name.starts_with(prefix) {
-            matched.push((name, value));
+            matched.push((name.to_vec(), value.to_vec()));
         }
-    }
+        Ok(true)
+    })?;
     Ok(matched)
 }
 
@@ -2230,11 +2369,19 @@ impl WriteTxn {
     /// Raw put below one table, for snapshot installs. Keys are full
     /// table keys, values verbatim.
     pub fn put_db_raw(&self, table: SnapshotTable, key: &[u8], value: &[u8]) -> Result<()> {
+        if table == SnapshotTable::Meta {
+            meta_name(key)?;
+        }
+        // Even a legacy file can contain a dictionary from an earlier
+        // migration. Its IDs can never describe another file's rows.
+        if table == SnapshotTable::Records && value.starts_with(fields::TAG) {
+            return Err(Error::corrupt("local field IDs in portable record"));
+        }
         let mut handle = self.table(table.def())?;
         if self.field_ids && table == SnapshotTable::Records {
             let db = Reader::new(key).sized()?;
-            let packed = self.pack_record(&db, &unpack_value(value)?)?;
-            return self.put_row(&mut handle, key, &packed);
+            let packed = self.compact_portable(&db, value)?;
+            return self.put_row(&mut handle, key, packed.as_deref().unwrap_or(value));
         }
         self.put_row(&mut handle, key, value)
     }
@@ -2286,6 +2433,77 @@ mod tests {
         let mut dir = std::env::temp_dir();
         dir.push(format!("flower-engine-test-{name}-{}", std::process::id()));
         dir
+    }
+
+    #[test]
+    fn metadata_scans_and_imports_reject_trailing_key_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = GroupStore::create(dir.path().join("meta.redb")).unwrap();
+        let write = store.begin_write().unwrap();
+        let mut key = encode_meta_key(b"db", b"code/app").unwrap();
+        key.push(0);
+        assert!(write.put_db_raw(SnapshotTable::Meta, &key, b"x").is_err());
+        // Also reject malformed rows already present in an older file.
+        table_put(&mut write.table(META).unwrap(), &key, b"x").unwrap();
+        assert!(write.scan_meta_prefix(b"db", b"code/").is_err());
+    }
+
+    #[test]
+    fn staged_metadata_callbacks_can_read_the_same_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = GroupStore::create(dir.path().join("staged.redb")).unwrap();
+        let staged = store.begin_staged().unwrap();
+        staged.write().set_meta(b"a", b"key", b"value").unwrap();
+        let read = staged.read();
+        let nested = read
+            .with_meta(b"a", b"key", |value| {
+                assert_eq!(value, b"value");
+                assert!(matches!(store.begin_write(), Err(Error::Storage(_))));
+                read.meta(b"a", b"key").unwrap()
+            })
+            .unwrap();
+        assert_eq!(nested.flatten().as_deref(), Some(b"value".as_slice()));
+        drop(read);
+        staged.commit().unwrap();
+        store.begin_write().unwrap().commit().unwrap();
+    }
+
+    #[test]
+    fn snapshot_counts_respect_db_bounds_pinned_reads_and_recorded_ranges() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = GroupStore::create(dir.path().join("counts.redb")).unwrap();
+        let table = SnapshotTable::Receipts;
+        let write = store.begin_write().unwrap();
+        for id in 0..100u8 {
+            write.put_receipt(b"a", &[id], b"value").unwrap();
+        }
+        write.commit().unwrap();
+        let pinned = store.begin_read().unwrap();
+        let recorded = store
+            .begin_read()
+            .unwrap()
+            .recording_into(Some(Arc::default()));
+        assert_eq!(recorded.count_db_rows(table, b"a").unwrap(), 100);
+        assert!(
+            recorded
+                .observed()
+                .unwrap()
+                .touched_by(table, &encode_receipt_key(b"a", b"future").unwrap())
+        );
+
+        let staged = store.begin_staged().unwrap();
+        staged.write().put_receipt(b"a", b"next", b"value").unwrap();
+        staged
+            .write()
+            .put_receipt(b"ab", b"next", b"value")
+            .unwrap();
+        assert_eq!(staged.read().count_db_rows(table, b"a").unwrap(), 101);
+        staged.commit().unwrap();
+        assert_eq!(pinned.count_db_rows(table, b"a").unwrap(), 100);
+        assert_eq!(pinned.count_db_rows(table, b"ab").unwrap(), 0);
+        let current = store.begin_read().unwrap();
+        assert_eq!(current.count_db_rows(table, b"a").unwrap(), 101);
+        assert_eq!(current.count_db_rows(table, b"ab").unwrap(), 1);
     }
 
     /// An in-memory file counting its syncs.

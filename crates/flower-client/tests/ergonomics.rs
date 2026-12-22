@@ -178,12 +178,18 @@ async fn causal_queries_require_an_acknowledged_token_and_preserve_it() {
         reply(&behind).with_header(flower_protocol::AT_LEAST_HEADER, &bound),
         reply(&minimum),
         reply(&minimum).with_header(flower_protocol::AT_LEAST_HEADER, &behind.encode().unwrap()),
+        reply(&minimum)
+            .with_header(flower_protocol::AT_LEAST_HEADER, &bound)
+            .with_header(flower_protocol::AT_LEAST_HEADER, &behind.encode().unwrap()),
+        reply(&minimum)
+            .with_header(flower_protocol::TOKEN_HEADER, &behind.encode().unwrap())
+            .with_header(flower_protocol::AT_LEAST_HEADER, &bound),
         reply(&moved).with_header(flower_protocol::AT_LEAST_HEADER, &bound),
         MockReply::ok(json!("value")),
     ]);
     let scope = mock.client().database("db").module("app");
     let args = Args { key: "a".into() };
-    for _ in 0..3 {
+    for _ in 0..5 {
         assert!(
             scope
                 .query(&GET, &args)

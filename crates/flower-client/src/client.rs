@@ -859,20 +859,20 @@ impl FlowerClient {
         if staleness.is_none() && !fresh {
             staleness = Some(Staleness::Unknown);
         }
-        let read_token = reply
-            .headers
-            .iter()
-            .find(|(name, _)| name == flower_protocol::TOKEN_HEADER)
-            .map(|(_, value)| {
-                flower_protocol::ReadToken::decode(value).map_err(FlowerError::Decode)
-            })
-            .transpose()?;
-        if let Some((minimum, header)) = bound {
-            if !reply
+        let single = |key: &str| {
+            let mut values = reply
                 .headers
                 .iter()
-                .any(|(name, value)| name == flower_protocol::AT_LEAST_HEADER && *value == header)
-            {
+                .filter(|(name, _)| name.eq_ignore_ascii_case(key));
+            let (_, first) = values.next()?;
+            values.next().is_none().then_some(first.as_str())
+        };
+        let read_token = single(flower_protocol::TOKEN_HEADER)
+            .map(flower_protocol::ReadToken::decode)
+            .transpose()
+            .map_err(FlowerError::Decode)?;
+        if let Some((minimum, header)) = bound {
+            if single(flower_protocol::AT_LEAST_HEADER) != Some(header.as_str()) {
                 return Err(FlowerError::Unsupported(
                     "peer did not acknowledge the requested causal bound".into(),
                 ));

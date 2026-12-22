@@ -14,7 +14,7 @@ use crate::storage::{
     meta,
 };
 use flower_protocol::projection::{Change, Kind, Request, Reset};
-use flower_sdk::{Value, fail};
+use flower_sdk::{Value, error::codes, fail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
@@ -82,13 +82,13 @@ pub(super) fn record(
     }
     let db = &patch.db;
     let mut bytes = revision.to_be_bytes().to_vec();
-    // maintain_indexes_from stages both buckets on reassignment and a
+    // Index maintenance stages both buckets on reassignment and a
     // present entry even if only a non-indexed field changed.
     for entry in &patch.indexes {
         let Some(&(_, collection)) = indexes.get(&entry.index) else {
             continue;
         };
-        let remaining = SLOT_BYTES.checked_sub(bytes.len() + 40 + entry.primary.len());
+        let remaining = SLOT_BYTES.checked_sub(bytes.len() + 41 + entry.primary.len());
         let Some(old) = remaining
             .map(|budget| write.get_record_bounded(db, collection, &entry.primary, budget))
             .transpose()?
@@ -100,6 +100,7 @@ pub(super) fn record(
             return Ok(());
         };
         bytes.extend(route(db, entry.index, &entry.components));
+        bytes.push(u8::from(entry.present));
         push_sized(&mut bytes, &entry.primary)?;
         push_sized(&mut bytes, old.as_deref().unwrap_or_default())?;
     }
@@ -177,11 +178,11 @@ impl Slice<'_> {
         }
         let visible = match &self.policy {
             Some(policy) => policy
-                .shown(key, row, fields, &mut Local, &mut false)
+                .redact(key, row, &mut Local, &mut false)
                 .map_err(|e| e.failure)?,
-            None => Some(row),
+            None => row,
         };
-        let Some(Value::Object(mut object)) = visible else {
+        let Value::Object(mut object) = visible else {
             return Ok(None);
         };
         object.retain(|name, _| self.plan.fields.contains(name));
@@ -189,9 +190,14 @@ impl Slice<'_> {
     }
 }
 
-// Keep only the first before-image of each of the next page's keys.
-// The extra candidate proves whether another page is required.
-type Candidates = BTreeMap<(usize, Vec<u8>), Vec<u8>>;
+// Keep the first before-image and last membership of each candidate.
+// A reassignment never needs to read the new owner's row.
+struct Candidate {
+    before: Vec<u8>,
+    present: bool,
+}
+
+type Candidates = BTreeMap<(usize, Vec<u8>), Candidate>;
 
 impl ReadView {
     fn changes(
@@ -202,7 +208,7 @@ impl ReadView {
         revision: u64,
         limit: usize,
     ) -> Result<Option<Candidates>> {
-        let mut keys = BTreeMap::new();
+        let mut keys = Candidates::new();
         let start = cursor
             .base
             .or_else(|| cursor.fences.last().map(|(_, r)| *r))
@@ -223,6 +229,11 @@ impl ReadView {
             }
             while reader.remaining() != 0 {
                 let bucket = reader.take(32)?;
+                let present = match reader.byte()? {
+                    0 => false,
+                    1 => true,
+                    _ => return Ok(None),
+                };
                 let key = reader.slice()?;
                 let before = reader.slice()?;
                 if bucket == route && cursor.covered(key).is_some_and(|r| r < at) {
@@ -230,7 +241,11 @@ impl ReadView {
                         return Ok(None);
                     }
                     keys.entry((key.len(), key.to_vec()))
-                        .or_insert_with(|| before.to_vec());
+                        .and_modify(|candidate| candidate.present = present)
+                        .or_insert_with(|| Candidate {
+                            before: before.to_vec(),
+                            present,
+                        });
                     if keys.len() > limit + 1 {
                         keys.pop_last();
                     }
@@ -249,6 +264,9 @@ impl ReadView {
         options: &CallOptions,
         cursor: Option<Cursor>,
     ) -> HostResult<std::result::Result<Batch, Reset>> {
+        let limit = request
+            .page_limit()
+            .map_err(|msg| fail("projection_args", msg))?;
         let call = &request.call;
         let db = call.db.as_bytes();
         let module = &call.module;
@@ -272,6 +290,27 @@ impl ReadView {
         def.args[name]
             .parse(args)
             .map_err(|_| fail("projection_args", "invalid projection parameters"))?;
+        let caller = caller_view(authorized.principal());
+        let source = def.collection(&plan.collection).expect("bound projection");
+        let policy = source
+            .access
+            .as_ref()
+            .map(|p| Folded::new(p, &caller, 0., &|_| None));
+        // Even an empty page or a wake reveals bucket membership. Deployment
+        // proves this decision needs only the validated equality arguments.
+        if let Some(policy) = &policy
+            && !policy
+                .visible(
+                    &Value::Null,
+                    args,
+                    &plan.index.fields,
+                    &mut Local,
+                    &mut false,
+                )
+                .map_err(|e| e.failure)?
+        {
+            return Err(fail(codes::ACCESS_DENIED, "projection access denied"));
+        }
         let parts =
             crate::host::index_parts(args, &plan.index.fields, plan.index.fields.len(), render)?
                 .ok_or_else(|| fail("projection_args", "missing equality parameter"))?;
@@ -287,7 +326,6 @@ impl ReadView {
             .get(&index)
             .ok_or_else(|| Error::corrupt("projection not bound"))?;
         let route = route(db, index, &parts);
-        let caller = caller_view(authorized.principal());
         let history = self.read.meta_u64(db, meta::HISTORY_INCARNATION)?;
         if history == 0 {
             return Err(fail("projection_history", "history not established"));
@@ -320,7 +358,6 @@ impl ReadView {
             return Ok(Err(Reset::Scope));
         }
         let revision = self.revision(db)?;
-        let limit = request.limit.unwrap_or(128);
         let Some(mut keys) = self.changes(db, route, &cursor, revision, limit)? else {
             return Ok(Err(Reset::Expired));
         };
@@ -332,37 +369,38 @@ impl ReadView {
         if kind == Kind::Bootstrap && keys.len() <= limit {
             let refs: Vec<_> = parts.iter().map(Vec::as_slice).collect();
             let after = cursor.fences.last().map(|(key, _)| key.as_bytes());
-            for key in self.read.projection_keys(
-                db,
-                index,
-                &refs,
-                after,
-                limit + 1 - keys.len(),
-                KEY_BYTES,
-            )? {
-                keys.insert((key.len(), key), Vec::new());
+            for key in self
+                .read
+                .projection_keys(db, index, &refs, after, limit + 1 - keys.len(), KEY_BYTES)
+                .map_err(|error| match error {
+                    Error::Budget => fail("projection_row_limit", "projection key exceeds 1 KiB"),
+                    other => other.into(),
+                })?
+            {
+                keys.insert(
+                    (key.len(), key),
+                    Candidate {
+                        before: Vec::new(),
+                        present: true,
+                    },
+                );
             }
         }
-        let source = def.collection(&plan.collection).expect("bound projection");
-        let slice = Slice {
-            plan,
-            args,
-            policy: source
-                .access
-                .as_ref()
-                .map(|p| Folded::new(p, &caller, 0., &|_| None)),
-        };
+        let slice = Slice { plan, args, policy };
         let mut changes = Vec::new();
         let mut used = 0;
         let mut examined = 0;
         let mut last = String::new();
         let mut complete = keys.len() <= limit;
-        for ((_, key), before) in keys.into_iter().take(limit) {
-            let current = self
-                .read
-                .get_record_bounded(db, *collection, &key, SLOT_BYTES)?
-                .ok_or_else(|| fail("projection_row_limit", "projection row exceeds 64 KiB"))?
-                .unwrap_or_default();
+        for ((_, key), candidate) in keys.into_iter().take(limit) {
+            let current = if candidate.present {
+                self.read
+                    .get_record_bounded(db, *collection, &key, SLOT_BYTES)?
+                    .ok_or_else(|| fail("projection_row_limit", "projection row exceeds 64 KiB"))?
+                    .ok_or_else(|| Error::corrupt("missing projection index target"))?
+            } else {
+                Vec::new()
+            };
             if used + key.len() + current.len() > PAGE_BYTES {
                 complete = false;
                 break;
@@ -371,7 +409,7 @@ impl ReadView {
             examined += 1;
             let primary = parse_value(&key)?;
             let new = slice.select(&primary, &current)?;
-            if slice.select(&primary, &before)? != new {
+            if slice.select(&primary, &candidate.before)? != new {
                 let Value::String(id) = primary else {
                     return Err(Error::corrupt("non-string projection key").into());
                 };
@@ -417,8 +455,13 @@ impl EngineReader {
         if changes.is_everything() {
             return false;
         }
-        for (index, parts) in changes.buckets() {
-            visit(route(db, index, parts));
+        // Staging orders entries by index, components and primary key.
+        let mut last = None;
+        for bucket @ (index, parts) in changes.buckets() {
+            if last != Some(bucket) {
+                visit(route(db, index, parts));
+                last = Some(bucket);
+            }
         }
         true
     }

@@ -18,6 +18,17 @@ pub struct Request {
     pub live: bool,
 }
 
+impl Request {
+    pub fn page_limit(&self) -> Result<usize, &'static str> {
+        let limit = self.limit.unwrap_or(128);
+        if self.version == VERSION && (1..=MAX_ROWS).contains(&limit) {
+            Ok(limit)
+        } else {
+            Err("expected projection v1 and limit 1..256")
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {

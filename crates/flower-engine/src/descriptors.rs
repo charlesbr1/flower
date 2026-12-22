@@ -281,9 +281,11 @@ fn load_projection(module: &mut ModuleDef, item: &Value) -> Result<()> {
         return Err(invalid());
     };
     let required = |fields: &[SchemaField], name: &str| {
-        fields
-            .iter()
-            .any(|f| f.name == name && !f.optional && matches!(f.schema, Schema::String { .. }))
+        let mut named = fields.iter().filter(|f| f.name == name);
+        named
+            .next()
+            .is_some_and(|f| !f.optional && matches!(f.schema, Schema::String { .. }))
+            && named.next().is_none()
     };
     if def.len() != 5
         || version == 0
@@ -299,27 +301,33 @@ fn load_projection(module: &mut ModuleDef, item: &Value) -> Result<()> {
         || !index
             .fields
             .iter()
-            .all(|f| required(args, f) && required(row, f))
-        || !args
-            .iter()
-            .all(|a| index.fields.iter().any(|f| f == a.name))
+            .enumerate()
+            .all(|(i, f)| !index.fields[..i].contains(f) && required(args, f) && required(row, f))
     {
         return Err(invalid());
     }
     let mut visibility = BTreeSet::from([vec!["subject".into()], vec!["tenant".into()]]);
-    if let Some(policy) = &source.access
-        && std::iter::once(&policy.read)
-            .chain(policy.fields.iter().filter_map(|f| f.read.as_ref()))
-            .any(|r| !r.projection_inputs(&mut visibility))
-    {
-        return Err(manifest_error(
-            "projection read rules must depend only on key, row and principal",
-        ));
+    if let Some(policy) = &source.access {
+        let mut allowed = |rule: &Rule, bucket: bool| {
+            rule.projection_inputs(&mut visibility, bucket.then_some(index.fields.as_slice()))
+        };
+        if !allowed(&policy.read, true)
+            || policy.fields.iter().any(|field| {
+                field
+                    .read
+                    .as_ref()
+                    .is_some_and(|rule| !allowed(rule, index.fields.contains(&field.name)))
+            })
+        {
+            return Err(manifest_error(
+                "projection row and index access require principal and equality fields only; other masks may also use row and key",
+            ));
+        }
     }
     let mut fields = BTreeSet::new();
     for field in as_array(get(def, "fields")?, "projection fields must be an array")? {
         let field = as_str(field, "projection field must be text")?;
-        if !row.iter().any(|f| f.name == field) || !fields.insert(field.to_owned()) {
+        if row.iter().filter(|f| f.name == field).count() != 1 || !fields.insert(field.to_owned()) {
             return Err(manifest_error("unknown or duplicate projection field"));
         }
     }

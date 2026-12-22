@@ -1449,26 +1449,25 @@ fn scan_with_key_prefix<T: Rows>(
 }
 
 /// Raw `(name, value)` meta pairs whose name starts with `prefix`.
-/// Names are length-prefixed in keys, so this walks the database's
-/// whole `meta` range, which holds only well-known names, code
-/// identities and staging rows.
+/// Names sort by length first. Skip shorter names (including projection
+/// slots for staging and code scans) and copy only matching values.
 fn scan_meta_prefix_in<T: Rows>(
     table: &T,
     db: &[u8],
     prefix: &[u8],
 ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-    let scope = encode_db(db)?;
-    let rows = scan_prefix(table, &scope, None, None, None, false, |key| {
-        Ok(key.to_vec())
-    })?;
+    let mut start = encode_db(db)?;
+    let offset = start.len();
+    let end = prefix_end(&start);
+    keys::push_sized(&mut start, prefix)?;
     let mut matched = Vec::new();
-    for (key, value) in rows {
-        let mut reader = Reader::new(&key[scope.len()..]);
-        let name = reader.sized()?;
+    table.walk(&start, end.as_deref(), false, &mut |key, value| {
+        let name = Reader::new(&key[offset..]).slice()?;
         if name.starts_with(prefix) {
-            matched.push((name, value));
+            matched.push((name.to_vec(), value.to_vec()));
         }
-    }
+        Ok(true)
+    })?;
     Ok(matched)
 }
 
@@ -2057,6 +2056,15 @@ impl WriteTxn {
     ) -> Result<()> {
         let mut table = self.table(INDEX_ENTRIES)?;
         let full = encode_index_key(db, index, components, primary)?;
+        // Field-only edits still invalidate readers of the bucket. Log
+        // the touch without copying an unchanged index path on disk.
+        if ReadableTable::get(&table, full.as_slice())
+            .map_err(storage)?
+            .is_some_and(|entry| entry.value().is_empty())
+        {
+            self.note(&table, &full);
+            return Ok(());
+        }
         self.put_row(&mut table, &full, b"")
     }
 
@@ -2590,6 +2598,17 @@ mod tests {
             .unwrap();
         txn.commit().unwrap();
 
+        let staged = store.begin_staged().unwrap();
+        staged.log_writes();
+        staged
+            .write()
+            .put_index_entry(ROOT_DB, index, &[b"ada"], b"pk1")
+            .unwrap();
+        staged.logged(0, |rows| {
+            assert!(matches!(rows, [(SnapshotTable::IndexEntries, _)]))
+        });
+        staged.commit().unwrap();
+
         let read = store.begin_read().unwrap();
         let rows = read
             .scan_index(ROOT_DB, index, 1, &[&b"ada"[..]], ScanRange::default())
@@ -2781,6 +2800,9 @@ mod tests {
         .unwrap();
         txn.put_code(ROOT_DB, &[3u8; HASH_LEN], b"wasm", b"manifest")
             .unwrap();
+        txn.set_meta(ROOT_DB, b"P\x01\0", b"slot").unwrap();
+        txn.set_meta(ROOT_DB, b"revision_extra", b"extra").unwrap();
+        txn.set_meta(b"other", b"revision", b"other").unwrap();
         txn.set_meta_u64(ROOT_DB, meta::REVISION, 41).unwrap();
         txn.set_floors(ROOT_DB, &[7, 9]).unwrap();
         txn.commit().unwrap();
@@ -2792,6 +2814,10 @@ mod tests {
             read.get_code(ROOT_DB, &[3u8; HASH_LEN]).unwrap().unwrap(),
             (b"wasm".to_vec(), b"manifest".to_vec())
         );
+        let matches = read.scan_meta_prefix(ROOT_DB, meta::REVISION).unwrap();
+        assert_eq!(matches.len(), 2);
+        assert_eq!(matches[0].0, meta::REVISION);
+        assert_eq!(matches[1].1, b"extra");
         assert_eq!(read.meta_u64(ROOT_DB, meta::REVISION).unwrap(), 41);
         assert_eq!(read.meta_u64(ROOT_DB, meta::APPLIED_LOG).unwrap(), 0);
         let floors = read.meta(ROOT_DB, meta::RETENTION_FLOORS).unwrap().unwrap();

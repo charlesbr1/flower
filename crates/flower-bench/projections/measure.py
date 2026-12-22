@@ -183,7 +183,7 @@ def measure(nodes, args, mode, size):
                     disk_write_bytes=last["disk_write_bytes"] - first["disk_write_bytes"])
 
     writes, deliveries, payload, samples = [], [], [], []
-    for step in range(-4, args.samples):
+    for step in range(-args.warmup, args.samples):
         if step == 0:
             examined = 0
             baseline, first = counts(), usage()
@@ -219,7 +219,7 @@ def measure(nodes, args, mode, size):
     time.sleep(.05)
     if args.heap:
         record["heap_closed"] = heap(nodes)
-    record.update(write=summary(writes), ack_to_body=summary(deliveries), body_bytes=sum(payload),
+    record.update(warmup=args.warmup, write=summary(writes), ack_to_body=summary(deliveries), body_bytes=sum(payload),
                   submit_to_body=summary([w + d for w, d in zip(writes, deliveries)]),
                   examined=examined,
                   rss=last["rss_bytes"], rss_max=max(samples), rss_closed=usage()["rss_bytes"],
@@ -238,13 +238,14 @@ def main():
     parser.add_argument("--rows", nargs="+", type=int, default=[100, 10000])
     parser.add_argument("--trials", type=int, default=3)
     parser.add_argument("--samples", type=int, default=100)
+    parser.add_argument("--warmup", type=int, default=4)
     parser.add_argument("--changed", type=int, default=1)
     parser.add_argument("--others", type=int, default=0, help="idle drivers watching empty routes")
     parser.add_argument("--slow", action="store_true", help="add one Alice stream that never reads")
     parser.add_argument("--capture", type=Path, help="save first complete delta to a new file")
     parser.add_argument("--heap", action="store_true", help="macOS diagnostic, separate from timings")
     args = parser.parse_args()
-    if not 0 < args.changed <= min(args.rows) or min(args.trials, args.samples) < 1:
+    if args.warmup < 0 or not 0 < args.changed <= min(args.rows) or min(args.trials, args.samples) < 1:
         parser.error("invalid sample or row count")
     if args.capture and args.capture.exists():
         parser.error("choose a new path for the wire capture")

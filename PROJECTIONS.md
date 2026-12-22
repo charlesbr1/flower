@@ -137,12 +137,14 @@ This includes each patch in a batch or distributed commit. Failed patches,
 duplicates and scratch preparation never advance coverage. The index journal
 names both sides of a reassignment and includes an entry for a field-only
 edit. Each affected declared index bucket contributes a SHA-256 routing
-digest, final membership flag, primary key and pre-write canonical row. Shared indexes are recorded
-once. Preimages are sensitive database data and follow the same backup
-and disk protections as source records.
+digest, final membership flag, primary key and pre-write canonical row.
+Declarations sharing an index share the entry. Preimages are sensitive
+database data and follow the same backup and disk protections as source records.
 
 * The ring holds the last **256 database revisions**, at most 64 KiB each
-  (16 MiB logical payload per database, plus storage overhead). Large
+  before compression (16 MiB per database plus storage overhead). Three-byte
+  metadata names keep slots outside staging scans. Slots over 256 bytes use
+  LZ4 when it saves space. The reader bounds expansion before decoding. Large
   commits that exceed one slot invalidate coverage through that revision
   without rejecting the business write. No reader holds a retention lease.
   A projection deployment change or removal clears the old history. A quiet
@@ -151,7 +153,8 @@ and disk protections as source records.
   key, the earliest preimage after its covered revision determines previous
   membership and selected fields. Compare with the **current** row under
   current authorization. If the last change removed the key from the
-  bucket, skip the new owner's row entirely. Emit only net differences. Transient assignments invisible at both ends send nothing.
+  bucket, skip the new owner's row entirely. Emit only net differences. Transient
+  assignments invisible at both ends send nothing.
   The server never returns preimages. It walks at most the bounded interval
   per page and keeps only the smallest page of keys plus one lookahead.
 * Bootstrap seeks the next index keys after the scanned prefix. The cursor

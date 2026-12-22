@@ -10,6 +10,7 @@ use crate::json::{parse_value, render};
 use crate::patch::Patch;
 use crate::storage::{
     WriteTxn,
+    codec::{pack_value, unpack_value, unpacked_size},
     keys::{Reader, push_sized},
     meta,
 };
@@ -58,10 +59,9 @@ pub(super) fn bind(
         .collect()
 }
 
-fn slot(revision: u64) -> [u8; 15] {
-    let mut key = *b"projection_v1\0\0";
-    key[14] = (revision % WINDOW) as u8;
-    key
+// Short names sort before hot metadata and outside staging scans.
+fn slot(revision: u64) -> [u8; 3] {
+    [b'P', 1, (revision % WINDOW) as u8]
 }
 
 pub(super) fn clear(write: &WriteTxn, db: &[u8]) -> Result<()> {
@@ -81,7 +81,11 @@ pub(super) fn record(
         return Ok(());
     }
     let db = &patch.db;
-    let mut bytes = revision.to_be_bytes().to_vec();
+    let mut bytes = Vec::with_capacity(256);
+    bytes.push(0); // Raw slot. Compress only when a larger batch benefits.
+    bytes.extend(revision.to_be_bytes());
+    let mut previous = None;
+    let mut bucket = Route::default();
     // Index maintenance stages both buckets on reassignment and a
     // present entry even if only a non-indexed field changed.
     for entry in &patch.indexes {
@@ -99,10 +103,23 @@ pub(super) fn record(
             write.delete_meta(db, &slot(revision))?;
             return Ok(());
         };
-        bytes.extend(route(db, entry.index, &entry.components));
+        let current = (entry.index, &entry.components);
+        if previous != Some(current) {
+            bucket = route(db, entry.index, &entry.components);
+            previous = Some(current);
+        }
+        bytes.extend(bucket);
         bytes.push(u8::from(entry.present));
         push_sized(&mut bytes, &entry.primary)?;
         push_sized(&mut bytes, old.as_deref().unwrap_or_default())?;
+    }
+    if bytes.len() > 256 {
+        let packed = pack_value(&bytes[1..]);
+        if packed.len() < bytes.len() - 1 {
+            bytes.truncate(1);
+            bytes[0] = 1;
+            bytes.extend(packed);
+        }
     }
     write.set_meta(db, &slot(revision), &bytes)
 }
@@ -223,7 +240,15 @@ impl ReadView {
             let Some(bytes) = self.read.meta(db, &slot(at))? else {
                 return Ok(None);
             };
-            let mut reader = Reader::new(&bytes);
+            let decoded;
+            let mut reader = Reader::new(match bytes.split_first() {
+                Some((0, raw)) => raw,
+                Some((1, packed)) if unpacked_size(packed)? < SLOT_BYTES => {
+                    decoded = unpack_value(packed)?;
+                    &decoded
+                }
+                _ => return Ok(None),
+            });
             if reader.u64()? != at {
                 return Ok(None);
             }

@@ -2,6 +2,8 @@
 
 [measure.py](measure.py) starts fresh `cargo-flower serve` processes using the real [cluster harness](../recovery/exercise.py). The [route guest](../../../examples/offline-projections/src/lib.rs) uses a driver index, a credential lookup, a row rule and a field mask. It seeds 100 parcels per mutation. Each timed mutation changes the label of the middle parcel. The baseline uses the same guest without its projection declaration. Both snapshot and patch watches run the complete indexed `route` query.
 
+The measurements below are pinned to earlier integration builds. Current code stores compressed batches when smaller and uses the metadata prefix `b"P\x01"`. Use `--warmup 256` for a full window before timing. The [upstream port](https://github.com/charlesbr1/flower/blob/codex/offline-projection-server/crates/flower-bench/projections/README.md) measures these changes against main after #35.
+
 ## One change at a time
 
 The measured server was built from server code at `6f45f4c` (CLI SHA-256 `bef4118098c6c8079e3a30e561c19aa746240524d7353e2fafc186aaec99f952`). Apple M4, 16 GiB, macOS 27.2.1, Rust 1.99.1 release, Python 3.14.3, loopback HTTP/1.1 and one voter unless noted. Three trials per case reverse mode order on the second pass. Each discards four warmups and takes 100 sequential samples. Values are medians of per-trial statistics. Times are milliseconds. Tail pairs are nearest-rank p95 / p99. All figures include normal background tasks on a shared machine.
@@ -125,4 +127,4 @@ Development and cross-workstream tests used [charlesbr1/flower:integration/flowe
 | [#10 Compose demo](https://github.com/ipsomachina/flower/pull/10) | `c6b618c` | `2339878` | Open |
 | [#11 Coordinated restore](https://github.com/ipsomachina/flower/pull/11) | `f86c3e4` | `b750d06` | Open |
 
-The merge base is `5d36f1d`. Run `git log --topo-order --format='%H %P %s' 37f2770..0139a1d` for the 395 integration-only commits, including earlier revisions and merge resolutions. Review #14 relative to `0139a1d`. The [#16 sender](https://github.com/ipsomachina/flower/pull/16) remains separate (fork `feat/live-watch-deltas` at `baf7775bb9400a0cd28dd1cec58a9c9070f13cd9`). Upstream [#35](https://github.com/ipsomachina/flower/pull/35) also postdates the baseline. Port bounded record reads to its interned-field decoder and retest snapshot installation and sync before publishing against main.
+The merge base is `5d36f1d`. Run `git log --topo-order --format='%H %P %s' 37f2770..0139a1d` for the 395 integration-only commits, including earlier revisions and merge resolutions. Review #14 relative to `0139a1d`. The [#16 sender](https://github.com/ipsomachina/flower/pull/16) remains separate (fork `feat/live-watch-deltas` at `baf7775bb9400a0cd28dd1cec58a9c9070f13cd9`). Upstream [#35](https://github.com/ipsomachina/flower/pull/35) also postdates the baseline. The upstream port uses its interned-field decoder and validates snapshot installation on that base.

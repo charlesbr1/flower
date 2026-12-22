@@ -231,7 +231,8 @@ impl Cluster {
         Self::start_with_projections(spec, false).await
     }
 
-    /// Optionally share a fresh cursor key across members and their restarts.
+    /// Projection fault tests share a cursor key across restarts and
+    /// truncate the Raft tail aggressively to exercise snapshot installs.
     pub async fn start_with_projections(
         spec: &ClusterSpec,
         projections: bool,
@@ -385,7 +386,10 @@ impl Cluster {
             .stderr(Stdio::from(stderr))
             .kill_on_drop(true);
         if let Some(key) = &self.projection_key {
-            command.env("FLOWER_PROJECTION_KEY", key);
+            command
+                .env("FLOWER_PROJECTION_KEY", key)
+                .env("FLOWER_RAFT_SNAPSHOT_LOGS", "4")
+                .env("FLOWER_RAFT_KEEP_LOGS", "1");
         }
         if let Some(tls) = &self.tls {
             command

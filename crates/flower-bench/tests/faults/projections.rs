@@ -190,6 +190,11 @@ fn deployment_rejects_unprovable_slices() {
     for (path, replacement) in [
         ("/collections/1/key", json!({"type":"number"})),
         ("/projections/0/index", json!("unknown")),
+        (
+            "/collections/1/indexes",
+            json!([{"name":"by_driver","fields":["driver"]},
+                   {"name":"by_driver","fields":["driver","label"]}]),
+        ),
         ("/projections/0/fields", json!(["unknown"])),
         (
             "/collections/1/access/read",
@@ -279,8 +284,10 @@ async fn replay_after_reassignment_and_leader_loss() {
         json!([])
     );
 
-    cluster.restart(leader).unwrap();
-    agreed_leader(&cluster, &ALL, None).await;
+    let survivor = client(&cluster, next);
+    let after_loss = survivor.raft_metrics(&admin_options()).await.unwrap()["last_log_index"]
+        .as_u64()
+        .unwrap();
     // Concurrent, competing writes to the same parcels. The oracle follows
     // committed revisions, independently of request or completion order.
     for round in 0..8 {
@@ -313,6 +320,27 @@ async fn replay_after_reassignment_and_leader_loss() {
         );
     }
 
+    // The failed leader cannot recover from the log alone. Resume its
+    // interrupted batch through the installed snapshot's journal.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let raft = survivor.raft_metrics(&admin_options()).await.unwrap();
+            if raft["purged"]["index"]
+                .as_u64()
+                .is_some_and(|i| i > after_loss)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("purge beyond the stopped member");
+    cluster.restart(leader).unwrap();
+    agreed_leader(&cluster, &ALL, None).await;
+    interrupted
+        .catch_up(&Member::new(&cluster, leader), "Alice", &log)
+        .await;
     log.push(node.commit(parcel("0", "Karim", "last", None, true)).await);
     for member in ALL {
         cluster.kill(member).await.unwrap();
@@ -327,7 +355,7 @@ async fn replay_after_reassignment_and_leader_loss() {
 }
 
 /// Each next write waits for the preceding event to reach the client.
-async fn event(stream: &mut ByteStream) -> Value {
+async fn event(stream: &mut ByteStream, name: &str) -> Value {
     tokio::time::timeout(Duration::from_secs(10), async {
         let mut bytes = Vec::new();
         loop {
@@ -335,7 +363,7 @@ async fn event(stream: &mut ByteStream) -> Value {
             if bytes.ends_with(b"\n\n") {
                 let text = std::str::from_utf8(&bytes).unwrap();
                 if let Some(data) = text.lines().find_map(|line| line.strip_prefix("data:")) {
-                    assert!(text.contains("event: projection"), "{text}");
+                    assert!(text.contains(&format!("event: {name}\n")), "{text}");
                     return serde_json::from_str(data).unwrap();
                 }
             }
@@ -361,6 +389,11 @@ async fn pages_reauthorize_and_slow_clients_cannot_pin_history() {
     let mut invalid = request("Alice", &Value::Null);
     invalid["version"] = json!(2);
     node.post(PATH, invalid, None, 400).await;
+    let mut invalid = node.live(&json!("x".repeat(8193))).await;
+    assert_eq!(
+        event(&mut invalid.body, "projection").await["reason"],
+        "invalid"
+    );
 
     node.write(
         "assign_batch",
@@ -429,12 +462,12 @@ async fn pages_reauthorize_and_slow_clients_cannot_pin_history() {
     let cursor = &page["cursor"];
     let mut stream = node.live(cursor).await;
     assert_eq!(stream.status, 200);
-    let ready = event(&mut stream.body).await;
+    let ready = event(&mut stream.body, "projection").await;
     assert_eq!(ready["base"], *cursor);
     let (revision, _) = node
         .commit(parcel("a", "Alice", "live", Some("classified"), false))
         .await;
-    let live = event(&mut stream.body).await;
+    let live = event(&mut stream.body, "projection").await;
     assert_eq!(live["base"], ready["cursor"]);
     assert_eq!(live["changes"], json!([["a", {"label":"live"}]]));
     assert_eq!(live["revision"], revision.to_string());
@@ -464,8 +497,12 @@ async fn pages_reauthorize_and_slow_clients_cannot_pin_history() {
         node.page("Alice", cursor).await,
         json!({"version":1,"kind":"reset","reason":"expired"})
     );
+    let mut expired = node.live(cursor).await;
+    assert_eq!(
+        event(&mut expired.body, "projection").await["reason"],
+        "expired"
+    );
     let cursor = &node.bootstrap_alice().await;
-    assert_eq!(node.live(cursor).await.status, 200);
 
     // Two individually legal before-images exceed one journal slot. Both
     // writes must succeed and replay must fail closed instead of truncating.
@@ -475,9 +512,15 @@ async fn pages_reauthorize_and_slow_clients_cannot_pin_history() {
     }
     assert_eq!(node.page("Alice", cursor).await["reason"], "expired");
     let cursor = &node.bootstrap_alice().await;
+    let mut stream = node.live(cursor).await;
+    assert_eq!(event(&mut stream.body, "projection").await["base"], *cursor);
+    node.grant("alice", None).await;
     node.commit(parcel("a", "Alice", "classified", None, true))
         .await;
-    node.grant("alice", None).await;
+    assert_eq!(
+        event(&mut stream.body, "error").await,
+        json!({"version":1,"status":403})
+    );
     let denied = node.post(PATH, request("Alice", cursor), None, 403).await;
     assert!(!denied.to_string().contains("classified"));
     cluster.shutdown().await;

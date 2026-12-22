@@ -56,11 +56,22 @@ fn projection_fixtures() {
         cases.push(json!({"response": decoded}));
     }
     cases.push(json!({"gap":{"held":"a","received":cases[6]["response"]}}));
-    for reason in [Reset::Invalid, Reset::Scope, Reset::Expired, Reset::Retry] {
+    for reason in [Reset::Invalid, Reset::Scope, Reset::Retry, Reset::Expired] {
         cases.push(json!({"response":Reply::from(reason)}));
     }
+    cases.push(json!({"response": Reply::Page(Page {
+        version: VERSION,
+        kind: Kind::Bootstrap,
+        base: None,
+        cursor: "fresh".into(),
+        revision: Revision(u64::MAX),
+        complete: true,
+        changes: vec![],
+        examined: 0,
+    })}));
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/projection-v1.json");
-    let bytes = serde_json::to_string_pretty(&cases).unwrap() + "\n";
+    let rows = cases.iter().map(ToString::to_string).collect::<Vec<_>>();
+    let bytes = format!("[\n  {}\n]\n", rows.join(",\n  "));
     if std::env::var_os("UPDATE_FIXTURES").is_some() {
         std::fs::write(path, &bytes).unwrap();
     }

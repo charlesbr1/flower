@@ -654,7 +654,6 @@ async fn gc_spares_views_of_a_backup_in_progress() {
         .await
         .unwrap();
     assert_eq!(restored.objects, summary.objects);
-
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

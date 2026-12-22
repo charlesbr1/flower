@@ -288,11 +288,21 @@ impl Feed {
         }
         // An unseen wake can race the hub closing, even during bootstrap.
         wake.has_changed().ok()?;
-        let reply = match self
-            .call
-            .page(Some(std::mem::take(&mut self.cursor)), Class::Refresh)
-            .await
-        {
+        // Finish a requested page even if the socket stops polling midway.
+        // Dropping the body aborts the task, including any admission wait.
+        let mut read = tokio::task::JoinSet::new();
+        read.spawn(self.refresh());
+        read.join_next().await?.ok()?
+    }
+
+    async fn refresh(mut self) -> Option<(Event, Option<Self>)> {
+        // Observe shutdown without consuming wakes needed by the next page.
+        let mut closed = self.subscription.wake.as_ref()?.clone();
+        let base = std::mem::take(&mut self.cursor);
+        let reply = match tokio::select! {
+            _ = closed.wait_for(|_| false) => return None,
+            result = self.call.page(Some(base), Class::Refresh) => result,
+        } {
             Ok((reply, _)) => reply,
             Err(error) => {
                 let status = error.into_response().status().as_u16();

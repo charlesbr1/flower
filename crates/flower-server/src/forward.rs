@@ -100,7 +100,22 @@ pub(crate) async fn deadline(request: Request, next: Next) -> Response {
         .into_response();
     };
     let at = tokio::time::Instant::now() + budget;
-    deadline::scoped(Some(at), next.run(request)).await
+    let projection = request.uri().path() == crate::projection::PATH;
+    let response = deadline::scoped(Some(at), next.run(request));
+    if !projection {
+        return response.await;
+    }
+    // Include the initial read barrier but leave an established SSE body alone.
+    if !budget.is_zero()
+        && let Ok(response) = tokio::time::timeout_at(at, response).await
+    {
+        return response;
+    }
+    ApiError::Failure {
+        code: flower_engine::runtime::wasm::CALLER_DEADLINE_EXCEEDED.into(),
+        message: "projection request timed out".into(),
+    }
+    .into_response()
 }
 
 /// Forward requests this member answered with a forward, and name the

@@ -1642,6 +1642,7 @@ async fn watch_keys_on_the_whole_principal() {
 #[tokio::test]
 async fn an_unpolled_projection_does_not_hold_the_node() {
     use axum::{body::Body, http::Request};
+    use flower_cluster::admission::Class;
     use http_body_util::BodyExt;
     use serde_json::json;
     use tower::ServiceExt;
@@ -1656,6 +1657,12 @@ async fn an_unpolled_projection_does_not_hold_the_node() {
     node.deploy(b"db", "app", [7; 32], b"wasm", &bundle)
         .await
         .unwrap();
+    for key in ["one", "two"] {
+        let args = obj(vec![("key", s(&k(key))), ("title", s("a"))]);
+        node.mutate(b"db", "app", "put", &args, &Default::default())
+            .await
+            .unwrap();
+    }
     let mut state = AppState::new(node.clone());
     state.projections = Some(Arc::new(flower_server::projection::Service::new(
         [7; 32], 2,
@@ -1668,7 +1675,7 @@ async fn an_unpolled_projection_does_not_hold_the_node() {
             .body(Body::from(
                 json!({
                     "db":"db", "module":"app", "name":"get", "args":{"title":"a"},
-                    "live":live, "version":1, "projection_version":1
+                    "live":live, "version":1, "projection_version":1, "limit":1
                 })
                 .to_string(),
             ))
@@ -1694,11 +1701,8 @@ async fn an_unpolled_projection_does_not_hold_the_node() {
     assert_eq!(response.status(), 200);
     let mut body = response.into_body();
     let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
-    assert!(
-        std::str::from_utf8(&first)
-            .unwrap()
-            .contains(r#""kind":"bootstrap""#)
-    );
+    let first = std::str::from_utf8(&first).unwrap();
+    assert!(first.contains(r#""kind":"bootstrap""#) && first.contains(r#""complete":false"#));
 
     drop(pending);
     assert_eq!(
@@ -1710,10 +1714,42 @@ async fn an_unpolled_projection_does_not_hold_the_node() {
             .status(),
         200
     );
-    hub.run(tokio::sync::watch::channel(true).1).await;
-    assert_eq!(router.oneshot(request(true)).await.unwrap().status(), 503);
+    // Stall the second page inside admission, then stop polling the socket
+    // before a worker becomes available. The response body stays alive.
+    let admission = node.admission();
+    let mut held = Vec::new();
+    for _ in 0..admission.metrics().query_workers {
+        held.push(admission.acquire(Class::Query, b"db", 0).await.unwrap());
+    }
+    let refreshing = || {
+        admission
+            .metrics()
+            .classes
+            .iter()
+            .any(|(class, stats)| *class == Class::Refresh && stats.queued + stats.active > 0)
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            _ = body.frame() => panic!("second page bypassed admission"),
+            () = async {
+                while !refreshing() {
+                    tokio::task::yield_now().await;
+                }
+            } => {}
+        }
+        drop(held);
+        while refreshing() {
+            tokio::task::yield_now().await;
+        }
+        hub.run(tokio::sync::watch::channel(true).1).await;
+        assert_eq!(router.oneshot(request(true)).await.unwrap().status(), 503);
+        while Arc::strong_count(&node) > 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("stalled projection retained a worker or the node");
 
-    // Leave the SSE body open without polling it again, like an exhausted HTTP/2 window.
     let node = Arc::try_unwrap(node)
         .ok()
         .expect("a stalled projection still holds the node");

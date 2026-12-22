@@ -711,6 +711,17 @@ async fn bodies_lease_their_bytes_before_they_are_read() {
     // Both modes must reserve decoded inputs. The small wire body fits,
     // but its credential array alone decodes to more than the 4 KiB budget.
     let url = format!("{}/v1/projection", cluster.bases[0]);
+    let expired = http
+        .post(&url)
+        .header("x-flower-timeout-ms", "0")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(expired.status(), 503);
+    assert_eq!(
+        expired.json::<serde_json::Value>().await.unwrap()["code"],
+        "caller_deadline_exceeded"
+    );
     for live in [false, true] {
         let response = http
             .post(&url)

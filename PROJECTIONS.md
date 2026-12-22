@@ -115,7 +115,7 @@ an SSE event ID for recovery.
 | --- | --- |
 | `{"version":1,"kind":"reset","reason":"expired"}` | Coverage unavailable, incomplete or ahead of this history. Erase the slice and bootstrap. |
 | Reset with `invalid` or `scope` | Corrupt/rotated token, wrong history, ownership, declaration, parameters or visibility. Purge and rediscover before bootstrapping. |
-| Reset with `retry` | Concurrent writes fragmented the staged cursor beyond its bound. Discard staging and retry from the complete cut with a larger page or backoff. |
+| Reset with `retry` | Concurrent writes fragmented the cursor or a key update overlapped authorization. Discard staging and retry from the complete cut after backoff. |
 | HTTP 400 / unsupported version | Correct the request or upgrade the client. Never interpret an unknown format as success. |
 | HTTP 403 or SSE status 403 | Purge local rows, staging and cursor, including during bootstrap. Do not retry under a different account. |
 | HTTP 404 or 422 | Stop using the slice and check the deployment, schema and row limits. |
@@ -177,9 +177,11 @@ database data and follow the same backup and disk protections as source records.
   a separate 128 permits held until the response bytes are released.
   Initial calls account for decoded inputs under query admission. Subsequent
   pages on a stream use the refresh budget shared with watches.
-  HTTP demand drives evaluation. A blocked receiver holds no queued batches
-  or read transaction. Cancellation releases its permit. An idle connected
-  stream checks access and advances progress every 15 seconds when writable.
+  HTTP demand drives evaluation. If a socket stalls during a read, at most
+  one requested page can finish and wait for delivery. It holds no read
+  transaction or worker while waiting. Cancellation releases the permit.
+  An idle stream checks access and advances progress every 15 seconds
+  when writable.
   Even a connected stream can expire after more than 256 other database writes
   between checks. Resume or bootstrap using the same reset rules.
 * The encrypted, authenticated cursor binds the group, database, history

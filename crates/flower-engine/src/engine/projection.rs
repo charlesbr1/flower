@@ -9,9 +9,9 @@ use crate::host::{OpResult, qualify_collection, qualify_index};
 use crate::json::{parse_value, render};
 use crate::patch::Patch;
 use crate::storage::{
-    WriteTxn,
+    SnapshotTable, WriteTxn,
     codec::{pack_value, unpack_value, unpacked_size},
-    keys::{Reader, push_sized},
+    keys::{Reader, encode_index_key, push_sized},
     meta,
 };
 use flower_protocol::projection::{Change, Kind, Request, Reset};
@@ -88,13 +88,28 @@ pub(super) fn record(
     let mut bucket = Route::default();
     // Index maintenance stages both buckets on reassignment and a
     // present entry even if only a non-indexed field changed.
+    let moves = patch.indexes.len() > 1 && patch.indexes.iter().any(|e| !e.present);
     for entry in &patch.indexes {
         let Some(&(_, collection)) = indexes.get(&entry.index) else {
             continue;
         };
         let remaining = SLOT_BYTES.checked_sub(bytes.len() + 41 + entry.primary.len());
         let Some(old) = remaining
-            .map(|budget| write.get_record_bounded(db, collection, &entry.primary, budget))
+            .map(|budget| {
+                // A new bucket had no row. Check membership only for mixed
+                // writes, including a key moved away and back in one patch.
+                if moves && entry.present {
+                    let parts: Vec<_> = entry.components.iter().map(Vec::as_slice).collect();
+                    let key = encode_index_key(db, entry.index, &parts, &entry.primary)?;
+                    if write
+                        .get_db_raw(SnapshotTable::IndexEntries, &key)?
+                        .is_none()
+                    {
+                        return Ok(Some(None));
+                    }
+                }
+                write.get_record_bounded(db, collection, &entry.primary, budget)
+            })
             .transpose()?
             .flatten()
         else {

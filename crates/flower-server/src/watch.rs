@@ -1312,15 +1312,10 @@ impl Hub {
                 notice = notices.recv() => {
                     match notice {
                         Ok(notice) if notice.keys => self.keys_changed(&notice.db).await,
-                        Ok(notice) => {
-                            if let Some(listeners) = self.projections.get() {
-                                listeners.wake(&self.node, &notice.db, notice.revision);
-                            }
-                            self.commit(&notice.db, notice.revision, notice.batch).await
-                        }
+                        Ok(notice) => self.commit(&notice.db, notice.revision, notice.batch).await,
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                             if let Some(listeners) = self.projections.get() {
-                                listeners.wake(&self.node, &[], 0);
+                                listeners.wake(&self.node, None);
                             }
                             self.refresh_where(|_, _| Some(Mode::Evaluate)).await
                         }
@@ -1371,6 +1366,9 @@ impl Hub {
         let woken = std::time::Instant::now();
         let reader = self.node.reader();
         let code = reader.code_version(db);
+        if let Some(listeners) = self.projections.get() {
+            listeners.wake(&self.node, Some((db, revision, &code)));
+        }
         let woken_keys: HashMap<QueryKey, Mode> = {
             let mut entries = self.entries.lock().await;
             {

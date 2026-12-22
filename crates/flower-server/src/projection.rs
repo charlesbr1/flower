@@ -19,6 +19,7 @@ use flower_engine::engine::{
     CallOptions,
     projection::{Cursor, Route},
 };
+use flower_engine::query_cache::CodeVersion;
 use flower_protocol::projection::{Page, Reply, Request, Reset, VERSION};
 use flower_sdk::Value;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
@@ -96,73 +97,104 @@ impl AsRef<[u8]> for PageBytes {
     }
 }
 
+type Buckets = HashMap<Route, watch::Sender<()>>;
+type Databases = HashMap<Vec<u8>, (CodeVersion, Buckets)>;
+
 pub(crate) struct Listeners {
-    buckets: Mutex<Option<HashMap<Route, watch::Sender<()>>>>,
+    databases: Mutex<Option<Databases>>,
 }
 
 impl Default for Listeners {
     fn default() -> Self {
         Self {
-            buckets: Mutex::new(Some(HashMap::new())),
+            databases: Mutex::new(Some(HashMap::new())),
         }
     }
 }
 
 impl Listeners {
-    pub(crate) fn wake(&self, node: &Node, db: &[u8], revision: u64) {
-        let buckets = self.buckets.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(buckets) = buckets.as_ref() else {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Databases>> {
+        self.databases
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn wake(&self, node: &Node, commit: Option<(&[u8], u64, &CodeVersion)>) {
+        let mut databases = self.lock();
+        let Some(databases) = databases.as_mut() else {
             return;
         };
-        if buckets.is_empty() {
+        let Some((db, revision, code)) = commit else {
+            // The notice channel overflowed. Any database could have changed.
+            for (_, buckets) in databases.values() {
+                wake_all(buckets);
+            }
+            return;
+        };
+        let Some((seen, buckets)) = databases.get_mut(db) else {
+            return;
+        };
+        // Deployments can reuse the previous data revision.
+        if seen == code
+            && node.reader().projection_routes(db, revision, |route| {
+                if let Some(tx) = buckets.get(&route) {
+                    tx.send_replace(());
+                }
+            })
+        {
             return;
         }
-        if !node.reader().projection_routes(db, revision, |route| {
-            if let Some(tx) = buckets.get(&route) {
-                tx.send_replace(());
-            }
-        }) {
-            for tx in buckets.values() {
-                tx.send_replace(());
-            }
-        }
+        seen.clone_from(code);
+        wake_all(buckets);
     }
 
     pub(crate) fn close(&self) {
-        self.buckets
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
+        self.lock().take();
     }
 
-    fn subscribe(&self, route: Route) -> Result<watch::Receiver<()>, ApiError> {
-        Ok(self
-            .buckets
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+    fn subscribe(
+        &self,
+        db: &[u8],
+        code: &CodeVersion,
+        route: Route,
+    ) -> Result<watch::Receiver<()>, ApiError> {
+        let mut databases = self.lock();
+        let (_, buckets) = databases
             .as_mut()
             .ok_or_else(|| ApiError::Unavailable("group stopped".into()))?
+            .entry(db.to_vec())
+            .or_insert_with(|| (code.clone(), Buckets::new()));
+        Ok(buckets
             .entry(route)
             .or_insert_with(|| watch::channel(()).0)
             .subscribe())
     }
 }
 
-struct Subscription {
+fn wake_all(buckets: &Buckets) {
+    for tx in buckets.values() {
+        tx.send_replace(());
+    }
+}
+
+struct Feed {
+    call: Arc<Call>,
     listeners: Arc<Listeners>,
     route: Route,
     wake: Option<watch::Receiver<()>>,
     _permit: OwnedSemaphorePermit,
+    cursor: String,
+    wait: bool,
 }
 
-impl Drop for Subscription {
+impl Drop for Feed {
     fn drop(&mut self) {
-        let mut buckets = self
-            .listeners
-            .buckets
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let Some(buckets) = buckets.as_mut() else {
+        let mut databases = self.listeners.lock();
+        let Some(databases) = databases.as_mut() else {
+            return;
+        };
+        let db = self.call.request.call.db.as_bytes();
+        let Some((_, buckets)) = databases.get_mut(db) else {
             return;
         };
         self.wake.take();
@@ -171,6 +203,9 @@ impl Drop for Subscription {
             .is_some_and(|tx| tx.receiver_count() == 0)
         {
             buckets.remove(&self.route);
+            if buckets.is_empty() {
+                databases.remove(db);
+            }
         }
     }
 }
@@ -189,7 +224,7 @@ impl Call {
         self: &Arc<Self>,
         base: Option<String>,
         class: Class,
-    ) -> Result<(Reply, Option<Route>), ApiError> {
+    ) -> Result<(Reply, Option<(Route, CodeVersion)>), ApiError> {
         let node = self
             .node
             .upgrade()
@@ -242,6 +277,8 @@ impl Call {
             let result = view
                 .projection(&group, &call.request, &call.args, &call.options, cursor)
                 .map_err(NodeError::failure)?;
+            let code = (class == Class::Query && call.request.live)
+                .then(|| view.code_version(call.request.call.db.as_bytes()));
             drop(view);
             let batch = match result {
                 Ok(batch) => batch,
@@ -261,23 +298,16 @@ impl Call {
                 changes: batch.changes,
                 examined: batch.examined,
             };
-            Ok((Reply::Page(page), Some(batch.route)))
+            Ok((Reply::Page(page), code.map(|code| (batch.route, code))))
         })
         .await
         .map_err(ApiError::node)
     }
 }
 
-struct Feed {
-    call: Arc<Call>,
-    subscription: Subscription,
-    cursor: String,
-    wait: bool,
-}
-
 impl Feed {
     async fn next(mut self) -> Option<(Event, Option<Self>)> {
-        let wake = self.subscription.wake.as_mut()?;
+        let wake = self.wake.as_mut()?;
         if self.wait
             && matches!(
                 tokio::time::timeout(REFRESH, wake.changed()).await,
@@ -297,7 +327,7 @@ impl Feed {
 
     async fn refresh(mut self) -> Option<(Event, Option<Self>)> {
         // Observe shutdown without consuming wakes needed by the next page.
-        let mut closed = self.subscription.wake.as_ref()?.clone();
+        let mut closed = self.wake.as_ref()?.clone();
         let base = std::mem::take(&mut self.cursor);
         let reply = match tokio::select! {
             _ = closed.wait_for(|_| false) => return None,
@@ -377,27 +407,30 @@ pub(crate) async fn post(
         .event("projection")
         .json_data(&first)
         .map_err(|e| ApiError::Fatal(e.to_string()))?;
-    let feed = if let (Reply::Page(page), Some(route)) = (first, route) {
+    let feed = if let (Reply::Page(page), Some((route, code))) = (first, route) {
         let listeners = state.hub.projections.get_or_init(Arc::default).clone();
-        let subscription = Subscription {
-            wake: Some(listeners.subscribe(route)?),
+        let db = call.request.call.db.clone();
+        let mut feed = Feed {
+            wake: Some(listeners.subscribe(db.as_bytes(), &code, route)?),
+            call,
             listeners,
             route,
             _permit: permit,
-        };
-        // Register before checking for a write racing the first read.
-        let db = call.request.call.db.clone();
-        let at = state
-            .node
-            .with_reader(move |r| r.revision(db.as_bytes()).map_err(NodeError::failure))
-            .await
-            .map_err(ApiError::node)?;
-        Some(Feed {
-            call,
-            subscription,
             cursor: page.cursor,
-            wait: page.complete && at == page.revision.0,
-        })
+            wait: false,
+        };
+        // Register before checking for writes or deployments racing the first read.
+        feed.wait = page.complete
+            && state
+                .node
+                .with_reader(move |r| {
+                    let db = db.as_bytes();
+                    Ok(r.code_version(db) == code
+                        && r.revision(db).map_err(NodeError::failure)? == page.revision.0)
+                })
+                .await
+                .map_err(ApiError::node)?;
+        Some(feed)
     } else {
         None
     };

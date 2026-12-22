@@ -138,6 +138,8 @@ duplicates and scratch preparation never advance coverage. The index journal
 names both sides of a reassignment and includes an entry for a field-only
 edit. Each affected declared index bucket contributes a SHA-256 routing
 digest, final membership flag, primary key and pre-write canonical row.
+On reassignment, the destination bucket records an absent prior row.
+Only the source bucket needs the old value.
 Declarations sharing an index share the entry. Preimages are sensitive
 database data and follow the same backup and disk protections as source records.
 
@@ -194,8 +196,9 @@ database data and follow the same backup and disk protections as source records.
   coverage through replicated database metadata. Restore changes history.
   Ownership changes and code activation conservatively invalidate cursors.
   Missing evidence always requires reset. Live routing uses the in-memory
-  change journal only to wake affected buckets. A notification gap triggers
-  a conservative refresh. The durable slots decide what is safe to send.
+  change journal only to wake affected buckets. A code change or missing
+  journal entry wakes that database's subscribers. Losing commit notices
+  refreshes the group. The durable slots decide what is safe to send.
 
 ## Design decision
 

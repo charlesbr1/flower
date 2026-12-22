@@ -90,22 +90,6 @@ pub enum Rule {
     Stored(String, Operand),
 }
 
-impl Rule {
-    /// Historical membership must be reproducible without a historical
-    /// clock or a snapshot of another collection.
-    pub(crate) fn row_local(&self) -> bool {
-        let local = |op: &Operand| !matches!(op, Operand::Ref(Root::Now, _) | Operand::List(_));
-        match self {
-            Self::Const(_) => true,
-            Self::Any(rules) | Self::All(rules) => rules.iter().all(Self::row_local),
-            Self::Not(rule) => rule.row_local(),
-            Self::Compare(_, left, right) => local(left) && local(right),
-            Self::Exists(op) => local(op),
-            Self::Readable(..) | Self::Stored(..) => false,
-        }
-    }
-}
-
 /// A comparison.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Op {
@@ -398,6 +382,31 @@ impl Rule {
         }
     }
 
+    /// Collect exactly the principal inputs required to reconstruct
+    /// historical visibility. No historical clock or cross-row lookup.
+    pub(crate) fn projection_inputs(&self, paths: &mut BTreeSet<Vec<String>>) -> bool {
+        let mut valid = true;
+        self.each(&mut |rule| {
+            let mut check = |operand: &Operand| match operand {
+                Operand::Ref(Root::Now, _) | Operand::List(_) => valid = false,
+                Operand::Ref(Root::Principal, path) => {
+                    paths.insert(path.clone());
+                }
+                _ => {}
+            };
+            match rule {
+                Rule::Readable(..) | Rule::Stored(..) => valid = false,
+                Rule::Exists(op) => check(op),
+                Rule::Compare(_, left, right) => {
+                    check(left);
+                    check(right);
+                }
+                _ => {}
+            }
+        });
+        valid
+    }
+
     /// The collections its `readable`s name.
     fn readable_targets(&self) -> Vec<&str> {
         let mut targets = Vec::new();
@@ -501,7 +510,7 @@ pub(crate) fn caller_view(principal: Option<&Principal>) -> Value {
     Value::Object(map)
 }
 
-fn lookup<'a>(value: &'a Value, path: &[String]) -> Option<&'a Value> {
+pub(crate) fn lookup<'a>(value: &'a Value, path: &[String]) -> Option<&'a Value> {
     path.iter().try_fold(value, |value, segment| match value {
         Value::Object(fields) => fields.get(segment),
         Value::Array(items) => segment

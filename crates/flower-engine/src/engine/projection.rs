@@ -88,18 +88,20 @@ pub(super) fn record(
         let Some(&(_, collection)) = indexes.get(&entry.index) else {
             continue;
         };
-        let old = write
-            .get_record(db, collection, &entry.primary)?
-            .unwrap_or_default();
-        if bytes.len() + 40 + entry.primary.len() + old.len() > SLOT_BYTES {
+        let remaining = SLOT_BYTES.checked_sub(bytes.len() + 40 + entry.primary.len());
+        let Some(old) = remaining
+            .map(|budget| write.get_record_bounded(db, collection, &entry.primary, budget))
+            .transpose()?
+            .flatten()
+        else {
             // Missing proof, never a partial revision. A large mutation
             // still succeeds and a later bootstrap can start at its cut.
             write.delete_meta(db, &slot(revision))?;
             return Ok(());
-        }
+        };
         bytes.extend(route(db, entry.index, &entry.components));
         push_sized(&mut bytes, &entry.primary)?;
-        push_sized(&mut bytes, &old)?;
+        push_sized(&mut bytes, old.as_deref().unwrap_or_default())?;
     }
     write.set_meta(db, &slot(revision), &bytes)
 }
@@ -300,7 +302,14 @@ impl ReadView {
             hash.update(part.as_bytes());
         }
         hash.update(self.read.meta(db, meta::PLACEMENT)?.unwrap_or_default());
-        hash.update(render(&caller)?);
+        // The access hook runs again. Token metadata such as exp or iat
+        // does not change visibility unless a read rule references it.
+        for path in &plan.visibility {
+            let value = crate::access::lookup(&caller, path).unwrap_or(&Value::Null);
+            let bytes = render(value)?;
+            hash.update((bytes.len() as u64).to_be_bytes());
+            hash.update(bytes);
+        }
         let scope = hash.finalize().into();
         let mut cursor = cursor.unwrap_or(Cursor {
             scope,

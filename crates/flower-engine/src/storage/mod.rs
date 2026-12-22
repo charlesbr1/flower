@@ -1733,12 +1733,27 @@ impl WriteTxn {
     /// Read one record inside the write transaction: decompressed
     /// canonical JSON bytes.
     pub fn get_record(&self, db: &[u8], collection: u32, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.get_record_bounded(db, collection, key, usize::MAX)?
+            .ok_or(Error::Budget)
+    }
+
+    /// Check the LZ4 expansion before allocating a journal before-image.
+    pub(crate) fn get_record_bounded(
+        &self,
+        db: &[u8],
+        collection: u32,
+        key: &[u8],
+        bytes: usize,
+    ) -> Result<Option<Option<Vec<u8>>>> {
         let table = self.table(RECORDS)?;
         let full = encode_record_key(db, collection, key)?;
-        match table_get(&table, &full)? {
-            None => Ok(None),
-            Some(packed) => Ok(Some(unpack_value(&packed)?)),
+        let Some(packed) = ReadableTable::get(&table, full.as_slice()).map_err(storage)? else {
+            return Ok(Some(None));
+        };
+        if codec::unpacked_size(packed.value())? > bytes {
+            return Ok(None);
         }
+        Ok(Some(Some(unpack_value(packed.value())?)))
     }
 
     /// Scan one collection inside the write transaction, seeing its own

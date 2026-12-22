@@ -1574,6 +1574,7 @@ dependencies = [
  "opentelemetry",
  "opentelemetry-otlp",
  "opentelemetry_sdk",
+ "postcard",
  "reqwest 0.12.28",
  "serde",
  "serde_json",

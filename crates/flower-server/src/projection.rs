@@ -48,11 +48,11 @@ impl Service {
         let (VERSION, payload) = aead::open(&self.key, &bytes).ok()? else {
             return None;
         };
-        serde_json::from_slice(&payload).ok()
+        postcard::from_bytes(&payload).ok()
     }
 
     fn seal(&self, cursor: &Cursor) -> Result<String, NodeError> {
-        let bytes = serde_json::to_vec(cursor).expect("serializable projection cursor");
+        let bytes = postcard::to_allocvec(cursor).expect("serializable projection cursor");
         let sealed = aead::seal(&self.key, VERSION, &aead::random_nonce(), &bytes)
             .map_err(|e| NodeError::Fatal(e.to_string()))?;
         Ok(BASE64.encode(sealed))
@@ -101,7 +101,7 @@ impl Listeners {
 struct Subscription {
     listeners: Arc<Listeners>,
     route: Route,
-    wake: watch::Receiver<()>,
+    wake: Option<watch::Receiver<()>>,
     _permit: tokio::sync::OwnedSemaphorePermit,
 }
 
@@ -112,9 +112,10 @@ impl Drop for Subscription {
             .buckets
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        self.wake.take();
         if buckets
             .get(&self.route)
-            .is_some_and(|tx| tx.receiver_count() == 1)
+            .is_some_and(|tx| tx.receiver_count() == 0)
         {
             buckets.remove(&self.route);
         }
@@ -202,17 +203,13 @@ impl Feed {
     async fn next(mut self) -> Option<(Event, Option<Self>)> {
         if self.wait
             && matches!(
-                tokio::time::timeout(REFRESH, self.subscription.wake.changed()).await,
+                tokio::time::timeout(REFRESH, self.subscription.wake.as_mut()?.changed()).await,
                 Ok(Err(_))
             )
         {
             return None;
         }
-        let reply = match self
-            .call
-            .page(std::mem::take(&mut self.cursor).into())
-            .await
-        {
+        let reply = match self.call.page(Some(std::mem::take(&mut self.cursor))).await {
             Ok((reply, _)) => reply,
             Err(error) => {
                 let event = Event::default()
@@ -263,12 +260,12 @@ pub(crate) async fn post(
         return Ok(Json(Reply::from(Reset::Invalid)).into_response());
     }
     let mut options = state.trust(&headers).call_options(
-        request.call.principal.as_ref(),
+        request.call.principal.take().as_ref(),
         None,
-        request.call.credentials.as_ref(),
+        request.call.credentials.take().as_ref(),
     )?;
-    let args =
-        flower_protocol::json::from_json(&request.call.args).map_err(ApiError::BadRequest)?;
+    let args = flower_protocol::json::from_json(&request.call.args.take())
+        .map_err(ApiError::BadRequest)?;
     let live = request.live;
     if live {
         options.deadline = None;
@@ -300,7 +297,7 @@ pub(crate) async fn post(
     let feed = if let (Reply::Page(page), Some(route)) = (first, route) {
         let listeners = state.hub.projections.clone();
         let subscription = Subscription {
-            wake: listeners.subscribe(route),
+            wake: Some(listeners.subscribe(route)),
             listeners,
             route,
             _permit: permit,

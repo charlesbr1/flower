@@ -256,6 +256,7 @@ pub struct ProjectionDef {
     pub collection: String,
     pub index: IndexDescriptor,
     pub fields: BTreeSet<String>,
+    pub(crate) visibility: BTreeSet<Vec<String>>,
 }
 
 fn load_projection(module: &mut ModuleDef, item: &Value) -> Result<()> {
@@ -305,10 +306,11 @@ fn load_projection(module: &mut ModuleDef, item: &Value) -> Result<()> {
     {
         return Err(invalid());
     }
+    let mut visibility = BTreeSet::from([vec!["subject".into()], vec!["tenant".into()]]);
     if let Some(policy) = &source.access
         && std::iter::once(&policy.read)
             .chain(policy.fields.iter().filter_map(|f| f.read.as_ref()))
-            .any(|r| !r.row_local())
+            .any(|r| !r.projection_inputs(&mut visibility))
     {
         return Err(manifest_error(
             "projection read rules must depend only on key, row and principal",
@@ -331,6 +333,7 @@ fn load_projection(module: &mut ModuleDef, item: &Value) -> Result<()> {
             collection: collection.to_owned(),
             index: index.clone(),
             fields,
+            visibility,
         },
     );
     Ok(())

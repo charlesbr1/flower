@@ -253,6 +253,7 @@ export function startWatch<T, E>(
   function retire() {
     const unavailable = identity.reason === credentialsUnavailable;
     if (
+      connect !== undefined &&
       (unavailable || identity.reason === credentialsChanged) &&
       !signal.aborted &&
       !external?.aborted
@@ -319,6 +320,8 @@ export function startWatch<T, E>(
       const retry = !revoked && (error.retryable || gatewayFailure);
       const hint = error.retryAfterMs ?? 0n;
       if (revoked) latest = undefined;
+      // A terminal callback may rotate credentials synchronously.
+      if (!retry) connect = undefined;
       notify((listener) => listener.onError?.(error, retry));
       if (!retry || signal.aborted) return;
       let remaining = hint > BigInt(delay) ? hint : BigInt(delay);

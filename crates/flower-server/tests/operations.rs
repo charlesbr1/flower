@@ -176,7 +176,9 @@ impl Cluster {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let base = format!("http://{}", listener.local_addr().unwrap());
             let mut state = AppState::new(node.clone()).with_admin_token("secret".to_string());
-            state.projections = Some(Arc::new(flower_server::projection::Service::new([7; 32])));
+            state.projections = Some(Arc::new(flower_server::projection::Service::new(
+                [7; 32], 2,
+            )));
             tokio::spawn(serve(listener, state));
             nodes.push(node);
             bases.push(base);

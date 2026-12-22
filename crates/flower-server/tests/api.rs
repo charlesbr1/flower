@@ -1657,7 +1657,9 @@ async fn an_unpolled_projection_does_not_hold_the_node() {
         .await
         .unwrap();
     let mut state = AppState::new(node.clone());
-    state.projections = Some(Arc::new(flower_server::projection::Service::new([7; 32])));
+    state.projections = Some(Arc::new(flower_server::projection::Service::new(
+        [7; 32], 2,
+    )));
     let hub = state.hub.clone();
     let router = flower_server::api::router(state);
     let request = |live: bool| {

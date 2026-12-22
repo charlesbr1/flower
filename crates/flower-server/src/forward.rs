@@ -132,7 +132,9 @@ pub(crate) async fn layer(State(state): State<AppState>, request: Request, next:
     };
     // A forwarding marker prevents another hop. It never exempts a
     // request from the receiving member's admission budget.
-    if parts.headers.contains_key(FORWARDED_BY) {
+    // Projection reads already use a local barrier. Return a retryable
+    // 503 during elections instead of relaying a second, unbudgeted body.
+    if parts.headers.contains_key(FORWARDED_BY) || parts.uri.path() == crate::projection::PATH {
         let response = next
             .run(Request::from_parts(parts, Body::from(bytes)))
             .await;
@@ -175,7 +177,7 @@ pub(crate) async fn layer(State(state): State<AppState>, request: Request, next:
             let started = std::time::Instant::now();
             match state.node.forward(request).await {
                 Ok(forwarded) => {
-                    let mut response = relay(forwarded);
+                    let mut response = relay(forwarded, None);
                     response.extensions_mut().insert(Forwarded {
                         elapsed: started.elapsed(),
                     });
@@ -264,9 +266,16 @@ fn name_leader(node: &Node, mut response: Response) -> Response {
 }
 
 /// The leader's answer, as the client gets it.
-pub(crate) fn relay(forwarded: ForwardedResponse) -> Response {
+pub(crate) fn relay(
+    forwarded: ForwardedResponse,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+) -> Response {
     let status = StatusCode::from_u16(forwarded.status).unwrap_or(StatusCode::BAD_GATEWAY);
-    let mut response = (status, forwarded.body).into_response();
+    let body = match permit {
+        Some(permit) => crate::projection::pull_body(forwarded.body.into_bytes(), permit),
+        None => forwarded.body.into(),
+    };
+    let mut response = (status, body).into_response();
     for (name, value) in forwarded.headers {
         if let (Ok(name), Ok(value)) = (
             HeaderName::try_from(name.as_str()),

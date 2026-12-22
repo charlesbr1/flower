@@ -39,12 +39,23 @@ pub struct Service {
 }
 
 impl Service {
-    pub fn new(key: [u8; 32]) -> Self {
+    pub fn new(key: [u8; 32], max_streams: u16) -> Self {
         Self {
             key: Zeroizing::new(key),
-            streams: Arc::new(Semaphore::new(128)),
+            streams: Arc::new(Semaphore::new(max_streams.into())),
             pulls: Arc::new(Semaphore::new(128)),
         }
+    }
+
+    pub(crate) fn reserve(&self, live: bool) -> Result<OwnedSemaphorePermit, ApiError> {
+        let slots = if live { &self.streams } else { &self.pulls };
+        slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| ApiError::Overloaded {
+                message: "projection response limit".into(),
+                retry_after_ms: 1000,
+            })
     }
 
     fn open(&self, cursor: &str) -> Option<Cursor> {
@@ -70,6 +81,13 @@ impl Service {
 struct PageBytes {
     bytes: Vec<u8>,
     _permit: OwnedSemaphorePermit,
+}
+
+pub(crate) fn pull_body(bytes: Vec<u8>, permit: OwnedSemaphorePermit) -> Bytes {
+    Bytes::from_owner(PageBytes {
+        bytes,
+        _permit: permit,
+    })
 }
 
 impl AsRef<[u8]> for PageBytes {
@@ -260,16 +278,16 @@ struct Feed {
 impl Feed {
     async fn next(mut self) -> Option<(Event, Option<Self>)> {
         let wake = self.subscription.wake.as_mut()?;
-        if self.wait {
-            if matches!(
+        if self.wait
+            && matches!(
                 tokio::time::timeout(REFRESH, wake.changed()).await,
                 Ok(Err(_))
-            ) {
-                return None;
-            }
-        } else {
-            wake.has_changed().ok()?;
+            )
+        {
+            return None;
         }
+        // An unseen wake can race the hub closing, even during bootstrap.
+        wake.has_changed().ok()?;
         let reply = match self
             .call
             .page(Some(std::mem::take(&mut self.cursor)), Class::Refresh)
@@ -333,25 +351,11 @@ pub(crate) async fn post(
         args,
         options,
     });
-    let slots = if live {
-        &call.service.streams
-    } else {
-        &call.service.pulls
-    };
-    let permit = slots
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| ApiError::Overloaded {
-            message: "projection response limit".into(),
-            retry_after_ms: 1000,
-        })?;
+    let permit = call.service.reserve(live)?;
     let (first, route) = call.page(base, Class::Query).await?;
     if !live {
         let bytes = serde_json::to_vec(&first).map_err(|e| ApiError::Fatal(e.to_string()))?;
-        let body = Bytes::from_owner(PageBytes {
-            bytes,
-            _permit: permit,
-        });
+        let body = pull_body(bytes, permit);
         return Ok(([(header::CONTENT_TYPE, "application/json")], body).into_response());
     }
     // Only the first evaluation runs under the subscribing request's deadline.

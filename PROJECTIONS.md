@@ -166,12 +166,15 @@ database data and follow the same backup and disk protections as source records.
   The final page covers **all** ranges at one read revision. Later writes
   follow from that cursor. Sustained churn can outrun repair or retention.
 * Canonical keys are limited to 1 KiB and source rows to 64 KiB. A page
-  budgets 512 KiB for current rows and keys, plus framing, cursors and
-  lookahead. Rows outside the supported size fail the read. A cursor is
-  capped at 8 KiB. Reads run under query admission. Live streams are
-  limited to 128 across all groups served by one CLI process (per shared
-  service when embedded), with one coalescing signal per bucket. Pulls
-  use a separate 128 permits held until the response bytes are released.
+  budgets 512 KiB for current rows and keys and 512 KiB for retained
+  preimages, plus a working slot, framing, cursors and lookahead. Rows
+  outside the supported size fail the read. A cursor is capped at 8 KiB.
+  Reads run under query admission. Live streams share one coalescing signal
+  per bucket and default to 128 per process across groups. Set
+  `--projection-max-streams` or `FLOWER_PROJECTION_MAX_STREAMS` (1–65535)
+  after sizing for active pages and transport buffers as well as idle streams.
+  Embedded servers pass the cap to `projection::Service::new`. Pulls use
+  a separate 128 permits held until the response bytes are released.
   Initial calls account for decoded inputs under query admission. Subsequent
   pages on a stream use the refresh budget shared with watches.
   HTTP demand drives evaluation. A blocked receiver holds no queued batches

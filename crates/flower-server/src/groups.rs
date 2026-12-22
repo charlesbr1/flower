@@ -505,6 +505,22 @@ async fn serve(api: &HostApi, route: &Route, request: Request, forwarded: bool) 
 
 /// Forward a request to a group this process does not host.
 async fn forward(api: &HostApi, route: &Route, request: Request) -> Response {
+    // The owner protects its copy. Keep the relay bounded independently
+    // while this member waits on its own client.
+    let permit = if request.uri().path() == crate::projection::PATH {
+        let Some(service) = api
+            .served(ROOT)
+            .and_then(|root| root.state.projections.clone())
+        else {
+            return ApiError::Unavailable("projections disabled".into()).into_response();
+        };
+        match service.reserve(false) {
+            Ok(permit) => Some(permit),
+            Err(error) => return error.into_response(),
+        }
+    } else {
+        None
+    };
     let (parts, body) = request.into_parts();
     let bytes = match axum::body::to_bytes(body, usize::MAX).await {
         Ok(bytes) => bytes,
@@ -549,7 +565,7 @@ async fn forward(api: &HostApi, route: &Route, request: Request) -> Response {
                 .then(|| serde_json::from_str::<serde_json::Value>(&response.body).ok())
                 .flatten()
                 .and_then(|body| body.get("code")?.as_str().map(str::to_string));
-            let mut relayed = crate::forward::relay(response);
+            let mut relayed = crate::forward::relay(response, permit);
             if let Some(code) = code {
                 relayed
                     .extensions_mut()

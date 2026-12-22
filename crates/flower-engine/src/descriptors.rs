@@ -263,6 +263,10 @@ fn load_projection(module: &mut ModuleDef, item: &Value) -> Result<()> {
     let def = as_object(item, "projection must be an object")?;
     let text = |name| as_str(get(def, name)?, "projection name must be text");
     let name = text("name")?;
+    // The SDK handles these names outside ordinary method dispatch and access checks.
+    if name == flower_sdk::auth::AUTHORIZE || name.starts_with(flower_sdk::auth::SESSION_METHODS) {
+        return Err(manifest_error("reserved projection method name"));
+    }
     let version = as_u32(get(def, "version")?, "invalid projection version")?;
     let collection = text("collection")?;
     let index = text("index")?;

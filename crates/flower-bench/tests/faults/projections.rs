@@ -182,8 +182,8 @@ fn routes() -> &'static (Vec<u8>, Value) {
 
 const NOTE_READ: &str = "/collections/1/access/fields/note/read";
 
-#[test]
-fn deployment_rejects_unprovable_slices() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deployment_rejects_unprovable_slices() {
     use flower_engine::{descriptors::load_module, json::parse_value};
     let manifest = &routes().1;
     assert_eq!(manifest["collections"][1]["name"], "parcels");
@@ -242,6 +242,24 @@ fn deployment_rejects_unprovable_slices() {
     let args = route["args"]["fields"].as_array_mut().unwrap();
     args.push(args[0].clone());
     reject(&bad);
+
+    // Rename the query, alias and projection together. The SDK would check
+    // session permissions instead of the route's declared access.
+    let _turn = TURN.lock().await;
+    let cluster = launch("projection-names", None, true).await;
+    let node = routed(&cluster, agreed_leader(&cluster, &ALL, None).await);
+    for name in ["$flower.session.route", "$flower.authorize"] {
+        let renamed = manifest
+            .to_string()
+            .replace("\"route\"", &format!("\"{name}\""));
+        let bad = serde_json::from_str(&renamed).unwrap();
+        let err = node
+            .deploy(DB, MODULE, None, &routes().0, &bad, &admin_options())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("reserved projection"), "{err}");
+    }
+    cluster.shutdown().await;
 }
 
 async fn start_routes(manifest: &Value) -> (Cluster, usize, Member) {

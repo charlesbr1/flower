@@ -3681,6 +3681,16 @@ async fn run_serve(args: ServeArgs) -> Result<(), String> {
 
 /// Serve a node until shutdown (see [`run_serve`]).
 async fn serve_node(mut args: ServeArgs) -> Result<(), String> {
+    let projection_key = std::env::var_os("FLOWER_PROJECTION_KEY")
+        .map(|value| {
+            let key: [u8; 32] = value
+                .to_str()
+                .and_then(flower_engine::hex::decode)
+                .and_then(|bytes| bytes.try_into().ok())
+                .ok_or("FLOWER_PROJECTION_KEY must contain 64 lowercase hex digits")?;
+            Ok::<_, String>(zeroize::Zeroizing::new(key))
+        })
+        .transpose()?;
     let compaction = args.compaction()?;
     let snapshot_policy = args.snapshot_policy()?;
     let durability = Durability::parse(Some(&args.fsync))?;
@@ -4036,6 +4046,9 @@ async fn serve_node(mut args: ServeArgs) -> Result<(), String> {
                 .with_recovery_capture(multi_group_recovery)
                 .with_admin_ui(admin_ui)
                 .with_host(host.clone());
+            state.projections = projection_key
+                .as_ref()
+                .map(|key| Arc::new(flower_server::projection::Service::new(**key)));
             if let Some(token) = &admin_token {
                 state = state.with_admin_token(token.clone());
             }

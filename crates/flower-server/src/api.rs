@@ -123,6 +123,7 @@ pub struct AppState {
     pub node: Arc<Node>,
     /// Watch hub sharing query evaluation across subscribers.
     pub hub: Arc<crate::watch::Hub>,
+    pub projections: Option<Arc<crate::projection::Service>>,
     /// Backup driver for admin-triggered backups, if configured.
     pub backup: Option<Arc<BackupDriver>>,
     /// Whether this replica participates in distributed recovery capture.
@@ -156,6 +157,7 @@ impl AppState {
     pub fn new(node: Arc<Node>) -> Self {
         AppState {
             hub: Arc::new(crate::watch::Hub::new(node.clone())),
+            projections: None,
             node,
             backup: None,
             recovery_capture: false,
@@ -400,6 +402,10 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/mutate", post(post_mutate))
         .route("/v1/transaction", post(post_transaction))
         .route("/v1/watch", post(post_watch))
+        .route(
+            "/v1/projection",
+            post(crate::projection::post).route_layer(DefaultBodyLimit::max(32 << 10)),
+        )
         .merge(crate::retention::routes())
         .layer(forward())
         .layer(middleware::from_fn_with_state(
@@ -409,11 +415,15 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/status", get(get_status))
         .route(
             "/v1/protocol",
-            get(|| async {
+            get(|State(state): State<AppState>| async move {
                 Json(flower_protocol::Discovery {
                     version: flower_protocol::VERSION,
                     capabilities: flower_protocol::CAPABILITIES
                         .iter()
+                        .filter(|&&c| {
+                            c != flower_protocol::Capability::ProjectionV1.as_str()
+                                || state.projections.is_some()
+                        })
                         .map(|capability| (*capability).to_owned())
                         .collect(),
                 })

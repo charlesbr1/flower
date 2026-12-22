@@ -922,6 +922,7 @@ async fn sleep_until_ms(at: Option<u64>) {
 
 /// The watch hub over a node.
 pub struct Hub {
+    pub(crate) projections: Arc<crate::projection::Listeners>,
     node: Arc<Node>,
     entries: Mutex<HashMap<QueryKey, Entry>>,
     next_id: AtomicU64,
@@ -950,6 +951,7 @@ impl Hub {
     /// Open a hub; [`Hub::run`] pumps it until stopped.
     pub fn new(node: Arc<Node>) -> Self {
         Hub {
+            projections: Arc::default(),
             node,
             entries: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(0),
@@ -1311,9 +1313,11 @@ impl Hub {
                     match notice {
                         Ok(notice) if notice.keys => self.keys_changed(&notice.db).await,
                         Ok(notice) => {
+                            self.projections.wake(&self.node,&notice.db,notice.revision);
                             self.commit(&notice.db, notice.revision, notice.batch).await
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            self.projections.wake(&self.node,&[],0);
                             self.refresh_where(|_, _| Some(Mode::Evaluate)).await
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -1344,6 +1348,7 @@ impl Hub {
                 }
             }
         }
+        self.projections.close();
         let stopped = HubMessage::Error {
             status: 503,
             code: "shutdown".to_string(),

@@ -1,11 +1,14 @@
 <h1>Quickstart</h1>
 <p class="lede">Try the shared task list in two browser tabs, confirm a delivery offline, or build the task module in Rust and call it over HTTP.</p>
 
-<h2 id="compose-demo">Try the tasks demo with Docker Compose</h2>
-<p>With Docker, Compose v2 or newer and a modern browser, download <code>flower-tasks-demo.tar.gz</code> from a <a href="https://github.com/ipsomachina/flower/releases">release with the demo asset</a>. The archive includes the compiled task and delivery modules, a shared task list and an offline delivery screen built with the browser SDK. Docker selects the matching Linux image for Intel/AMD x86-64 or ARM64, including Apple Silicon.</p>
+<h2 id="compose-demo">Try the tasks demo</h2>
+<p>Download <code>flower-tasks-demo.tar.gz</code> from a <a href="https://github.com/ipsomachina/flower/releases">release with the demo asset</a>. It includes the compiled task and delivery modules, a shared task list and an offline delivery screen built with the browser SDK.</p>
 <pre><code class="language-bash">tar -xzf flower-tasks-demo.tar.gz
-cd flower-tasks-demo
-docker compose up</code></pre>
+cd flower-tasks-demo</code></pre>
+<p>On Linux or macOS, run the demo locally with <a href="https://github.com/F1bonacc1/process-compose">Process Compose</a>, Caddy 2.11 or newer, Bash, OpenSSL and the matching <a href="#install">cargo-flower</a> executable. The website and Flower API listen on loopback. The command disables the Process Compose API to leave port 8080 available for the website.</p>
+<pre><code class="language-bash">process-compose up --no-server</code></pre>
+<p>Alternatively, with Docker and Compose v2 or newer, run the following command in the extracted directory. Docker selects the matching Linux image for Intel/AMD x86-64 or ARM64, including Apple Silicon.</p>
+<pre><code class="language-bash">docker compose up</code></pre>
 <p>Open <code>http://127.0.0.1:8080</code> in two tabs. When both say <strong>Live</strong>, add a task in one tab and check it off in the other. Press Ctrl-C to stop. Tasks persist when you restart. Edit the page in <code>public/</code>; the bundle’s README explains how to rebuild <code>module/src/lib.rs</code>.</p>
 <p>To try offline delivery, follow <strong>Tournées et livraisons hors ligne</strong> and select Alice. Wait for her confirmed route and the offline-ready message. Set that tab offline in the browser developer tools, mark the parcel delivered and reload. The page shows the saved route and the pending action. Open <code>/dispatch.html</code> in a second, online window, assign the parcel to Karim, then reconnect Alice. Her screen shows Flower’s refusal. Select Karim to complete the delivery with the current assignment.</p>
 <p>In a source checkout that includes the joined-query and bounded-write examples, follow the <a href="guides/browser-client.html#sql-contracts">browser SQL exercise</a> to watch joined tasks and submit a bulk change. For operators, the <a href="guides/backups.html">backup and restore guide</a> covers recovery. If your checkout includes multi-group recovery, its exercise runs on a separate cluster.</p>

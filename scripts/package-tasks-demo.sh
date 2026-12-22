@@ -18,7 +18,7 @@ trap 'rm -rf "$stage"' EXIT
 demo="$stage/flower-tasks-demo"
 mkdir -p "$demo/module/src"
 cp -R examples/tasks-compose/public "$demo/"
-cp examples/tasks-compose/{Caddyfile,README.md,provision.sh} LICENSE "$demo/"
+cp examples/tasks-compose/{Caddyfile,README.md,provision.sh,native.sh,process-compose.yaml} LICENSE "$demo/"
 sed "s/@VERSION@/$version/g" examples/tasks-compose/compose.yaml > "$demo/compose.yaml"
 cp "$target/wasm32-unknown-unknown/release/tasks.wasm" "$demo/"
 cp "$target/wasm32-unknown-unknown/release/sdk_test_routes.wasm" "$demo/routes.wasm"

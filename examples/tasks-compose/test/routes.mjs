@@ -57,7 +57,10 @@ export async function testRoutes(url, browser, profileDir) {
     await resumed.getByLabel("Profil de démonstration").selectOption("Alice");
     await journal.getByText(/COLIS-001 · Refusé · colis réaffecté/).waitFor();
     assert.equal(await journal.getByText(/Livraison confirmée/).count(), 0);
-    for (const address of ["/admin", "/v1/admin/retention", "/v1/retry?db=private", "/demo-sessions/dispatcher"]) {
+    for (const address of [
+      "/admin", "/v1/admin/retention", "/v1/retry?db=private", "/demo-sessions/dispatcher",
+      "/.flower-demo/server/.demo-token", "/.flower-demo/sessions/dispatcher",
+    ]) {
       assert.equal((await fetch(url + address)).status, 404, address);
     }
   } finally {

@@ -1,6 +1,8 @@
 // Exercise the downloadable archive in a fresh directory, like a user.
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
+import { once } from "node:events";
+import { createServer } from "node:net";
 import { mkdtemp, rm } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -8,7 +10,10 @@ import { promisify } from "node:util";
 import { chromium } from "playwright-core";
 import { testRoutes } from "./routes.mjs";
 
-if (!process.argv[2]) throw new Error("Usage: node demo.mjs BUNDLE.tar.gz");
+const native = process.argv[3] === "--native";
+if (!process.argv[2] || (process.argv[3] && !native)) {
+  throw new Error("Usage: node demo.mjs BUNDLE.tar.gz [--native]");
+}
 const archive = resolve(process.argv[2]);
 const run = promisify(execFile);
 // The extraction directory must be shared with the Docker VM for bind mounts.
@@ -22,7 +27,7 @@ let started = false;
 
 // Compose can return before the browser-facing port is forwarded by the VM.
 async function waitForWeb(url) {
-  const deadline = Date.now() + 30_000;
+  const deadline = Date.now() + 90_000;
   for (;;) {
     try {
       const response = await fetch(url, { signal: AbortSignal.timeout(2_000) });
@@ -36,8 +41,7 @@ async function waitForWeb(url) {
   }
 }
 
-try {
-  await run("tar", ["-xzf", archive, "-C", temp]);
+async function startDocker() {
   started = true;
   await compose("up", "-d");
   const platform = env.DOCKER_DEFAULT_PLATFORM ||
@@ -49,7 +53,38 @@ try {
     assert.equal(stdout.trim(), expectedMachine, `${service} should run on ${platform}`);
   }
   const { stdout } = await compose("port", "web", "8080");
-  const url = "http://" + stdout.trim();
+  return { platform, url: "http://" + stdout.trim() };
+}
+
+// Ask the OS for separate loopback ports so concurrent test runs stay isolated.
+async function reservePort() {
+  const server = createServer().listen(0, "127.0.0.1");
+  await once(server, "listening");
+  return server;
+}
+
+let supervisor;
+async function startNative() {
+  if (env.FLOWER_DEMO_PORT === "0") {
+    const [web, api] = await Promise.all([reservePort(), reservePort()]);
+    env.FLOWER_DEMO_PORT = String(web.address().port);
+    env.FLOWER_DEMO_SERVER_PORT = String(api.address().port);
+    web.close();
+    api.close();
+  }
+  supervisor = spawn("process-compose", ["up", "--no-server", "-t=false"], { cwd, env, stdio: "inherit" });
+  await once(supervisor, "spawn");
+  return { platform: "process-compose", url: "http://127.0.0.1:" + env.FLOWER_DEMO_PORT };
+}
+
+async function stopNative() {
+  if (supervisor?.kill("SIGTERM")) await once(supervisor, "exit");
+  supervisor = undefined;
+}
+
+try {
+  await run("tar", ["-xzf", archive, "-C", temp]);
+  const { platform, url } = await (native ? startNative() : startDocker());
   await waitForWeb(url);
   assert.equal((await fetch(url + "/admin")).status, 404);
   assert.ok([404, 405].includes((await fetch(url + "/v1/deploy", { method: "POST" })).status));
@@ -93,15 +128,22 @@ try {
   assert.equal(await task(b, "Retry once").count(), 1);
   await add(a, "Keep on disk");
   await task(b, "Keep on disk").waitFor();
-  await compose("run", "--rm", "deploy");
+  if (native) await run("bash", ["provision.sh", "--native"], { cwd, env });
+  else await compose("run", "--rm", "deploy");
 
   // Break real streams. B stays offline long enough to miss a new task.
-  await compose("stop", "flower");
+  if (native) await stopNative();
+  else await compose("stop", "flower");
   await Promise.all(pages.map(page => status(page, "Reconnecting…")));
   await b.context().setOffline(true);
-  // A new server container must recover the tasks from its named volume.
-  await compose("rm", "-f", "flower");
-  await compose("up", "-d");
+  // A new server process must recover the tasks from disk.
+  if (native) {
+    await startNative();
+    await waitForWeb(url);
+  } else {
+    await compose("rm", "-f", "flower");
+    await compose("up", "-d");
+  }
   await status(a, "Live");
   await task(a, "Keep on disk").waitFor();
   await add(a, "Added while offline");
@@ -118,7 +160,8 @@ try {
 } finally {
   try {
     await browser?.close();
-    if (started) await compose("down", "-v", "--remove-orphans");
+    if (native) await stopNative();
+    else if (started) await compose("down", "-v", "--remove-orphans");
   } finally {
     await rm(temp, { recursive: true, force: true });
   }

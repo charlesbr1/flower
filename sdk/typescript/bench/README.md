@@ -8,12 +8,12 @@ The measurements below predate the post-review journal, authorization and receip
 
 Two independent series of ten alternating BASE/candidate pairs use the installed archives. Each sample starts with a fresh Chromium context. The harness delivers fixed HTTP and SSE responses through an injected Fetch, warms each method five times and measures 600 mutations, 200 subscriptions and 40 persistent view subscriptions. The latter use real IndexedDB. Times are median milliseconds, with the interquartile interval across passes.
 
-| Operation | BASE | Candidate |
-| --- | ---: | ---: |
-| Import ESM | 11.3000 [10.0000–12.5500] | 12.4500 [9.5750–13.4750] |
-| mutate | 0.0327 [0.0325–0.0329] | 0.0328 [0.0325–0.0330] |
-| watch | 0.0310 [0.0309–0.0315] | 0.0315 [0.0309–0.0316] |
-| watchOffline | 0.9187 [0.9019–1.0819] | 1.0500 [0.8844–1.0862] |
+| Operation    |                      BASE |                Candidate |
+| ------------ | ------------------------: | -----------------------: |
+| Import ESM   | 11.3000 [10.0000–12.5500] | 12.4500 [9.5750–13.4750] |
+| mutate       |    0.0327 [0.0325–0.0329] |   0.0328 [0.0325–0.0330] |
+| watch        |    0.0310 [0.0309–0.0315] |   0.0315 [0.0309–0.0316] |
+| watchOffline |    0.9187 [0.9019–1.0819] |   1.0500 [0.8844–1.0862] |
 
 The ordinary entry fetched 13 modules and 115,522 uncompressed bytes at BASE, and 13 modules and 98,679 bytes on the measured candidate. JavaScript builds omit source comments and the generated TypeScript declarations retain API documentation. The full compressed npm archives were 40,809 and 54,509 bytes respectively, including the optional queue, example and documentation.
 
@@ -23,23 +23,23 @@ All import counters were zero. Across the existing operations the counters match
 
 Three passes alternate size order and nominal/fault order on the same provisioned nodes. Each case used fresh assignments and a fresh browser profile. The dispatcher assigns fresh parcels before timing. A tab enqueues sequentially while its worker is paused, then the harness exits Chromium, restarts the same profile and opens two competing queue workers. Each reported row summarizes three runs. Brackets give the minimum and maximum across runs.
 
-| Actions | Case | Local commit p50, ms | Local commit p95, ms | App open to page, ms | Browser launch to page, ms | Two-tab drain, ms | Effects/s |
-| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | nominal | 1.8 [1.6–1.9] | 1.8 [1.6–1.9] | 15.4 [12.8–16.9] | 511.6 [498.7–528.6] | 28.6 [23.3–29.0] | 35.0 [34.5–42.9] |
-| 1 | backoff | 1.8 [1.7–1.8] | 1.8 [1.7–1.8] | 14.9 [13.2–18.0] | 500.3 [491.9–512.9] | 2024.7 [2024.2–2029.6] | 0.5 [0.5–0.5] |
-| 100 | nominal | 0.8 [0.8–0.8] | 1.0 [0.9–1.0] | 19.5 [17.4–19.9] | 491.9 [482.8–510.6] | 1091.5 [1059.3–1156.2] | 91.6 [86.5–94.4] |
-| 100 | backoff | 0.8 [0.8–0.8] | 1.0 [1.0–1.1] | 16.0 [16.0–19.5] | 490.3 [485.9–494.6] | 3075.6 [3071.8–3124.4] | 32.5 [32.0–32.6] |
-| 1000 | nominal | 0.8 [0.8–0.8] | 1.0 [1.0–1.1] | 18.0 [16.7–22.8] | 522.3 [519.6–533.4] | 10673.9 [10620.5–11094.4] | 93.7 [90.1–94.2] |
-| 1000 | backoff | 0.8 [0.8–0.8] | 1.1 [1.0–1.1] | 17.7 [17.2–19.2] | 507.0 [471.4–525.0] | 13113.8 [12985.3–13168.4] | 76.3 [75.9–77.0] |
+| Actions | Case    | Local commit p50, ms | Local commit p95, ms | App open to page, ms | Browser launch to page, ms |         Two-tab drain, ms |        Effects/s |
+| ------: | ------- | -------------------: | -------------------: | -------------------: | -------------------------: | ------------------------: | ---------------: |
+|       1 | nominal |        1.8 [1.6–1.9] |        1.8 [1.6–1.9] |     15.4 [12.8–16.9] |        511.6 [498.7–528.6] |          28.6 [23.3–29.0] | 35.0 [34.5–42.9] |
+|       1 | backoff |        1.8 [1.7–1.8] |        1.8 [1.7–1.8] |     14.9 [13.2–18.0] |        500.3 [491.9–512.9] |    2024.7 [2024.2–2029.6] |    0.5 [0.5–0.5] |
+|     100 | nominal |        0.8 [0.8–0.8] |        1.0 [0.9–1.0] |     19.5 [17.4–19.9] |        491.9 [482.8–510.6] |    1091.5 [1059.3–1156.2] | 91.6 [86.5–94.4] |
+|     100 | backoff |        0.8 [0.8–0.8] |        1.0 [1.0–1.1] |     16.0 [16.0–19.5] |        490.3 [485.9–494.6] |    3075.6 [3071.8–3124.4] | 32.5 [32.0–32.6] |
+|    1000 | nominal |        0.8 [0.8–0.8] |        1.0 [1.0–1.1] |     18.0 [16.7–22.8] |        522.3 [519.6–533.4] | 10673.9 [10620.5–11094.4] | 93.7 [90.1–94.2] |
+|    1000 | backoff |        0.8 [0.8–0.8] |        1.1 [1.0–1.1] |     17.7 [17.2–19.2] |        507.0 [471.4–525.0] | 13113.8 [12985.3–13168.4] | 76.3 [75.9–77.0] |
 
-| Actions | Case | Resume to commit p50 / p95, ms | Mutation POSTs | Retry identity GETs | Duplicate replies | Server effects |
-| ---: | --- | ---: | ---: | ---: | ---: | ---: |
-| 1 | nominal | 28.6 / 28.6 | 1 | 2 | 0 | 1 |
-| 1 | backoff | 2024.7 / 2024.7 | 2 | 3 | 1 | 1 |
-| 100 | nominal | 541.5 / 1009.5 | 100 | 14 | 0 | 100 |
-| 100 | backoff | 2576.7 / 3031.4 | 101 | 15–16 | 1 | 100 |
-| 1000 | nominal | 5391.1 / 10113.1 | 1000 | 124 | 0 | 1000 |
-| 1000 | backoff | 7568.2 / 12561.3 | 1001 | 126 | 1 | 1000 |
+| Actions | Case    | Resume to commit p50 / p95, ms | Mutation POSTs | Retry identity GETs | Duplicate replies | Server effects |
+| ------: | ------- | -----------------------------: | -------------: | ------------------: | ----------------: | -------------: |
+|       1 | nominal |                    28.6 / 28.6 |              1 |                   2 |                 0 |              1 |
+|       1 | backoff |                2024.7 / 2024.7 |              2 |                   3 |                 1 |              1 |
+|     100 | nominal |                 541.5 / 1009.5 |            100 |                  14 |                 0 |            100 |
+|     100 | backoff |                2576.7 / 3031.4 |            101 |               15–16 |                 1 |            100 |
+|    1000 | nominal |               5391.1 / 10113.1 |           1000 |                 124 |                 0 |           1000 |
+|    1000 | backoff |               7568.2 / 12561.3 |           1001 |                 126 |                 1 |           1000 |
 
 In the backoff case the proxy receives the first committed reply, then returns HTTP 504 with Retry-After of one second. The proxy measures the delay until redelivery of that exact scoped key and the harness asserts the retry floor. The independent dispatcher count must increase by exactly N in every run. The completion lag includes waiting behind earlier work. Its timestamps come from successful IndexedDB receipt transactions in both tabs. The timer for application reopen starts before importing the SDK. The browser launch measurement also includes Chromium startup and page navigation.
 

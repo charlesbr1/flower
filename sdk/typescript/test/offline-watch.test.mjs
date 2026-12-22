@@ -199,91 +199,83 @@ function slowClaim(store) {
   return { started: started.promise, release: release.resolve };
 }
 
-test(
-  "another deployment can log out in the same turn before the watch gets its lock",
-  { timeout: 5000 },
-  async (t) => {
-    browserLocks(t);
-    t.mock.method(offlineStore, "invalidateScope", async (_scope, _lease, beforeErase) => {
-      beforeErase(true);
-      return true;
-    });
-    const view = openWatch(t, memoryStore());
-    await invalidateOfflineScope("another-deployment");
-    await view.firstState;
-    assert.ok(view.events);
-    view.events.onSnapshot(snapshot("Alice"));
-    await settled();
-    assert.equal(view.states.at(-1)?.snapshot.value, "Alice");
-  },
-);
+test("another deployment can log out in the same turn before the watch gets its lock", {
+  timeout: 5000,
+}, async (t) => {
+  browserLocks(t);
+  t.mock.method(offlineStore, "invalidateScope", async (_scope, _lease, beforeErase) => {
+    beforeErase(true);
+    return true;
+  });
+  const view = openWatch(t, memoryStore());
+  await invalidateOfflineScope("another-deployment");
+  await view.firstState;
+  assert.ok(view.events);
+  view.events.onSnapshot(snapshot("Alice"));
+  await settled();
+  assert.equal(view.states.at(-1)?.snapshot.value, "Alice");
+});
 
-test(
-  "a same-scope logout overtaking the lock request fences the old admission",
-  { timeout: 5000 },
-  async (t) => {
-    browserLocks(t);
-    const release = await holdScopeLock("local-alice");
-    const store = memoryStore();
-    const view = openWatch(t, store);
-    // The erasing tab holds the exclusive lock; its notification is delayed.
-    await store.invalidateScope(
-      "local-alice",
-      undefined,
-      await prepareErasure("local-alice", undefined, true),
-    );
-    await release();
-    await view.firstState;
-    assert.equal(view.events, undefined);
-    assert.deepEqual(view.states, [{ kind: "empty" }]);
-  },
-);
+test("a same-scope logout overtaking the lock request fences the old admission", {
+  timeout: 5000,
+}, async (t) => {
+  browserLocks(t);
+  const release = await holdScopeLock("local-alice");
+  const store = memoryStore();
+  const view = openWatch(t, store);
+  // The erasing tab holds the exclusive lock; its notification is delayed.
+  await store.invalidateScope(
+    "local-alice",
+    undefined,
+    await prepareErasure("local-alice", undefined, true),
+  );
+  await release();
+  await view.firstState;
+  assert.equal(view.events, undefined);
+  assert.deepEqual(view.states, [{ kind: "empty" }]);
+});
 
-test(
-  "unrelated scopes that once collided keep their own admissions",
-  { timeout: 5000 },
-  async (t) => {
-    browserLocks(t);
-    const release = await holdScopeLock("local-alice");
-    const view = openWatch(t, memoryStore());
-    // Both of these names mapped to bucket 1 in the 64-bucket implementation.
-    t.mock.method(offlineStore, "invalidateScope", async (_scope, _lease, beforeErase) => {
-      beforeErase(true);
-      return true;
-    });
-    await invalidateOfflineScope("tenant-64");
-    await release();
-    await view.firstState;
-    assert.ok(view.events);
-  },
-);
+test("unrelated scopes that once collided keep their own admissions", {
+  timeout: 5000,
+}, async (t) => {
+  browserLocks(t);
+  const release = await holdScopeLock("local-alice");
+  const view = openWatch(t, memoryStore());
+  // Both of these names mapped to bucket 1 in the 64-bucket implementation.
+  t.mock.method(offlineStore, "invalidateScope", async (_scope, _lease, beforeErase) => {
+    beforeErase(true);
+    return true;
+  });
+  await invalidateOfflineScope("tenant-64");
+  await release();
+  await view.firstState;
+  assert.ok(view.events);
+});
 
-test(
-  "an admission predating the retained erasure history stops, and a new one can watch",
-  { timeout: 5000 },
-  async (t) => {
-    browserLocks(t);
-    const release = await holdScopeLock("local-alice");
-    const store = memoryStore();
-    const old = openWatch(t, store);
-    for (let i = 0; i < 65; i++) {
-      const mark = await prepareErasure(`another-account-${i}`, undefined, true);
-      mark(true);
-    }
-    await release();
-    await old.firstState;
-    assert.equal(old.events, undefined);
-    assert.deepEqual(old.states, [{ kind: "empty" }]);
-    assert.deepEqual(
-      old.errors.map(({ error, reconnecting }) => [error.code, error.execution, reconnecting]),
-      [["client_offline_view_changed", "not_started", false]],
-    );
-    const fresh = await observe(t, store);
-    fresh.events.onSnapshot(snapshot("current"));
-    await settled();
-    assert.equal(fresh.states.at(-1)?.snapshot.value, "current");
-  },
-);
+test("an admission predating the retained erasure history stops, and a new one can watch", {
+  timeout: 5000,
+}, async (t) => {
+  browserLocks(t);
+  const release = await holdScopeLock("local-alice");
+  const store = memoryStore();
+  const old = openWatch(t, store);
+  for (let i = 0; i < 65; i++) {
+    const mark = await prepareErasure(`another-account-${i}`, undefined, true);
+    mark(true);
+  }
+  await release();
+  await old.firstState;
+  assert.equal(old.events, undefined);
+  assert.deepEqual(old.states, [{ kind: "empty" }]);
+  assert.deepEqual(
+    old.errors.map(({ error, reconnecting }) => [error.code, error.execution, reconnecting]),
+    [["client_offline_view_changed", "not_started", false]],
+  );
+  const fresh = await observe(t, store);
+  fresh.events.onSnapshot(snapshot("current"));
+  await settled();
+  assert.equal(fresh.states.at(-1)?.snapshot.value, "current");
+});
 
 test("a healthy admission survives another account's logout", { timeout: 5000 }, async (t) => {
   browserLocks(t);
@@ -303,71 +295,65 @@ test("a healthy admission survives another account's logout", { timeout: 5000 },
   assert.equal(view.states.at(-1)?.snapshot.value, "Alice");
 });
 
-test(
-  "refusing another view of the same account preserves a concurrent admission",
-  { timeout: 5000 },
-  async (t) => {
-    browserLocks(t);
-    const deniedStore = memoryStore({ snapshot: snapshot("private"), confirmedAt: 1 });
-    const erased = Promise.withResolvers();
-    const invalidate = deniedStore.invalidateView.bind(deniedStore);
-    deniedStore.invalidateView = async (...args) => {
-      const removed = await invalidate(...args);
-      erased.resolve(removed);
-      return removed;
-    };
-    const denied = await observe(t, deniedStore, undefined, "profile");
-    const routeStore = memoryStore();
-    const gate = slowClaim(routeStore);
-    const route = openWatch(t, routeStore);
-    await gate.started;
-    denied.accessRefused();
-    assert.equal(denied.states.at(-1)?.kind, "empty");
-    gate.release();
-    await route.firstState;
-    assert.equal(await erased.promise, true);
-    assert.ok(route.events);
-    assert.equal(deniedStore.entry, undefined);
-    route.events.onSnapshot(snapshot("route"));
-    await settled();
-    assert.equal(route.states.at(-1)?.snapshot.value, "route");
-  },
-);
+test("refusing another view of the same account preserves a concurrent admission", {
+  timeout: 5000,
+}, async (t) => {
+  browserLocks(t);
+  const deniedStore = memoryStore({ snapshot: snapshot("private"), confirmedAt: 1 });
+  const erased = Promise.withResolvers();
+  const invalidate = deniedStore.invalidateView.bind(deniedStore);
+  deniedStore.invalidateView = async (...args) => {
+    const removed = await invalidate(...args);
+    erased.resolve(removed);
+    return removed;
+  };
+  const denied = await observe(t, deniedStore, undefined, "profile");
+  const routeStore = memoryStore();
+  const gate = slowClaim(routeStore);
+  const route = openWatch(t, routeStore);
+  await gate.started;
+  denied.accessRefused();
+  assert.equal(denied.states.at(-1)?.kind, "empty");
+  gate.release();
+  await route.firstState;
+  assert.equal(await erased.promise, true);
+  assert.ok(route.events);
+  assert.equal(deniedStore.entry, undefined);
+  route.events.onSnapshot(snapshot("route"));
+  await settled();
+  assert.equal(route.states.at(-1)?.snapshot.value, "route");
+});
 
-test(
-  "a sibling view can open while a confirmed denial holds the scope lock",
-  { timeout: 5000 },
-  async (t) => {
-    browserLocks(t);
-    const denied = await observe(t, memoryStore(), undefined, "profile");
-    denied.accessRefused();
-    const route = openWatch(t, memoryStore());
-    await route.firstState;
-    assert.ok(route.events);
-    assert.equal(denied.states.at(-1)?.kind, "empty");
-  },
-);
+test("a sibling view can open while a confirmed denial holds the scope lock", {
+  timeout: 5000,
+}, async (t) => {
+  browserLocks(t);
+  const denied = await observe(t, memoryStore(), undefined, "profile");
+  denied.accessRefused();
+  const route = openWatch(t, memoryStore());
+  await route.firstState;
+  assert.ok(route.events);
+  assert.equal(denied.states.at(-1)?.kind, "empty");
+});
 
-test(
-  "an uncoordinated logout fences a delayed admission even if it acquires a new generation",
-  { timeout: 5000 },
-  async (t) => {
-    const disableLocks = browserLocks(t);
-    const store = memoryStore();
-    const gate = slowClaim(store);
-    const view = openWatch(t, store);
-    await gate.started;
-    // Simulate another tab without Web Locks and delay its notification.
-    disableLocks();
-    markRevocation();
-    await withScopeLock("local-alice", "exclusive", () => store.invalidateScope("local-alice"));
-    gate.release();
-    await view.firstState;
-    assert.equal(view.events, undefined);
-    assert.deepEqual(view.states, [{ kind: "empty" }]);
-    assert.equal(store.entry, undefined);
-  },
-);
+test("an uncoordinated logout fences a delayed admission even if it acquires a new generation", {
+  timeout: 5000,
+}, async (t) => {
+  const disableLocks = browserLocks(t);
+  const store = memoryStore();
+  const gate = slowClaim(store);
+  const view = openWatch(t, store);
+  await gate.started;
+  // Simulate another tab without Web Locks and delay its notification.
+  disableLocks();
+  markRevocation();
+  await withScopeLock("local-alice", "exclusive", () => store.invalidateScope("local-alice"));
+  gate.release();
+  await view.firstState;
+  assert.equal(view.events, undefined);
+  assert.deepEqual(view.states, [{ kind: "empty" }]);
+  assert.equal(store.entry, undefined);
+});
 
 test("resuming with unchanged Web Storage keeps an online watch during IndexedDB failures", async (t) => {
   browserLocks(t);
@@ -770,74 +756,70 @@ test("denial headers clear and erase immediately while the detailed error body i
   assert.deepEqual(errors, [{ error: details, reconnecting: false }]);
 });
 
-test(
-  "a denial body delayed past a logout is reported only for an unaffected scope",
-  { timeout: 5000 },
-  async (t) => {
-    browserLocks(t);
-    for (const affected of [false, true]) {
-      const view = await observe(t, memoryStore());
-      view.accessRefused();
-      await withScopeLock("local-alice", "shared", async () => {});
-      const changed = affected ? "local-alice" : "another-account";
-      await withScopeLock(changed, "exclusive", async (locked) => {
-        const mark = await prepareErasure(changed, undefined, locked);
-        mark(true);
-      });
-      const details = { kind: "authorization", status: 403, details: { stop: "private address" } };
-      view.events.onError(details, false);
-      if (!affected) await view.firstError;
-      // The observer's shared lock must finish checking the final error body.
-      await settled();
-      await withScopeLock("local-alice", "exclusive", async () => {});
-      assert.deepEqual(view.errors, affected ? [] : [{ error: details, reconnecting: false }]);
-      view.subscription.cancel();
-    }
-  },
-);
-
-test(
-  "a matching cross-tab logout suppresses a late 403 body when Web Storage is blocked",
-  { timeout: 5000 },
-  async (t) => {
-    browserLocks(t);
-    Object.defineProperty(window, "localStorage", {
-      get() {
-        throw new DOMException("Storage blocked", "SecurityError");
-      },
-    });
-    const original = globalThis.BroadcastChannel;
-    let channel;
-    globalThis.BroadcastChannel = class {
-      constructor() {
-        channel = this;
-      }
-      postMessage() {}
-      close() {}
-    };
-    t.after(() => {
-      globalThis.BroadcastChannel = original;
+test("a denial body delayed past a logout is reported only for an unaffected scope", {
+  timeout: 5000,
+}, async (t) => {
+  browserLocks(t);
+  for (const affected of [false, true]) {
+    const view = await observe(t, memoryStore());
+    view.accessRefused();
+    await withScopeLock("local-alice", "shared", async () => {});
+    const changed = affected ? "local-alice" : "another-account";
+    await withScopeLock(changed, "exclusive", async (locked) => {
+      const mark = await prepareErasure(changed, undefined, locked);
+      mark(true);
     });
     const details = { kind: "authorization", status: 403, details: { stop: "private address" } };
-    for (const [notice, allowed] of [
-      [undefined, true],
-      [{ scope: "local-karim" }, true],
-      [{ scope: "local-alice", key: "another-view" }, true],
-      [{ scope: "local-alice" }, false],
-    ]) {
-      const view = await observe(t, memoryStore());
-      view.accessRefused();
-      // The local erase has completed; its detailed HTTP body is still delayed.
-      await withScopeLock("local-alice", "shared", async () => {});
-      if (notice) channel.onmessage({ data: notice });
-      view.events.onError(details, false);
-      await settled();
-      await withScopeLock("local-alice", "exclusive", async () => {});
-      assert.deepEqual(view.errors, allowed ? [{ error: details, reconnecting: false }] : []);
-      view.subscription.cancel();
+    view.events.onError(details, false);
+    if (!affected) await view.firstError;
+    // The observer's shared lock must finish checking the final error body.
+    await settled();
+    await withScopeLock("local-alice", "exclusive", async () => {});
+    assert.deepEqual(view.errors, affected ? [] : [{ error: details, reconnecting: false }]);
+    view.subscription.cancel();
+  }
+});
+
+test("a matching cross-tab logout suppresses a late 403 body when Web Storage is blocked", {
+  timeout: 5000,
+}, async (t) => {
+  browserLocks(t);
+  Object.defineProperty(window, "localStorage", {
+    get() {
+      throw new DOMException("Storage blocked", "SecurityError");
+    },
+  });
+  const original = globalThis.BroadcastChannel;
+  let channel;
+  globalThis.BroadcastChannel = class {
+    constructor() {
+      channel = this;
     }
-  },
-);
+    postMessage() {}
+    close() {}
+  };
+  t.after(() => {
+    globalThis.BroadcastChannel = original;
+  });
+  const details = { kind: "authorization", status: 403, details: { stop: "private address" } };
+  for (const [notice, allowed] of [
+    [undefined, true],
+    [{ scope: "local-karim" }, true],
+    [{ scope: "local-alice", key: "another-view" }, true],
+    [{ scope: "local-alice" }, false],
+  ]) {
+    const view = await observe(t, memoryStore());
+    view.accessRefused();
+    // The local erase has completed; its detailed HTTP body is still delayed.
+    await withScopeLock("local-alice", "shared", async () => {});
+    if (notice) channel.onmessage({ data: notice });
+    view.events.onError(details, false);
+    await settled();
+    await withScopeLock("local-alice", "exclusive", async () => {});
+    assert.deepEqual(view.errors, allowed ? [{ error: details, reconnecting: false }] : []);
+    view.subscription.cancel();
+  }
+});
 
 test("unobserved disconnects check storage only when they downgrade a confirmed view", async (t) => {
   const store = memoryStore();

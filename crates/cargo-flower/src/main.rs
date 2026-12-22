@@ -1431,6 +1431,9 @@ struct ServeArgs {
     /// in bytes; 0 keeps none.
     #[arg(long, env = "FLOWER_CODE_CACHE_BYTES", default_value_t = wasm::DEFAULT_CODE_CACHE_BYTES)]
     code_cache_bytes: usize,
+    /// Page cache bytes per storage file. Each group has a state file and a Raft log.
+    #[arg(long, env = "FLOWER_STORAGE_CACHE_BYTES", default_value_t = flower_engine::storage::DEFAULT_STORAGE_CACHE_BYTES)]
+    storage_cache_bytes: usize,
     /// Query results kept for reuse across revisions their reads did
     /// not change, in bytes; 0 disables the cache.
     #[arg(long, env = "FLOWER_QUERY_CACHE_BYTES", default_value_t = flower_engine::query_cache::DEFAULT_QUERY_CACHE_BYTES)]
@@ -1472,13 +1475,12 @@ struct ServeArgs {
     /// Largest encoded effects one transaction may commit (its
     /// replicated entry), in bytes; larger ones fail
     /// `transaction_too_large` (HTTP 413) before anything is proposed.
-    /// Must fit the peer frame with its JSON encoding (four times it):
-    /// this member's, checked at startup, and every peer's, checked when
-    /// a peer refuses a dial whose entries its frames cannot carry.
+    /// Four times this limit plus 1 MiB must fit the peer frame on
+    /// every member. Checked at startup and when peers connect.
     #[arg(long, env = "FLOWER_MAX_TRANSACTION_BYTES", default_value_t = flower_engine::patch::DEFAULT_MAX_TRANSACTION_BYTES)]
     max_transaction_bytes: usize,
-    /// Largest Raft peer frame, in bytes: above the JSON encoding of
-    /// the largest deployment entry (about 4x its Wasm bundle).
+    /// Largest Raft peer frame in bytes. Both the compressed frame
+    /// and the decoded data append must fit.
     #[arg(long, env = "FLOWER_RAFT_MAX_FRAME_BYTES", default_value_t = 256 * 1024 * 1024)]
     raft_max_frame_bytes: u64,
     /// Most concurrent inbound Raft peer connections, every hosted
@@ -2908,7 +2910,7 @@ fn print_membership(view: &MembershipView) {
     }
     let compatibility = &view.compatibility;
     println!(
-        "compatibility=wire{}-state{}-snapshot{}-value{}-{} build={}",
+        "compatibility=wire{}-state{}-snapshot{}-value{} runtime={} build={}",
         compatibility.raft_wire,
         compatibility.state_machine,
         compatibility.snapshot_format,
@@ -3909,12 +3911,13 @@ async fn serve_node(mut args: ServeArgs) -> Result<(), String> {
         drive: true,
         leader_placement: args.leader_placement == "on",
     };
-    let host = Host::open(
+    let host = Host::open_with_storage_cache(
         args.id,
         &args.dir,
         runtimes,
         Transport::Tcp(peers.clone()),
         settings,
+        args.storage_cache_bytes,
     )
     .await
     .map_err(|error| error.to_string())?;
@@ -5371,6 +5374,11 @@ mod tests {
         assert!(serve(&["--leader-flush", "later"]).flush().is_err());
         assert!(serve(&["--leader-flush-interval-ms", "0"]).flush().is_err());
         // Durability is the default; anything but on or off is refused.
+        assert_eq!(serve(&[]).storage_cache_bytes, 64 * 1024 * 1024);
+        assert_eq!(
+            serve(&["--storage-cache-bytes", "1048576"]).storage_cache_bytes,
+            1048576
+        );
         assert!(Durability::parse(Some(&serve(&[]).fsync)).unwrap().fsync);
         let off = serve(&["--fsync", "off"]).fsync;
         assert!(!Durability::parse(Some(&off)).unwrap().fsync);

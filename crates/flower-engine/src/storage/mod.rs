@@ -4,18 +4,20 @@
 //! ten-table layout from the storage contract: `meta`, `intern_id`,
 //! `intern_name`, `records`, `index_entries`, `derived`, `dep_edges`,
 //! `dependent_edges`, `receipts` and `code`. An eleventh, `store`, is
-//! the file's own: the contract it was written under
-//! ([`GroupStore::claim_contract`]), which no snapshot carries. [`GroupStore`] opens the file
+//! local to the file. It holds the storage contract, field dictionary
+//! and migration cursor, which no snapshot carries.
+//! [`GroupStore`] opens the file
 //! and hands out [`ReadTxn`] and [`WriteTxn`]; [`keys`] owns key codecs,
 //! [`codec`] owns value codecs, and [`compact`] gives the file's free
 //! space back online while readers hold snapshots.
 //!
 //! Engine identifiers are interned per database to 32-bit IDs allocated
-//! monotonically from a `meta` counter and never reused. Record values are
-//! lz4-packed canonical JSON; reads return decompressed bytes.
+//! monotonically from a `meta` counter and never reused. Record values use
+//! LZ4 with optional field IDs. Reads always return canonical JSON.
 
 pub mod codec;
 pub mod compact;
+mod fields;
 pub mod keys;
 pub mod overlay;
 
@@ -31,6 +33,7 @@ use codec::{
     encode_edge_list, encode_floors, encode_outcome, encode_u64, pack_value, unpack_value,
 };
 use compact::Compactor;
+use fields::Fields;
 use keys::{
     HASH_LEN, Reader, decode_dep_key, decode_dependent, decode_index_entry, decode_record_suffix,
     encode_code_key, encode_db, encode_dep_edge, encode_derived_dep, encode_derived_key,
@@ -40,6 +43,9 @@ use keys::{
 };
 use overlay::{Layered, Recorded, Rows};
 pub use overlay::{Overlay, ReadSet, Write};
+
+/// Per-entry byte allowance for SQL buffers and point lookups, including misses.
+pub(crate) const SQL_ENTRY_OVERHEAD: usize = 128;
 
 const META: TableDefinition<&'static [u8], &'static [u8]> = TableDefinition::new("meta");
 const INTERN_ID: TableDefinition<&'static [u8], &'static [u8]> = TableDefinition::new("intern_id");
@@ -279,8 +285,20 @@ impl SnapshotTable {
     }
 }
 
+/// Page cache budget per file. A Raft group opens two files and a host
+/// can run many groups. Leave cold pages to the OS after a full scan.
+pub const DEFAULT_STORAGE_CACHE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Open ordinary engine and Raft files with the same page cache policy.
+pub fn database_builder() -> redb::Builder {
+    let mut builder = redb::Database::builder();
+    builder.set_cache_size(DEFAULT_STORAGE_CACHE_BYTES);
+    builder
+}
+
 /// One group's durable store: a single redb file.
 pub struct GroupStore {
+    field_ids: bool,
     db: Arc<redb::Database>,
     /// Compacts the file online; absent without a file path to measure.
     compactor: Option<Compactor>,
@@ -291,13 +309,13 @@ pub struct GroupStore {
 impl GroupStore {
     /// Create a new group file, initializing all ten tables.
     pub fn create(path: impl AsRef<Path>) -> Result<Self> {
-        let db = redb::Database::create(path.as_ref()).map_err(storage)?;
+        let db = database_builder().create(path.as_ref()).map_err(storage)?;
         Self::from_database(db, Some(path.as_ref()))
     }
 
     /// Open an existing group file, creating any missing tables.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let db = redb::Database::open(path.as_ref()).map_err(storage)?;
+        let db = database_builder().open(path.as_ref()).map_err(storage)?;
         Self::from_database(db, Some(path.as_ref()))
     }
 
@@ -307,12 +325,14 @@ impl GroupStore {
     pub fn from_database(db: redb::Database, path: Option<&Path>) -> Result<Self> {
         let db = Arc::new(db);
         let hook = Arc::new(DurableHook::default());
-        let store = GroupStore {
+        let mut store = GroupStore {
+            field_ids: false,
             compactor: path.map(|path| Compactor::hooked(db.clone(), path, hook.clone())),
             db,
             hook,
         };
         store.ensure_tables()?;
+        store.field_ids = store.fields_on_disk()?;
         Ok(store)
     }
 
@@ -362,7 +382,11 @@ impl GroupStore {
                 .map_err(storage)?
                 .map(|row| String::from_utf8_lossy(row.value()).into_owned());
             match stored {
-                Some(stored) if stored == contract => Ok(()),
+                Some(stored)
+                    if stored == contract || fields::matches_contract(&stored, contract) =>
+                {
+                    Ok(())
+                }
                 Some(stored) => Err(Some(stored)),
                 None => {
                     let meta = txn.open_table(META).map_err(storage)?;
@@ -384,6 +408,7 @@ impl GroupStore {
     fn ensure_tables(&self) -> Result<()> {
         let txn = self.db.begin_write().map_err(storage)?;
         for table in [
+            STORE,
             META,
             INTERN_ID,
             INTERN_NAME,
@@ -428,6 +453,7 @@ impl GroupStore {
     /// Begin a write transaction: commit or abort on drop.
     pub fn begin_write(&self) -> Result<WriteTxn> {
         Ok(WriteTxn {
+            field_ids: self.field_ids,
             txn: self.db.begin_write().map_err(storage)?,
             scratch: false,
             deferred: DEFERRING.with(Cell::get),
@@ -539,7 +565,7 @@ fn scan_prefix<T: Rows>(
 
 /// One collection's records in key order: `(key bytes, canonical JSON)`.
 fn scan_records_in<T: Rows>(
-    table: &T,
+    (table, fields): (&T, &impl Fields),
     db: &[u8],
     collection: u32,
     lower: Option<&[u8]>,
@@ -551,8 +577,9 @@ fn scan_records_in<T: Rows>(
     let rows = scan_prefix(table, &prefix, lower, upper, limit, reverse, |key| {
         decode_record_suffix(key, prefix.len())
     })?;
+    let mut decoder = fields::Decoder::for_scan(fields, db);
     rows.into_iter()
-        .map(|(key, packed)| Ok((key, unpack_value(&packed)?)))
+        .map(|(key, packed)| Ok((key, decoder.unpack(&packed)?)))
         .collect()
 }
 
@@ -628,6 +655,38 @@ fn dependents_in<T: Rows>(
             decode_dependent(&key[skip + consumed..])
         })
         .collect()
+}
+
+/// Range keys begin with the kind and the collection or index ID.
+/// Walk distinct prefixes in storage order, including empty ranges in
+/// speculative read sets. Decode each dependency once, borrowing its row.
+fn matching_dependents_in<T: Rows>(
+    table: &T,
+    db: &[u8],
+    prefixes: &std::collections::BTreeSet<(u8, u32)>,
+    matches: impl Fn(&keys::DepKey) -> bool,
+) -> Result<Vec<DerivedInstance>> {
+    let mut prefix = encode_db(db)?;
+    let skip = prefix.len();
+    let mut matched = Vec::new();
+    for &(tag, id) in prefixes {
+        prefix.truncate(skip);
+        prefix.push(tag);
+        prefix.extend_from_slice(&id.to_be_bytes());
+        table.walk(
+            &prefix,
+            prefix_end(&prefix).as_deref(),
+            false,
+            &mut |key, _| {
+                let (dep, consumed) = decode_dep_key(&key[skip..])?;
+                if matches(&dep) {
+                    matched.push(decode_dependent(&key[skip + consumed..])?);
+                }
+                Ok(true)
+            },
+        )?;
+    }
+    Ok(matched)
 }
 
 /// Every dependency edge of one database: `(dependency key, (definition
@@ -793,7 +852,7 @@ impl ReadTxn {
             SnapshotTable::Records,
             |table| match get_bytes(&table, &full)? {
                 None => Ok(None),
-                Some(packed) => Ok(Some(unpack_value(&packed)?)),
+                Some(packed) => Ok(Some(self.unpack_record(db, &packed)?)),
             }
         )
     }
@@ -811,7 +870,13 @@ impl ReadTxn {
         reverse: bool,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         with_table!(self, SnapshotTable::Records, |table| scan_records_in(
-            &table, db, collection, lower, upper, limit, reverse
+            (&table, self),
+            db,
+            collection,
+            lower,
+            upper,
+            limit,
+            reverse
         ))
     }
 
@@ -826,6 +891,7 @@ impl ReadTxn {
     ) -> Result<Option<Vec<Row>>> {
         let scope = record_prefix(db, collection)?;
         let end = prefix_end(&scope);
+        let mut decoder = fields::Decoder::for_scan(self, db);
         with_table!(self, SnapshotTable::Records, |table| {
             let mut rows = Vec::new();
             let mut used = 0usize;
@@ -838,18 +904,18 @@ impl ReadTxn {
                     exhausted = true;
                     return Ok(false);
                 }
-                let size = codec::unpacked_size(packed)?;
+                let size = fields::size(packed)?;
                 used = used
                     .saturating_add(key.len())
                     .saturating_add(size)
-                    .saturating_add(128);
+                    .saturating_add(SQL_ENTRY_OVERHEAD);
                 if used > bytes {
                     exhausted = true;
                     return Ok(false);
                 }
                 rows.push((
                     decode_record_suffix(key, scope.len())?,
-                    unpack_value(packed)?,
+                    decoder.unpack(packed)?,
                 ));
                 Ok(true)
             })?;
@@ -874,10 +940,10 @@ impl ReadTxn {
             let mut row = None;
             let mut exhausted = false;
             table.walk(&full, Some(&end), false, &mut |_, packed| {
-                if codec::unpacked_size(packed)? > bytes {
+                if fields::size(packed)? > bytes {
                     exhausted = true;
                 } else {
-                    row = Some(unpack_value(packed)?);
+                    row = Some(self.unpack_record(db, packed)?);
                 }
                 Ok(false)
             })?;
@@ -905,7 +971,9 @@ impl ReadTxn {
                 if !full.starts_with(&scope) {
                     return Ok(false);
                 }
-                used = used.saturating_add(full.len()).saturating_add(128);
+                used = used
+                    .saturating_add(full.len())
+                    .saturating_add(SQL_ENTRY_OVERHEAD);
                 if keys.len() >= limit || used > bytes {
                     exhausted = true;
                     return Ok(false);
@@ -929,7 +997,12 @@ impl ReadTxn {
         limit: usize,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         with_table!(self, SnapshotTable::Records, |table| scan_with_key_prefix(
-            &table, db, collection, key_prefix, after, limit
+            (&table, self),
+            db,
+            collection,
+            key_prefix,
+            after,
+            limit
         ))
     }
 
@@ -1037,9 +1110,18 @@ impl ReadTxn {
         )
     }
 
-    /// Scan every dependency edge of one database: `(dependency key,
-    /// (definition ID, args))` pairs. Range invalidation matches bounds in
-    /// memory over this scan.
+    pub(crate) fn matching_dependents(
+        &self,
+        db: &[u8],
+        prefixes: &std::collections::BTreeSet<(u8, u32)>,
+        matches: impl Fn(&keys::DepKey) -> bool,
+    ) -> Result<Vec<DerivedInstance>> {
+        with_table!(self, SnapshotTable::DepEdges, |table| {
+            matching_dependents_in(&table, db, prefixes, matches)
+        })
+    }
+
+    /// Scan every dependency edge of one database.
     pub fn scan_dep_edges(&self, db: &[u8]) -> Result<Vec<DepEdge>> {
         with_table!(self, SnapshotTable::DepEdges, |table| scan_dep_edges_in(
             &table, db
@@ -1109,19 +1191,72 @@ impl ReadTxn {
         }
     }
 
+    /// Count without decoding record fields or building an owned range.
+    pub(crate) fn count_db_rows(&self, table: SnapshotTable, db: &[u8]) -> Result<u32> {
+        let start = encode_db(db)?;
+        let end = prefix_end(&start);
+        let mut count = 0u32;
+        with_table!(self, table, |handle| {
+            handle.walk(&start, end.as_deref(), false, &mut |_, _| {
+                count = count
+                    .checked_add(1)
+                    .ok_or_else(|| Error::corrupt("count too long"))?;
+                Ok(true)
+            })?;
+        });
+        Ok(count)
+    }
+
+    /// Walk a database's raw table range without copying out its rows.
+    pub(crate) fn walk_db_raw(
+        &self,
+        table: SnapshotTable,
+        db: &[u8],
+        mut visit: impl FnMut(&[u8], &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        self.walk_db_raw_from(table, db, None, |key, value| {
+            visit(key, value)?;
+            Ok(true)
+        })
+    }
+
+    /// Resume strictly past a full key. Stop before fetching another row
+    /// as soon as the caller has enough portable bytes.
+    pub(crate) fn walk_db_raw_from(
+        &self,
+        table: SnapshotTable,
+        db: &[u8],
+        after: Option<&[u8]>,
+        mut visit: impl FnMut(&[u8], &[u8]) -> Result<bool>,
+    ) -> Result<()> {
+        let mut start = encode_db(db)?;
+        let end = prefix_end(&start);
+        if let Some(after) = after {
+            if !after.starts_with(&start) {
+                return Err(Error::corrupt("scan lower bound outside scope"));
+            }
+            start.clear();
+            start.extend_from_slice(after);
+            start.push(0);
+        }
+        let mut decoder = fields::Decoder::for_scan(self, db);
+        with_table!(self, table, |handle| {
+            handle.walk(&start, end.as_deref(), false, &mut |key, value| {
+                let portable = decoder.portable(table, value)?;
+                visit(key, portable.as_deref().unwrap_or(value))
+            })
+        })
+    }
+
     /// Raw `(key, value)` pairs below one database prefix in one table,
     /// for snapshots. Keys are full table keys.
     pub fn scan_db_raw(&self, table: SnapshotTable, db: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        let prefix = encode_db(db)?;
-        with_table!(self, table, |handle| scan_prefix(
-            &handle,
-            &prefix,
-            None,
-            None,
-            None,
-            false,
-            |key| Ok(key.to_vec())
-        ))
+        let mut rows = Vec::new();
+        self.walk_db_raw(table, db, |key, value| {
+            rows.push((key.to_vec(), value.to_vec()));
+            Ok(())
+        })?;
+        Ok(rows)
     }
 
     /// Raw `(name, value)` meta pairs whose name starts with `prefix`.
@@ -1150,22 +1285,14 @@ impl ReadTxn {
         after: Option<&[u8]>,
         limit: usize,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        let prefix = encode_db(db)?;
-        // The least key greater than `after`.
-        let lower = after.map(|after| {
-            let mut next = after.to_vec();
-            next.push(0);
-            next
-        });
-        with_table!(self, table, |handle| scan_prefix(
-            &handle,
-            &prefix,
-            lower.as_deref(),
-            None,
-            Some(limit),
-            false,
-            |key| Ok(key.to_vec())
-        ))
+        let mut rows = Vec::new();
+        if limit != 0 {
+            self.walk_db_raw_from(table, db, after, |key, value| {
+                rows.push((key.to_vec(), value.to_vec()));
+                Ok(rows.len() < limit)
+            })?;
+        }
+        Ok(rows)
     }
 
     /// At most `limit` raw `(key, value)` pairs of one table whose full
@@ -1185,7 +1312,7 @@ impl ReadTxn {
             next.push(0);
             next
         });
-        with_table!(self, table, |handle| scan_prefix(
+        let mut rows = with_table!(self, table, |handle| scan_prefix(
             &handle,
             prefix,
             lower.as_deref(),
@@ -1193,7 +1320,13 @@ impl ReadTxn {
             Some(limit),
             false,
             |key| Ok(key.to_vec())
-        ))
+        ))?;
+        for (key, value) in &mut rows {
+            if let Some(portable) = self.portable(table, key, value)? {
+                *value = portable;
+            }
+        }
+        Ok(rows)
     }
 }
 
@@ -1238,7 +1371,7 @@ fn receipts_page_in<T: Rows>(
 /// Scan the records of one collection whose stored key bytes start with
 /// `key_prefix` (see [`ReadTxn::scan_records_with_key_prefix`]).
 fn scan_with_key_prefix<T: Rows>(
-    table: &T,
+    (table, fields): (&T, &impl Fields),
     db: &[u8],
     collection: u32,
     key_prefix: &[u8],
@@ -1265,7 +1398,7 @@ fn scan_with_key_prefix<T: Rows>(
         let upper = prefix_end(&start);
         let wanted = (limit - rows.len()).saturating_add(1);
         for (key, value) in scan_records_in(
-            table,
+            (table, fields),
             db,
             collection,
             Some(&lower),
@@ -1383,6 +1516,7 @@ fn decode_u32(bytes: &[u8]) -> Result<u32> {
 
 /// Write transaction over the group file: commit or abort on drop.
 pub struct WriteTxn {
+    field_ids: bool,
     txn: redb::WriteTransaction,
     /// Begun by [`GroupStore::begin_scratch`]: never commits.
     scratch: bool,
@@ -1466,7 +1600,12 @@ impl StagedWrite {
             }
             let handle = self.txn.table(table.def())?;
             for key in keys {
-                let value = table_get(&handle, &key)?;
+                let mut value = table_get(&handle, &key)?;
+                if let Some(current) = &value
+                    && let Some(portable) = self.txn.portable(table, &key, current)?
+                {
+                    value = Some(portable);
+                }
                 overlay.set(table, key, value);
             }
         }
@@ -1587,7 +1726,7 @@ impl WriteTxn {
         let full = encode_record_key(db, collection, key)?;
         match table_get(&table, &full)? {
             None => Ok(None),
-            Some(packed) => Ok(Some(unpack_value(&packed)?)),
+            Some(packed) => Ok(Some(self.unpack_record(db, &packed)?)),
         }
     }
 
@@ -1603,7 +1742,7 @@ impl WriteTxn {
         reverse: bool,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         let table = self.table(RECORDS)?;
-        scan_records_in(&table, db, collection, lower, upper, limit, reverse)
+        scan_records_in((&table, self), db, collection, lower, upper, limit, reverse)
     }
 
     /// Read one derived outcome inside the write transaction.
@@ -1646,6 +1785,15 @@ impl WriteTxn {
     pub fn dependents(&self, db: &[u8], dependency_prefix: &[u8]) -> Result<Vec<DerivedInstance>> {
         let table = self.table(DEP_EDGES)?;
         dependents_in(&table, db, dependency_prefix)
+    }
+
+    pub(crate) fn matching_dependents(
+        &self,
+        db: &[u8],
+        prefixes: &std::collections::BTreeSet<(u8, u32)>,
+        matches: impl Fn(&keys::DepKey) -> bool,
+    ) -> Result<Vec<DerivedInstance>> {
+        matching_dependents_in(&self.table(DEP_EDGES)?, db, prefixes, matches)
     }
 
     /// Every dependency edge of one database inside the write
@@ -1871,7 +2019,7 @@ impl WriteTxn {
         std::str::from_utf8(json).map_err(|_| Error::corrupt("record value is not UTF-8"))?;
         let mut table = self.table(RECORDS)?;
         let full = encode_record_key(db, collection, key)?;
-        let packed = pack_value(json);
+        let packed = self.pack_record(db, json)?;
         self.put_row(&mut table, &full, &packed)
     }
 
@@ -2083,13 +2231,21 @@ impl WriteTxn {
     /// table keys, values verbatim.
     pub fn put_db_raw(&self, table: SnapshotTable, key: &[u8], value: &[u8]) -> Result<()> {
         let mut handle = self.table(table.def())?;
+        if self.field_ids && table == SnapshotTable::Records {
+            let db = Reader::new(key).sized()?;
+            let packed = self.pack_record(&db, &unpack_value(value)?)?;
+            return self.put_row(&mut handle, key, &packed);
+        }
         self.put_row(&mut handle, key, value)
     }
 
     /// The raw value under a full table key, if any.
     pub fn get_db_raw(&self, table: SnapshotTable, key: &[u8]) -> Result<Option<Vec<u8>>> {
         let handle = self.table(table.def())?;
-        table_get(&handle, key)
+        let Some(value) = table_get(&handle, key)? else {
+            return Ok(None);
+        };
+        Ok(Some(self.portable(table, key, &value)?.unwrap_or(value)))
     }
 
     /// Raw delete of a full table key; whether it existed.
@@ -2365,6 +2521,57 @@ mod tests {
         assert_eq!(reversed.len(), 3);
         assert_eq!(reversed[0].1, b"pk3".to_vec());
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn range_reads_observe_only_affected_prefixes_including_absent_edges() {
+        use keys::{
+            DEP_COLLECTION_RANGE, DEP_RANGE, RangeDep, encode_collection_range_dep,
+            encode_range_dep,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let store = GroupStore::create(dir.path().join("edges.redb")).unwrap();
+        let db = b"db";
+        let range = RangeDep::default();
+        let index = encode_range_dep(7, &range).unwrap();
+        let collection = encode_collection_range_dep(7, &range).unwrap();
+        let unrelated = encode_range_dep(8, &range).unwrap();
+        let empty = encode_collection_range_dep(9, &range).unwrap();
+        let write = store.begin_write().unwrap();
+        for (n, dep) in [(1, &collection), (2, &index), (3, &unrelated)] {
+            write
+                .replace_edges(db, n, b"args", std::slice::from_ref(dep))
+                .unwrap();
+        }
+        let prefixes = [
+            (DEP_COLLECTION_RANGE, 7),
+            (DEP_RANGE, 7),
+            (DEP_COLLECTION_RANGE, 9),
+        ]
+        .into();
+        let expected = vec![(2, b"args".to_vec()), (1, b"args".to_vec())];
+        assert_eq!(
+            write.matching_dependents(db, &prefixes, |_| true).unwrap(),
+            expected
+        );
+        write.commit().unwrap();
+        let read = store
+            .begin_overlay(Arc::default(), Some(Arc::default()))
+            .unwrap();
+        assert_eq!(
+            read.matching_dependents(db, &prefixes, |_| true).unwrap(),
+            expected
+        );
+        let reads = read.observed().unwrap();
+        for (dep, touched) in [
+            (index, true),
+            (collection, true),
+            (empty, true),
+            (unrelated, false),
+        ] {
+            let key = encode_dep_edge(db, &dep, &encode_derived_dep(5, b"other").unwrap()).unwrap();
+            assert_eq!(reads.touched_by(SnapshotTable::DepEdges, &key), touched);
+        }
     }
 
     #[test]

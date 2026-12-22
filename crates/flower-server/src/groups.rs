@@ -211,7 +211,12 @@ impl HostApi {
 
     /// The dispatcher: every request through one handler.
     pub fn router(self: &Arc<Self>) -> Router {
-        Router::new().fallback(dispatch).with_state(self.clone())
+        // Start the projection deadline before buffering or forwarding the body.
+        Router::new()
+            .route(crate::projection::PATH, axum::routing::any(dispatch))
+            .route_layer(axum::middleware::from_fn(crate::forward::deadline))
+            .fallback(dispatch)
+            .with_state(self.clone())
     }
 
     /// Close every served group's watch streams, for a drain.

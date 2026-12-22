@@ -99,7 +99,7 @@ pub(crate) async fn deadline(request: Request, next: Next) -> Response {
         ))
         .into_response();
     };
-    let at = tokio::time::Instant::now() + budget;
+    let at = deadline::bounded(budget);
     let projection = request.uri().path() == crate::projection::PATH;
     let response = deadline::scoped(Some(at), next.run(request));
     if !projection {

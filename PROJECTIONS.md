@@ -169,7 +169,9 @@ database data and follow the same backup and disk protections as source records.
   budgets 512 KiB for current rows and keys, plus framing, cursors and
   lookahead. Rows outside the supported size fail the read. A cursor is
   capped at 8 KiB. Reads run under query admission. Live streams are
-  limited to 128 per service with one coalescing change signal per bucket.
+  limited to 128 across all groups served by one CLI process (per shared
+  service when embedded), with one coalescing signal per bucket. Pulls
+  use a separate 128 permits held until the response bytes are released.
   Initial calls account for decoded inputs under query admission. Subsequent
   pages on a stream use the refresh budget shared with watches.
   HTTP demand drives evaluation. A blocked receiver holds no queued batches

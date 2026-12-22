@@ -682,6 +682,14 @@ async fn bodies_lease_their_bytes_before_they_are_read() {
     assert_eq!(refused.status(), 503);
     let body: serde_json::Value = refused.json().await.unwrap();
     assert_eq!(body["code"], "overloaded");
+    let forwarded = http
+        .post(format!("{}/v1/projection", cluster.bases[0]))
+        .header("x-flower-forwarded-by", "2")
+        .json(&padded)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forwarded.status(), 503);
     // The stalled client gives up: its lease goes, and the body fits.
     drop(stalled);
     for _ in 0..500 {

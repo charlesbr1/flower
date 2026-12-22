@@ -2,12 +2,12 @@
 //! only a bounded request, cursor and coalescing wake bit. No reader,
 //! database snapshot or page queue survives a network wait.
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
-use axum::Json;
+use axum::body::Bytes;
 use axum::extract::State;
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, header};
 use axum::response::{IntoResponse, Response, Sse, sse::Event};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as BASE64};
 use flower_cluster::{
@@ -21,7 +21,7 @@ use flower_engine::engine::{
 };
 use flower_protocol::projection::{Page, Reply, Request, Reset, VERSION};
 use flower_sdk::Value;
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use zeroize::Zeroizing;
 
 use crate::api::{ApiError, AppState};
@@ -35,6 +35,7 @@ const REFRESH: Duration = Duration::from_secs(15);
 pub struct Service {
     key: Zeroizing<[u8; 32]>,
     streams: Arc<Semaphore>,
+    pulls: Arc<Semaphore>,
 }
 
 impl Service {
@@ -42,6 +43,7 @@ impl Service {
         Self {
             key: Zeroizing::new(key),
             streams: Arc::new(Semaphore::new(128)),
+            pulls: Arc::new(Semaphore::new(128)),
         }
     }
 
@@ -64,14 +66,36 @@ impl Service {
     }
 }
 
-#[derive(Default)]
+// Keep a pull permit until the transport releases the last body byte.
+struct PageBytes {
+    bytes: Vec<u8>,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl AsRef<[u8]> for PageBytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
 pub(crate) struct Listeners {
-    buckets: Mutex<HashMap<Route, watch::Sender<()>>>,
+    buckets: Mutex<Option<HashMap<Route, watch::Sender<()>>>>,
+}
+
+impl Default for Listeners {
+    fn default() -> Self {
+        Self {
+            buckets: Mutex::new(Some(HashMap::new())),
+        }
+    }
 }
 
 impl Listeners {
     pub(crate) fn wake(&self, node: &Node, db: &[u8], revision: u64) {
         let buckets = self.buckets.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(buckets) = buckets.as_ref() else {
+            return;
+        };
         if buckets.is_empty() {
             return;
         }
@@ -90,16 +114,19 @@ impl Listeners {
         self.buckets
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .clear();
+            .take();
     }
 
-    fn subscribe(&self, route: Route) -> watch::Receiver<()> {
-        self.buckets
+    fn subscribe(&self, route: Route) -> Result<watch::Receiver<()>, ApiError> {
+        Ok(self
+            .buckets
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+            .as_mut()
+            .ok_or_else(|| ApiError::Unavailable("group stopped".into()))?
             .entry(route)
             .or_insert_with(|| watch::channel(()).0)
-            .subscribe()
+            .subscribe())
     }
 }
 
@@ -107,7 +134,7 @@ struct Subscription {
     listeners: Arc<Listeners>,
     route: Route,
     wake: Option<watch::Receiver<()>>,
-    _permit: tokio::sync::OwnedSemaphorePermit,
+    _permit: OwnedSemaphorePermit,
 }
 
 impl Drop for Subscription {
@@ -117,6 +144,9 @@ impl Drop for Subscription {
             .buckets
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        let Some(buckets) = buckets.as_mut() else {
+            return;
+        };
         self.wake.take();
         if buckets
             .get(&self.route)
@@ -128,7 +158,8 @@ impl Drop for Subscription {
 }
 
 struct Call {
-    node: Arc<Node>,
+    // A stalled response must not keep a retired group or its store alive.
+    node: Weak<Node>,
     service: Arc<Service>,
     request: Request,
     args: Value,
@@ -141,7 +172,10 @@ impl Call {
         base: Option<String>,
         class: Class,
     ) -> Result<(Reply, Option<Route>), ApiError> {
-        let node = &self.node;
+        let node = self
+            .node
+            .upgrade()
+            .ok_or_else(|| ApiError::Unavailable("group stopped".into()))?;
         let call = &self.request.call;
         let db = call.db.as_bytes();
         // A live refresh already holds its inputs under the stream cap.
@@ -160,18 +194,25 @@ impl Call {
                         + p.claims.as_ref().map_or(0, input_bytes)
                 })
         };
-        let permit = node
-            .admission()
-            .acquire(class, db, bytes)
-            .await
+        // A group waiting for quorum must not occupy a worker shared
+        // with healthy groups. Account for the inputs while it waits.
+        let inputs = (bytes != 0)
+            .then(|| node.admission().lease(class, bytes))
+            .transpose()
             .map_err(|e| ApiError::node(e.into()))?;
         if node.incarnation() == 0 {
             node.establish_incarnation().await.map_err(ApiError::node)?;
         }
         node.read_barrier().await.map_err(ApiError::node)?;
+        let permit = node
+            .admission()
+            .acquire(class, db, 0)
+            .await
+            .map_err(|e| ApiError::node(e.into()))?;
+        let group = node.group().to_string();
         let call = self.clone();
         node.with_reader(move |reader| {
-            let _permit = permit;
+            let _permits = (inputs, permit);
             let cursor = match &base {
                 Some(token) => match call.service.open(token) {
                     Some(cursor) => Some(cursor),
@@ -181,13 +222,7 @@ impl Call {
             };
             let view = reader.view().map_err(NodeError::failure)?;
             let result = view
-                .projection(
-                    &call.node.group().to_string(),
-                    &call.request,
-                    &call.args,
-                    &call.options,
-                    cursor,
-                )
+                .projection(&group, &call.request, &call.args, &call.options, cursor)
                 .map_err(NodeError::failure)?;
             drop(view);
             let batch = match result {
@@ -224,13 +259,16 @@ struct Feed {
 
 impl Feed {
     async fn next(mut self) -> Option<(Event, Option<Self>)> {
-        if self.wait
-            && matches!(
-                tokio::time::timeout(REFRESH, self.subscription.wake.as_mut()?.changed()).await,
+        let wake = self.subscription.wake.as_mut()?;
+        if self.wait {
+            if matches!(
+                tokio::time::timeout(REFRESH, wake.changed()).await,
                 Ok(Err(_))
-            )
-        {
-            return None;
+            ) {
+                return None;
+            }
+        } else {
+            wake.has_changed().ok()?;
         }
         let reply = match self
             .call
@@ -280,7 +318,7 @@ pub(crate) async fn post(
         ));
     }
     let base = request.cursor.take();
-    let mut options = state.trust(&headers).call_options(
+    let options = state.trust(&headers).call_options(
         request.call.principal.take().as_ref(),
         None,
         request.call.credentials.take().as_ref(),
@@ -288,29 +326,39 @@ pub(crate) async fn post(
     let args = flower_protocol::json::from_json(&request.call.args.take())
         .map_err(ApiError::BadRequest)?;
     let live = request.live;
-    if live {
-        options.deadline = None;
-    }
-    let call = Arc::new(Call {
-        node: state.node,
+    let mut call = Arc::new(Call {
+        node: Arc::downgrade(&state.node),
         service,
         request,
         args,
         options,
     });
-    if !live {
-        return Ok(Json(call.page(base, Class::Query).await?.0).into_response());
-    }
-    let permit = call
-        .service
-        .streams
+    let slots = if live {
+        &call.service.streams
+    } else {
+        &call.service.pulls
+    };
+    let permit = slots
         .clone()
         .try_acquire_owned()
         .map_err(|_| ApiError::Overloaded {
-            message: "projection stream limit".into(),
+            message: "projection response limit".into(),
             retry_after_ms: 1000,
         })?;
     let (first, route) = call.page(base, Class::Query).await?;
+    if !live {
+        let bytes = serde_json::to_vec(&first).map_err(|e| ApiError::Fatal(e.to_string()))?;
+        let body = Bytes::from_owner(PageBytes {
+            bytes,
+            _permit: permit,
+        });
+        return Ok(([(header::CONTENT_TYPE, "application/json")], body).into_response());
+    }
+    // Only the first evaluation runs under the subscribing request's deadline.
+    Arc::get_mut(&mut call)
+        .expect("first evaluation finished")
+        .options
+        .deadline = None;
     let event = Event::default()
         .event("projection")
         .json_data(&first)
@@ -318,14 +366,14 @@ pub(crate) async fn post(
     let feed = if let (Reply::Page(page), Some(route)) = (first, route) {
         let listeners = state.hub.projections.get_or_init(Arc::default).clone();
         let subscription = Subscription {
-            wake: Some(listeners.subscribe(route)),
+            wake: Some(listeners.subscribe(route)?),
             listeners,
             route,
             _permit: permit,
         };
         // Register before checking for a write racing the first read.
         let db = call.request.call.db.clone();
-        let at = call
+        let at = state
             .node
             .with_reader(move |r| r.revision(db.as_bytes()).map_err(NodeError::failure))
             .await

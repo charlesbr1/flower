@@ -133,11 +133,7 @@ async fn serve_node() -> (tempfile::TempDir, Served) {
     serve_configured(|state| state).await
 }
 
-/// Serve an initialized single node with `secret` as the admin token
-/// plus whatever else `configure` sets.
-async fn serve_configured(
-    configure: impl FnOnce(AppState) -> AppState,
-) -> (tempfile::TempDir, Served) {
+async fn initialized_node() -> (tempfile::TempDir, Arc<Node>) {
     let dir = tempfile::tempdir().unwrap();
     let registry = Registry::new();
     let node = Node::open(
@@ -160,7 +156,15 @@ async fn serve_configured(
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert_eq!(node.status().leader, Some(1));
-    let node = Arc::new(node);
+    (dir, Arc::new(node))
+}
+
+/// Serve an initialized single node with `secret` as the admin token
+/// plus whatever else `configure` sets.
+async fn serve_configured(
+    configure: impl FnOnce(AppState) -> AppState,
+) -> (tempfile::TempDir, Served) {
+    let (dir, node) = initialized_node().await;
     let state = configure(AppState::new(node.clone()).with_admin_token("secret".to_string()));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -1636,29 +1640,88 @@ async fn watch_keys_on_the_whole_principal() {
 }
 
 #[tokio::test]
-async fn serve_until_drains_and_releases_the_node() {
-    let dir = tempfile::tempdir().unwrap();
-    let registry = Registry::new();
-    let node = Node::open(
-        1,
-        &dir.path().join("n1"),
-        Arc::new(openraft::Config::default()),
-        InProcessFactory::new(registry.clone()),
-        Arc::new(TestFactory {
-            handler: app_handler(),
-        }),
-    )
-    .await
-    .unwrap();
-    registry.register(1, node.raft().clone());
-    node.initialize(BTreeSet::from([1])).await.unwrap();
-    let node = Arc::new(node);
-    for _ in 0..500 {
-        if node.status().leader == Some(1) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+async fn an_unpolled_projection_does_not_hold_the_node() {
+    use axum::{body::Body, http::Request};
+    use http_body_util::BodyExt;
+    use serde_json::json;
+    use tower::ServiceExt;
+
+    let (_dir, node) = initialized_node().await;
+    let mut bundle = manifest();
+    bundle["definitions"][1]["args"] = bundle["collections"][0]["value"].clone();
+    bundle["projections"] = json!([{
+        "name":"get", "version":1, "collection":"tasks", "index":"by_title", "fields":["title"]
+    }]);
+    let bundle = flower_protocol::json::from_json(&bundle).unwrap();
+    node.deploy(b"db", "app", [7; 32], b"wasm", &bundle)
+        .await
+        .unwrap();
+    let mut state = AppState::new(node.clone());
+    state.projections = Some(Arc::new(flower_server::projection::Service::new([7; 32])));
+    let hub = state.hub.clone();
+    let router = flower_server::api::router(state);
+    let request = |live: bool| {
+        Request::post("/v1/projection")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "db":"db", "module":"app", "name":"get", "args":{"title":"a"},
+                    "live":live, "version":1, "projection_version":1
+                })
+                .to_string(),
+            ))
+            .unwrap()
+    };
+    // Unread pulls have their own bounded pool and cannot starve live streams.
+    let mut pending = Vec::new();
+    for _ in 0..128 {
+        let reply = router.clone().oneshot(request(false)).await.unwrap();
+        assert_eq!(reply.status(), 200);
+        pending.push(reply.into_body());
     }
+    assert_eq!(
+        router
+            .clone()
+            .oneshot(request(false))
+            .await
+            .unwrap()
+            .status(),
+        503
+    );
+    let response = router.clone().oneshot(request(true)).await.unwrap();
+    assert_eq!(response.status(), 200);
+    let mut body = response.into_body();
+    let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
+    assert!(
+        std::str::from_utf8(&first)
+            .unwrap()
+            .contains(r#""kind":"bootstrap""#)
+    );
+
+    drop(pending);
+    assert_eq!(
+        router
+            .clone()
+            .oneshot(request(false))
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    hub.run(tokio::sync::watch::channel(true).1).await;
+    assert_eq!(router.oneshot(request(true)).await.unwrap().status(), 503);
+
+    // Leave the SSE body open without polling it again, like an exhausted HTTP/2 window.
+    let node = Arc::try_unwrap(node)
+        .ok()
+        .expect("a stalled projection still holds the node");
+    node.shutdown().await.unwrap();
+    drop(body);
+}
+
+#[tokio::test]
+async fn serve_until_drains_and_releases_the_node() {
+    let (_dir, node) = initialized_node().await;
     let state = AppState::new(node.clone()).with_admin_token("secret".to_string());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());

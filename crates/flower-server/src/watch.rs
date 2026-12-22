@@ -1352,9 +1352,7 @@ impl Hub {
                 }
             }
         }
-        if let Some(listeners) = self.projections.get() {
-            listeners.close();
-        }
+        self.projections.get_or_init(Arc::default).close();
         let stopped = HubMessage::Error {
             status: 503,
             code: "shutdown".to_string(),

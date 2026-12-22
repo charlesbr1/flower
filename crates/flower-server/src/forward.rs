@@ -106,13 +106,6 @@ pub(crate) async fn deadline(request: Request, next: Next) -> Response {
 /// Forward requests this member answered with a forward, and name the
 /// leader's API URL on every response.
 pub(crate) async fn layer(State(state): State<AppState>, request: Request, next: Next) -> Response {
-    if request.headers().contains_key(FORWARDED_BY) {
-        // Never forwarded again; the answer still names this group's
-        // leader for the member that relays it (another group's member
-        // has no other way to learn it).
-        let response = next.run(request).await;
-        return name_leader(&state.node, response);
-    }
     let (limit, class) = body_limits(&state, request.uri().path());
     let prebuffered = request
         .extensions()
@@ -137,6 +130,14 @@ pub(crate) async fn layer(State(state): State<AppState>, request: Request, next:
             Err(refused) => return *refused,
         }
     };
+    // A forwarding marker prevents another hop. It never exempts a
+    // request from the receiving member's admission budget.
+    if parts.headers.contains_key(FORWARDED_BY) {
+        let response = next
+            .run(Request::from_parts(parts, Body::from(bytes)))
+            .await;
+        return name_leader(&state.node, response);
+    }
     // Kept for a forward: the body is shared, not copied.
     let method = parts.method.to_string();
     let path = parts

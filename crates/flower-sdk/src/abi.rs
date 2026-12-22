@@ -517,7 +517,7 @@ fn heap_release(mark: usize) {
 pub fn guest_alloc(size: u32) -> *mut u8 {
     #[cfg(target_arch = "wasm32")]
     {
-        // Single-threaded guest: only dispatch touches the bump pointer.
+        // SAFETY: dispatch is single-threaded and the checked end bounds the pointer within GUEST_HEAP.
         unsafe {
             let aligned = (GUEST_NEXT + 7) & !7;
             let end = match aligned.checked_add(size as usize) {

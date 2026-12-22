@@ -14,9 +14,9 @@ the removal in the browser's network panel. Assign P01 back to reverse the move.
 
 The page keeps each account's rows and cursor together in memory. It requests
 [one-time catch-up](../../PROJECTIONS.md) on connect and after each dispatch.
-Network interruptions preserve the last completed batch. Denial or reset
-clears that account's state. Reconnect to bootstrap again. Reloading the tab
-also starts fresh.
+Network interruptions, HTTP 503 and a `retry` reset preserve the last complete
+batch. Denial and other resets clear the account. Reconnect to resume or
+bootstrap again. Reloading the tab starts fresh.
 
 ## Testing a client
 

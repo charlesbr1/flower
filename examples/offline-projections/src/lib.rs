@@ -152,9 +152,13 @@ pub fn route(ctx: &mut QueryCtx<'_, '_>, driver: String) -> Result<Vec<Stop>> {
         .collect())
 }
 
-#[query(http)]
-pub fn detail(ctx: &mut QueryCtx<'_, '_>, parcel: String) -> Result<Option<Parcel>> {
-    Parcels::get(ctx, &parcel)
+#[query(http, access = owns_route)]
+pub fn detail(
+    ctx: &mut QueryCtx<'_, '_>,
+    driver: String,
+    parcel: String,
+) -> Result<Option<Parcel>> {
+    Ok(Parcels::get(ctx, &parcel)?.filter(|row| row.driver == driver))
 }
 
 static AUTH: Authorization = Authorization {

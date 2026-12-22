@@ -39,12 +39,21 @@
 const controls = document.querySelector("#controls");
 const error = document.querySelector("#error");
 const [tokens, protocol] = await Promise.all(
-  ["/accounts", "/v1/protocol"].map(path => fetch(path).then(r => r.json())),
-);
+  ["/accounts", "/v1/protocol"].map(async path => {
+    const response = await fetch(path, { signal: AbortSignal.timeout(10_000) });
+    if (!response.ok) throw Error("HTTP " + response.status);
+    return response.json();
+  }),
+).catch(e => {
+  error.textContent = "Could not load the demo. Reload to try again.";
+  throw e;
+});
 if (protocol.version !== 1 || !protocol.capabilities.includes("projection_v1")) {
   error.textContent = "This server does not support projection v1.";
   throw Error(error.textContent);
 }
+
+class Purge extends Error {}
 
 async function post(path, account, name, args, options) {
   const response = await fetch("/v1/" + path, {
@@ -52,8 +61,10 @@ async function post(path, account, name, args, options) {
     body: JSON.stringify({ db: "demo", module: "routes", name, args, credentials: tokens[account], ...options }),
     signal: AbortSignal.timeout(10_000),
   });
+  if (response.status === 401 || response.status === 403) throw new Purge("Access denied");
+  if (!response.ok) throw Error("HTTP " + response.status);
   const reply = await response.json();
-  if (!response.ok || reply.ok === false) throw Error(reply.message ?? "Request failed");
+  if (reply.ok === false) throw new Purge(reply.message ?? "Request failed");
   return reply;
 }
 
@@ -97,7 +108,7 @@ function route(driver) {
       button.textContent = parcel + " · " + saved.rows.get(parcel).label;
       button.disabled = !online;
       button.onclick = () => run(async () => {
-        const reply = await post("query", driver, "detail", { parcel }).catch(disconnect);
+        const reply = await post("query", driver, "detail", { driver, parcel }).catch(disconnect);
         if (!reply) return;
         const { value } = reply;
         if (!value) return sync();
@@ -111,26 +122,33 @@ function route(driver) {
   }
 
   function disconnect(e) {
-    // Keep only the last complete batch on network loss. Purge on refusal or reset.
-    if (!(e instanceof TypeError || e.name === "TimeoutError")) saved = { rows: new Map() };
+    if (e instanceof Purge) saved = { rows: new Map() };
     online = false;
     draw(e.message);
   }
 
   async function sync() {
     if (!online) return;
-    let { cursor, rows } = saved;
-    const pending = new Map(rows);
+    let { cursor } = saved;
+    const kind = cursor ? "delta" : "bootstrap";
+    const pending = new Map(saved.rows);
     let count = 0;
     try {
       for (;;) {
         const page = await post("projection", driver, "route", { driver }, {
           version: 1, projection_version: 1, limit: 1, cursor,
         });
-        if (page.version !== 1) throw Error("Unsupported projection version");
-        if (page.kind === "reset") throw Error("Reset required · " + page.reason);
-        if (page.base !== (cursor ?? null) || !page.cursor) throw Error("Interrupted cursor chain");
+        if (page.version !== 1) throw new Purge("Unsupported projection version");
+        if (page.kind === "reset") {
+          if (page.reason === "retry") throw Error("Retry from last saved route");
+          throw new Purge("Reset required · " + page.reason);
+        }
+        if (page.kind !== kind || page.base !== (cursor ?? null) || typeof page.complete !== "boolean" ||
+            typeof page.cursor !== "string" || !page.cursor || !Array.isArray(page.changes)) {
+          throw Error("Invalid projection page");
+        }
         for (const [key, row] of page.changes) {
+          if (typeof key !== "string" || (row !== null && typeof row?.label !== "string")) throw Error("Invalid stop");
           if (row === null) pending.delete(key);
           else pending.set(key, row);
           count++;
@@ -161,8 +179,7 @@ for (const button of controls.querySelectorAll("[data-driver]")) {
   button.onclick = () => run(async () => {
     await post("mutate", "dispatcher", "put", {
       driver: button.dataset.driver, parcel: "P01", label: "Rose Lane", public_note: true, note: "Side entrance",
-    });
-    await refresh();
+    }).finally(refresh);
   });
 }
 await run(refresh);

@@ -223,8 +223,9 @@ impl ReadView {
         route: Route,
         cursor: &Cursor,
         revision: u64,
-        limit: usize,
+        limit: &mut usize,
     ) -> Result<Option<Candidates>> {
+        let mut retained = 0;
         let mut keys = Candidates::new();
         let start = cursor
             .base
@@ -242,7 +243,7 @@ impl ReadView {
             };
             let decoded;
             let mut reader = Reader::new(match bytes.split_first() {
-                Some((0, raw)) => raw,
+                Some((0, raw)) if raw.len() < SLOT_BYTES => raw,
                 Some((1, packed)) if unpacked_size(packed)? < SLOT_BYTES => {
                     decoded = unpack_value(packed)?;
                     &decoded
@@ -265,14 +266,27 @@ impl ReadView {
                     if key.len() > KEY_BYTES {
                         return Ok(None);
                     }
+                    // The last key is lookahead. Once the prefix is full,
+                    // keys past it can never enter this page again.
+                    if keys.len() > *limit
+                        && keys
+                            .last_key_value()
+                            .is_some_and(|((_, last), _)| order(key) > order(last))
+                    {
+                        continue;
+                    }
                     keys.entry((key.len(), key.to_vec()))
                         .and_modify(|candidate| candidate.present = present)
-                        .or_insert_with(|| Candidate {
-                            before: before.to_vec(),
-                            present,
+                        .or_insert_with(|| {
+                            retained += before.len();
+                            Candidate {
+                                before: before.to_vec(),
+                                present,
+                            }
                         });
-                    if keys.len() > limit + 1 {
-                        keys.pop_last();
+                    while keys.len() > *limit + 1 || retained > PAGE_BYTES {
+                        retained -= keys.pop_last().expect("nonempty prefix").1.before.len();
+                        *limit = keys.len() - 1;
                     }
                 }
             }
@@ -289,7 +303,7 @@ impl ReadView {
         options: &CallOptions,
         cursor: Option<Cursor>,
     ) -> HostResult<std::result::Result<Batch, Reset>> {
-        let limit = request
+        let mut limit = request
             .page_limit()
             .map_err(|msg| fail("projection_args", msg))?;
         let call = &request.call;
@@ -383,7 +397,7 @@ impl ReadView {
             return Ok(Err(Reset::Scope));
         }
         let revision = self.revision(db)?;
-        let Some(mut keys) = self.changes(db, route, &cursor, revision, limit)? else {
+        let Some(keys) = self.changes(db, route, &cursor, revision, &mut limit)? else {
             return Ok(Err(Reset::Expired));
         };
         let kind = if cursor.base.is_some() {
@@ -391,33 +405,39 @@ impl ReadView {
         } else {
             Kind::Bootstrap
         };
-        if kind == Kind::Bootstrap && keys.len() <= limit {
+        let fresh = if kind == Kind::Bootstrap && keys.len() <= limit {
             let refs: Vec<_> = parts.iter().map(Vec::as_slice).collect();
             let after = cursor.fences.last().map(|(key, _)| key.as_bytes());
-            for key in self
-                .read
+            self.read
                 .projection_keys(db, index, &refs, after, limit + 1 - keys.len(), KEY_BYTES)
                 .map_err(|error| match error {
                     Error::Budget => fail("projection_row_limit", "projection key exceeds 1 KiB"),
                     other => other.into(),
                 })?
-            {
-                keys.insert(
-                    (key.len(), key),
-                    Candidate {
-                        before: Vec::new(),
-                        present: true,
-                    },
-                );
-            }
-        }
+        } else {
+            Vec::new()
+        };
+        // The index suffix is already ordered and strictly beyond all repairs.
+        let count = keys.len() + fresh.len();
+        let candidates =
+            keys.into_iter()
+                .map(|((_, key), row)| (key, row))
+                .chain(fresh.into_iter().map(|key| {
+                    (
+                        key,
+                        Candidate {
+                            before: Vec::new(),
+                            present: true,
+                        },
+                    )
+                }));
         let slice = Slice { plan, args, policy };
         let mut changes = Vec::new();
         let mut used = 0;
         let mut examined = 0;
         let mut last = String::new();
-        let mut complete = keys.len() <= limit;
-        for ((_, key), candidate) in keys.into_iter().take(limit) {
+        let mut complete = count <= limit;
+        for (key, candidate) in candidates.take(limit) {
             let current = if candidate.present {
                 self.read
                     .get_record_bounded(db, *collection, &key, SLOT_BYTES)?

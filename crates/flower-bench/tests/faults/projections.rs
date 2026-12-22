@@ -602,6 +602,40 @@ async fn pages_reauthorize_and_slow_clients_cannot_pin_history() {
     let denied = node.post(PATH, request("Alice", cursor), None, 403).await;
     assert!(!denied.to_string().contains("classified"));
 
+    // A small tombstone can represent a large preimage. Bound those
+    // independently and repair the suffix even when it fits the row limit.
+    let keys: Vec<_> = (0..12).map(|i| format!("p{i:02}")).collect();
+    for key in &keys {
+        node.commit(parcel(key, "Karim", &"x".repeat(50 << 10), None, true))
+            .await;
+    }
+    let mut cursor = Value::Null;
+    for pair in keys.as_chunks::<2>().0 {
+        let page = node.page("Karim", &cursor).await;
+        assert_eq!(page["complete"], false);
+        assert_eq!(page["changes"][0][0], pair[0]);
+        assert_eq!(page["changes"][1][0], pair[1]);
+        cursor = page["cursor"].clone();
+    }
+    let mut body = request("Karim", &cursor);
+    body["limit"] = json!(256);
+    for key in keys.iter().rev() {
+        node.commit(json!({"parcel":key})).await;
+    }
+    let first = node.post(PATH, body.clone(), None, 200).await;
+    assert_eq!(first["complete"], false);
+    body["cursor"] = first["cursor"].clone();
+    let last = node.post(PATH, body, None, 200).await;
+    assert_eq!(last["complete"], true);
+    let mut rows = [&first, &last]
+        .into_iter()
+        .flat_map(|page| page["changes"].as_array().unwrap());
+    for key in keys {
+        assert_eq!(rows.next().unwrap(), &json!([key, null]));
+    }
+    assert_eq!(rows.next().unwrap()[0], "classified");
+    assert!(rows.next().is_none());
+
     // Quoting a 1023-byte key exceeds the canonical 1 KiB limit.
     node.commit(parcel(&"p".repeat(1023), "Karim", "large key", None, true))
         .await;

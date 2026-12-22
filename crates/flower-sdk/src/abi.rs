@@ -1082,6 +1082,25 @@ pub(crate) fn manifest_value(app: &App) -> Result<Value> {
     if !sql.is_empty() {
         map.insert(String::from("sql"), Value::Array(sql));
     }
+    let projections: Vec<_> = all
+        .iter()
+        .filter_map(|c| c.projection())
+        .map(|p| {
+            Value::Object(BTreeMap::from([
+                (String::from("name"), Value::from(p.name)),
+                (String::from("version"), Value::Number(p.version.into())),
+                (String::from("collection"), Value::from(p.collection)),
+                (String::from("index"), Value::from(p.index)),
+                (
+                    String::from("fields"),
+                    Value::Array(p.fields.iter().map(|f| Value::from(*f)).collect()),
+                ),
+            ]))
+        })
+        .collect();
+    if !projections.is_empty() {
+        map.insert(String::from("projections"), Value::Array(projections));
+    }
     let mut endpoints = Vec::new();
     for endpoint in all.iter().filter_map(|component| component.sql_endpoint()) {
         let mut entry = BTreeMap::new();

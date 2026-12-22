@@ -248,9 +248,98 @@ pub struct ImportDef {
     pub definitions: Vec<ImportedDef>,
 }
 
+/// The deploy-time proof for a projection. Index order also fixes the
+/// mapping from named arguments to equality components.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProjectionDef {
+    pub version: u32,
+    pub collection: String,
+    pub index: IndexDescriptor,
+    pub fields: BTreeSet<String>,
+}
+
+fn load_projection(module: &mut ModuleDef, item: &Value) -> Result<()> {
+    let def = as_object(item, "projection must be an object")?;
+    let text = |name| as_str(get(def, name)?, "projection name must be text");
+    let name = text("name")?;
+    let version = as_u32(get(def, "version")?, "invalid projection version")?;
+    let collection = text("collection")?;
+    let index = text("index")?;
+    let invalid = || {
+        manifest_error(
+            "projection requires a unique versioned HTTP query, string key and matching string equality index",
+        )
+    };
+    let source = module.collection(collection).ok_or_else(invalid)?;
+    let index = source
+        .indexes
+        .iter()
+        .find(|i| i.name == index)
+        .ok_or_else(invalid)?;
+    let Some(Schema::Object { fields: args }) = module.args.get(name) else {
+        return Err(invalid());
+    };
+    let Schema::Object { fields: row } = source.value_schema else {
+        return Err(invalid());
+    };
+    let required = |fields: &[SchemaField], name: &str| {
+        fields
+            .iter()
+            .any(|f| f.name == name && !f.optional && matches!(f.schema, Schema::String { .. }))
+    };
+    if def.len() != 5
+        || version == 0
+        || module.projections.contains_key(name)
+        || module.http.get(name).map(String::as_str) != Some(name)
+        || module.def_kinds.get(name) != Some(&DefKind::Query)
+        || !matches!(source.key_schema, Schema::String { .. })
+        || args.len() != index.fields.len()
+        || args.len() > 8
+        || !index
+            .fields
+            .iter()
+            .all(|f| required(args, f) && required(row, f))
+        || !args
+            .iter()
+            .all(|a| index.fields.iter().any(|f| f == a.name))
+    {
+        return Err(invalid());
+    }
+    if let Some(policy) = &source.access
+        && std::iter::once(&policy.read)
+            .chain(policy.fields.iter().filter_map(|f| f.read.as_ref()))
+            .any(|r| !r.row_local())
+    {
+        return Err(manifest_error(
+            "projection read rules must depend only on key, row and principal",
+        ));
+    }
+    let mut fields = BTreeSet::new();
+    for field in as_array(get(def, "fields")?, "projection fields must be an array")? {
+        let field = as_str(field, "projection field must be text")?;
+        if !row.iter().any(|f| f.name == field) || !fields.insert(field.to_owned()) {
+            return Err(manifest_error("unknown or duplicate projection field"));
+        }
+    }
+    if fields.is_empty() || fields.len() > 64 {
+        return Err(manifest_error("a projection selects 1 to 64 fields"));
+    }
+    module.projections.insert(
+        name.to_owned(),
+        ProjectionDef {
+            version,
+            collection: collection.to_owned(),
+            index: index.clone(),
+            fields,
+        },
+    );
+    Ok(())
+}
+
 /// One module's deployed descriptors.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ModuleDef {
+    pub projections: BTreeMap<String, ProjectionDef>,
     /// Collection-scoped capabilities for request-time SQL.
     pub sql_endpoints: HashMap<String, SqlEndpointDef>,
     /// Collection descriptors.
@@ -670,7 +759,13 @@ pub fn load_module(manifest: &Value) -> Result<ModuleDef> {
         sql: HashMap::new(),
         sql_writes: HashMap::new(),
         sql_endpoints: HashMap::new(),
+        projections: BTreeMap::new(),
     };
+    if let Some(plans) = root.get("projections") {
+        for plan in as_array(plans, "projections must be an array")? {
+            load_projection(&mut module, plan)?;
+        }
+    }
     if let Some(plans) = root.get("sql") {
         for enc in as_array(plans, "sql must be an array")? {
             let def = as_object(enc, "SQL declaration must be an object")?;

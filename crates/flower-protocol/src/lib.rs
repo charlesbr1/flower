@@ -1,6 +1,7 @@
 //! Runtime-independent wire contracts shared by clients and servers.
 //! Additive fields are allowed; versions and required fields are validated.
 pub mod json;
+pub mod projection;
 pub mod request;
 
 use serde::{Deserialize, Serialize};
@@ -15,6 +16,7 @@ pub const CAPABILITIES: &[&str] = &[
     "scoped_commands",
     "watch_history",
     "sync_since",
+    "projection_v1",
 ];
 pub const ACK_LIMIT: u64 = 256;
 
@@ -25,6 +27,7 @@ pub enum Capability {
     ScopedCommands,
     WatchHistory,
     SyncSince,
+    ProjectionV1,
 }
 impl Capability {
     pub const fn as_str(self) -> &'static str {
@@ -33,6 +36,7 @@ impl Capability {
             Self::ScopedCommands => "scoped_commands",
             Self::WatchHistory => "watch_history",
             Self::SyncSince => "sync_since",
+            Self::ProjectionV1 => "projection_v1",
         }
     }
     pub const ALL: &'static [Self] = &[
@@ -40,6 +44,7 @@ impl Capability {
         Self::ScopedCommands,
         Self::WatchHistory,
         Self::SyncSince,
+        Self::ProjectionV1,
     ];
 }
 

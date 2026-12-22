@@ -90,6 +90,22 @@ pub enum Rule {
     Stored(String, Operand),
 }
 
+impl Rule {
+    /// Historical membership must be reproducible without a historical
+    /// clock or a snapshot of another collection.
+    pub(crate) fn row_local(&self) -> bool {
+        let local = |op: &Operand| !matches!(op, Operand::Ref(Root::Now, _) | Operand::List(_));
+        match self {
+            Self::Const(_) => true,
+            Self::Any(rules) | Self::All(rules) => rules.iter().all(Self::row_local),
+            Self::Not(rule) => rule.row_local(),
+            Self::Compare(_, left, right) => local(left) && local(right),
+            Self::Exists(op) => local(op),
+            Self::Readable(..) | Self::Stored(..) => false,
+        }
+    }
+}
+
 /// A comparison.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Op {

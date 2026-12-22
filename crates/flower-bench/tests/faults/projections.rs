@@ -1,0 +1,484 @@
+//! Replay projections against a model built solely from committed mutation arguments.
+use super::*;
+use flower_client::transport::{ByteStream, StreamResponse};
+use futures_util::{StreamExt, future::join_all};
+use sha2::{Digest, Sha256};
+
+const PATH: &str = "/v1/projection";
+
+fn request(driver: &str, cursor: &Value) -> Value {
+    json!({"db":DB,"module":MODULE,"name":"route","args":{"driver":driver},
+           "credentials":driver.to_lowercase(),"version":1,"projection_version":1,
+           "limit":2,"cursor":cursor})
+}
+
+struct Member {
+    http: HttpTransport,
+    admin: Credentials,
+}
+
+impl Member {
+    fn new(cluster: &Cluster, index: usize) -> Self {
+        let mut options = TransportOptions::direct();
+        options.watch_windows.stream = 1024;
+        let url = cluster.members()[index].url.clone();
+        Self {
+            http: HttpTransport::with_options(url, options).unwrap(),
+            admin: Credentials::token(cluster.admin_token()),
+        }
+    }
+
+    async fn post(
+        &self,
+        path: &str,
+        body: Value,
+        auth: Option<&Credentials>,
+        status: u16,
+    ) -> Value {
+        let reply = tokio::time::timeout(
+            Duration::from_secs(15),
+            self.http
+                .post(path, &serde_json::to_vec(&body).unwrap(), auth),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let value: Value = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(reply.status, status, "{path}: {value}");
+        value
+    }
+
+    async fn page(&self, driver: &str, cursor: &Value) -> Value {
+        self.post(PATH, request(driver, cursor), None, 200).await
+    }
+
+    async fn bootstrap_alice(&self) -> Value {
+        let first = self.page("Alice", &Value::Null).await;
+        assert_eq!(first["kind"], "bootstrap");
+        assert_eq!(first["complete"], false);
+        let mut last = self.page("Alice", &first["cursor"]).await;
+        assert_eq!(last["complete"], true);
+        last["cursor"].take()
+    }
+
+    async fn live(&self, cursor: &Value) -> StreamResponse {
+        let mut body = request("Alice", cursor);
+        body["live"] = json!(true);
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            self.http
+                .post_stream(PATH, &serde_json::to_vec(&body).unwrap(), None),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+    }
+
+    async fn write(&self, name: &str, args: &Value) -> u64 {
+        let body = json!({"db":DB,"module":MODULE,"name":name,"args":args,
+                          "principal":{"subject":"dispatcher"}});
+        let reply = self.post("/v1/mutate", body, Some(&self.admin), 200).await;
+        reply["revision"].as_u64().unwrap()
+    }
+
+    async fn grant(&self, token: &str, driver: Option<&str>) {
+        let digest = format!("{:x}", Sha256::digest(token));
+        self.write("grant", &json!({ "digest":digest, "driver":driver }))
+            .await;
+    }
+
+    async fn commit(&self, args: Value) -> (u64, Value) {
+        let op = if args.get("driver").is_some() {
+            "put"
+        } else {
+            "remove"
+        };
+        (self.write(op, &args).await, args)
+    }
+}
+
+fn parcel(key: &str, driver: &str, label: &str, note: Option<&str>, public: bool) -> Value {
+    json!({"parcel":key,"driver":driver,"label":label,"note":note,"public_note":public})
+}
+
+type Rows = BTreeMap<String, Value>;
+
+/// Use the server's serialization order, even when concurrent writers finish out of order.
+fn expected(log: &[(u64, Value)], driver: &str, revision: u64) -> Rows {
+    let mut rows = Rows::new();
+    for (_, args) in log.iter().filter(|(rev, _)| *rev <= revision) {
+        let key = args["parcel"].as_str().unwrap();
+        if args["driver"] == driver {
+            let mut row = json!({"label":args["label"]});
+            if args["public_note"] == true {
+                row["note"] = args["note"].clone();
+            }
+            rows.insert(key.to_owned(), row);
+        } else {
+            rows.remove(key);
+        }
+    }
+    rows
+}
+
+#[derive(Clone, Default)]
+struct View {
+    cursor: Value,
+    rows: Rows,
+    revision: u64,
+}
+
+impl View {
+    fn apply(&mut self, frame: &Value, limit: usize) -> bool {
+        assert_eq!(frame["version"], 1);
+        assert!(frame["cursor"].is_string(), "{frame}");
+        assert_eq!(frame["base"], self.cursor);
+        assert!(!frame.to_string().contains("classified"), "{frame}");
+        self.cursor = frame["cursor"].clone();
+        let complete = frame["complete"].as_bool().unwrap();
+        if complete {
+            self.revision = frame["revision"].as_str().unwrap().parse().unwrap();
+        }
+        let changes = frame["changes"].as_array().unwrap();
+        assert!(changes.len() <= limit, "{frame}");
+        for change in changes {
+            let key = change[0].as_str().unwrap();
+            if change[1].is_null() {
+                self.rows.remove(key);
+            } else {
+                self.rows.insert(key.into(), change[1].clone());
+            }
+        }
+        complete
+    }
+
+    // Work on a private copy until the final page. Simulate a duplicate
+    // delivery by restarting from the last published cursor.
+    async fn catch_up(&self, node: &Member, driver: &str, log: &[(u64, Value)]) -> Self {
+        let mut staged = self.clone();
+        for _ in 0..32 {
+            let frame = node.page(driver, &staged.cursor).await;
+            if self.revision != 0 {
+                assert_eq!(frame["kind"], "delta", "{frame}");
+            }
+            if staged.apply(&frame, 2) {
+                assert_eq!(staged.revision, log.last().unwrap().0);
+                assert_eq!(staged.rows, expected(log, driver, staged.revision));
+                return staged;
+            }
+        }
+        panic!("no completion for {driver}");
+    }
+}
+
+fn routes() -> &'static (Vec<u8>, Value) {
+    static BUILT: OnceLock<(Vec<u8>, Value)> = OnceLock::new();
+    BUILT.get_or_init(|| {
+        let guest = wasm("offline-projections");
+        let manifest = artifacts::manifest(&guest).unwrap();
+        (guest, manifest)
+    })
+}
+
+const NOTE_READ: &str = "/collections/1/access/fields/note/read";
+
+#[test]
+fn deployment_rejects_unprovable_slices() {
+    use flower_engine::{descriptors::load_module, json::parse_value};
+    let manifest = &routes().1;
+    assert_eq!(manifest["collections"][1]["name"], "parcels");
+    for (path, replacement) in [
+        ("/collections/1/key", json!({"type":"number"})),
+        ("/projections/0/index", json!("unknown")),
+        ("/projections/0/fields", json!(["unknown"])),
+        (
+            "/collections/1/access/read",
+            json!({"exists":{"ref":["now"]}}),
+        ),
+        (NOTE_READ, json!({"stored":["accounts",{"ref":["key"]}]})),
+    ] {
+        let mut bad = manifest.clone();
+        *bad.pointer_mut(path).unwrap() = replacement;
+        let parsed = parse_value(bad.to_string().as_bytes()).unwrap();
+        let err = load_module(&parsed).unwrap_err();
+        assert!(err.to_string().contains("projection"), "{path}: {err}");
+    }
+}
+
+async fn start_routes(manifest: &Value) -> (Cluster, usize, Member) {
+    let cluster = launch("projections", None, true).await;
+    let leader = agreed_leader(&cluster, &ALL, None).await;
+    deploy_wasm(&cluster, DB, &routes().0, manifest).await;
+    let node = Member::new(&cluster, leader);
+    node.grant("alice", Some("Alice")).await;
+    node.grant("renewed", Some("Alice")).await;
+    node.grant("karim", Some("Karim")).await;
+    (cluster, leader, node)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replay_after_reassignment_and_leader_loss() {
+    let _turn = TURN.lock().await;
+    let (cluster, leader, node) = start_routes(&routes().1).await;
+    let mut log = join_all(
+        ["a", "b", "c", "d", "e", "00", "é", "🚚", "\\", "\"\n"]
+            .map(|key| node.commit(parcel(key, "Alice", key, None, true))),
+    )
+    .await;
+    log.sort_by_key(|(revision, _)| *revision);
+
+    let mut alice = View::default();
+    let mut karim = View::default().catch_up(&node, "Karim", &log).await;
+    let first = node.page("Alice", &alice.cursor).await;
+    assert_eq!(first["kind"], "bootstrap");
+    // The string "00" follows single-byte keys in Flower's length-first index.
+    assert!(!alice.apply(&first, 2));
+    assert_eq!(first["changes"][0][0], "a");
+    assert_eq!(first["changes"][1][0], "b");
+
+    // Mutate both sides of the page boundary, including an insertion behind it.
+    for change in [
+        parcel("a", "Karim", "reassigned", Some("private"), true),
+        json!({"parcel":"b"}),
+        parcel("0", "Alice", "inserted", Some("visible"), true),
+        parcel("e", "Alice", "edited", Some("classified"), false),
+    ] {
+        log.push(node.commit(change).await);
+    }
+    alice = alice.catch_up(&node, "Alice", &log).await;
+    let follower = Member::new(&cluster, (leader + 1) % 3);
+    karim = karim.catch_up(&follower, "Karim", &log).await;
+
+    // Lose a partially applied batch and its serving leader. The previous
+    // cursor must still work on the successor, including field removals.
+    for change in [
+        parcel("0", "Alice", "inserted", Some("classified"), false),
+        parcel("c", "Karim", "moved", None, true),
+        parcel("e", "Alice", "edited", Some("unmasked"), true),
+        json!({"parcel":"d"}),
+    ] {
+        log.push(node.commit(change).await);
+    }
+    let partial = node.page("Alice", &alice.cursor).await;
+    assert_eq!(partial["kind"], "delta");
+    let mut interrupted = alice.clone();
+    assert!(!interrupted.apply(&partial, 2));
+    cluster.kill(leader).await.unwrap();
+    let survivors: Vec<_> = ALL.into_iter().filter(|&i| i != leader).collect();
+    let next = agreed_leader(&cluster, &survivors, Some(leader)).await;
+    let node = Member::new(&cluster, next);
+    let resumed = interrupted.catch_up(&node, "Alice", &log).await;
+    assert_eq!(
+        resumed.rows,
+        alice.catch_up(&node, "Alice", &log).await.rows
+    );
+    alice = resumed;
+    karim = karim.catch_up(&node, "Karim", &log).await;
+    assert_eq!(
+        node.page("Alice", &alice.cursor).await["changes"],
+        json!([])
+    );
+
+    cluster.restart(leader).unwrap();
+    agreed_leader(&cluster, &ALL, None).await;
+    // Concurrent, competing writes to the same parcels. The oracle follows
+    // committed revisions, independently of request or completion order.
+    for round in 0..8 {
+        let writes = (0..12).map(|i| {
+            let key = format!("p{}", (i * 3 + round) % 7);
+            node.commit(if (i + round) % 5 == 0 {
+                json!({"parcel":key})
+            } else {
+                let driver = if i % 2 == 0 { "Alice" } else { "Karim" };
+                parcel(
+                    &key,
+                    driver,
+                    &format!("{round}-{i}"),
+                    Some("note"),
+                    round % 2 == 0,
+                )
+            })
+        });
+        let mut racing = request("Alice", &alice.cursor);
+        racing["limit"] = json!(32);
+        let (committed, page) = tokio::join!(join_all(writes), node.post(PATH, racing, None, 200));
+        log.extend(committed);
+        log.sort_by_key(|(revision, _)| *revision);
+        let mut mid = alice.clone();
+        assert!(mid.apply(&page, 32));
+        assert_eq!(mid.rows, expected(&log, "Alice", mid.revision));
+        (alice, karim) = tokio::join!(
+            alice.catch_up(&node, "Alice", &log),
+            karim.catch_up(&node, "Karim", &log)
+        );
+    }
+
+    log.push(node.commit(parcel("0", "Karim", "last", None, true)).await);
+    for member in ALL {
+        cluster.kill(member).await.unwrap();
+    }
+    for member in ALL {
+        cluster.restart(member).unwrap();
+    }
+    let node = Member::new(&cluster, agreed_leader(&cluster, &ALL, None).await);
+    alice.catch_up(&node, "Alice", &log).await;
+    karim.catch_up(&node, "Karim", &log).await;
+    cluster.shutdown().await;
+}
+
+/// Each next write waits for the preceding event to reach the client.
+async fn event(stream: &mut ByteStream) -> Value {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut bytes = Vec::new();
+        loop {
+            bytes.extend(stream.next().await.unwrap().unwrap());
+            if bytes.ends_with(b"\n\n") {
+                let text = std::str::from_utf8(&bytes).unwrap();
+                if let Some(data) = text.lines().find_map(|line| line.strip_prefix("data:")) {
+                    assert!(text.contains("event: projection"), "{text}");
+                    return serde_json::from_str(data).unwrap();
+                }
+            }
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pages_reauthorize_and_slow_clients_cannot_pin_history() {
+    let _turn = TURN.lock().await;
+    let mut manifest = routes().1.clone();
+    let read = manifest.pointer_mut(NOTE_READ).unwrap();
+    *read =
+        json!({"all":[read.take(), {"not":{"exists":{"ref":["principal","claims","withhold"]}}}]});
+    let (cluster, leader, node) = start_routes(&manifest).await;
+    let info = client(&cluster, leader)
+        .protocol(&admin_options())
+        .await
+        .unwrap();
+    info.require(&["projection_v1"]).unwrap();
+    let mut invalid = request("Alice", &Value::Null);
+    invalid["version"] = json!(2);
+    node.post(PATH, invalid, None, 400).await;
+
+    node.write(
+        "assign_batch",
+        &json!({"parcels":["a","b","c"],"driver":"Alice","label":"personal"}),
+    )
+    .await;
+    let initial = node.page("Alice", &Value::Null).await;
+    assert_eq!(initial["complete"], false);
+    let interrupted = request("Alice", &initial["cursor"]);
+    node.grant("alice", None).await;
+    let denied = node.post(PATH, interrupted, None, 403).await;
+    assert!(!denied.to_string().contains("personal"));
+
+    node.grant("alice", Some("Alice")).await;
+    let cursor = &node.bootstrap_alice().await;
+    let mut changed_plan = request("Alice", cursor);
+    changed_plan["projection_version"] = json!(2);
+    assert_eq!(
+        node.post(PATH, changed_plan, None, 200).await["reason"],
+        "scope"
+    );
+    assert_eq!(
+        node.page("Karim", cursor).await,
+        json!({"version":1,"kind":"reset","reason":"scope"})
+    );
+    assert_eq!(
+        node.page("Alice", &json!("tampered")).await,
+        json!({"version":1,"kind":"reset","reason":"invalid"})
+    );
+
+    // A trusted gateway can issue fresh expiry claims without changing the
+    // route's visibility. A tenant or masking claim change must invalidate it.
+    let mut gateway = request("Alice", cursor);
+    gateway["principal"] = json!({"subject":"Alice","claims":{"exp":4_000_000_000u64}});
+    let accepted = node
+        .post(PATH, gateway.clone(), Some(&node.admin), 200)
+        .await;
+    assert_eq!(accepted["kind"], "delta");
+    for principal in [
+        json!({"subject":"Alice","tenant":"other"}),
+        json!({"subject":"Alice","claims":{"withhold":true}}),
+    ] {
+        gateway["principal"] = principal;
+        let reset = node
+            .post(PATH, gateway.clone(), Some(&node.admin), 200)
+            .await;
+        assert_eq!(reset["reason"], "scope");
+    }
+
+    let mut forged = request("Alice", cursor);
+    forged["credentials"] = json!("karim");
+    forged["principal"] = json!({"subject": "Alice"});
+    node.post(PATH, forged, None, 403).await;
+
+    // The device was offline for a transient assignment. Replaying a historical
+    // value or even a tombstone could expose a parcel it never saw.
+    node.commit(parcel("classified", "Alice", "private", None, true))
+        .await;
+    node.commit(parcel("classified", "Karim", "private", None, true))
+        .await;
+    let mut renewed = request("Alice", cursor);
+    renewed["credentials"] = json!("renewed");
+    let page = node.post(PATH, renewed, None, 200).await;
+    assert_eq!(page["kind"], "delta");
+    assert_eq!(page["changes"], json!([]));
+    let cursor = &page["cursor"];
+    let mut stream = node.live(cursor).await;
+    assert_eq!(stream.status, 200);
+    let ready = event(&mut stream.body).await;
+    assert_eq!(ready["base"], *cursor);
+    let (revision, _) = node
+        .commit(parcel("a", "Alice", "live", Some("classified"), false))
+        .await;
+    let live = event(&mut stream.body).await;
+    assert_eq!(live["base"], ready["cursor"]);
+    assert_eq!(live["changes"], json!([["a", {"label":"live"}]]));
+    assert_eq!(live["revision"], revision.to_string());
+    assert_eq!(live["examined"], 1);
+
+    // Reach the stream cap and check retry advice. Drop all but the first
+    // stream and leave its 1 KiB HTTP/2 window unread throughout expiry.
+    let mut idle = Vec::new();
+    for _ in 1..128 {
+        let subscriber = node.live(&live["cursor"]).await;
+        assert_eq!(subscriber.status, 200);
+        idle.push(subscriber);
+    }
+    let busy = node.live(&live["cursor"]).await;
+    assert_eq!(busy.status, 503);
+    assert!(busy.retry_after_ms.is_some());
+    drop(idle);
+
+    for batch in 0..33 {
+        join_all(
+            (0..8).map(|i| node.commit(parcel("a", "Alice", &format!("v{batch}-{i}"), None, true))),
+        )
+        .await;
+    }
+    drop(stream);
+    assert_eq!(
+        node.page("Alice", cursor).await,
+        json!({"version":1,"kind":"reset","reason":"expired"})
+    );
+    let cursor = &node.bootstrap_alice().await;
+    assert_eq!(node.live(cursor).await.status, 200);
+
+    // Two individually legal before-images exceed one journal slot. Both
+    // writes must succeed and replay must fail closed instead of truncating.
+    for label in ["x".repeat(34 << 10), "small".into()] {
+        let args = json!({"parcels":["a","b"],"driver":"Alice","label":label});
+        node.write("assign_batch", &args).await;
+    }
+    assert_eq!(node.page("Alice", cursor).await["reason"], "expired");
+    let cursor = &node.bootstrap_alice().await;
+    node.commit(parcel("a", "Alice", "classified", None, true))
+        .await;
+    node.grant("alice", None).await;
+    let denied = node.post(PATH, request("Alice", cursor), None, 403).await;
+    assert!(!denied.to_string().contains("classified"));
+    cluster.shutdown().await;
+}

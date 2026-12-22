@@ -650,6 +650,31 @@ enum BeginOutcome {
     },
 }
 
+/// A stored module whose manifest is valid. Build its runtime before
+/// taking the catalog lock, then publish the whole set with its rows
+/// inside [`Engine::exclusive`].
+pub struct PreparedReload {
+    db: Vec<u8>,
+    module: String,
+    defs: ModuleDef,
+}
+
+impl PreparedReload {
+    pub fn new(db: &[u8], module: &str, manifest: &Value) -> HostResult<Self> {
+        let defs = load_module(manifest).map_err(Failure::from)?;
+        Engine::check_triggers(&defs)?;
+        Ok(Self {
+            db: db.to_vec(),
+            module: module.to_owned(),
+            defs,
+        })
+    }
+
+    pub fn install(self, engine: &mut Engine, runtime: Box<dyn Runtime>) {
+        engine.install_module(&self.db, &self.module, self.defs, runtime);
+    }
+}
+
 /// One database's active modules: descriptors and runtimes by module.
 /// Code identity, staging and interning are per database, so the
 /// deployed bundles are too: activating a module in one database never
@@ -1764,7 +1789,7 @@ impl Engine {
     }
 
     /// Whether `module` is deployed in `db`.
-    pub(crate) fn is_deployed(&self, db: &[u8], module: &str) -> bool {
+    pub fn is_deployed(&self, db: &[u8], module: &str) -> bool {
         self.active_def(db, module).is_some()
     }
 
@@ -1834,6 +1859,13 @@ impl Engine {
         self.replicated.insert(db.to_vec());
     }
 
+    /// Break cached read certificates after discarding staged patches.
+    /// They record changes before commit, and a later write can reuse
+    /// a revision that the aborted transaction never published.
+    pub fn invalidate_change_journal(&self) {
+        self.shared.journal.reset();
+    }
+
     /// Drop everything held in memory for one database: module
     /// runtimes and descriptors, the replicated mark and cached
     /// idempotency results. Snapshot installs call this whenever they
@@ -1841,6 +1873,8 @@ impl Engine {
     /// new rows deploy, so no module or cached outcome outlives the
     /// rows it came from.
     pub fn forget_database(&mut self, db: &[u8]) {
+        // A replaced view may reuse the same revisions for different rows.
+        self.invalidate_change_journal();
         if self.catalog.modules.contains_key(db) {
             Arc::make_mut(&mut self.catalog).modules.remove(db);
             self.publish();
@@ -2499,15 +2533,13 @@ impl Engine {
         let identity: [u8; HASH_LEN] = identity
             .try_into()
             .map_err(|_| Error::corrupt("code identity has the wrong length"))?;
-        let (_, manifest_json) = read
-            .get_code(db, &identity)
+        let manifest_json = read
+            .with_code(db, &identity, |_, manifest| manifest.to_vec())
             .map_err(Failure::from)?
             .ok_or_else(|| Error::corrupt("deployed code is missing"))?;
         drop(read);
         let manifest = parse_value(&manifest_json).map_err(Failure::from)?;
-        let defs = load_module(&manifest).map_err(Failure::from)?;
-        Self::check_triggers(&defs)?;
-        self.install_module(db, module, defs, runtime);
+        PreparedReload::new(db, module, &manifest)?.install(self, runtime);
         Ok(())
     }
 
@@ -2870,9 +2902,19 @@ impl Engine {
     /// [`Engine::commit_patch`], possibly in a transaction shared with
     /// other records.
     pub fn check_patch(&self, patch_bytes: &[u8], position: u64) -> HostResult<CheckedPatch> {
-        let patch = decode_patch(patch_bytes).map_err(Failure::from)?;
         let read = self.shared.store.begin_read().map_err(Failure::from)?;
-        Self::check_entry(&read, patch, position, true)
+        Self::check_patch_in(&read, patch_bytes, position)
+    }
+
+    /// Check an independent log entry against a staged view, including
+    /// any earlier entries that will share the same durable commit.
+    pub fn check_patch_in(
+        read: &ReadTxn,
+        patch_bytes: &[u8],
+        position: u64,
+    ) -> HostResult<CheckedPatch> {
+        let patch = decode_patch(patch_bytes).map_err(Failure::from)?;
+        Self::check_entry(read, patch, position, true)
     }
 
     /// Check one patch entry against a snapshot: positions must
@@ -3275,7 +3317,16 @@ impl Engine {
     /// commit-or-reject verdict.
     pub fn check_multi_patch(&self, patch_bytes: &[u8], position: u64) -> HostResult<MultiChecked> {
         let read = self.shared.store.begin_read().map_err(Failure::from)?;
-        Self::check_multi_entries(&read, patch_bytes, position, |_| true)
+        Self::check_multi_patch_in(&read, patch_bytes, position)
+    }
+
+    /// As [`Engine::check_patch_in`] for a multi-database entry.
+    pub fn check_multi_patch_in(
+        read: &ReadTxn,
+        patch_bytes: &[u8],
+        position: u64,
+    ) -> HostResult<MultiChecked> {
+        Self::check_multi_entries(read, patch_bytes, position, |_| true)
     }
 
     /// Check a multi-database patch against `read`, each participant's
@@ -3617,56 +3668,93 @@ impl Engine {
         Self::find_intent(&read, collection, index, identity).map_err(Failure::from)
     }
 
+    /// Visit one intent at a time in sequence order from a stable read
+    /// transaction. Sync only needs the identities of pending submissions.
+    pub fn visit_intents(
+        &self,
+        mut visit: impl FnMut(Intent) -> crate::error::Result<()>,
+    ) -> HostResult<()> {
+        let read = self.shared.store.begin_read().map_err(Failure::from)?;
+        if let Some((collection, _)) = intent_ids(&read).map_err(Failure::from)? {
+            read.visit_records(INTENT_DB, collection, |json| visit(decode_intent(json)?))
+                .map_err(Failure::from)?;
+        }
+        Ok(())
+    }
+
     /// List intents in sequence order, optionally for one database.
     pub fn list_intents(&self, db: Option<&[u8]>) -> HostResult<Vec<Intent>> {
-        let read = self.shared.store.begin_read().map_err(Failure::from)?;
-        let Some((collection, _)) = intent_ids(&read).map_err(Failure::from)? else {
-            return Ok(Vec::new());
-        };
-        let rows = read
-            .scan_records(INTENT_DB, collection, None, None, None, false)
-            .map_err(Failure::from)?;
-        let mut intents = Vec::with_capacity(rows.len());
-        for (_, json) in rows {
-            let intent = decode_intent(&json).map_err(Failure::from)?;
-            if db.map(|db| intent.db.as_slice() == db).unwrap_or(true) {
+        let mut intents = Vec::new();
+        self.visit_intents(|intent| {
+            if db.is_none_or(|db| intent.db == db) {
                 intents.push(intent);
             }
-        }
+            Ok(())
+        })?;
         Ok(intents)
     }
 
     /// Move an intent through its lifecycle, rejecting unknown intents
     /// and illegal transitions loudly.
     pub fn mark_intent(&mut self, identity: &[u8], status: IntentStatus) -> HostResult<()> {
-        let read = self.shared.store.begin_read().map_err(Failure::from)?;
-        let found = match intent_ids(&read).map_err(Failure::from)? {
-            None => None,
-            Some((collection, index)) => {
-                Self::find_intent(&read, collection, index, identity).map_err(Failure::from)?
+        let staged = self.shared.store.begin_staged().map_err(Failure::from)?;
+        Self::mark_intent_in(&staged, identity, status, false)?;
+        staged.commit().map_err(Failure::from)
+    }
+
+    /// Settle an intent in the transaction installing its receipt. A
+    /// duplicate delivery cannot change a previously settled outcome.
+    pub fn settle_intent_in(
+        staged: &StagedWrite,
+        identity: &[u8],
+        status: IntentStatus,
+    ) -> HostResult<()> {
+        if !matches!(
+            status,
+            IntentStatus::Committed { .. } | IntentStatus::Failed { .. }
+        ) {
+            return Err(fail(
+                codes::INVALID_VALUE,
+                "expected a terminal receipt outcome",
+            ));
+        }
+        Self::mark_intent_in(staged, identity, status, true)
+    }
+
+    fn mark_intent_in(
+        staged: &StagedWrite,
+        identity: &[u8],
+        status: IntentStatus,
+        receipt: bool,
+    ) -> HostResult<()> {
+        let read = staged.read();
+        let unknown = || fail(codes::INVALID_VALUE, "unknown intent");
+        let (collection, index) = intent_ids(&read)
+            .map_err(Failure::from)?
+            .ok_or_else(unknown)?;
+        let mut intent = Self::find_intent(&read, collection, index, identity)
+            .map_err(Failure::from)?
+            .ok_or_else(unknown)?;
+        if receipt {
+            match intent.status {
+                IntentStatus::Acknowledged => {}
+                IntentStatus::Submitted => intent.status = IntentStatus::Acknowledged,
+                _ => return Ok(()),
             }
-        };
-        drop(read);
-        let Some(mut intent) = found else {
-            return Err(fail(codes::INVALID_VALUE, "unknown intent"));
-        };
+        }
         if !intent.status.can_transition_to(&status) {
             return Err(fail(codes::INVALID_VALUE, "illegal intent transition"));
         }
         intent.status = status;
-        let write = self.shared.store.begin_write().map_err(Failure::from)?;
-        let (collection, _) = ensure_intent_log(&write).map_err(Failure::from)?;
-        let key = sequence_key(intent.sequence);
-        write
+        staged
+            .write()
             .put_record(
                 INTENT_DB,
                 collection,
-                &key,
+                &sequence_key(intent.sequence),
                 &encode_intent(&intent).map_err(Failure::from)?,
             )
-            .map_err(Failure::from)?;
-        write.commit().map_err(Failure::from)?;
-        Ok(())
+            .map_err(Failure::from)
     }
 
     /// Drop an intent from the queue, reporting whether it existed.

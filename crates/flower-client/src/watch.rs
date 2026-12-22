@@ -23,7 +23,7 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use serde::de::DeserializeOwned;
 
-use crate::client::{Envelope, FlowerClient, QueryResult, status_error};
+use crate::client::{FlowerClient, QueryResult, stream_body};
 use crate::error::FlowerError;
 use crate::retry::{Retry, backoff};
 use crate::transport::{ByteStream, Credentials};
@@ -144,21 +144,6 @@ fn watch_body(
         deltas,
     })
     .map_err(|error| FlowerError::Decode(error.to_string()))
-}
-
-/// Map a non-200 connect status with its drained body. Overload
-/// statuses keep their status code so reconnects treat them as
-/// transient.
-fn connect_error(status: u16, body: &[u8]) -> FlowerError {
-    if status == 503
-        && let Ok(envelope) = serde_json::from_slice::<Envelope>(body)
-        && envelope.code.as_deref() == Some("forward")
-    {
-        return FlowerError::Forward {
-            leader: envelope.leader,
-        };
-    }
-    status_error(status, body)
 }
 
 /// Incremental parser for the WHATWG `text/event-stream` format.
@@ -1039,23 +1024,7 @@ impl FlowerClient {
             request.await
         };
         let response = response.map_err(|_| FlowerError::Timeout)??;
-        if response.status != 200 {
-            let mut body = Vec::new();
-            let mut stream = response.body;
-            while let Some(chunk) = stream.next().await {
-                let chunk = chunk?;
-                body.extend_from_slice(&chunk);
-            }
-            let error = connect_error(response.status, &body);
-            return Err(match error {
-                FlowerError::Http(mut p) => {
-                    p.retry_after_ms = response.retry_after_ms.or(p.retry_after_ms);
-                    FlowerError::Http(p)
-                }
-                other => other,
-            });
-        }
-        Ok(response.body)
+        stream_body(response).await
     }
 
     /// Open one typed watch: yields decoded values until it ends.

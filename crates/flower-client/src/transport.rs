@@ -92,7 +92,7 @@ pub struct StreamResponse {
 pub type Headers = Vec<(String, String)>;
 
 /// A client transport: POST and GET returning raw responses, plus
-/// streaming POST for watches.
+/// streaming POST for watches and streaming GET for sync.
 #[async_trait::async_trait]
 pub trait Transport: Send + Sync {
     /// POST JSON bytes to a path.
@@ -137,6 +137,23 @@ pub trait Transport: Send + Sync {
     ) -> Result<(TransportResponse, Headers), FlowerError> {
         require_headers(headers)?;
         Ok((self.get(path, credentials).await?, Headers::new()))
+    }
+
+    /// GET with request headers, streaming the response to a replica.
+    /// Existing transports can return a single owned chunk. Preserve
+    /// the request headers, including the caller's timeout, either way.
+    async fn get_stream_with_headers(
+        &self,
+        path: &str,
+        credentials: Option<&Credentials>,
+        headers: &[(&'static str, String)],
+    ) -> Result<StreamResponse, FlowerError> {
+        let (response, _) = self.get_with_headers(path, credentials, headers).await?;
+        Ok(StreamResponse {
+            status: response.status,
+            retry_after_ms: response.retry_after_ms,
+            body: Box::pin(futures_util::stream::iter([Ok(response.body)])),
+        })
     }
 
     /// POST JSON bytes to a path and answer the response as a chunk
@@ -635,13 +652,28 @@ impl Transport for HttpTransport {
         self.convert_with_headers(request.send().await).await
     }
 
+    async fn get_stream_with_headers(
+        &self,
+        path: &str,
+        credentials: Option<&Credentials>,
+        headers: &[(&'static str, String)],
+    ) -> Result<StreamResponse, FlowerError> {
+        let mut request = self.get_request(self.lanes.unary(), path, credentials);
+        for (name, value) in headers {
+            request = request.header(*name, value);
+        }
+        Ok(stream_response(
+            request.send().await.map_err(request_error)?,
+            None,
+        ))
+    }
+
     async fn post_stream(
         &self,
         path: &str,
         body: &[u8],
         credentials: Option<&Credentials>,
     ) -> Result<StreamResponse, FlowerError> {
-        use futures_util::StreamExt;
         let (pool, open) = self.lanes.watch()?;
         let mut request = pool
             .post(format!("{}{path}", self.base_url))
@@ -651,24 +683,26 @@ impl Transport for HttpTransport {
         if let Some(header) = credentials.and_then(|creds| creds.header()) {
             request = request.header("authorization", header);
         }
-        let response = request.send().await.map_err(request_error)?;
-        let status = response.status().as_u16();
-        let retry_after_ms = retry_after(response.headers());
-        let body = response
+        Ok(stream_response(
+            request.send().await.map_err(request_error)?,
+            Some(open),
+        ))
+    }
+}
+
+fn stream_response(response: reqwest::Response, open: Option<OpenWatch>) -> StreamResponse {
+    use futures_util::StreamExt;
+    StreamResponse {
+        status: response.status().as_u16(),
+        retry_after_ms: retry_after(response.headers()),
+        body: response
             .bytes_stream()
             .map(move |chunk| {
-                // The watch holds its place until its body is dropped.
+                // A watch holds its place until its body is dropped.
                 let _open = &open;
-                chunk
-                    .map(|bytes| bytes.to_vec())
-                    .map_err(|error| FlowerError::Transport(error.to_string()))
+                chunk.map(|bytes| bytes.to_vec()).map_err(request_error)
             })
-            .boxed();
-        Ok(StreamResponse {
-            status,
-            retry_after_ms,
-            body,
-        })
+            .boxed(),
     }
 }
 

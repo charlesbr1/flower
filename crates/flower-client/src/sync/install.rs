@@ -1,0 +1,733 @@
+//! An image is its own transaction. Check the last byte before publishing
+//! any view. Only runtime loading needs a durable continuation, since it
+//! can fail independently of installing the rows.
+
+use std::collections::HashSet;
+use std::io::{self, BufRead};
+
+use flower_engine::engine::Engine;
+use flower_engine::error::Error;
+use flower_engine::replication;
+use flower_engine::snapshot::{SnapshotMeta, apply_snapshot_in, transport};
+use flower_engine::storage::{ReadTxn, StagedWrite, WriteTxn, meta};
+
+use super::{
+    CLUSTER_DB, FlowerError, ReloadError, SYNC_DB, SYNC_INCARNATION, SyncClient, engine_err,
+    read_position, receipts::Pending, record_position, sync_decode,
+};
+
+const SYNC_INSTALL: &[u8] = b"install";
+/// Index and incarnation (big-endian u64 each), then this tag and the
+/// list of installed database names. Older journals carry the full
+/// binary or JSON image in place of the tag and names.
+const RELOAD: &[u8] = b"FLREADY1";
+
+#[derive(serde::Deserialize)]
+struct LegacyDb {
+    meta: SnapshotMeta,
+    payload: Vec<u8>,
+}
+#[derive(serde::Deserialize)]
+struct LegacyJournal {
+    version: u32,
+    dbs: Vec<LegacyDb>,
+}
+
+fn header(journal: &[u8]) -> Result<(u64, u64, &[u8]), FlowerError> {
+    let truncated = || FlowerError::Decode("truncated snapshot journal".into());
+    let (index, rest) = journal.split_first_chunk().ok_or_else(truncated)?;
+    let (adopt, bytes) = rest.split_first_chunk().ok_or_else(truncated)?;
+    Ok((
+        u64::from_be_bytes(*index),
+        u64::from_be_bytes(*adopt),
+        bytes,
+    ))
+}
+
+fn journal_error(error: serde_json::Error) -> FlowerError {
+    FlowerError::Decode(format!("snapshot journal: {error}"))
+}
+
+// A damaged journal can be replaced. Storage and I/O failures must stop
+// the pull instead of being mistaken for corrupt snapshot bytes.
+fn image_error(error: Error) -> FlowerError {
+    match error {
+        Error::Corrupt(_) => sync_decode(io::Error::other(error)),
+        _ => engine_err(error),
+    }
+}
+
+fn check_names(dbs: &[Vec<u8>]) -> Result<HashSet<&[u8]>, FlowerError> {
+    let mut seen = HashSet::with_capacity(dbs.len());
+    for db in dbs {
+        super::check_remote_db(db)?;
+        if !seen.insert(db.as_slice()) {
+            return Err(FlowerError::Decode("invalid snapshot database list".into()));
+        }
+    }
+    Ok(seen)
+}
+
+fn check_image(read: &ReadTxn, dbs: &[Vec<u8>], adopt: u64) -> Result<(), FlowerError> {
+    let names = check_names(dbs)?;
+    if !names.contains(CLUSTER_DB) {
+        return Ok(());
+    }
+    // Both image formats include a view for each registered database.
+    // Establishing a history labels every name in this registry.
+    for db in replication::registered(read).map_err(image_error)? {
+        if db == CLUSTER_DB || !names.contains(db.as_slice()) {
+            return Err(FlowerError::Decode("invalid snapshot registry".into()));
+        }
+    }
+    let expected = if adopt != 0 {
+        adopt
+    } else {
+        read.meta_u64(SYNC_DB, SYNC_INCARNATION)
+            .map_err(engine_err)?
+    };
+    // An older image may predate the first incarnation entry.
+    let actual = read
+        .meta_u64(CLUSTER_DB, meta::HISTORY_INCARNATION)
+        .map_err(image_error)?;
+    if expected != 0 && actual != 0 && actual != expected {
+        return Err(FlowerError::Decode("snapshot incarnation mismatch".into()));
+    }
+    Ok(())
+}
+
+impl SyncClient {
+    pub(super) async fn position_for_pull(&self) -> Result<u64, FlowerError> {
+        let mut engine = self.engine.clone().lock_owned().await;
+        let read = engine.store().begin_read().map_err(engine_err)?;
+        if read
+            .with_meta(SYNC_DB, SYNC_INSTALL, |_| ())
+            .map_err(engine_err)?
+            .is_none()
+        {
+            return read.meta_u64(SYNC_DB, super::SYNC_POS).map_err(engine_err);
+        }
+        // Replaying a legacy image or rebuilding a runtime can block.
+        drop(read);
+        let client = self.clone();
+        tokio::task::spawn_blocking(move || {
+            client.resume_install(&mut engine, true)?;
+            read_position(&engine)
+        })
+        .await
+        .map_err(|e| FlowerError::Engine(e.to_string()))?
+    }
+
+    /// The position survives a clean restart, the in-memory catalog does
+    /// not. Restore it on the first delta, including an empty catch-up.
+    pub(super) fn restore_catalog(
+        &self,
+        engine: &mut Engine,
+        position: u64,
+    ) -> Result<(), FlowerError> {
+        use std::sync::atomic::Ordering;
+        // Clones share both this flag and the device mutex.
+        if self.restored.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        if position != 0 {
+            let read = engine.store().begin_read().map_err(engine_err)?;
+            let dbs = replication::registered(&read).map_err(engine_err)?;
+            check_names(&dbs)?;
+            let modules = self.prepare_modules(&read, &dbs, Some(engine))?;
+            engine.exclusive(|engine| {
+                for db in dbs {
+                    engine.set_replicated(&db);
+                }
+                for (module, runtime) in modules {
+                    module.install(engine, runtime);
+                }
+            });
+        }
+        self.restored.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
+    pub(super) fn install_snapshot(
+        &self,
+        engine: &mut Engine,
+        index: u64,
+        adopt: u64,
+        image: impl BufRead,
+    ) -> Result<(), FlowerError> {
+        // A direct apply or a concurrent pull can arrive before a
+        // previous install finished reloading. Never go backwards.
+        let read = engine.store().begin_read().map_err(engine_err)?;
+        if let Some((pending, incarnation)) = read
+            .with_meta(SYNC_DB, SYNC_INSTALL, |journal| {
+                header(journal).map(|(index, adopt, _)| (index, adopt))
+            })
+            .map_err(engine_err)?
+            .transpose()?
+            && (index < pending || (incarnation != 0 && incarnation != adopt))
+        {
+            return Err(FlowerError::Decode(
+                "snapshot conflicts with pending install".into(),
+            ));
+        }
+        drop(read);
+        self.install_image(engine, index, adopt, image)
+    }
+
+    fn install_image(
+        &self,
+        engine: &mut Engine,
+        index: u64,
+        adopt: u64,
+        image: impl BufRead,
+    ) -> Result<(), FlowerError> {
+        let staged = engine.store().begin_staged().map_err(engine_err)?;
+        let views = transport::visit_from(image, index, |meta, payload| {
+            apply_snapshot_in(staged.write(), meta, payload).map_err(io::Error::other)
+        })
+        .map_err(|error| match error.downcast::<Error>() {
+            Ok(error) => image_error(error),
+            Err(error) => sync_decode(error),
+        })?;
+        let dbs = views.into_iter().map(|view| view.db).collect::<Vec<_>>();
+        self.publish(engine, Some(staged), index, adopt, &dbs)
+            .map_err(Into::into)
+    }
+
+    /// A fresh image has staged rows. A reload has already committed
+    /// them, so retry its builder on a pinned read before taking a writer.
+    fn publish(
+        &self,
+        engine: &mut Engine,
+        staged: Option<StagedWrite>,
+        index: u64,
+        adopt: u64,
+        dbs: &[Vec<u8>],
+    ) -> Result<(), ReloadError> {
+        let prepare = |read: &ReadTxn| {
+            check_image(read, dbs, adopt)?;
+            self.prepare_modules(read, dbs, None)
+        };
+        // Builders may consult the old catalog. A failed retry leaves
+        // the existing marker untouched and needs no write transaction.
+        let (staged, modules) = match staged {
+            Some(staged) => {
+                let modules = prepare(&staged.read());
+                (staged, modules)
+            }
+            None => {
+                let read = engine.store().begin_read().map_err(engine_err)?;
+                let modules = prepare(&read)?;
+                (
+                    engine.store().begin_staged().map_err(engine_err)?,
+                    Ok(modules),
+                )
+            }
+        };
+        match modules {
+            Ok(_) => Self::finish_install(staged.write(), index, adopt, dbs)?,
+            Err(error @ ReloadError::Invalid(_)) => return Err(error),
+            Err(ReloadError::Builder(_)) => {
+                let mut marker = index.to_be_bytes().to_vec();
+                marker.extend_from_slice(&adopt.to_be_bytes());
+                marker.extend_from_slice(RELOAD);
+                serde_json::to_writer(&mut marker, dbs).map_err(journal_error)?;
+                staged
+                    .write()
+                    .set_meta(SYNC_DB, SYNC_INSTALL, &marker)
+                    .map_err(engine_err)?;
+            }
+        }
+        engine.exclusive(|engine| {
+            staged.commit().map_err(engine_err)?;
+            for db in dbs {
+                engine.forget_database(db);
+                if db != CLUSTER_DB {
+                    engine.set_replicated(db);
+                }
+            }
+            for (module, runtime) in modules? {
+                module.install(engine, runtime);
+            }
+            Ok(())
+        })
+    }
+
+    pub(super) fn resume_install(
+        &self,
+        engine: &mut Engine,
+        before_pull: bool,
+    ) -> Result<(), FlowerError> {
+        let read = engine.store().begin_read().map_err(engine_err)?;
+        // Even a pre-upgrade journal may be a whole image. Borrow it
+        // from the old transaction while replacing it in the new one.
+        if read
+            .with_meta(SYNC_DB, SYNC_INSTALL, |bytes| {
+                self.resume_journal(engine, bytes, before_pull)
+            })
+            .map_err(engine_err)?
+            .transpose()?
+            == Some(true)
+        {
+            drop(read);
+            Pending::load(engine)?.reconcile(engine)?;
+        }
+        Ok(())
+    }
+
+    fn resume_journal(
+        &self,
+        engine: &mut Engine,
+        journal: &[u8],
+        before_pull: bool,
+    ) -> Result<bool, FlowerError> {
+        let (index, adopt, bytes) = header(journal)?;
+        if index < read_position(engine)? {
+            return Err(FlowerError::Decode(
+                "snapshot journal behind local position".into(),
+            ));
+        }
+        let local = super::read_incarnation(engine)?;
+        if local != 0 && adopt != 0 && local != adopt {
+            return Err(FlowerError::HistoryChanged {
+                local,
+                remote: adopt,
+            });
+        }
+        match self.finish_journal(engine, index, adopt, bytes, before_pull) {
+            // A damaged body with a known index and lineage can be
+            // replaced by a covering snapshot. Deltas still fail closed.
+            Err(FlowerError::Decode(_)) if before_pull => Ok(false),
+            result => result,
+        }
+    }
+
+    fn finish_journal(
+        &self,
+        engine: &mut Engine,
+        index: u64,
+        adopt: u64,
+        bytes: &[u8],
+        before_pull: bool,
+    ) -> Result<bool, FlowerError> {
+        if let Some(names) = bytes.strip_prefix(RELOAD) {
+            let dbs: Vec<Vec<u8>> = serde_json::from_slice(names).map_err(journal_error)?;
+            match self.publish(engine, None, index, adopt, &dbs) {
+                // A module unavailable on this device may disappear in a
+                // newer snapshot. Ask from the old durable position, but
+                // never let an entry batch bypass an unfinished reload.
+                Err(ReloadError::Builder(_)) if before_pull => return Ok(false),
+                result => result?,
+            }
+        } else if bytes.first() == Some(&b'{') {
+            let legacy: LegacyJournal = serde_json::from_slice(bytes).map_err(journal_error)?;
+            if legacy.version != 1 {
+                return Err(FlowerError::Decode("unsupported snapshot journal".into()));
+            }
+            let staged = engine.store().begin_staged().map_err(engine_err)?;
+            let mut dbs = Vec::new();
+            for db in legacy.dbs {
+                apply_snapshot_in(staged.write(), &db.meta, db.payload.as_slice())
+                    .map_err(image_error)?;
+                dbs.push(db.meta.db);
+            }
+            self.publish(engine, Some(staged), index, adopt, &dbs)?;
+        } else {
+            self.install_image(engine, index, adopt, bytes)?;
+        }
+        Ok(true)
+    }
+
+    fn finish_install(
+        write: &WriteTxn,
+        index: u64,
+        adopt: u64,
+        dbs: &[Vec<u8>],
+    ) -> Result<(), FlowerError> {
+        let followed = write
+            .meta_u64(SYNC_DB, SYNC_INCARNATION)
+            .map_err(engine_err)?;
+        // A pre-incarnation image can also replace a group we already follow.
+        let history = if followed == 0 { adopt } else { followed };
+        if history != 0 {
+            replication::establish(write, history).map_err(engine_err)?;
+        }
+        for db in dbs {
+            if db != CLUSTER_DB {
+                replication::register(write, db).map_err(engine_err)?;
+            }
+        }
+        let mut adopt = (followed == 0 && adopt != 0).then_some(adopt);
+        record_position(write, index, &mut adopt)?;
+        write
+            .delete_meta(SYNC_DB, SYNC_INSTALL)
+            .map_err(engine_err)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        WireBatch,
+        testing::{MockBody, MockReply, MockTransport},
+    };
+    use flower_engine::intent::INTENT_DB;
+    use flower_engine::{snapshot::encode_snapshot, storage::GroupStore};
+    use std::{io::Write, sync::Arc};
+
+    fn batch<W>(index: u64, bytes: Vec<u8>) -> flower_protocol::SyncBatch<W> {
+        flower_protocol::SyncBatch {
+            version: 1,
+            since: 0,
+            current: index,
+            incarnation: 11,
+            entries: vec![],
+            snapshot: Some(flower_protocol::SyncSnapshot {
+                last_index: index,
+                bytes,
+            }),
+        }
+    }
+
+    fn delta() -> WireBatch {
+        WireBatch {
+            snapshot: None,
+            ..batch(9, Vec::new())
+        }
+    }
+
+    fn device(dir: &tempfile::TempDir) -> SyncClient {
+        let store = GroupStore::create(dir.path().join("device.redb")).unwrap();
+        SyncClient::test_device(store)
+    }
+
+    fn source(dir: &tempfile::TempDir) -> GroupStore {
+        let store = GroupStore::create(dir.path().join("source.redb")).unwrap();
+        let write = store.begin_write().unwrap();
+        for db in [b"one", b"two"] {
+            write.set_meta(db, b"data", b"new").unwrap();
+        }
+        write.commit().unwrap();
+        store
+    }
+
+    fn image(store: &GroupStore, names: &[&[u8]], index: u64, bad_last: bool) -> Vec<u8> {
+        let (views, mut payloads): (Vec<_>, Vec<_>) = names
+            .iter()
+            .map(|db| encode_snapshot(store, db).unwrap())
+            .unzip();
+        if bad_last {
+            payloads.last_mut().unwrap().pop();
+        }
+        transport::image(index, &views, |out| {
+            for (meta, data) in views.iter().zip(payloads) {
+                let mut frames = transport::frames::Frames::new(&mut *out, &meta.db);
+                frames.write_all(&data)?;
+                frames.finish()?;
+            }
+            Ok(())
+        })
+        .unwrap()
+    }
+
+    fn replacement(store: &GroupStore, names: &[&[u8]], index: u64) -> Arc<MockTransport> {
+        let mut bytes = transport::batch_prefix(&batch::<()>(index, Vec::new())).unwrap();
+        bytes.extend(image(store, names, index, false));
+        MockTransport::scripted([MockReply {
+            body: MockBody::Full(bytes),
+            ..MockReply::ok(serde_json::Value::Null)
+        }])
+    }
+
+    #[tokio::test]
+    async fn a_bad_final_view_or_checksum_aborts_every_view_and_the_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = source(&dir);
+        let client = device(&dir);
+        let write = client.engine.lock().await.store().begin_write().unwrap();
+        write.set_meta(b"one", b"data", b"original").unwrap();
+        write.set_meta(INTENT_DB, b"queue", b"pending").unwrap();
+        write.commit().unwrap();
+        let dbs: &[&[u8]] = &[b"one", b"two"];
+        let mut bad_checksum = image(&source, dbs, 9, false);
+        *bad_checksum.last_mut().unwrap() ^= 1;
+        let mut extra = image(&source, dbs, 9, false);
+        extra.push(0);
+        for bytes in [
+            image(&source, dbs, 9, true),
+            bad_checksum,
+            extra,
+            image(&source, &[b"one", b"one"], 9, false),
+            image(&source, &[b"one", SYNC_DB], 9, false),
+            image(&source, &[b"one", INTENT_DB], 9, false),
+        ] {
+            assert!(client.apply_batch(&batch(9, bytes)).await.is_err());
+            let read = client.engine.lock().await.store().begin_read().unwrap();
+            assert_eq!(read.meta(b"one", b"data").unwrap().unwrap(), b"original");
+            assert!(read.meta(b"two", b"data").unwrap().is_none());
+            assert_eq!(read.meta(INTENT_DB, b"queue").unwrap().unwrap(), b"pending");
+            assert!(read.meta(SYNC_DB, SYNC_INSTALL).unwrap().is_none());
+            assert_eq!(client.position().await.unwrap(), 0);
+            assert_eq!(client.incarnation().await.unwrap(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn cluster_registry_and_history_must_match_the_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = source(&dir);
+        let client = device(&dir);
+        let views: &[&[u8]] = &[b"one", CLUSTER_DB];
+        for missing in [INTENT_DB, SYNC_DB, b"two".as_slice()] {
+            let key = replication::registry_name(missing);
+            let write = source.begin_write().unwrap();
+            write.set_meta(CLUSTER_DB, &key, b"1").unwrap();
+            write.commit().unwrap();
+            let snapshot = batch(9, image(&source, views, 9, false));
+            assert!(matches!(
+                client.apply_batch(&snapshot).await,
+                Err(FlowerError::Decode(_))
+            ));
+            let write = source.begin_write().unwrap();
+            write.delete_meta(CLUSTER_DB, &key).unwrap();
+            write.commit().unwrap();
+        }
+        let write = source.begin_write().unwrap();
+        write
+            .set_meta_u64(CLUSTER_DB, meta::HISTORY_INCARNATION, 12)
+            .unwrap();
+        replication::register(&write, b"one").unwrap();
+        write.commit().unwrap();
+        let snapshot = batch(9, image(&source, views, 9, false));
+        assert!(matches!(
+            client.apply_batch(&snapshot).await,
+            Err(FlowerError::Decode(_))
+        ));
+        assert_eq!(client.position().await.unwrap(), 0);
+        let read = client.engine.lock().await.store().begin_read().unwrap();
+        assert!(read.meta(SYNC_DB, SYNC_INSTALL).unwrap().is_none());
+        assert!(read.meta(b"one", b"data").unwrap().is_none());
+        drop(read);
+
+        // A pre-incarnation group snapshot can still adopt the batch history.
+        let write = source.begin_write().unwrap();
+        write
+            .delete_meta(CLUSTER_DB, meta::HISTORY_INCARNATION)
+            .unwrap();
+        write
+            .delete_meta(b"one", meta::HISTORY_INCARNATION)
+            .unwrap();
+        write.commit().unwrap();
+        let snapshot = batch(9, image(&source, views, 9, false));
+        client.apply_batch(&snapshot).await.unwrap();
+        let mut next = batch(10, image(&source, views, 10, false));
+        next.since = 9;
+        client.apply_batch(&next).await.unwrap();
+        let read = client.engine.lock().await.store().begin_read().unwrap();
+        assert_eq!(
+            read.meta_u64(CLUSTER_DB, meta::HISTORY_INCARNATION)
+                .unwrap(),
+            11
+        );
+        assert_eq!(client.incarnation().await.unwrap(), 11);
+    }
+
+    #[test]
+    fn storage_failures_do_not_authorize_replacing_the_journal() {
+        for error in [Error::storage("busy"), Error::Io("disk".into())] {
+            assert!(matches!(image_error(error), FlowerError::Engine(_)));
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_code_cannot_leave_an_unrecoverable_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = source(&dir);
+        let write = source.begin_write().unwrap();
+        add_module(&write);
+        write
+            .set_meta(b"two", &crate::sync::code_identity_key("app"), &[7; 32])
+            .unwrap();
+        write.commit().unwrap();
+        let mut client = device(&dir);
+        client.build_runtime = Arc::new(|_, _, _| Err("unavailable".into()));
+        let bytes = image(&source, &[b"one", b"two"], 9, false);
+        assert!(matches!(
+            client.apply_batch(&batch(9, bytes)).await,
+            Err(FlowerError::Decode(_))
+        ));
+        let read = client.engine.lock().await.store().begin_read().unwrap();
+        assert!(read.meta(SYNC_DB, SYNC_INSTALL).unwrap().is_none());
+        assert!(read.meta(b"one", b"data").unwrap().is_none());
+        assert_eq!(client.position().await.unwrap(), 0);
+    }
+
+    fn add_module(write: &flower_engine::storage::WriteTxn) {
+        write
+            .set_meta(b"one", &crate::sync::code_identity_key("app"), &[7; 32])
+            .unwrap();
+        write
+            .put_code(
+                b"one",
+                &[7; 32],
+                b"wasm",
+                br#"{"collections":[],"definitions":[],"triggers":[]}"#,
+            )
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_builder_can_read_the_catalog_and_fetch_a_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = source(&dir);
+        let mut client = device(&dir);
+        let reader = client.engine.lock().await.reader();
+        client.build_runtime = Arc::new(move |_, _, _| {
+            let _version = reader.code_version(b"one");
+            Err("unavailable".into())
+        });
+
+        let write = source.begin_write().unwrap();
+        add_module(&write);
+        write.commit().unwrap();
+        let bytes = image(&source, &[b"one"], 9, false);
+        assert!(matches!(
+            client.apply_batch(&batch(9, bytes)).await,
+            Err(FlowerError::Engine(_))
+        ));
+        // The pending rows are durable. An incremental reply cannot
+        // advance over the failure, even if it includes only blanks.
+        assert!(matches!(
+            client.apply_batch(&delta()).await,
+            Err(FlowerError::Engine(_))
+        ));
+        assert_eq!(client.position().await.unwrap(), 0);
+
+        let write = source.begin_write().unwrap();
+        write
+            .delete_meta(b"one", &crate::sync::code_identity_key("app"))
+            .unwrap();
+        write.commit().unwrap();
+        let mock = replacement(&source, &[b"one"], 12);
+        client.transport = mock.clone();
+        let p = client.sync_once(32).await.unwrap();
+        assert_eq!(mock.requests()[0].path, "/v1/sync?since=0&limit=32");
+        assert!(p.snapshot);
+        assert_eq!(client.position().await.unwrap(), 12);
+        assert_eq!(client.incarnation().await.unwrap(), 11);
+    }
+
+    #[tokio::test]
+    async fn failed_move_activation_cannot_commit_the_position() {
+        use flower_engine::{
+            batch::{BatchItem, Head},
+            placement::{self, Placement, PlacementCommand},
+            storage::meta,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut client = device(&dir);
+        let write = client.engine.lock().await.store().begin_write().unwrap();
+        let staged = Placement::Staged {
+            epoch: 2,
+            op: "move".into(),
+            source: "west".into(),
+            revision: 0,
+            digest: "0".repeat(32),
+        };
+        write
+            .set_meta(
+                b"one",
+                meta::PLACEMENT,
+                &serde_json::to_vec(&staged).unwrap(),
+            )
+            .unwrap();
+        add_module(&write);
+        write.commit().unwrap();
+        client.build_runtime = Arc::new(|_, _, _| Err("unavailable".into()));
+        let mut delta = delta();
+        delta.entries.push(flower_protocol::SyncEntry {
+            index: 9,
+            write: crate::sync::WireWrite::Batch {
+                items: vec![BatchItem::Placement {
+                    db: b"one".to_vec(),
+                    command: PlacementCommand::Activate {
+                        epoch: 2,
+                        op: "move".into(),
+                    },
+                }],
+                writer: 1,
+                seq: 1,
+                follows: Head::Entry(0),
+                proposed_ms: 5,
+            },
+        });
+        let result = client.apply_batch(&delta).await;
+        assert!(
+            matches!(result,Err(FlowerError::Engine(ref e)) if e=="unavailable"),
+            "{result:?}"
+        );
+        assert_eq!(client.position().await.unwrap(), 0);
+        let read = client.engine.lock().await.store().begin_read().unwrap();
+        assert_eq!(placement::read(&read, b"one").unwrap(), Some(staged));
+        assert_eq!(Head::read(&read).unwrap(), Head::Entry(0));
+    }
+
+    #[tokio::test]
+    async fn legacy_json_and_binary_journals_resume_but_corruption_is_atomic() {
+        for (format, corrupt) in [
+            ("json", false),
+            ("binary", false),
+            ("json", true),
+            ("binary", true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let source = source(&dir);
+            let mut client = device(&dir);
+            let mut journal = 9u64.to_be_bytes().to_vec();
+            journal.extend_from_slice(&11u64.to_be_bytes());
+            if format == "json" {
+                let (meta, mut payload) = encode_snapshot(&source, b"one").unwrap();
+                if corrupt {
+                    payload.pop();
+                }
+                serde_json::to_writer(
+                    &mut journal,
+                    &serde_json::json!({
+                        "version": 1, "dbs": [{"meta": meta, "payload": payload}]
+                    }),
+                )
+                .unwrap();
+            } else {
+                journal.extend(image(&source, &[b"one", b"two"], 9, false));
+                if corrupt {
+                    journal.pop();
+                }
+            }
+            let write = client.engine.lock().await.store().begin_write().unwrap();
+            write.set_meta(SYNC_DB, SYNC_INSTALL, &journal).unwrap();
+            write.commit().unwrap();
+            let progress = client.apply_batch(&delta()).await;
+            let read = client.engine.lock().await.store().begin_read().unwrap();
+            if corrupt {
+                assert!(matches!(progress, Err(FlowerError::Decode(_))));
+                assert_eq!(client.position().await.unwrap(), 0);
+                assert!(read.meta(b"one", b"data").unwrap().is_none());
+                assert_eq!(read.meta(SYNC_DB, SYNC_INSTALL).unwrap(), Some(journal));
+                drop(read);
+                client.transport = replacement(&source, &[b"one", b"two"], 9);
+                assert!(client.sync_once(32).await.unwrap().snapshot);
+                assert_eq!(client.position().await.unwrap(), 9);
+                let read = client.engine.lock().await.store().begin_read().unwrap();
+                assert!(read.meta(SYNC_DB, SYNC_INSTALL).unwrap().is_none());
+                assert_eq!(read.meta(b"two", b"data").unwrap().unwrap(), b"new");
+            } else {
+                assert_eq!(progress.unwrap().current, 9);
+                assert_eq!(client.incarnation().await.unwrap(), 11);
+                assert_eq!(read.meta(b"one", b"data").unwrap().unwrap(), b"new");
+                assert!(read.meta(SYNC_DB, SYNC_INSTALL).unwrap().is_none());
+            }
+        }
+    }
+}

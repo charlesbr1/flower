@@ -260,7 +260,7 @@ pub(crate) struct Envelope {
     pub(crate) details: Option<serde_json::Value>,
 }
 
-/// HTTP verb for [`send`].
+/// HTTP verb for [`send_call`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Method {
     /// GET: the query rides the path; the body is ignored.
@@ -461,48 +461,47 @@ pub(crate) struct Bounds<'a> {
     pub(crate) overloads: Option<&'a AtomicU64>,
 }
 
-impl Bounds<'_> {
-    /// Attempts under `attempt_timeout` with no deadline, cancellation or
-    /// overload count.
-    #[cfg(feature = "replica")]
-    pub(crate) fn timeout(attempt_timeout: Duration) -> Bounds<'static> {
-        Bounds {
-            attempt_timeout,
-            deadline: None,
-            cancel: None,
-            overloads: None,
-        }
-    }
+pub(crate) fn timeout_header(timeout: Duration) -> (&'static str, String) {
+    let milliseconds = timeout.as_millis().clamp(1, u128::from(u64::MAX));
+    (TIMEOUT_HEADER, milliseconds.to_string())
 }
 
-/// [`send_call`] for one request, through one transport.
-#[cfg(feature = "replica")]
-pub(crate) async fn send(
-    transport: &dyn Transport,
-    method: Method,
-    path: &str,
-    body: &[u8],
-    credentials: Option<&Credentials>,
-    policy: Option<&RetryPolicy>,
-    attempt_timeout: Duration,
-) -> Result<Vec<u8>, FlowerError> {
-    let call = Call {
-        method,
-        path,
-        body,
-        headers: &[],
-        credentials,
-        db: None,
-    };
-    send_call(
-        transport,
-        None,
-        &call,
-        policy,
-        &Bounds::timeout(attempt_timeout),
-    )
-    .await
-    .map(|reply| reply.body)
+/// Keep successful responses streaming. Watches and sync share the
+/// same forward, status and retry information on errors.
+pub(crate) async fn stream_body(
+    response: crate::transport::StreamResponse,
+) -> Result<crate::transport::ByteStream, FlowerError> {
+    use futures_util::StreamExt;
+    let mut stream = response.body;
+    if response.status == 200 {
+        return Ok(stream);
+    }
+    // Bound a proxy error page just as we bound successful sync
+    // downloads. Never parse a truncated envelope as a forwarding hint.
+    const MAX_ERROR_BODY: usize = 512 << 10;
+    let mut body = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        if chunk.len() > MAX_ERROR_BODY - body.len() {
+            body.clear();
+            body.extend_from_slice(b"HTTP error body exceeds 512 KiB");
+            break;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    if response.status == 503
+        && let Ok(envelope) = serde_json::from_slice::<Envelope>(&body)
+        && envelope.code.as_deref() == Some("forward")
+    {
+        return Err(FlowerError::Forward {
+            leader: envelope.leader,
+        });
+    }
+    let mut error = status_error(response.status, &body);
+    if let FlowerError::Http(problem) = &mut error {
+        problem.retry_after_ms = response.retry_after_ms.or(problem.retry_after_ms);
+    }
+    Err(error)
 }
 
 /// Resolve `future` unless `cancel` fires first.
@@ -574,8 +573,7 @@ pub(crate) async fn send_call(
             timeout = timeout.min(left);
         }
         let mut headers = call.headers.to_vec();
-        let milliseconds = timeout.as_millis().clamp(1, u128::from(u64::MAX)) as u64;
-        headers.push((TIMEOUT_HEADER, milliseconds.to_string()));
+        headers.push(timeout_header(timeout));
         let routed = routing
             .filter(|_| write)
             .and_then(|routing| routing.current(call.db));
@@ -942,7 +940,7 @@ impl FlowerClient {
         })
     }
 
-    /// Run one request through [`send`] with this client's resolved
+    /// Run one request through [`send_call`] with this client's resolved
     /// retry policy, attempt timeout and credentials. The attempt
     /// timeout is the per-call override, else an explicit policy's
     /// `attempt_timeout`, else the client default.

@@ -1,0 +1,395 @@
+//! Receive a sync response before taking the device lock. Small deltas
+//! stay in memory. Larger downloads spill into an unnamed file that the
+//! OS discards on close. It is never needed for crash recovery.
+
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Seek, Write};
+
+use flower_engine::snapshot::transport::incremental::{self, Batch};
+
+use futures_util::StreamExt;
+use tokio::io::{AsyncSeekExt, AsyncWriteExt, BufWriter};
+
+use super::{FlowerError, SyncClient, WireWrite};
+use crate::client::{stream_body, timeout_header};
+use crate::transport::ByteStream;
+
+const MEMORY: usize = 512 << 10;
+const BUFFER: usize = 128 << 10;
+
+pub(super) enum Download {
+    Memory(Vec<u8>),
+    File(BufReader<File>, u64),
+}
+
+/// Cache only large, lightly compressed deltas. A full disk or a high
+/// expansion ratio simply leaves the original download as the replay source.
+pub(super) fn decode(
+    reader: &mut (impl BufRead + Seek),
+    size: u64,
+) -> io::Result<(Batch<WireWrite>, Option<BufReader<File>>)> {
+    if size <= MEMORY as u64 {
+        return Ok((incremental::read(reader, MEMORY as u64)?, None));
+    }
+    let budget = size.saturating_mul(2).min(256 << 20);
+    read_large(reader, tempfile::tempfile().ok(), budget)
+}
+
+fn read_large(
+    reader: &mut impl BufRead,
+    mut cache: Option<File>,
+    mut remaining: u64,
+) -> io::Result<(Batch<WireWrite>, Option<BufReader<File>>)> {
+    let batch = incremental::read_recording(reader, |bytes| {
+        if let Some(file) = &mut cache {
+            if bytes.len() as u64 > remaining || file.write_all(bytes).is_err() {
+                cache = None;
+            } else {
+                remaining -= bytes.len() as u64;
+            }
+        }
+    })?;
+    let replay = cache
+        .filter(|_| !batch.entries.is_empty())
+        .and_then(|mut file| {
+            file.rewind().ok()?;
+            Some(BufReader::with_capacity(BUFFER, file))
+        });
+    Ok((Batch::Replay(batch), replay))
+}
+
+impl SyncClient {
+    pub(super) async fn download(&self, path: &str) -> Result<Download, FlowerError> {
+        let response = self
+            .transport
+            .get_stream_with_headers(
+                path,
+                self.credentials.as_ref(),
+                &[timeout_header(self.timeout)],
+            )
+            .await?;
+        receive(stream_body(response).await?).await
+    }
+}
+
+fn file_error(error: std::io::Error) -> FlowerError {
+    FlowerError::Engine(format!("temporary sync file: {error}"))
+}
+
+async fn receive(mut stream: ByteStream) -> Result<Download, FlowerError> {
+    // A buffered transport already owns the whole response. Move its
+    // single chunk straight into the reader without another allocation.
+    let mut bytes = stream.next().await.transpose()?.unwrap_or_default();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        if bytes.len().saturating_add(chunk.len()) <= MEMORY {
+            bytes.extend_from_slice(&chunk);
+            continue;
+        }
+        let file = tokio::task::spawn_blocking(tempfile::tempfile)
+            .await
+            .map_err(|e| FlowerError::Engine(e.to_string()))?
+            .map_err(file_error)?;
+        let mut writer = BufWriter::with_capacity(BUFFER, tokio::fs::File::from_std(file));
+        let mut size = bytes.len() as u64 + chunk.len() as u64;
+        writer.write_all(&bytes).await.map_err(file_error)?;
+        drop(bytes);
+        writer.write_all(&chunk).await.map_err(file_error)?;
+        drop(chunk);
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk?;
+            size += chunk.len() as u64;
+            writer.write_all(&chunk).await.map_err(file_error)?;
+        }
+        writer.flush().await.map_err(file_error)?;
+        let mut file = writer.into_inner();
+        file.rewind().await.map_err(file_error)?;
+        return Ok(Download::File(
+            BufReader::with_capacity(BUFFER, file.into_std().await),
+            size,
+        ));
+    }
+    Ok(Download::Memory(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flower_engine::snapshot::transport;
+    use flower_protocol::{SyncBatch, SyncSnapshot};
+    use futures_util::stream;
+    use std::io::Write;
+
+    #[tokio::test(start_paused = true)]
+    async fn buffered_transports_keep_deadlines_credentials_and_http_errors() {
+        use crate::testing::{MockReply, MockTransport};
+        use crate::{Credentials, TIMEOUT_HEADER};
+        use flower_engine::GroupStore;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = GroupStore::create(dir.path().join("device.redb")).unwrap();
+        let (stalled, handle) = MockReply::event_stream("FLSYNC02");
+        let mock = MockTransport::scripted([
+            MockReply::forward(Some(42)),
+            MockReply::overloaded(Some(170)),
+            MockReply {
+                body: crate::testing::MockBody::Full(vec![b'x'; MEMORY + 1]),
+                ..MockReply::overloaded(Some(234))
+            },
+            stalled,
+        ]);
+        let mut client = SyncClient::test_device(store).with_timeout(Duration::from_millis(330));
+        client.transport = mock.clone();
+        client.credentials = Some(Credentials::token("sync"));
+        assert!(matches!(
+            client.sync_once(3).await,
+            Err(FlowerError::Forward { leader: Some(42) })
+        ));
+        assert!(
+            matches!(client.sync_once(3).await, Err(FlowerError::Http(p)) if p.retry_after_ms == Some(170))
+        );
+        assert!(
+            matches!(client.sync_once(3).await, Err(FlowerError::Http(p)) if p.retry_after_ms == Some(234) && p.message.len()<128)
+        );
+        assert!(matches!(
+            client.sync_once(3).await,
+            Err(FlowerError::Timeout)
+        ));
+        assert!(!handle.open());
+        assert_eq!(client.position().await.unwrap(), 0);
+        for request in mock.requests() {
+            assert_eq!(request.path, "/v1/sync?since=0&limit=3");
+            assert_eq!(request.header(TIMEOUT_HEADER), Some("330"));
+            assert_eq!(request.authorization.as_deref(), Some("Bearer sync"));
+        }
+    }
+
+    #[tokio::test]
+    async fn read_across_both_frames_after_spilling() {
+        let batch = SyncBatch::<()> {
+            version: 1,
+            since: 0,
+            current: 7,
+            incarnation: 1,
+            entries: vec![],
+            snapshot: Some(SyncSnapshot {
+                last_index: 7,
+                bytes: Vec::new(),
+            }),
+        };
+        let mut bytes = transport::batch_prefix(&batch).unwrap();
+        let meta = flower_engine::snapshot::SnapshotMeta {
+            db: b"app".to_vec(),
+            revision: 1,
+            applied_log: 7,
+            incarnation: 1,
+        };
+        let mut data = vec![0; MEMORY + BUFFER];
+        fastrand::Rng::with_seed(42).fill(&mut data);
+        let image = transport::image(7, &[meta], |out| {
+            let mut frames = transport::frames::Frames::new(out, b"app");
+            frames.write_all(&data)?;
+            frames.finish()
+        })
+        .unwrap();
+        bytes.extend_from_slice(&image);
+        assert!(bytes.len() > MEMORY);
+        let chunks = bytes
+            .chunks(8191)
+            .map(|s| Ok(s.to_vec()))
+            .collect::<Vec<_>>();
+        let Download::File(mut input, size) = receive(stream::iter(chunks).boxed()).await.unwrap()
+        else {
+            panic!("large response stayed in memory")
+        };
+        assert_eq!(size, bytes.len() as u64);
+        let prefix: SyncBatch<()> = transport::read_batch_prefix(&mut input).unwrap();
+        assert_eq!(prefix.snapshot.unwrap().last_index, 7);
+        let mut decoded = Vec::new();
+        transport::visit_from(input, 7, |_, payload| {
+            payload.read_to_end(&mut decoded).map(|_| ())
+        })
+        .unwrap();
+        assert_eq!(decoded, data);
+    }
+
+    #[tokio::test]
+    async fn late_transport_error_survives_spill() {
+        let chunks = [
+            Ok(vec![0; MEMORY]),
+            Ok(vec![1]),
+            Err(FlowerError::Transport("lost".into())),
+        ];
+        assert!(matches!(receive(stream::iter(chunks).boxed()).await,
+            Err(FlowerError::Transport(msg)) if msg == "lost"));
+    }
+}
+
+#[cfg(test)]
+mod incremental_tests {
+    use super::super::{FlowerError, SyncClient};
+    use crate::testing::{MockBody, MockReply, MockTransport};
+    use flower_engine::{GroupStore, snapshot::transport};
+    use flower_protocol::{SyncBatch, SyncEntry};
+
+    #[derive(serde::Serialize)]
+    enum Write {
+        Incarnation {
+            incarnation: u64,
+            proposed_ms: u64,
+        },
+        Keys {
+            db: Vec<u8>,
+            proposed_ms: u64,
+        },
+        Patch {
+            db: Vec<u8>,
+            patch: Vec<u8>,
+            proposed_ms: u64,
+        },
+        Unknown,
+    }
+
+    fn batch(last: Write, index: u64) -> Vec<u8> {
+        let entries = vec![
+            SyncEntry {
+                index: 1,
+                write: Write::Incarnation {
+                    incarnation: 7,
+                    proposed_ms: 10,
+                },
+            },
+            SyncEntry {
+                index: 2,
+                write: Write::Keys {
+                    db: vec![0; 524_288],
+                    proposed_ms: 20,
+                },
+            },
+            SyncEntry { index, write: last },
+        ];
+        transport::batch_prefix(&SyncBatch {
+            version: 1,
+            since: 0,
+            entries,
+            current: 5,
+            incarnation: 7,
+            snapshot: None,
+        })
+        .unwrap()
+    }
+
+    fn device(dir: &tempfile::TempDir, bodies: impl IntoIterator<Item = Vec<u8>>) -> SyncClient {
+        let store = GroupStore::create(dir.path().join("device.redb")).unwrap();
+        let mut client = SyncClient::test_device(store);
+        client.transport = MockTransport::scripted(bodies.into_iter().map(|bytes| MockReply {
+            body: MockBody::Full(bytes),
+            ..MockReply::ok(serde_json::Value::Null)
+        }));
+        client
+    }
+
+    #[test]
+    fn replay_cache_is_optional_and_never_relaxes_validation() {
+        use super::{Batch, incremental, read_large};
+        use std::io::Cursor;
+
+        let mut bytes = batch(
+            Write::Incarnation {
+                incarnation: 7,
+                proposed_ms: 30,
+            },
+            4,
+        );
+        let read_only = tempfile::NamedTempFile::new().unwrap();
+        let file = || Some(tempfile::tempfile().unwrap());
+        for (out, budget, cached) in [
+            (file(), 1 << 20, true),
+            (file(), 160 << 10, false),
+            (
+                Some(std::fs::File::open(read_only.path()).unwrap()),
+                1 << 20,
+                false,
+            ),
+            (None, 1 << 20, false),
+        ] {
+            let mut reader = Cursor::new(&bytes);
+            let (Batch::Replay(checked), replay) = read_large(&mut reader, out, budget).unwrap()
+            else {
+                panic!("expected a validated replay");
+            };
+            assert_eq!(replay.is_some(), cached);
+            let indices = |entry: std::io::Result<super::super::WireEntry>| entry.unwrap().index;
+            let seen = match replay {
+                Some(input) => incremental::cached_entries(input, &checked)
+                    .unwrap()
+                    .map(indices)
+                    .collect::<Vec<_>>(),
+                None => incremental::entries(reader, &checked)
+                    .unwrap()
+                    .map(indices)
+                    .collect(),
+            };
+            assert_eq!(seen, [1, 2, 4]);
+        }
+        *bytes.last_mut().unwrap() ^= 1;
+        assert!(read_large(&mut bytes.as_slice(), file(), 1 << 20).is_err());
+    }
+
+    #[tokio::test]
+    async fn malformed_last_entry_or_checksum_applies_nothing() {
+        let valid = || Write::Incarnation {
+            incarnation: 7,
+            proposed_ms: 30,
+        };
+        let mut corrupt = batch(valid(), 4);
+        *corrupt.last_mut().unwrap() ^= 1;
+        let mut trailing = batch(valid(), 4);
+        trailing.push(1);
+        let mut truncated = batch(valid(), 4);
+        truncated.pop();
+        let dir = tempfile::tempdir().unwrap();
+        let sync = device(
+            &dir,
+            [
+                batch(Write::Unknown, 4),
+                batch(valid(), 2),
+                batch(valid(), 6),
+                corrupt,
+                trailing,
+                truncated,
+                batch(valid(), 4),
+            ],
+        );
+        for _ in 0..6 {
+            assert!(matches!(
+                sync.sync_once(32).await,
+                Err(FlowerError::Decode(_))
+            ));
+            assert_eq!(sync.position().await.unwrap(), 0);
+            assert_eq!(sync.incarnation().await.unwrap(), 0);
+        }
+        let progress = sync.sync_once(32).await.unwrap();
+        assert_eq!(progress.applied, 3);
+        assert_eq!(progress.current, 5);
+        assert_eq!(sync.incarnation().await.unwrap(), 7);
+    }
+
+    #[tokio::test]
+    async fn apply_failure_keeps_only_the_committed_prefix() {
+        let bytes = batch(
+            Write::Patch {
+                db: b"db".to_vec(),
+                patch: vec![],
+                proposed_ms: 30,
+            },
+            4,
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let sync = device(&dir, [bytes]);
+        assert!(sync.sync_once(32).await.is_err());
+        assert_eq!(sync.position().await.unwrap(), 2);
+        assert_eq!(sync.incarnation().await.unwrap(), 7);
+    }
+}

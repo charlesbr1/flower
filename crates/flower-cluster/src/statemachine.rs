@@ -51,6 +51,9 @@ use flower_engine::batch::{Applied, BatchItem, Head, STALE_BATCH};
 use flower_engine::engine::{Activation, ApplyOutcome, Engine, MultiApplyOutcome};
 use flower_engine::json::{parse_value, render};
 use flower_engine::placement::PlacementEffect;
+pub use flower_engine::replication::CLUSTER_DB;
+pub(crate) use flower_engine::replication::registered;
+use flower_engine::replication::{self, GROUP_EXPIRY_CLOCK, registered_in};
 use flower_engine::runtime::Runtime;
 use flower_engine::snapshot::{Snapshot as DbSnapshot, SnapshotMeta, apply_snapshot_from};
 use flower_engine::staging::{CODE_IDENTITY_PREFIX, code_identity_key};
@@ -84,20 +87,10 @@ use crate::types::{
     ClusterWrite, CommitNotice, NodeId, ResponseOutcome, TypeConfig, WriteResponse,
 };
 
-/// The group coordination database: applied position, membership and
-/// the replicated database registry.
-pub const CLUSTER_DB: &[u8] = b"$cluster";
-
 /// Meta row holding the last group applied log ID as JSON.
 const GROUP_APPLIED: &[u8] = b"group_applied";
 /// Meta row holding the last applied membership as JSON.
 const GROUP_MEMBERSHIP: &[u8] = b"group_membership";
-/// Meta row holding the expiry clock: the largest applied proposal
-/// stamp, as a `u64`.
-const GROUP_EXPIRY_CLOCK: &[u8] = b"group_expiry_clock";
-/// Meta-name prefix registering a replicated database:
-/// `group_db\x00<db>` with a one-byte marker value.
-pub(crate) const GROUP_DB_PREFIX: &[u8] = b"group_db\x00";
 /// I/O buffer for reading and writing images: not a size limit.
 const IMAGE_BUFFER: usize = 256 * 1024;
 
@@ -290,7 +283,7 @@ impl StateMachine {
         match flower_crypto::catalog::apply_change(current.as_deref(), change) {
             Ok(applied) => {
                 if let Some(catalog) = &applied.catalog {
-                    register_in(write, db)?;
+                    replication::register(write, db)?;
                     write.set_meta(db, KEY_CATALOG, catalog)?;
                 }
                 Ok(Ok(applied.response))
@@ -644,8 +637,7 @@ impl StateMachine {
     ) -> Result<Vec<Applied>, Failure> {
         let applied = engine.commit_batch(staged, items, position, clock)?;
         for item in &applied {
-            flower_engine::replication::register_applied(staged.write(), item)
-                .map_err(Failure::from)?;
+            replication::register_applied(staged.write(), item).map_err(Failure::from)?;
         }
         Ok(applied)
     }
@@ -909,8 +901,7 @@ impl StateMachine {
         let write = engine.store().begin_write().map_err(fail_map)?;
         Head::Entry(id.index).record(&write).map_err(fail_map)?;
         advance_expiry_clock(&write, proposed_ms)?;
-        let applied =
-            flower_engine::replication::establish(&write, incarnation).map_err(fail_map)?;
+        let applied = replication::establish(&write, incarnation).map_err(fail_map)?;
         record_applied(&write, id)?;
         write.commit().map_err(fail_map)?;
         // Hex text: canonical JSON numbers cannot carry every u64.
@@ -1125,14 +1116,7 @@ impl StateMachine {
     /// before it. Restore seeds the clock and PITR replay advances it
     /// entry by entry through here, exactly as live applies do.
     pub fn advance_expiry_clock(write: &WriteTxn, proposed_ms: u64) -> Result<u64, Failure> {
-        let clock = write
-            .meta_u64(CLUSTER_DB, GROUP_EXPIRY_CLOCK)
-            .map_err(Failure::from)?
-            .max(proposed_ms);
-        write
-            .set_meta_u64(CLUSTER_DB, GROUP_EXPIRY_CLOCK, clock)
-            .map_err(Failure::from)?;
-        Ok(clock)
+        replication::advance_expiry_clock(write, proposed_ms).map_err(Failure::from)
     }
 
     /// Read the group's history incarnation, zero until a leader's
@@ -1218,7 +1202,7 @@ impl StateMachine {
     /// live applies register through entries.
     pub fn register_database(store: &GroupStore, db: &[u8]) -> Result<(), Failure> {
         let write = store.begin_write().map_err(Failure::from)?;
-        register_in(&write, db).map_err(Failure::from)?;
+        replication::register(&write, db).map_err(Failure::from)?;
         write.commit().map_err(Failure::from)?;
         Ok(())
     }
@@ -1324,27 +1308,6 @@ pub(crate) fn group_reading(read: &ReadTxn) -> Result<GroupReading, Failure> {
             .meta_u64(CLUSTER_DB, GROUP_EXPIRY_CLOCK)
             .map_err(Failure::from)?,
     })
-}
-
-/// Databases registered as replicated, in registry order.
-pub(crate) fn registered(read: &ReadTxn) -> flower_engine::error::Result<Vec<Vec<u8>>> {
-    Ok(registry_dbs(
-        read.scan_meta_prefix(CLUSTER_DB, GROUP_DB_PREFIX)?,
-    ))
-}
-
-/// Databases registered as replicated inside an open transaction.
-fn registered_in(write: &WriteTxn) -> flower_engine::error::Result<Vec<Vec<u8>>> {
-    Ok(registry_dbs(
-        write.scan_meta_prefix(CLUSTER_DB, GROUP_DB_PREFIX)?,
-    ))
-}
-
-/// Database names from registry rows.
-fn registry_dbs(rows: Vec<(Vec<u8>, Vec<u8>)>) -> Vec<Vec<u8>> {
-    rows.into_iter()
-        .map(|(name, _)| name[GROUP_DB_PREFIX.len()..].to_vec())
-        .collect()
 }
 
 /// Read the group applied log ID, if any.
@@ -1517,17 +1480,9 @@ fn record_membership(
 }
 
 /// Register a database in the replicated set inside an open apply
-/// transaction (see [`register_in`]).
+/// transaction (see [`replication::register`]).
 fn register_db(write: &WriteTxn, db: &[u8]) -> Result<(), StorageError<NodeId>> {
-    register_in(write, db).map_err(fail_map)
-}
-
-/// Register a database in the replicated set inside an open
-/// transaction and label it with the group incarnation, so a database
-/// registered after the incarnation applied joins the same history.
-/// Idempotent; the label is rewritten only when it differs.
-fn register_in(write: &WriteTxn, db: &[u8]) -> flower_engine::error::Result<()> {
-    flower_engine::replication::register(write, db)
+    replication::register(write, db).map_err(fail_map)
 }
 
 /// Wrap an engine failure on the read path.
@@ -1834,11 +1789,10 @@ impl StateMachine {
     ) -> Result<(), StorageError<NodeId>> {
         let received = snapshot.close().await.map_err(write_err)?;
         let (logs, recorded) = (self.logs.clone(), meta.clone());
-        let id = meta.snapshot_id.clone();
         let checked = tokio::task::spawn_blocking(move || {
-            let part = logs.adopt_image(&received).map_err(write_err)?;
-            match read_image_header(&part, &id) {
-                Ok(header) => Ok((part, header)),
+            let (part, recorded) = logs.adopt_image(&received, recorded).map_err(write_err)?;
+            match read_image_header(&part, &recorded.snapshot_id) {
+                Ok(header) => Ok((part, recorded, header)),
                 Err(error) => {
                     let _ = std::fs::remove_file(&part);
                     Err(error)
@@ -1847,7 +1801,7 @@ impl StateMachine {
         })
         .await
         .map_err(|error| poison(error.to_string()))?;
-        let (part, header) = checked?;
+        let (part, recorded, header) = checked?;
         if header.applied != meta.last_log_id || header.membership != meta.last_membership {
             let _ = std::fs::remove_file(&part);
             return Err(poison(format!(
@@ -2080,7 +2034,7 @@ mod tests {
         let mut engine = engine(&dir, "partial-import");
         let runtime: Arc<dyn RuntimeFactory> = Arc::new(NoRuntimes);
         let write = engine.store().begin_write().unwrap();
-        register_in(&write, b"db").unwrap();
+        replication::register(&write, b"db").unwrap();
         write
             .set_meta(b"db", &code_identity_key("app"), &[7; 32])
             .unwrap();

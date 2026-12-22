@@ -83,7 +83,7 @@ use crate::snapshot_policy::{Accounting, SnapshotPolicy, SnapshotPolicyStats, en
 use crate::speculation::{Speculable, SpeculationSettings};
 use crate::stages::{self, Stage};
 use crate::statemachine::{CatalogChanges, RuntimeFactory, StateMachine};
-use crate::sync::{SyncBatch, serve_since};
+use crate::sync::{DeviceImage, PreparedSync, SYNC_BYTES, SyncBatch, try_open_since};
 use crate::telemetry::{self, ObservedFactory, Observer, QueryStage};
 use crate::types::{
     ClusterWrite, CommitNotice, NodeId, ResponseOutcome, TypeConfig, WriteResponse,
@@ -2542,6 +2542,17 @@ impl Node {
     /// applied, from one consistent view of the log, stamped with the
     /// applied incarnation.
     pub fn sync_since(&self, since: u64, limit: u64) -> Result<SyncBatch, NodeError> {
+        self.open_sync(since, limit)?
+            .into_owned()
+            .map_err(|error| NodeError::coded("sync", error))
+    }
+
+    /// As [`Node::sync_since`], pinning the image file until the caller streams it.
+    pub fn open_sync(
+        &self,
+        since: u64,
+        limit: u64,
+    ) -> Result<PreparedSync<DeviceImage>, NodeError> {
         // Until it caught up, its applied history may lack its group's
         // incarnation and committed entries it once held.
         if self.rejoining() {
@@ -2557,8 +2568,12 @@ impl Node {
         // Published before Raft reports an entry applied, so read after
         // `applied` it covers every entry the batch can carry.
         let incarnation = self.incarnation();
-        serve_since(&self.logs, since, limit, applied, incarnation)
-            .map_err(|error| NodeError::coded("sync", error))
+        try_open_since(&self.logs, since, limit, applied, incarnation, SYNC_BYTES)
+            .map_err(|error| NodeError::coded("sync", error))?
+            .ok_or_else(|| NodeError::Overloaded {
+                message: "snapshot is ahead of the applied position".into(),
+                retry_after_ms: 1000,
+            })
     }
 
     /// Current Raft status.

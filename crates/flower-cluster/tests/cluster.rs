@@ -345,6 +345,26 @@ async fn wait_leader(nodes: &[&Node]) -> u64 {
     panic!("no leader elected");
 }
 
+/// A local election result can precede the new leader's first
+/// successful quorum check. Wait for that fence before issuing a
+/// one-shot operation that must survive failover.
+async fn elected_survivor(survivors: &[Node]) -> &Node {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            for node in survivors {
+                if node.status().leader == Some(node.id())
+                    && node.raft().ensure_linearizable().await.is_ok()
+                {
+                    return node;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("no surviving leader confirmed a quorum")
+}
+
 /// Wait for a node to apply through an index.
 async fn wait_applied(node: &Node, index: u64) {
     for _ in 0..200 {
@@ -961,6 +981,17 @@ async fn sync_serves_entries_then_snapshot() {
     let snap = batch.snapshot.expect("snapshot fallback");
     assert_eq!(snap.last_index, last.index);
     assert_eq!(batch.current, last.index);
+    // The pinned file must survive deletion by a concurrent publication.
+    let pinned = flower_cluster::sync::open_since(&logs, 0, 100, applied, 0)
+        .unwrap()
+        .snapshot
+        .unwrap();
+    let replacement = builder.build_snapshot().await.unwrap();
+    assert_ne!(replacement.snapshot.path(), snapshot.snapshot.path());
+    assert_eq!(pinned.last_index(), last.index);
+    let mut streamed = Vec::new();
+    pinned.write_to(&mut streamed).unwrap();
+    assert_eq!(streamed, snap.bytes);
     let raw = zstd::decode_all(snap.bytes.as_slice()).unwrap();
     assert!(raw.starts_with(b"FLDSNP02"));
     assert!(raw.windows(4).any(|window| window == b"PAR1"));
@@ -2017,17 +2048,7 @@ async fn queue_and_timer_state_replicates_and_survives_failover() {
             survivors.push(node);
         }
     }
-    eventually("a new leader", || {
-        let elected = survivors
-            .iter()
-            .any(|node| node.status().leader == Some(node.id()));
-        async move { elected }
-    })
-    .await;
-    let leader = survivors
-        .iter()
-        .find(|node| node.status().leader == Some(node.id()))
-        .unwrap();
+    let leader = elected_survivor(&survivors).await;
     // Claiming is new work, shed like any write; settling a claim is
     // admitted as settling, never shed early.
     let settling = || leader.admission().metrics().settling;
@@ -2664,17 +2685,7 @@ async fn a_purge_goes_page_by_page_on_every_member_across_a_leader_change() {
             survivors.push(node);
         }
     }
-    eventually("a new leader", || {
-        let elected = survivors
-            .iter()
-            .any(|node| node.status().leader == Some(node.id()));
-        async move { elected }
-    })
-    .await;
-    let leader = survivors
-        .iter()
-        .find(|node| node.status().leader == Some(node.id()))
-        .unwrap();
+    let leader = elected_survivor(&survivors).await;
     eventually("the purge to end", || async {
         leader.maintain_purges(Duration::from_millis(200)).await;
         purges_row(leader).await.is_none()

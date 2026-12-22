@@ -47,8 +47,23 @@ pub const MAX_STALENESS: &str = "x-flower-max-staleness-ms";
 /// serving replica's state may have been, in milliseconds, or
 /// `unknown`.
 pub const STALENESS: &str = "x-flower-staleness-ms";
-/// Largest body a call route accepts: axum's default body limit.
-pub(crate) const CALL_LIMIT: usize = 2 * 1024 * 1024;
+/// Bound the body before either routing layer buffers it. Operator
+/// traffic has its own budget so callers cannot keep an operator out.
+pub(crate) fn body_limits(state: &AppState, path: &str) -> (usize, Class) {
+    let limit = match path {
+        "/v1/deploy" | "/v1/admin/deployments" => state.deploy_limit,
+        crate::projection::PATH => crate::projection::BODY_LIMIT,
+        _ => 2 * 1024 * 1024, // axum's default
+    };
+    let class =
+        if path == "/v1/deploy" || path.starts_with("/v1/admin/") || path.starts_with("/v1/timer/")
+        {
+            Class::Control
+        } else {
+            Class::Query
+        };
+    (limit, class)
+}
 
 /// The request headers a forwarded request carries.
 const REQUEST_HEADERS: [&str; 4] = ["authorization", "content-type", "accept", MAX_STALENESS];
@@ -98,21 +113,7 @@ pub(crate) async fn layer(State(state): State<AppState>, request: Request, next:
         let response = next.run(request).await;
         return name_leader(&state.node, response);
     }
-    let path = request.uri().path();
-    let limit = if matches!(path, "/v1/deploy" | "/v1/admin/deployments") {
-        state.deploy_limit
-    } else {
-        CALL_LIMIT
-    };
-    // Operator bodies draw on the control budget, so user traffic
-    // filling its own cannot keep an operator out.
-    let class =
-        if path == "/v1/deploy" || path.starts_with("/v1/admin/") || path.starts_with("/v1/timer/")
-        {
-            Class::Control
-        } else {
-            Class::Query
-        };
+    let (limit, class) = body_limits(&state, request.uri().path());
     let prebuffered = request
         .extensions()
         .get::<crate::groups::Prebuffered>()

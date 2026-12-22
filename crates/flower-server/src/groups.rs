@@ -37,7 +37,6 @@ use axum::body::{Body, Bytes};
 use axum::extract::{Request, State};
 use axum::http::{HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use flower_cluster::admission::Class;
 use flower_cluster::group::{GroupId, ROOT};
 use flower_cluster::host::{GroupEvent, Host};
 use flower_cluster::node::Node;
@@ -47,7 +46,7 @@ use flower_engine::placement::{PARTITION_MOVED, PARTITION_MOVING, PARTITION_RETI
 use tower::ServiceExt;
 
 use crate::api::{ApiError, AppState, router};
-use crate::forward::{CALL_LIMIT, FORWARDED_BY, RouterForwarder};
+use crate::forward::{FORWARDED_BY, RouterForwarder};
 
 /// Request and response header naming the group a request belongs to.
 pub const GROUP_HEADER: &str = "x-flower-group";
@@ -318,35 +317,6 @@ fn reads_body(method: &axum::http::Method, path: &str) -> bool {
         && !path.starts_with("/v1/admin/leadership")
 }
 
-/// The body limit and budget class of a route, as the forwarding layer
-/// sizes them.
-fn body_limits(state: &AppState, path: &str) -> (usize, Class) {
-    let limit = if matches!(path, "/v1/deploy" | "/v1/admin/deployments") {
-        state.deploy_limit
-    } else {
-        CALL_LIMIT
-    };
-    let class =
-        if path == "/v1/deploy" || path.starts_with("/v1/admin/") || path.starts_with("/v1/timer/")
-        {
-            Class::Control
-        } else {
-            Class::Query
-        };
-    (limit, class)
-}
-
-/// Read a body under a lease of the process's budget for its class.
-async fn read_body(
-    state: &AppState,
-    headers: &axum::http::HeaderMap,
-    body: Body,
-    path: &str,
-) -> Result<(Bytes, flower_cluster::admission::Lease), Box<Response>> {
-    let (limit, class) = body_limits(state, path);
-    crate::forward::buffer(state, class, headers, body, limit).await
-}
-
 /// Marks a request whose body the dispatcher already read under a lease:
 /// the forwarding layer reads it again without leasing twice.
 #[derive(Clone, Copy, Debug)]
@@ -383,14 +353,17 @@ async fn dispatch(State(api): State<Arc<HostApi>>, request: Request) -> Response
         (None, None) => Target::Root,
     };
     // A body is read here, under the process's lease, whenever the
-    // request may need routing by it or a second attempt; one that names
-    // its group passes through untouched.
+    // request may need routing by it or a second attempt. Enforce the
+    // smaller projection limit even on a named cross-group forward.
     let mut bytes = None;
     let mut lease = None;
     let mut untouched = Some(body);
-    if !matches!(target, Target::Named(_)) && parts.method == axum::http::Method::POST {
+    if path == crate::projection::PATH
+        || (!matches!(target, Target::Named(_)) && parts.method == axum::http::Method::POST)
+    {
         let body = untouched.take().expect("the body is still here");
-        match read_body(&root.state, &parts.headers, body, &path).await {
+        let (limit, class) = crate::forward::body_limits(&root.state, &path);
+        match crate::forward::buffer(&root.state, class, &parts.headers, body, limit).await {
             Ok((read, held)) => {
                 if matches!(target, Target::Root)
                     && reads_body(&parts.method, &path)

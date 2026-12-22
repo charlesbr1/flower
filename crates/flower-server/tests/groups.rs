@@ -669,6 +669,18 @@ async fn every_process_routes_a_partition_to_its_group() {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     assert!(active, "east never became active");
+    // Reject oversized projections at ingress, before a named or inferred
+    // owner can receive the payload and add its group header.
+    for suffix in ["?group=east", ""] {
+        let rejected = post(
+            &http,
+            format!("{one}/v1/projection{suffix}"),
+            serde_json::json!({"db": "acme", "args": "x".repeat(32 << 10)}),
+        )
+        .await;
+        assert_eq!(rejected.status(), 413);
+        assert!(!rejected.headers().contains_key(GROUP_HEADER));
+    }
     post_ok(
         &http,
         format!("{one}/v1/admin/partitions"),

@@ -187,6 +187,11 @@ fn deployment_rejects_unprovable_slices() {
     use flower_engine::{descriptors::load_module, json::parse_value};
     let manifest = &routes().1;
     assert_eq!(manifest["collections"][1]["name"], "parcels");
+    let reject = |bad: &Value| {
+        let parsed = parse_value(bad.to_string().as_bytes()).unwrap();
+        let err = load_module(&parsed).unwrap_err();
+        assert!(err.to_string().contains("projection"), "{err}");
+    };
     for (path, replacement) in [
         ("/collections/1/key", json!({"type":"number"})),
         ("/projections/0/index", json!("unknown")),
@@ -200,14 +205,43 @@ fn deployment_rejects_unprovable_slices() {
             "/collections/1/access/read",
             json!({"exists":{"ref":["now"]}}),
         ),
+        (
+            "/collections/1/access/read",
+            json!({"not":{"exists":{"ref":["row","public_note"]}}}),
+        ),
+        (
+            "/collections/1/access/fields",
+            json!({"driver":{"read":{"exists":{"ref":["key"]}}}}),
+        ),
         (NOTE_READ, json!({"stored":["accounts",{"ref":["key"]}]})),
     ] {
         let mut bad = manifest.clone();
         *bad.pointer_mut(path).unwrap() = replacement;
-        let parsed = parse_value(bad.to_string().as_bytes()).unwrap();
-        let err = load_module(&parsed).unwrap_err();
-        assert!(err.to_string().contains("projection"), "{path}: {err}");
+        reject(&bad);
     }
+
+    // Schema validation uses the first matching field, so a later string
+    // declaration must never vouch for a different wire type.
+    let mut bad = manifest.clone();
+    let row = bad["collections"][1]["value"]["fields"]
+        .as_array_mut()
+        .unwrap();
+    row.insert(
+        0,
+        json!({"name":"driver","schema":{"type":"number"},"optional":false}),
+    );
+    reject(&bad);
+    let mut bad = manifest.clone();
+    bad["collections"][1]["indexes"][0]["fields"] = json!(["driver", "driver"]);
+    let route = bad["definitions"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|d| d["name"] == "route")
+        .unwrap();
+    let args = route["args"]["fields"].as_array_mut().unwrap();
+    args.push(args[0].clone());
+    reject(&bad);
 }
 
 async fn start_routes(manifest: &Value) -> (Cluster, usize, Member) {
@@ -349,8 +383,16 @@ async fn replay_after_reassignment_and_leader_loss() {
         cluster.restart(member).unwrap();
     }
     let node = Member::new(&cluster, agreed_leader(&cluster, &ALL, None).await);
-    alice.catch_up(&node, "Alice", &log).await;
+    alice = alice.catch_up(&node, "Alice", &log).await;
     karim.catch_up(&node, "Karim", &log).await;
+
+    // The new owner's record exceeds the read limit. Alice still needs
+    // the tombstone and must never fetch that record during replay.
+    log.push(
+        node.commit(parcel("e", "Karim", &"x".repeat(65 << 10), None, true))
+            .await,
+    );
+    alice.catch_up(&node, "Alice", &log).await;
     cluster.shutdown().await;
 }
 
@@ -377,9 +419,12 @@ async fn event(stream: &mut ByteStream, name: &str) -> Value {
 async fn pages_reauthorize_and_slow_clients_cannot_pin_history() {
     let _turn = TURN.lock().await;
     let mut manifest = routes().1.clone();
-    let read = manifest.pointer_mut(NOTE_READ).unwrap();
-    *read =
-        json!({"all":[read.take(), {"not":{"exists":{"ref":["principal","claims","withhold"]}}}]});
+    let access = &mut manifest["collections"][1]["access"];
+    let unless = |flag: &str| json!({"not":{"exists":{"ref":["principal","claims",flag]}}});
+    access["read"] = json!({"all":[access["read"].take(), unless("deny_row")]});
+    access["fields"]["driver"] = json!({"read":unless("deny_index")});
+    let read = &mut access["fields"]["note"]["read"];
+    *read = json!({"all":[read.take(), {"exists":{"ref":["key"]}}, unless("withhold")]});
     let (cluster, leader, node) = start_routes(&manifest).await;
     let info = client(&cluster, leader)
         .protocol(&admin_options())
@@ -402,6 +447,21 @@ async fn pages_reauthorize_and_slow_clients_cannot_pin_history() {
     .await;
     let initial = node.page("Alice", &Value::Null).await;
     assert_eq!(initial["complete"], false);
+    // The hook accepts these drivers. Bucket denial must be identical for
+    // empty and populated routes, including a previously issued cursor.
+    for flag in ["deny_row", "deny_index"] {
+        for (driver, cursor) in [
+            ("Alice", &Value::Null),
+            ("Karim", &Value::Null),
+            ("Alice", &initial["cursor"]),
+        ] {
+            let mut denied = request(driver, cursor);
+            denied["principal"] = json!({"subject":driver,"claims":{(flag):true}});
+            let reply = node.post(PATH, denied, Some(&node.admin), 403).await;
+            assert_eq!(reply["code"], "ACCESS_DENIED");
+            assert!(reply.get("examined").is_none());
+        }
+    }
     let interrupted = request("Alice", &initial["cursor"]);
     node.grant("alice", None).await;
     let denied = node.post(PATH, interrupted, None, 403).await;
@@ -523,5 +583,13 @@ async fn pages_reauthorize_and_slow_clients_cannot_pin_history() {
     );
     let denied = node.post(PATH, request("Alice", cursor), None, 403).await;
     assert!(!denied.to_string().contains("classified"));
+
+    // Quoting a 1023-byte key exceeds the canonical 1 KiB limit.
+    node.commit(parcel(&"p".repeat(1023), "Karim", "large key", None, true))
+        .await;
+    let refused = node
+        .post(PATH, request("Karim", &Value::Null), None, 422)
+        .await;
+    assert_eq!(refused["code"], "projection_row_limit");
     cluster.shutdown().await;
 }

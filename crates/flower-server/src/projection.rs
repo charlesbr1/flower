@@ -11,7 +11,7 @@ use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response, Sse, sse::Event};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as BASE64};
 use flower_cluster::{
-    admission::Class,
+    admission::{Class, input_bytes},
     node::{Node, NodeError},
 };
 use flower_crypto::aead;
@@ -19,7 +19,7 @@ use flower_engine::engine::{
     CallOptions,
     projection::{Cursor, Route},
 };
-use flower_protocol::projection::{MAX_ROWS, Page, Reply, Request, Reset, VERSION};
+use flower_protocol::projection::{Page, Reply, Request, Reset, VERSION};
 use flower_sdk::Value;
 use tokio::sync::{Semaphore, watch};
 use zeroize::Zeroizing;
@@ -27,6 +27,8 @@ use zeroize::Zeroizing;
 use crate::api::{ApiError, AppState};
 use crate::telemetry::TimedJson;
 
+pub(crate) const PATH: &str = "/v1/projection";
+pub(crate) const BODY_LIMIT: usize = 32 << 10;
 const MAX_CURSOR: usize = 8192;
 const REFRESH: Duration = Duration::from_secs(15);
 
@@ -137,12 +139,30 @@ impl Call {
     async fn page(
         self: &Arc<Self>,
         base: Option<String>,
+        class: Class,
     ) -> Result<(Reply, Option<Route>), ApiError> {
         let node = &self.node;
-        let db = self.request.call.db.as_bytes();
+        let call = &self.request.call;
+        let db = call.db.as_bytes();
+        // A live refresh already holds its inputs under the stream cap.
+        let bytes = if class == Class::Refresh {
+            0
+        } else {
+            db.len()
+                + call.module.len()
+                + call.name.len()
+                + base.as_ref().map_or(0, String::len)
+                + input_bytes(&self.args)
+                + self.options.credentials.as_ref().map_or(0, input_bytes)
+                + self.options.principal.as_ref().map_or(0, |p| {
+                    p.subject.len()
+                        + p.tenant.as_ref().map_or(0, String::len)
+                        + p.claims.as_ref().map_or(0, input_bytes)
+                })
+        };
         let permit = node
             .admission()
-            .acquire(Class::Query, db, 0)
+            .acquire(class, db, bytes)
             .await
             .map_err(|e| ApiError::node(e.into()))?;
         if node.incarnation() == 0 {
@@ -212,7 +232,11 @@ impl Feed {
         {
             return None;
         }
-        let reply = match self.call.page(Some(std::mem::take(&mut self.cursor))).await {
+        let reply = match self
+            .call
+            .page(Some(std::mem::take(&mut self.cursor)), Class::Refresh)
+            .await
+        {
             Ok((reply, _)) => reply,
             Err(error) => {
                 let status = error.into_response().status().as_u16();
@@ -247,11 +271,9 @@ pub(crate) async fn post(
         .projections
         .clone()
         .ok_or_else(|| ApiError::Unavailable("projections disabled".into()))?;
-    if request.version != VERSION || !matches!(request.limit, None | Some(1..=MAX_ROWS)) {
-        return Err(ApiError::BadRequest(
-            "expected projection v1 and limit 1..256".into(),
-        ));
-    }
+    request
+        .page_limit()
+        .map_err(|msg| ApiError::BadRequest(msg.into()))?;
     if request.live && headers.contains_key(crate::forward::FORWARDED_BY) {
         return Err(ApiError::Unavailable(
             "subscribe on a member hosting this group".into(),
@@ -277,7 +299,7 @@ pub(crate) async fn post(
         options,
     });
     if !live {
-        return Ok(Json(call.page(base).await?.0).into_response());
+        return Ok(Json(call.page(base, Class::Query).await?.0).into_response());
     }
     let permit = call
         .service
@@ -288,7 +310,7 @@ pub(crate) async fn post(
             message: "projection stream limit".into(),
             retry_after_ms: 1000,
         })?;
-    let (first, route) = call.page(base).await?;
+    let (first, route) = call.page(base, Class::Query).await?;
     let event = Event::default()
         .event("projection")
         .json_data(&first)

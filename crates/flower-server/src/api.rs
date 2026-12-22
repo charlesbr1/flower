@@ -403,8 +403,9 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/transaction", post(post_transaction))
         .route("/v1/watch", post(post_watch))
         .route(
-            "/v1/projection",
-            post(crate::projection::post).route_layer(DefaultBodyLimit::max(32 << 10)),
+            crate::projection::PATH,
+            post(crate::projection::post)
+                .route_layer(DefaultBodyLimit::max(crate::projection::BODY_LIMIT)),
         )
         .merge(crate::retention::routes())
         .layer(forward())
@@ -714,6 +715,7 @@ fn failure_status(code: &str) -> StatusCode {
         return StatusCode::CONFLICT;
     }
     if code == "quorum"
+        || code == "projection_history"
         || code == STORAGE_FAILED
         || code == IO_FAILURE
         || code == RECOVERING

@@ -312,6 +312,10 @@ impl ReadView {
         let name = &call.name;
         serving(&self.read, db)?;
         let authorized = self.authorize(db, module, name, args, options)?;
+        // The hook can resolve live managed keys while a snapshot installs.
+        if !self.shared.keys.settled(self.mark.keys) {
+            return Ok(Err(Reset::Retry));
+        }
         self.catalog
             .policy
             .allow_invoke(authorized.principal(), module, name)?;

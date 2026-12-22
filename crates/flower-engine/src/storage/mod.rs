@@ -1075,7 +1075,7 @@ impl ReadTxn {
                     if key.len() > scope.len() + 4 + max_key {
                         return Err(Error::Budget);
                     }
-                    keys.push(decode_record_suffix(key, scope.len())?);
+                    keys.push(decode_index_entry(key, scope.len(), 0)?.1);
                     Ok(keys.len() < limit)
                 },
             )

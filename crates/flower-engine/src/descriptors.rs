@@ -272,11 +272,8 @@ fn load_projection(module: &mut ModuleDef, item: &Value) -> Result<()> {
         )
     };
     let source = module.collection(collection).ok_or_else(invalid)?;
-    let index = source
-        .indexes
-        .iter()
-        .find(|i| i.name == index)
-        .ok_or_else(invalid)?;
+    let mut matching = source.indexes.iter().filter(|i| i.name == index);
+    let index = matching.next().ok_or_else(invalid)?;
     let Some(Schema::Object { fields: args }) = module.args.get(name) else {
         return Err(invalid());
     };
@@ -290,6 +287,9 @@ fn load_projection(module: &mut ModuleDef, item: &Value) -> Result<()> {
     };
     if def.len() != 5
         || version == 0
+        || matching.next().is_some()
+        || collection.contains('\0')
+        || index.name.contains('\0')
         || module.projections.contains_key(name)
         || module.http.get(name).map(String::as_str) != Some(name)
         || module.def_kinds.get(name) != Some(&DefKind::Query)

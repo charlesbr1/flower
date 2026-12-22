@@ -44,6 +44,9 @@ impl Service {
     }
 
     fn open(&self, cursor: &str) -> Option<Cursor> {
+        if cursor.len() > MAX_CURSOR {
+            return None;
+        }
         let bytes = BASE64.decode(cursor).ok()?;
         let (VERSION, payload) = aead::open(&self.key, &bytes).ok()? else {
             return None;
@@ -212,11 +215,10 @@ impl Feed {
         let reply = match self.call.page(Some(std::mem::take(&mut self.cursor))).await {
             Ok((reply, _)) => reply,
             Err(error) => {
+                let status = error.into_response().status().as_u16();
                 let event = Event::default()
                     .event("error")
-                    .json_data(
-                        serde_json::json!({"code":"projection_failed","message":error.describe()}),
-                    )
+                    .json_data(serde_json::json!({"version":VERSION,"status":status}))
                     .ok()?;
                 return Some((event, None));
             }
@@ -256,9 +258,6 @@ pub(crate) async fn post(
         ));
     }
     let base = request.cursor.take();
-    if base.as_ref().is_some_and(|c| c.len() > MAX_CURSOR) {
-        return Ok(Json(Reply::from(Reset::Invalid)).into_response());
-    }
     let mut options = state.trust(&headers).call_options(
         request.call.principal.take().as_ref(),
         None,
@@ -295,7 +294,7 @@ pub(crate) async fn post(
         .json_data(&first)
         .map_err(|e| ApiError::Fatal(e.to_string()))?;
     let feed = if let (Reply::Page(page), Some(route)) = (first, route) {
-        let listeners = state.hub.projections.clone();
+        let listeners = state.hub.projections.get_or_init(Arc::default).clone();
         let subscription = Subscription {
             wake: Some(listeners.subscribe(route)),
             listeners,

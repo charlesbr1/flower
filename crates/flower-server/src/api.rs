@@ -704,8 +704,11 @@ pub(crate) fn own_failure(code: &str) -> bool {
 /// unknown: another attempt, or another member, can serve the request. A
 /// call's own failure is 422. Other host failures are 500.
 fn failure_status(code: &str) -> StatusCode {
-    if code == "invalid_read_token" {
+    if matches!(code, "invalid_read_token" | "projection_args") {
         return StatusCode::BAD_REQUEST;
+    }
+    if code == "projection_row_limit" {
+        return StatusCode::UNPROCESSABLE_ENTITY;
     }
     if code == "wrong_history" {
         return StatusCode::CONFLICT;

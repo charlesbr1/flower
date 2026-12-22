@@ -1,0 +1,205 @@
+# Resumable projections v1
+
+A projection is an ordered map for one authorized equality bucket. A phone
+can download a route in pages, commit it locally, then ask another member for
+just the changes. Run the [two-account demo](examples/offline-projections)
+with `RUSTUP_TOOLCHAIN=1.99.1 node examples/offline-projections/serve.mjs`.
+
+## Deployment
+
+Give every member the same dedicated random 32-byte secret in
+`FLOWER_PROJECTION_KEY` (64 lowercase hex characters, generated **once**,
+for example with `openssl rand -hex 32`). Store it separately from browser
+credentials. The CLI rejects malformed keys. Without a key the endpoint is
+disabled. Embedded servers set `AppState.projections` to an
+`Arc<projection::Service>`. Rotate the key across members together.
+Rotation invalidates outstanding cursors. Use TLS outside loopback.
+
+Install projection-aware binaries across the group before deploying a
+declaration. Older binaries may ignore the declaration and cannot furnish
+replay evidence. The declaration activates history at apply, independently
+of which members expose HTTP. A database without declarations writes no
+projection metadata.
+
+Add this component beside the collection, query and authorization component
+in `App::new`. The [compiled module](examples/offline-projections/src/lib.rs)
+includes the dispatcher, driver login, list and separate detail query.
+
+```rust
+&flower_sdk::app::Projection {
+    name: "route",
+    version: 1,
+    collection: "parcels",
+    index: "by_driver",
+    fields: &["label", "note"],
+}
+```
+
+* The identically named public query supplies its argument contract and
+  access hook. **Its body does not run.** Put all access restrictions in
+  the hook and collection policies. The declaration authorizes direct reads
+  of the selected fields under those rules. A public query without access
+  checks on an unrestricted collection publishes that slice publicly.
+* Deploy checks a positive version, a local object collection with string
+  primary key, 1–64 unique selected fields and a real index. Each of its
+  1–8 fields must be a required string and have exactly one corresponding
+  required string argument. Bind all components by name. V1 excludes joins,
+  callback filters, computed fields, numeric keys and custom sorts.
+* Order by byte length of the canonical JSON primary key, then by its
+  unsigned UTF-8 bytes, matching Flower's length-prefixed index. Clients
+  maintain this order after keyed replacements. Moving between filters is
+  a deletion on one route and an insertion on the other.
+* Read rules may use row, key, principal and literals. Put external
+  permission checks and time deadlines in the authorization hook. Expose
+  changing field entitlements through principal claims referenced by the
+  field rules. Deployment rejects clock and collection lookups in row and
+  field read rules because their past truth cannot be reconstructed locally.
+
+## Browser contract
+
+Require `GET /v1/protocol` version 1 and capability `projection_v1`.
+Send a query body to `POST /v1/projection` with `Content-Type: application/json`.
+The two versions select the wire format and the module declaration independently.
+
+```json
+{"version":1,"projection_version":1,"db":"demo","module":"routes","name":"route","args":{"driver":"Alice"},"credentials":"alice-demo-token","limit":128,"live":false}
+```
+
+Omit `cursor` or send null to bootstrap. Otherwise echo the previous
+opaque cursor exactly. The limit bounds candidates per page (1–256,
+default 128), so an empty page can still require continuation. The request
+body is limited to 32 KiB. Only a trusted gateway can assert a principal.
+All reads use the member's clock and a fresh cluster read barrier.
+
+With `live:false` (default), read one JSON page and repeat until complete.
+With `live:true`, POST directly to a member hosting the group and incrementally
+read SSE events named `projection` containing the same JSON. The first
+event confirms the starting point even when nothing changed. Subscribe
+with a streaming fetch. Cross-group unary forwarding cannot relay SSE.
+A terminal `error` event carries the equivalent HTTP status, for example
+`{"version":1,"status":403}`. Apply the same rules as for HTTP below.
+After transport loss, reconnect using the last committed cursor. Never use
+an SSE event ID for recovery.
+
+```json
+{"version":1,"kind":"delta","base":"A","cursor":"B","revision":"98","complete":true,"changes":[["P01",null],["P02",{"label":"Oak Road","note":null}]],"examined":2}
+```
+
+1. Check version, kind (`bootstrap` or `delta`) and `base` against the
+   pending cursor, initially null or the durable cursor. Reject a gap,
+   stale response or duplicate before mutating local data. Use one writer
+   per account and slice. Cursor strings are randomized, including on retry.
+2. Stage bootstrap into an empty map. Stage deltas over the committed
+   map. Each pair is a stable string key and a **whole replacement**
+   object or null for removal. Discard missing fields, including previously
+   visible ones. An explicit null field remains present. `examined` counts
+   candidate keys evaluated, including denied or unchanged candidates.
+3. On `complete:false`, keep changes private and chain the returned cursor.
+   Repairs can revisit keys. An interrupted client can resume with the
+   matching staging state or discard it and retry from its durable cut.
+4. Only on `complete:true` publish the staged rows and cursor in one
+   local transaction. The result then matches the authorized projection
+   at `revision`, a decimal u64 string. Empty deltas also advance coverage.
+   Large changes can span many events. Use an on-disk overlay for staging
+   large batches. A cursor alone cannot recover lost client rows.
+
+| Response | Client action |
+| --- | --- |
+| `{"version":1,"kind":"reset","reason":"expired"}` | Coverage unavailable, incomplete or ahead of this history. Erase the slice and bootstrap. |
+| Reset with `invalid` or `scope` | Corrupt/rotated token, wrong history, ownership, declaration, parameters or visibility. Purge and rediscover before bootstrapping. |
+| Reset with `retry` | Concurrent writes fragmented the staged cursor beyond its bound. Discard staging and retry from the complete cut with a larger page or backoff. |
+| HTTP 400 / unsupported version | Correct the request or upgrade the client. Never interpret an unknown format as success. |
+| HTTP 403 or SSE status 403 | Purge local rows, staging and cursor, including during bootstrap. Do not retry under a different account. |
+| HTTP 404 or 422 | Stop using the slice and check the deployment, schema and row limits. |
+| HTTP 503 / transport loss | Observe retry advice, reconnect to a hosting member and resume from a complete cut. Treat unverifiable access as unavailable. |
+
+[Encoder fixtures](crates/flower-protocol/fixtures/projection-v1.json)
+use symbolic cursors. They include maximum u64, partial pages, replay,
+a gap, resets and a fresh bootstrap after expiry. Regenerate with
+`UPDATE_FIXTURES=1 cargo test -p flower-protocol --test projection`.
+The [shared DTOs](crates/flower-protocol/src/projection.rs) define the wire fields.
+Run the [three-member replay tests](crates/flower-bench/tests/faults/projections.rs)
+with `cargo test --release --locked -p flower-bench --test faults projections`.
+
+## Coverage and resource bounds
+
+Each successful replicated patch in a participating database writes one
+revision slot in the **same redb transaction** as the records and revision.
+This includes each patch in a batch or distributed commit. Failed patches,
+duplicates and scratch preparation never advance coverage. The index journal
+names both sides of a reassignment and includes an entry for a field-only
+edit. Each affected declared index bucket contributes a SHA-256 routing
+digest, primary key and pre-write canonical row. Shared indexes are recorded
+once. Preimages are sensitive database data and follow the same backup
+and disk protections as source records.
+
+* The ring holds the last **256 database revisions**, at most 64 KiB each
+  (16 MiB logical payload per database, plus storage overhead). Large
+  commits that exceed one slot invalidate coverage through that revision
+  without rejecting the business write. No reader holds a retention lease.
+  A projection deployment change or removal clears the old history. A quiet
+  database ages by commits, not elapsed time.
+* Each read checks every required slot's exact revision. For each changed
+  key, the earliest preimage after its covered revision determines previous
+  membership and selected fields. Compare with the **current** row under
+  current authorization, including filter-field masking. Emit only net
+  differences. Transient assignments invisible at both ends send nothing.
+  The server never returns preimages. It walks at most the bounded interval
+  per page and keeps only the smallest page of keys plus one lookahead.
+* Bootstrap seeks the next index keys after the scanned prefix. The cursor
+  records the revision reached through each prefix boundary. Before advancing,
+  apply changes since those revisions to the scanned portion. Unscanned keys
+  come from the current index. Delta paging uses the same rule with the
+  previous complete cut covering the suffix. This maintains a precise revision
+  per staged range even if new edits consume an entire page of repairs.
+  The final page covers **all** ranges at one read revision. Later writes
+  follow from that cursor. Sustained churn can outrun repair or retention.
+* Canonical keys are limited to 1 KiB and source rows to 64 KiB. A page
+  budgets 512 KiB for current rows and keys, plus framing, cursors and
+  lookahead. Rows outside the supported size fail the read. A cursor is
+  capped at 8 KiB. Reads run under query admission. Live streams are
+  limited to 128 per service with one coalescing change signal per bucket.
+  HTTP demand drives evaluation. A blocked receiver holds no queued batches
+  or read transaction. Cancellation releases its permit. An idle connected
+  stream checks access and advances progress every 15 seconds when writable.
+* The encrypted, authenticated cursor binds the group, database, history
+  incarnation, placement, code era, projection, index components, subject,
+  tenant and claim inputs to read rules. Every page authorizes the query
+  again on its own view. A renewed token with the same visibility works.
+  A cursor never grants access. A revoked device can retain what it already
+  downloaded while offline. The protocol cannot remotely erase a disconnected device.
+* Normal restart, Raft log compaction and snapshot installation preserve
+  coverage through replicated database metadata. Restore changes history.
+  Ownership changes and code activation conservatively invalidate cursors.
+  Missing evidence always requires reset. Live routing uses the in-memory
+  change journal only to wake affected buckets. A notification gap triggers
+  a conservative refresh. The durable slots decide what is safe to send.
+
+## Design decision
+
+Existing snapshot watches share evaluation and filter wakes with dependency
+certificates. Opt-in JSON Patch can reduce bytes but still evaluates the
+query and compares complete results. Watch frame IDs have process-local
+lifetimes. Browser saved views retain complete results. Native `/v1/sync`
+requires infrastructure credentials and carries replication state. Those
+interfaces and permissions remain independent of projections.
+
+| Approach | Work and storage | Recovery and access |
+| --- | --- | --- |
+| Full reevaluation plus client row-version map | Scan the result or keep per-client membership and versions | Simple current authorization, expensive reconnect and abandoned-client cleanup |
+| Per-slice materialization and delta history | Maintain each affected user and variant on writes, retain copies even while idle | Fast reads, but historical authorized values may be revoked and permission dependencies need their own maintenance |
+| Retained Raft tail only | No extra journal, but scan and decode unrelated transactions and reconstruct old membership | Tail availability varies by member and compaction, and raw patches lack a complete preimage proof |
+| Shared bounded preimages and current keyed reads | Extra slot per revision on declared databases, proportional to touched indexes. Revisit at most one window per page | Survives compaction, rechecks present access and needs no per-client history or saved database snapshots |
+
+The design uses [Electric's offset model](https://electric.ax/docs/sync/api/http)
+and [PowerSync's checkpoint completion](https://github.com/powersync-ja/powersync-service/blob/main/docs/specs/sync-protocol.md)
+as references for progress and publication. [Replicache's row versions](https://doc.replicache.dev/strategies/row-version)
+illustrate the membership cost of per-client views. [DBSP](https://arxiv.org/abs/2203.16684)
+motivates maintaining a restricted incremental operator. Stable keyed
+replacements tolerate reordering and make field erasure unambiguous.
+[Positional patches](https://www.rfc-editor.org/rfc/rfc6902.html) depend on
+an identical array baseline. Field patches save bytes on wide sparse rows
+but require separate deletion semantics. The [release measurements](crates/flower-bench/projections/README.md)
+compare keyed JSON, field edits and [CBOR](https://www.rfc-editor.org/rfc/rfc8949.html)
+with SSE framing and browser decoding. JSON reuses Flower's HTTP and SSE
+transport and preserves the existing string representation of exact integers.

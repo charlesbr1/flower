@@ -43,6 +43,19 @@ With 16 other drivers on empty routes and a second Alice stream stalled immediat
 
 Changing all 100 labels in one mutation and reconnecting read 100 candidates and returned 4,799 bytes. Write p95 / p99 was 8.13 / 11.91 ms and delivery 0.74 / 0.82 ms. Each update cost 3.56 ms CPU and 240.6 KiB of disk writes. A single exploratory 100,000-row run bootstrapped 4,129,693 bytes in 316 ms. Each subsequent single-row resume examined one candidate and sent 346 bytes. Its delivery p95 / p99 was 0.58 / 1.21 ms.
 
+## Final server check
+
+After lazy listener initialization, stricter index validation and live error handling, I repeated the 10,000-row cases on `97de698` (CLI SHA-256 `fad07f8c66a8ffcac959627b8781a3fac52284a8287dd383e225f5625ebef9af`). The same three-trial method used mode order `live resume write` and its reverse, then separate disabled, pressure and failover runs. The original watch controls above are unchanged.
+
+| Path | Write p95 / p99 ms | Delivery p95 / p99 ms | CPU ms | Peak sampled RSS MiB | Disk KiB | Rows | Body B |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Disabled | 5.04 / 6.33 | – | 0.57 | 135.1 | 113.8 | 0 | 0 |
+| Declared | 7.17 / 13.15 | – | 1.83 | 136.2 | 113.8 | 0 | 0 |
+| Live | 7.38 / 12.59 | 0.13 / 0.15 | 1.91 | 136.8 | 113.8 | 1 | 371 |
+| Resume | 6.67 / 12.84 | 1.07 / 1.21 | 1.78 | 136.8 | 113.8 | 1 | 345 |
+
+Live bootstrap took 21.33 ms and pull took 27.11 ms. Delivery p95 ranged from 0.04–0.14 ms live and 0.33–1.10 ms on resume. Again none of the 16 unrelated sockets became readable with the extra stalled stream. Recovery took 542 ms (532–545) including election and 1.26 ms (0.97–1.47) after it, returning one change in 341 bytes.
+
 ## Retained state
 
 A separate diagnostic forced group durability on every entry with `FLOWER_APPLY_FLUSH_MS=0` and `--modes write --trials 1 --samples 300`. After 300 measured writes and shutdown, a local reader summed `encode_meta_key(b"bench", key).len() + value.len()` over `GroupStore::begin_read().scan_meta_prefix(b"bench", b"projection_v1\0")` in the disposable `group.redb`. This counts logical history bytes before redb overhead. A single-row workload retained 256 entries of 28 + 125 bytes each, **39,168 bytes** at 10,000 rows. Updating every row in the 100-row route retained 256 entries of 28 + 11,708 bytes, **3,004,416 bytes**. Without a declaration there were no slots. In this forced-flush run the 10,000-row write-only case rose from 284.1 KiB of physical writes per mutation to 346.9 KiB (+22%). This single comparison includes redb page churn. The 153-byte logical entry alone cannot predict write amplification.
@@ -93,3 +106,21 @@ measure_projection --modes resume --rows 100000 --trials 1
 cp "$p/codecs.mjs" "$tmp/"
 (cd "$tmp" && npm install --ignore-scripts --no-save cbor-x@1.6.9 playwright-core@1.65.2 && node codecs.mjs sparse dense)
 ```
+
+## Comparison base
+
+Development and cross-workstream tests used [charlesbr1/flower:integration/flower-workstreams](https://github.com/charlesbr1/flower/commit/0139a1d241267d1fb7e5926ce25ce44857b0f806). Its second parent records these submitted revisions. The table compares them with [upstream main at measurement time](https://github.com/ipsomachina/flower/commit/37f277024773516c77ba53eed184735073e016fa). Later PR heads may differ.
+
+| Workstream | Included tip | Integration merge | Upstream |
+|---|---|---|---|
+| [#3 Browser client](https://github.com/ipsomachina/flower/pull/3) | `1a83031` | `665d7e7` | Merged as `a0e1300` |
+| [#4 Reactive joins](https://github.com/ipsomachina/flower/pull/4) | `c655b08` | `39b52d2` | Merged as `02eef99` |
+| [#5 SQL set writes](https://github.com/ipsomachina/flower/pull/5) | `70c3bfa` | `69f3056` | Open |
+| [#6 Browser subscriptions](https://github.com/ipsomachina/flower/pull/6) | `5c6c5d6` | `329a81b` | Open |
+| [#7 Offline views](https://github.com/ipsomachina/flower/pull/7) | `695370e` | `08c81f3` | Open |
+| [#8 Offline actions](https://github.com/ipsomachina/flower/pull/8) | `d7914aa` | `c4aa9be` | Open |
+| [#9 Causal reads](https://github.com/ipsomachina/flower/pull/9) | `9b1ca3a` | `91123e4` | Open |
+| [#10 Compose demo](https://github.com/ipsomachina/flower/pull/10) | `c6b618c` | `2339878` | Open |
+| [#11 Coordinated restore](https://github.com/ipsomachina/flower/pull/11) | `f86c3e4` | `b750d06` | Open |
+
+The merge base is `5d36f1d`. Run `git log --topo-order --format='%H %P %s' 37f2770..0139a1d` for the 395 integration-only commits, including earlier revisions and merge resolutions. Review #14 relative to `0139a1d`. The [#16 sender](https://github.com/ipsomachina/flower/pull/16) remains separate (fork `feat/live-watch-deltas` at `baf7775bb9400a0cd28dd1cec58a9c9070f13cd9`). Upstream [#35](https://github.com/ipsomachina/flower/pull/35) also postdates the baseline. Port bounded record reads to its interned-field decoder and retest snapshot installation and sync before publishing against main.

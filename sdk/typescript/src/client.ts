@@ -524,6 +524,7 @@ export function createPagingClient<Q extends Contract<Q>, M extends Contract<M>>
                 session,
                 page,
                 denied,
+                options,
               ),
             (next, signal, onHeaders) =>
               call<Q[K]["result"], Q[K]["errors"]>("query", body(name, next), signal, undefined, {

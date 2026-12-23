@@ -36,6 +36,47 @@ test("a null credential snapshot opens the saved route without sending watches o
   }
 });
 
+test("the first page and stream reconnects respect route backoff and Retry-After", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let attempts = 0;
+  const app = createPagingClient({
+    ...address,
+    fetch: async () => {
+      attempts++;
+      if (attempts === 4) {
+        return new Response("Maintenance", { status: 503, headers: { "Retry-After": "2" } });
+      }
+      if (attempts === 5) {
+        // A snapshot followed by EOF resets the next reconnect to the initial delay.
+        return new Response(
+          'event: snapshot\ndata: {"revision":1,"value":{"version":"v1","cursor":null}}\n\n',
+          { headers: { "content-type": "text/event-stream" } },
+        );
+      }
+      return new Response("Maintenance", { status: 503 });
+    },
+  });
+  const sub = app.watchOfflinePages("route", () => ({}), {
+    ...view,
+    cacheArgs: {},
+    pageTimeoutMs: 20_000,
+    retryDelayMs: 400,
+    maxRetryDelayMs: 900,
+    collect: async (first) => first,
+    onState() {},
+  });
+  t.after(() => sub.cancel());
+  await settled();
+  for (const [i, delay] of [400, 800, 900, 2_000, 400].entries()) {
+    t.mock.timers.tick(delay - 1);
+    await settled();
+    assert.equal(attempts, i + 1);
+    t.mock.timers.tick(1);
+    await settled();
+    assert.equal(attempts, i + 2);
+  }
+});
+
 test("a timed-out page body preserves Retry-After before restarting the watch", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const requests = [];

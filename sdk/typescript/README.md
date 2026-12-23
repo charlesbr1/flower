@@ -359,7 +359,7 @@ The example exports `deliveryDefaults` and `deliverySettings(overrides)`. Pass a
 | `maxRouteBytes`   | 1,048,576 | UTF-8 bytes for the JSON array of parcel IDs, including brackets and separators. A budget of at least two bytes fits an empty array. |
 | `maxModelBytes`   | 1,048,576 | UTF-8 bytes per Wasm request and per response.                                                                                       |
 | `pageTimeoutMs`   |    20,000 | Deadline for each continuation, including its response body.                                                                         |
-| `retryDelayMs`    |       250 | Initial delay before restarting an interrupted traversal.                                                                            |
+| `retryDelayMs`    |       250 | Initial delay before reconnecting the route watch or restarting an interrupted traversal.                                            |
 | `maxRetryDelayMs` |     5,000 | Backoff ceiling. The initial delay and server retry advice take precedence.                                                          |
 
 Changing the page size preserves the saved view. A smaller route budget also applies to previously saved data. When the next stop would exceed the budget the screen marks the route **Tournée partielle**. The model can evaluate independent stops in smaller groups and reassemble them in order. If even one stop and its action cannot fit, the screen shows the unfiltered saved route with a warning.

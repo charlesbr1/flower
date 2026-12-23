@@ -200,8 +200,7 @@ function pause(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
-const INITIAL_DELAY = 250;
-const MAX_DELAY = 10_000;
+const defaultRetry = { retryDelayMs: 250, maxRetryDelayMs: 10_000 };
 
 /** End the attempt at its deadline even when an injected fetch settles late.
  * A late successful response still owns a body that must be closed. */
@@ -252,6 +251,7 @@ export function startWatch<T, E>(
   identity: AbortSignal,
   options: WatchOptions<T, E>,
   onAccessRefused?: () => void,
+  { retryDelayMs, maxRetryDelayMs } = defaultRetry,
 ): WatchSubscription<T> {
   let latest: WatchSnapshot<T> | undefined;
   let observer: WatchOptions<T, E> | undefined = options;
@@ -307,7 +307,8 @@ export function startWatch<T, E>(
   }
 
   async function run() {
-    let delay = INITIAL_DELAY;
+    const ceiling = Math.max(retryDelayMs, maxRetryDelayMs);
+    let delay = retryDelayMs;
     while (!signal.aborted && connect) {
       let error: CallError<E>;
       // Fetch can hang before a response body exists. Flower's native client
@@ -328,7 +329,7 @@ export function startWatch<T, E>(
         error = await consume<T, E>(response, request.signal, (update) => {
           if (signal.aborted) return;
           latest = update;
-          delay = INITIAL_DELAY;
+          delay = retryDelayMs;
           notify((listener) => listener.onSnapshot(update));
         });
       } catch (cause) {
@@ -353,7 +354,7 @@ export function startWatch<T, E>(
         await pause(Number(step), signal);
         remaining -= step;
       }
-      delay = Math.min(MAX_DELAY, delay * 2);
+      delay = Math.min(ceiling, delay * 2);
     }
   }
 

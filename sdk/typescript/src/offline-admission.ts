@@ -1,12 +1,10 @@
-import { markRevocation, revocationStamp, stampKey } from "./offline-invalidation.js";
+import { markRevocation, revocationStamp } from "./offline-invalidation.js";
 
 // While a tab is waiting for its scope lock, a revocation in another tab can
 // overtake it. Keep a bounded history of erasures, identified by opaque digests
 // of their addresses. A gap in that history requires a fresh subscription.
 const prefix = "flower2:";
 const limit = 64;
-// Previous SDKs used this stamp to recognize a writer outside their admission protocol.
-const previousUnlockedKey = "flower.offline-unlocked-revocation.v1";
 type Erasure = [id: string, address: string];
 interface History {
   epoch: string;
@@ -14,7 +12,7 @@ interface History {
 }
 
 function history(stamp: string): History {
-  // A legacy or uncoordinated erase replaces the whole stamp with a random value.
+  // An uncoordinated erase replaces the whole stamp with a random value.
   // Keep that boundary even after subsequent coordinated erasures.
   if (!stamp.startsWith(prefix)) {
     if (!/^[0-9]+(?:-[0-9]+){3}$/.test(stamp)) throw new Error("Unknown offline revocation stamp");
@@ -61,7 +59,6 @@ export async function prepareErasure(scope: string, key: string | undefined, loc
     }
   }
   return (inTransaction: boolean) => {
-    markRevocation(previousUnlockedKey);
     if (inTransaction && address !== undefined) {
       try {
         const previous = revocationStamp();
@@ -69,7 +66,7 @@ export async function prepareErasure(scope: string, key: string | undefined, loc
           const state = history(previous);
           if (state.entries.length === limit) state.entries.shift();
           state.entries.push([crypto.randomUUID(), address]);
-          const stamp = markRevocation(stampKey, prefix + JSON.stringify(state));
+          const stamp = markRevocation(prefix + JSON.stringify(state));
           if (stamp !== undefined) return stamp;
           // A full history may exceed quota. A small epoch still fences every
           // earlier admission and gives this refusal a usable receipt.

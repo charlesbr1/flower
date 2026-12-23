@@ -69,7 +69,7 @@ export const actionLimits = {
 } as const;
 
 const DATABASE = "flower.offline-actions";
-const SCHEMA_VERSION = 3;
+const SCHEMA_VERSION = 4;
 const BINDINGS = "bindings";
 const RECORDS = "records";
 const META = "scopes";
@@ -106,8 +106,8 @@ interface Envelope {
   checksum: number;
   bytes: number;
   /** Capacity for binding a key, claiming, blocking and retiring this particular row. */
-  reserved?: number;
-  header?: string;
+  reserved: number;
+  header: string;
   quarantined?: true;
 }
 
@@ -157,27 +157,21 @@ function open(): Promise<IDBDatabase> {
     const timer = setTimeout(fail, 5_000);
     req.onerror = req.onblocked = fail;
     req.onupgradeneeded = ({ oldVersion }) => {
-      if (abandoned) {
+      if (abandoned || oldVersion !== 0) {
         req.transaction?.abort();
         return;
       }
-      // The connection timeout bounds lock acquisition. Migration ends at commit or abort.
       clearTimeout(timer);
       const db = req.result;
-      const bindings = db.createObjectStore(BINDINGS);
-      if (oldVersion !== 0) {
-        const records = req.transaction?.objectStore(RECORDS);
-        if (!records) throw new Error("Missing journal upgrade transaction");
-        migrateBindings(records, bindings);
-        return;
-      }
       const records = db.createObjectStore(RECORDS, { keyPath: ["scope", "id"] });
       records.createIndex("page", ["scope", "sequence"], { unique: true });
       records.createIndex("intent", ["scope", "intentId"], { unique: true });
       records.createIndex("lane", ["scope", "lane", "sequence"]);
       records.createIndex("status", ["scope", "data.status", "sequence"]);
-      records.createIndex("due", ["scope", "due", "sequence"]);
+      // Share ordering across contracts, but select this worker's commands before the batch limit.
+      records.createIndex("due", ["scope", "data.contract", "due", "sequence"]);
       db.createObjectStore(META);
+      db.createObjectStore(BINDINGS);
     };
     req.onsuccess = () => {
       clearTimeout(timer);
@@ -326,11 +320,9 @@ function saveScope(tx: IDBTransaction, scope: string, m: Scope) {
   tx.objectStore(META).put({ ...m, integrity: inventory(scope, m) }, scope);
 }
 
-function range(prefix: (string | number)[]) {
-  // A string followed by NUL is its least strictly greater string. This scope
-  // range also erases legacy records whose malformed primary id is an array.
-  const last = prefix.at(-1);
-  const upper = typeof last === "string" ? [...prefix.slice(0, -1), `${last}\0`] : [...prefix, []];
+function range(prefix: string[]) {
+  // A string followed by NUL is its least strictly greater string.
+  const upper = [...prefix.slice(0, -1), `${prefix.at(-1)}\0`];
   return IDBKeyRange.bound(prefix, upper, false, true);
 }
 
@@ -448,29 +440,29 @@ function fingerprintText(json: string) {
   return { bytes: bytes.length, checksum: hash >>> 0 };
 }
 
-function pack(r: StoredAction, head: boolean): Envelope {
+function pack(r: StoredAction, head: boolean, reserved?: number): Envelope {
   const due = dueAt(r);
-  return {
+  const stamp = fingerprint(r);
+  return seal({
     scope: r.scope,
     id: r.id,
     sequence: r.sequence,
     data: r,
-    ...fingerprint(r),
+    ...stamp,
+    // Reserve room at admission for the row's lifecycle, including cancellation at the cap.
+    reserved: reserved ?? stamp.bytes + 1024,
     ...(r.intentId === undefined ? {} : { intentId: r.intentId }),
     ...(terminal(r) || !r.orderKey ? {} : { lane: r.orderKey }),
     ...(head && due !== undefined ? { due } : {}),
-  };
+  });
 }
 
-// The optional stamp makes accidental loss of an index field visible on read.
-// Rows written before the stamp still carry their checked data and stable keys.
-function header(e: Envelope) {
-  return JSON.stringify([e.checksum, e.due ?? null, e.reserved ?? null]);
+function header(e: Omit<Envelope, "header">) {
+  return JSON.stringify([e.checksum, e.due ?? null, e.reserved]);
 }
 
-function seal(e: Envelope) {
-  e.header = header(e);
-  return e;
+function seal(e: Omit<Envelope, "header">): Envelope {
+  return { ...e, header: header(e) };
 }
 
 // Read unrecognized formats only through their stable address. Do not expose
@@ -481,8 +473,8 @@ function unpack(e: Envelope): StoredAction {
     if (
       r &&
       e.quarantined === undefined &&
-      (e.header === undefined || e.header === header(e)) &&
-      (e.reserved === undefined || uint(e.reserved)) &&
+      e.header === header(e) &&
+      uint(e.reserved) &&
       (e.due === undefined ? !!r.orderKey || dueAt(r) === undefined : e.due === dueAt(r)) &&
       e.scope === r.scope &&
       e.id === r.id &&
@@ -524,143 +516,27 @@ function unreadable(scope: string, id: string, sequence: number): StoredAction {
 function addBindings(store: IDBObjectStore, r: StoredAction) {
   store.put(1, [r.scope, "page", r.sequence, r.id]);
   if (r.intentId) store.put(1, [r.scope, "intent", r.intentId, r.id]);
-  if (r.orderKey && !terminal(r)) store.put(1, [r.scope, "lane", r.orderKey, r.sequence, r.id]);
+  if (r.orderKey) store.put(1, [r.scope, "lane", r.orderKey, r.sequence, r.id]);
 }
 
-function migrateBindings(records: IDBObjectStore, bindings: IDBObjectStore) {
-  // One cursor materializes at most one legacy payload at a time. Existing
-  // commands and receipts are never rewritten, including after a lost reply.
-  const scopes = records.transaction.objectStore(META);
-  // Primary keys are ordered by scope then id. Only one scope's accumulator
-  // is kept while the upgrade reads legacy rows; totals are discarded below.
-  let previousScope: string | undefined;
-  let count = 0,
-    bytes = 0,
-    last = 0;
-  function flush() {
-    if (previousScope !== undefined) bindings.put({ count, bytes, last }, [1, previousScope]);
-    count = 0;
-    bytes = 0;
-    last = 0;
-  }
-  const scan = records.openCursor();
-  scan.onsuccess = () => {
-    const cursor = scan.result;
-    if (!cursor) {
-      flush();
-      numberDamagedPages(bindings, scopes);
-      return;
-    }
-    const e: Envelope = cursor.value;
-    const scope = (cursor.primaryKey as [unknown, unknown])[0];
-    if (name(scope)) {
-      if (previousScope !== scope) {
-        flush();
-        previousScope = scope;
-      }
-      count++;
-      bytes +=
-        uint(e.bytes) && (e.reserved === undefined || uint(e.reserved)) ? charge(e) : Number.NaN;
-      if (uint(e.sequence)) last = Math.max(last, e.sequence);
-    }
-    const r = unpack(e);
-    if (r.version) addBindings(bindings, r);
-    else {
-      const [scope, key] = cursor.primaryKey as [unknown, unknown];
-      // SDK scopes are always strings. Unaddressable foreign keys stay untouched.
-      if (!name(scope)) {
-        cursor.continue();
-        return;
-      }
-      const id = name(key) ? key : crypto.randomUUID();
-      if (uint(e.sequence) && e.sequence > 0) bindings.put(1, [scope, "page", e.sequence, id]);
-      else bindings.put(1, [0, scope, id]);
-      if (
-        !e.data ||
-        typeof e.data !== "object" ||
-        (!name(e.intentId) && !name(e.data.intentId) && !name(e.lane) && !name(e.data.orderKey))
-      ) {
-        // With no remaining assignment evidence, other scopes can still operate.
-        // This scope stays inspectable and its explicit purge removes the fence.
-        bindings.put(1, [scope, "unresolved-bindings"]);
-      }
-      // Neither of two divergent claims is safe to reuse. Hold all named
-      // candidates; placing a damaged lane member first forbids overtaking it.
-      for (const intent of new Set([e.intentId, e.data?.intentId]))
-        if (name(intent)) bindings.put(1, [scope, "intent", intent, id]);
-      for (const lane of new Set([e.lane, e.data?.orderKey]))
-        if (name(lane)) bindings.put(1, [scope, "lane", lane, 0, id]);
-    }
-    cursor.continue();
-  };
-}
-
-// Assign a page address after all trustworthy positions have been indexed. The
-// temporary numeric-prefix keys are disjoint from every normal (string) scope.
-function numberDamagedPages(bindings: IDBObjectStore, scopes: IDBObjectStore) {
-  const pending = bindings.openKeyCursor(IDBKeyRange.bound([0], [1], false, true));
-  pending.onsuccess = async () => {
-    const cursor = pending.result;
-    if (!cursor) {
-      auditLegacyScopes(bindings, scopes);
-      return;
-    }
-    try {
-      const [, scope, id] = cursor.key as [number, string, string];
-      const m: Scope | undefined = await read(scopes.get(scope));
-      const last = await read(bindings.openKeyCursor(range([scope, "page"]), "prev"));
-      const highest = (last?.key as [string, string, number, string] | undefined)?.[2] ?? 0;
-      let sequence = Math.max(highest, uint(m?.last) ? m.last : 0) + 1;
-      if (!uint(sequence)) {
-        sequence = 1;
-        while (await read(bindings.getKey(range([scope, "page", sequence])))) sequence++;
-      }
-      bindings.add(1, [scope, "page", sequence, id]);
-      if (m && uint(m.last) && sequence > m.last) scopes.put({ ...m, last: sequence }, scope);
-      bindings.delete(cursor.key);
-      cursor.continue();
-    } catch {
-      bindings.transaction.abort();
-    }
-  };
-}
-
-// Verify unstamped scope totals against stored rows before enforcing capacity limits.
-function auditLegacyScopes(bindings: IDBObjectStore, scopes: IDBObjectStore) {
-  const scan = scopes.openCursor();
-  scan.onsuccess = async () => {
-    const cursor = scan.result;
-    if (!cursor) {
-      bindings.delete(IDBKeyRange.bound([1], [2], false, true));
-      return;
-    }
-    const scope = cursor.primaryKey;
-    if (!name(scope)) {
-      cursor.continue();
-      return;
-    }
-    try {
-      const actual = (await read(bindings.get([1, scope]))) ?? { count: 0, bytes: 0, last: 0 };
-      const m: Scope = cursor.value;
-      if (m && m.count === actual.count && m.bytes === actual.bytes && m.last >= actual.last) {
-        try {
-          cursor.update({ ...m, integrity: inventory(scope, m) });
-        } catch {
-          /* Leave malformed legacy data inspectable. */
-        }
-      }
-      cursor.continue();
-    } catch {
-      scopes.transaction.abort();
-    }
-  };
-}
-
-interface LaneHead {
+interface LaneAddress {
   id: string;
   sequence: number;
+}
+interface LaneHead extends LaneAddress {
   consistent: boolean;
 }
+
+function matchHead(binding?: LaneAddress, indexed?: LaneAddress): LaneHead | undefined {
+  if (!binding && !indexed) return undefined;
+  return {
+    id: binding?.id ?? indexed?.id ?? "",
+    sequence: binding?.sequence ?? indexed?.sequence ?? 0,
+    consistent:
+      !!binding && !!indexed && binding.id === indexed.id && binding.sequence === indexed.sequence,
+  };
+}
+
 async function laneHead(
   tx: IDBTransaction,
   scope: string,
@@ -677,18 +553,53 @@ async function laneHead(
         .openKeyCursor(range([scope, lane])),
     ),
   ]);
-  if (!binding && !indexed) return undefined;
-  const indexedId = (indexed?.primaryKey as [string, string] | undefined)?.[1];
-  const sequence = (indexed?.key as [string, string, number] | undefined)?.[2];
+  return matchHead(
+    binding && { id: binding[4], sequence: binding[3] },
+    indexed ? indexedAddress(indexed) : undefined,
+  );
+}
+
+function indexedAddress(cursor: IDBCursor): LaneAddress {
   return {
-    id: binding?.[4] ?? indexedId ?? "",
-    sequence: binding?.[3] ?? sequence ?? 0,
-    consistent: !!binding && binding[4] === indexedId && binding[3] === sequence,
+    id: (cursor.primaryKey as [string, string])[1],
+    sequence: (cursor.key as [string, string, number])[2],
   };
 }
 
+// Both indexes sort by lane, then sequence. Stream adjacent heads so IndexedDB
+// can prefetch them. Skip unrelated lanes and successors with a single seek.
+async function laneAddresses(
+  source: IDBObjectStore | IDBIndex,
+  prefix: string[],
+  lanes: readonly string[],
+  address: (cursor: IDBCursor) => LaneAddress,
+) {
+  const found = new Map<string, LaneAddress>();
+  const first = lanes[0];
+  const last = lanes.at(-1);
+  if (first === undefined || last === undefined) return found;
+  const request = source.openKeyCursor(
+    IDBKeyRange.bound([...prefix, first], [...prefix, `${last}\0`], false, true),
+  );
+  let i = 0;
+  let cursor = await read(request);
+  while (cursor) {
+    const lane = (cursor.key as IDBValidKey[])[prefix.length] as string;
+    let next = lanes[i];
+    while (next !== undefined && next < lane) next = lanes[++i];
+    if (next === undefined) break;
+    if (next === lane) {
+      found.set(lane, address(cursor));
+      if (++i === lanes.length) break;
+      cursor.continue();
+    } else cursor.continue([...prefix, next]);
+    cursor = await read(request);
+  }
+  return found;
+}
+
 function charge(e: Envelope) {
-  return Math.max(e.bytes, e.reserved ?? 0);
+  return Math.max(e.bytes, e.reserved);
 }
 
 // A confirmation is immutable until forgotten. Poll its primary key, then
@@ -800,8 +711,6 @@ export const actionStore = {
       const m = await meta(tx, input.scope);
       if (probe && m.generation !== probe.generation) throw new Error("Action journal was purged");
       const bindings = tx.objectStore(BINDINGS);
-      if (await read(bindings.getKey([input.scope, "unresolved-bindings"])))
-        throw new Error("Unrecoverable action bindings for this scope");
       if (input.intentId !== undefined) {
         const [previous, owners] = await Promise.all([
           read(records.index("intent").get([input.scope, input.intentId])),
@@ -841,15 +750,12 @@ export const actionStore = {
       if (!uint(r.sequence)) throw new Error("Action sequence exhausted");
       const head = !r.orderKey || !(await laneHead(tx, r.scope, r.orderKey));
       const e = pack(r, head);
-      // Another row's large receipt cannot consume the space needed for this
-      // gesture's ordinary lifecycle (in particular, cancellation at the cap).
-      e.reserved = e.bytes + 1024;
       m.count++;
       m.bytes += charge(e);
       m.last = r.sequence;
       checkLimit(m);
       guard(current);
-      records.add(seal(e));
+      records.add(e);
       addBindings(bindings, r);
       saveScope(tx, r.scope, m);
       return r;
@@ -920,39 +826,43 @@ export const actionStore = {
     return transaction("readonly", async (tx) => {
       // A receipt and its released lane must be observed in the same transaction.
       if (projection) await readConfirmations(tx, scope, batchSize, projection);
-      // Avoid two point lookups per parcel when there are no outstanding lanes.
-      const [binding, indexed] = await Promise.all([
-        read(tx.objectStore(BINDINGS).getKey(range([scope, "lane"]))),
-        read(
-          tx
-            .objectStore(RECORDS)
-            .index("lane")
-            .getKey(range([scope])),
-        ),
+      const records = tx.objectStore(RECORDS);
+      const lanes = [...new Set(keys)].sort();
+      // Check both copies independently so a missing index entry still holds its lane.
+      const [bindings, indexed] = await Promise.all([
+        laneAddresses(tx.objectStore(BINDINGS), [scope, "lane"], lanes, (cursor) => {
+          const [, , , sequence, id] = cursor.key as [string, string, string, number, string];
+          return { id, sequence };
+        }),
+        laneAddresses(records.index("lane"), [scope], lanes, indexedAddress),
       ]);
-      if (!binding && !indexed) return [];
-      const rows: (StoredAction | undefined)[] = [];
-      for (let i = 0; i < keys.length; i += batchSize) {
-        const batch = await Promise.all(
-          keys.slice(i, i + batchSize).map(async (orderKey) => {
-            const first = await laneHead(tx, scope, orderKey);
-            if (!first) return undefined;
-            if (!first.consistent) return unreadable(scope, first.id, first.sequence);
-            const e: Envelope = await read(tx.objectStore(RECORDS).get([scope, first.id]));
-            return unpack(e);
+      if (!bindings.size && !indexed.size) return [];
+      const rows = new Map<string, StoredAction>();
+      const pending: [string, string][] = [];
+      for (const lane of new Set([...bindings.keys(), ...indexed.keys()])) {
+        const head = matchHead(bindings.get(lane), indexed.get(lane));
+        if (!head) continue;
+        if (head.consistent) pending.push([lane, head.id]);
+        else rows.set(lane, unreadable(scope, head.id, head.sequence));
+      }
+      for (let i = 0; i < pending.length; i += batchSize) {
+        await Promise.all(
+          pending.slice(i, i + batchSize).map(async ([lane, id]) => {
+            rows.set(lane, unpack(await read(records.get([scope, id]))));
           }),
         );
-        for (const row of batch) rows.push(row);
       }
-      return rows;
+      return keys.map((key) => rows.get(key));
     });
   },
 
-  due(scope: string, now: number, limit: number): Promise<StoredAction[]> {
+  due(scope: string, contract: string, now: number, limit: number): Promise<StoredAction[]> {
     return transaction("readwrite", async (tx) => {
       const records = tx.objectStore(RECORDS);
       const rows: Envelope[] = await read(
-        records.index("due").getAll(IDBKeyRange.bound([scope], [scope, now, []]), size(limit)),
+        records
+          .index("due")
+          .getAll(IDBKeyRange.bound([scope, contract], [scope, contract, now, []]), size(limit)),
       );
       const ready: StoredAction[] = [];
       for (const e of rows) {
@@ -1027,16 +937,6 @@ export const actionStore = {
         (r.key !== undefined && r.key !== next.key)
       )
         throw new Error("Invalid transition of durable action");
-      if (
-        next.status === "sending" &&
-        (await read(tx.objectStore(BINDINGS).getKey([r.scope, "unresolved-bindings"])))
-      ) {
-        guard(current);
-        e.quarantined = true;
-        delete e.due;
-        records.put(seal(e));
-        return undefined;
-      }
       const first = r.orderKey ? await laneHead(tx, r.scope, r.orderKey) : undefined;
       const head = !r.orderKey || (first?.consistent === true && first.id === r.id);
       if (next.status === "sending" && !head) {
@@ -1048,8 +948,7 @@ export const actionStore = {
         records.put(seal(e));
         return undefined;
       }
-      const replacement = pack(next, head);
-      if (e.reserved !== undefined) replacement.reserved = e.reserved;
+      const replacement = pack(next, head, e.reserved);
       const m = await meta(tx, r.scope);
       // Count active leases under the write lock across tabs. Expiry frees a slot
       // without resolving the outstanding action.
@@ -1077,7 +976,7 @@ export const actionStore = {
       if (gate !== undefined) m.gate = mergeGate(m.gate, gate, now);
       checkLimit(m);
       guard(current);
-      records.put(seal(replacement));
+      records.put(replacement);
       saveScope(tx, r.scope, m);
       if (r.orderKey && terminal(next)) {
         const bindings = tx.objectStore(BINDINGS);
@@ -1123,15 +1022,15 @@ export const actionStore = {
     });
   },
 
-  nextDue(scope: string): Promise<number | undefined> {
+  nextDue(scope: string, contract: string): Promise<number | undefined> {
     return transaction("readonly", async (tx) => {
       const cursor = await read(
         tx
           .objectStore(RECORDS)
           .index("due")
-          .openKeyCursor(range([scope])),
+          .openKeyCursor(range([scope, contract])),
       );
-      return cursor ? (cursor.key as [string, number, number])[1] : undefined;
+      return cursor ? (cursor.key as [string, string, number, number])[2] : undefined;
     });
   },
 

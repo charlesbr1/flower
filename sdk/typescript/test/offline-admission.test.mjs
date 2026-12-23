@@ -8,7 +8,7 @@ import {
 } from "../dist/offline-admission.js";
 import { markRevocation } from "../dist/offline-invalidation.js";
 
-test("a legacy invalidation remains a boundary after an unrelated coordinated erase", async (t) => {
+test("an uncoordinated invalidation remains a boundary after an unrelated coordinated erase", async (t) => {
   const values = new Map();
   t.after(() => {
     delete globalThis.window;
@@ -25,7 +25,7 @@ test("a legacy invalidation remains a boundary after an unrelated coordinated er
     },
   };
   const pending = captureAdmission();
-  // Older clients update the opaque origin stamp without writing admission history.
+  // An erase without a lock replaces the origin stamp without writing admission history.
   markRevocation();
   assert.equal(stillCoordinated(pending), false);
   (await prepareErasure("other", undefined, true))(true);

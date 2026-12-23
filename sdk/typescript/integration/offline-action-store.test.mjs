@@ -116,7 +116,7 @@ test("a fenced claim serializes each lane across tabs and retains every uncertai
     return {
       duplicate: duplicate.id,
       conflict,
-      due: (await store.due("alice", 1000, 10)).map((r) => r.id),
+      due: (await store.due("alice", "1", 1000, 10)).map((r) => r.id),
     };
   });
   assert.deepEqual(queued, {
@@ -138,10 +138,10 @@ test("a fenced claim serializes each lane across tabs and retains every uncertai
     if (empty !== undefined || third.id !== "three") throw new Error("Lane order changed");
     if (first.status !== "sending" || first.id !== "one")
       throw new Error("Missing sending lane head");
-    const before = (await store.due("alice", 1999, 10)).map((r) => r.id);
-    const expired = (await store.due("alice", 2000, 10)).find((r) => r.id === "one");
+    const before = (await store.due("alice", "1", 1999, 10)).map((r) => r.id);
+    const expired = (await store.due("alice", "1", 2000, 10)).find((r) => r.id === "one");
     const fresh = await claim(expired, 3000);
-    const due = await store.nextDue("alice");
+    const due = await store.nextDue("alice", "1");
     return { before, fresh, due };
   });
   assert.deepEqual(recovery.before, ["three"]);
@@ -166,7 +166,7 @@ test("a fenced claim serializes each lane across tabs and retains every uncertai
   const done = await b.evaluate(async (r) => {
     await finish(r);
     const receipt = (await store.get("alice", "one")).receipt;
-    const due = (await store.due("alice", 1, 100)).map((r) => r.id);
+    const due = (await store.due("alice", "1", 1, 100)).map((r) => r.id);
     const [successor] = await store.heads("alice", ["parcel"]);
     if (successor.id !== "two") throw new Error("Missing promoted lane head");
     const removed = await store.forget("alice", "one");
@@ -255,7 +255,7 @@ test("unsupported envelopes are inspectable and cannot block unrelated lanes", a
       };
     });
     const [broken] = (await store.page("alice", { limit: 1 })).items;
-    const runnable = (await store.due("alice", 1, 100)).map((x) => x.id);
+    const runnable = (await store.due("alice", "1", 1, 100)).map((x) => x.id);
     const altered = await claim(first, 123);
     const before = (await store.page("alice", { after: first.sequence })).items.map((r) => r.id);
     await store.setGate("alice", { reason: "backoff", nextAt: 222, failures: 4 });
@@ -285,13 +285,36 @@ test("unsupported envelopes are inspectable and cannot block unrelated lanes", a
   });
 });
 
+test("an unsupported journal layout is left untouched", async (t) => {
+  const [page] = await pages(t, 1);
+  const inspect = () =>
+    new Promise((resolve, reject) => {
+      const req = indexedDB.open("flower.offline-actions");
+      req.onupgradeneeded = () => req.result.createObjectStore("other").add("pending", "id");
+      req.onerror = () => reject(req.error);
+      req.onsuccess = () => {
+        const db = req.result;
+        const row = db.transaction("other").objectStore("other").get("id");
+        row.onsuccess = () => resolve([db.version, row.result]);
+        row.onerror = () => reject(row.error);
+        db.close();
+      };
+    });
+  assert.deepEqual(await page.evaluate(inspect), [1, "pending"]);
+  await assert.rejects(
+    page.evaluate(() => store.enqueue(makeInput("new"))),
+    /Cannot open/,
+  );
+  assert.deepEqual(await page.evaluate(inspect), [1, "pending"]);
+});
+
 test("new journal schema closes old connections and denies old writers", async (t) => {
   const [a, b] = await pages(t, 2);
   await a.evaluate(() => store.enqueue(makeInput("original")));
   const upgraded = await b.evaluate(
     () =>
       new Promise((resolve, reject) => {
-        const req = indexedDB.open("flower.offline-actions", 4);
+        const req = indexedDB.open("flower.offline-actions", 5);
         req.onupgradeneeded = () => req.result.createObjectStore("future");
         req.onblocked = () => reject(new Error("An old writer blocked the upgrade"));
         req.onerror = () => reject(req.error);
@@ -309,7 +332,7 @@ test("new journal schema closes old connections and denies old writers", async (
   const count = await b.evaluate(
     () =>
       new Promise((resolve) => {
-        const req = indexedDB.open("flower.offline-actions", 4);
+        const req = indexedDB.open("flower.offline-actions", 5);
         req.onsuccess = () => {
           const db = req.result;
           const count = db.transaction("records").objectStore("records").count();
@@ -393,9 +416,9 @@ test("explicit retirement of a nonexecuted refusal releases its lane", async (t)
       certainty: "not-executed",
       reason: "wrong_history",
     }));
-    const held = (await store.due("alice", 1000, 10)).map((x) => x.id);
+    const held = (await store.due("alice", "1", 1000, 10)).map((x) => x.id);
     const retired = await retire(blocked);
-    const released = (await store.due("alice", 1000, 10)).map((x) => x.id);
+    const released = (await store.due("alice", "1", 1000, 10)).map((x) => x.id);
     return {
       refused,
       held,
@@ -794,28 +817,30 @@ test("an aborted settlement releases neither its dispatch nor its Retry-After tr
 test("corrupt scheduling and reservation headers expose an opaque suspended action", async (t) => {
   const [page] = await pages(t, 1);
   const states = await page.evaluate(async () => {
-    for (const id of ["lost", "early", "accounting"]) {
+    const ids = ["lost", "early", "accounting", "missing-header"];
+    for (const id of ids) {
       await store.enqueue(makeInput(id, { orderKey: id }));
     }
     await journal((records) => {
-      for (const id of ["lost", "early", "accounting"]) {
+      for (const id of ids) {
         const req = records.get(["alice", id]);
         req.onsuccess = () => {
           const e = req.result;
           if (id === "lost") delete e.due;
           else if (id === "early") e.due = 1;
+          else if (id === "missing-header") delete e.header;
           else e.reserved = Number.NaN;
           records.put(e);
         };
       }
     });
-    const ready = await store.due("alice", Date.now(), 10);
+    const ready = await store.due("alice", "1", Date.now(), 10);
     const rows = (await store.page("alice")).items;
     return { ready: ready.length, rows: rows.map((r) => [r.status, r.reason, r.alias]) };
   });
   assert.deepEqual(states, {
     ready: 0,
-    rows: Array.from({ length: 3 }, () => ["blocked", "unreadable-envelope", ""]),
+    rows: Array.from({ length: 4 }, () => ["blocked", "unreadable-envelope", ""]),
   });
 });
 
@@ -850,126 +875,23 @@ test("auth renewal can page past unreadable records", async (t) => {
   assert.deepEqual(x, { first: [], cursor: 1, second: ["later"] });
 });
 
-test("upgrading a v1 sender fences the old writer and retains its exact uncertain command", async (t) => {
+test("an expired dispatch holds its lane across contracts until resolved", async (t) => {
   const [a, b] = await pages(t, 2);
-  const old = await a.evaluate(async () => {
-    const r = {
-      ...makeInput("legacy", { orderKey: "parcel" }),
-      version: 1,
-      birth: "v1",
-      sequence: 1,
-      generation: 2,
-      source,
-      key: `f1:${source.incarnation}:${source.epoch}:${"1".repeat(64)}`,
-      attempts: 1,
-      nextAt: 50,
-      uncertainBeforeSend: false,
-      status: "sending",
-      certainty: "unknown",
-      reason: "dispatch_claimed",
-    };
-    const bytes = new TextEncoder().encode(JSON.stringify(r));
-    let hash = 0x811c9dc5;
-    for (const byte of bytes) hash = Math.imul(hash ^ byte, 0x01000193);
-    const db = await new Promise((ok, no) => {
-      const req = indexedDB.open("flower.offline-actions", 1);
-      req.onupgradeneeded = () => {
-        const records = req.result.createObjectStore("records", { keyPath: ["scope", "id"] });
-        records.createIndex("page", ["scope", "sequence"], { unique: true });
-        records.createIndex("intent", ["scope", "intentId"], { unique: true });
-        records.createIndex("lane", ["scope", "lane", "sequence"]);
-        records.createIndex("status", ["scope", "data.status", "sequence"]);
-        records.createIndex("due", ["scope", "due", "sequence"]);
-        req.result.createObjectStore("scopes");
-      };
-      req.onsuccess = () => ok(req.result);
-      req.onerror = () => no(req.error);
-    });
-    db.onversionchange = () => {
-      window.oldWriterRetired = true;
-      db.close();
-    };
-    const tx = db.transaction(["records", "scopes"], "readwrite");
-    tx.objectStore("records").put({
-      scope: r.scope,
-      id: r.id,
-      sequence: 1,
-      lane: r.orderKey,
-      due: r.nextAt,
-      data: r,
-      checksum: hash >>> 0,
-      bytes: bytes.length,
-      reserved: bytes.length + 1024,
-    });
-    tx.objectStore("scopes").put(
-      { count: 1, last: 1, bytes: bytes.length + 1024, identity: source },
-      r.scope,
-    );
-    await new Promise((ok, no) => {
-      tx.oncomplete = ok;
-      tx.onabort = () => no(tx.error);
-    });
-    return r;
-  });
+  const old = await a.evaluate(async () =>
+    claim(await store.enqueue(makeInput("first", { orderKey: "parcel" })), 1000),
+  );
   const result = await b.evaluate(async (old) => {
-    const set = window.setTimeout;
-    const clear = window.clearTimeout;
-    const cursor = IDBObjectStore.prototype.openCursor;
-    const opening = new Set();
-    let timersDuringMigration;
-    window.setTimeout = (fn, delay, ...args) => {
-      const id = set(fn, delay, ...args);
-      if (delay === 5000) opening.add(id);
-      return id;
-    };
-    window.clearTimeout = (id) => {
-      opening.delete(id);
-      clear(id);
-    };
-    IDBObjectStore.prototype.openCursor = function (...args) {
-      if (this.name === "records" && this.transaction.mode === "versionchange")
-        timersDuringMigration = opening.size;
-      return cursor.apply(this, args);
-    };
-    let restored;
-    try {
-      restored = await store.get(old.scope, old.id);
-    } finally {
-      window.setTimeout = set;
-      window.clearTimeout = clear;
-      IDBObjectStore.prototype.openCursor = cursor;
-    }
-    const replay = await claim(restored, Date.now() + 8000);
+    await store.enqueue(makeInput("next", { orderKey: old.orderKey, contract: "2" }));
+    const before = await store.nextDue(old.scope, "2");
+    const due = await store.due(old.scope, old.contract, old.nextAt, 1);
+    await finish(due[0]);
     return {
-      restored,
-      timersDuringMigration,
-      generation: replay.generation,
-      key: replay.key,
-      late: !!(await finish(restored)),
+      before,
+      due,
+      after: (await store.due(old.scope, "2", Date.now(), 1)).map((r) => r.id),
     };
   }, old);
-  assert.deepEqual(result, {
-    restored: old,
-    timersDuringMigration: 0,
-    generation: 3,
-    key: old.key,
-    late: false,
-  });
-  assert.equal(await a.evaluate(() => window.oldWriterRetired), true);
-  assert.equal(
-    await a.evaluate(
-      () =>
-        new Promise((resolve) => {
-          const req = indexedDB.open("flower.offline-actions", 1);
-          req.onerror = () => resolve(req.error.name);
-          req.onsuccess = () => {
-            req.result.close();
-            resolve("opened");
-          };
-        }),
-    ),
-    "VersionError",
-  );
+  assert.deepEqual(result, { before: undefined, due: [old], after: ["next"] });
 });
 
 test("losing an intent, lane or page index cannot create another command or release its parcel", async (t) => {
@@ -1002,7 +924,7 @@ test("losing an intent, lane or page index cannot create another command or rele
     }
     await store.enqueue(makeInput("next", { orderKey: "parcel" }));
     await store.enqueue(makeInput("independent", { orderKey: "another-parcel" }));
-    const due = (await store.due("alice", Date.now() + 5000, 10)).map((x) => x.id);
+    const due = (await store.due("alice", "1", Date.now() + 5000, 10)).map((x) => x.id);
     const [head] = await store.heads("alice", ["parcel"]);
     const page = await store.page("alice", { limit: 1 });
     return {
@@ -1020,6 +942,67 @@ test("losing an intent, lane or page index cannot create another command or rele
     damaged: ["uncertain", "unreadable-envelope"],
     next: 1,
   });
+});
+
+test("sparse routes read only the outstanding lane heads and retain damaged reservations", async (t) => {
+  const [page] = await pages(t, 1);
+  const result = await page.evaluate(async () => {
+    const add = (id, orderKey) => store.enqueue(makeInput(id, { orderKey }));
+    await add("first", "a");
+    await add("later", "a");
+    await add("prefix", "a\0");
+    await add("unrelated", "parcel-10-extra");
+    await add("end", "z");
+    await add("lost-index", "b");
+    await add("successor", "b");
+    const damaged = await add("lost-binding", "c");
+    await journal((records) => {
+      const request = records.get(["alice", "lost-index"]);
+      request.onsuccess = () => {
+        delete request.result.lane;
+        records.put(request.result);
+      };
+    });
+    await journal(
+      (bindings) => bindings.delete(["alice", "lane", "c", damaged.sequence, damaged.id]),
+      "bindings",
+    );
+
+    // Bound the number of reads without relying on browser timings.
+    let reads = 0;
+    const payloads = [];
+    for (const prototype of [IDBObjectStore.prototype, IDBIndex.prototype]) {
+      for (const method of ["get", "getKey", "openKeyCursor"]) {
+        const run = prototype[method];
+        prototype[method] = function (...args) {
+          const request = run.apply(this, args);
+          request.addEventListener("success", () => reads++);
+          if (method === "get" && this.name === "records") payloads.push(args[0][1]);
+          return request;
+        };
+      }
+    }
+    const keys = ["z", "a\0", "b", "c", "a", "a"];
+    const missing = Array.from({ length: 10_000 }, (_, i) => `parcel-${i}`);
+    const rows = await store.heads("alice", [...keys, ...missing], 1);
+    return {
+      reads,
+      payloads: payloads.sort(),
+      heads: rows.slice(0, keys.length).map((r) => [r.id, r.status]),
+      extra: rows.slice(keys.length).some(Boolean),
+    };
+  });
+  assert.ok(result.reads < 30, `Sparse route needed ${result.reads} journal reads`);
+  assert.deepEqual(result.payloads, ["end", "first", "prefix"]);
+  assert.deepEqual(result.heads, [
+    ["end", "queued"],
+    ["prefix", "queued"],
+    ["lost-index", "blocked"],
+    ["lost-binding", "blocked"],
+    ["first", "queued"],
+    ["first", "queued"],
+  ]);
+  assert.equal(result.extra, false);
 });
 
 test("page cursors keep an uncertain action visible after either copy of its page address is lost", async (t) => {
@@ -1068,9 +1051,9 @@ test("a full page of inconsistent heads cannot starve independent due work", asy
       for (let i = 0; i < 16; i++)
         bindings.put(1, ["alice", "lane", String(i), 0, "missing-owner"]);
     }, "bindings");
-    const first = await store.due("alice", Date.now(), 16);
+    const first = await store.due("alice", "1", Date.now(), 16);
     const results = await Promise.all(first.map((r) => claim(r, Date.now() + 8000)));
-    const remaining = await store.due("alice", Date.now(), 16);
+    const remaining = await store.due("alice", "1", Date.now(), 16);
     return {
       denied: results.every((x) => x === undefined),
       next: remaining.map((x) => x.id),
@@ -1104,84 +1087,4 @@ test("numeric quota and dispatch metadata cannot silently drift after a commit",
     return { denied, preserved, after: (await store.enqueue(makeInput("fresh"))).sequence };
   });
   assert.deepEqual(x, { denied: true, preserved: ["one"], after: 1 });
-});
-
-test("v2 migration preserves conflicting reservations and isolates a legacy row with no sequence", async (t) => {
-  const [page] = await pages(t, 1);
-  const result = await page.evaluate(async () => {
-    await new Promise((ok, no) => {
-      const req = indexedDB.open("flower.offline-actions", 2);
-      req.onupgradeneeded = () => {
-        const records = req.result.createObjectStore("records", { keyPath: ["scope", "id"] });
-        records.createIndex("page", ["scope", "sequence"], { unique: true });
-        records.createIndex("intent", ["scope", "intentId"], { unique: true });
-        records.createIndex("lane", ["scope", "lane", "sequence"]);
-        records.createIndex("status", ["scope", "data.status", "sequence"]);
-        records.createIndex("due", ["scope", "due", "sequence"]);
-        const scopes = req.result.createObjectStore("scopes");
-        records.put({
-          scope: "alice",
-          id: "damaged",
-          lane: "outer-lane",
-          intentId: "outer-tag",
-          bytes: 1,
-          data: { intentId: "inner-tag", orderKey: "inner-lane" },
-        });
-        scopes.put({ count: 1, bytes: 1, last: 7 }, "alice");
-        records.put({ scope: "no-evidence", id: "opaque", bytes: 1 });
-        scopes.put({ count: 1, bytes: 1, last: 1 }, "no-evidence");
-        records.put({ scope: "bad-totals", id: "opaque", bytes: 1, sequence: 1 });
-        scopes.put({ count: 0, bytes: 0, last: 0 }, "bad-totals");
-      };
-      req.onsuccess = () => {
-        req.result.close();
-        ok();
-      };
-      req.onerror = () => no(req.error);
-    });
-    const first = (await store.page("alice")).items[0];
-    const conflicts = [];
-    for (const tag of ["outer-tag", "inner-tag"]) {
-      try {
-        await store.enqueue(makeInput(tag, { intentId: tag }));
-      } catch (e) {
-        conflicts.push(e.message);
-      }
-    }
-    for (const lane of ["outer-lane", "inner-lane", "independent"])
-      await store.enqueue(makeInput(lane, { orderKey: lane }));
-    let frozen = false,
-      badTotals = false;
-    try {
-      await store.enqueue(makeInput("replacement", { scope: "no-evidence" }));
-    } catch (e) {
-      frozen = /Unrecoverable action bindings/.test(e.message);
-    }
-    try {
-      await store.enqueue(makeInput("replacement", { scope: "bad-totals" }));
-    } catch (e) {
-      badTotals = /Invalid action journal/.test(e.message);
-    }
-    const unknown = (await store.page("no-evidence")).items[0];
-    await store.purge("no-evidence");
-    const restored = await store.enqueue(makeInput("fresh", { scope: "no-evidence" }));
-    return {
-      first: [first.id, first.sequence, first.reason],
-      conflicts,
-      due: (await store.due("alice", Date.now(), 10)).map((x) => x.id),
-      frozen,
-      badTotals,
-      unknown: unknown.reason,
-      restored: restored.id,
-    };
-  });
-  assert.deepEqual(result, {
-    first: ["damaged", 8, "unreadable-envelope"],
-    conflicts: ["Action intent ID conflict", "Action intent ID conflict"],
-    due: ["independent"],
-    frozen: true,
-    badTotals: true,
-    unknown: "unreadable-envelope",
-    restored: "fresh",
-  });
 });

@@ -13,7 +13,6 @@ type Route = { driver: string; parcels: string[]; complete: boolean };
 type RoutePage = Pick<Route, "driver" | "parcels"> & VersionedPage;
 type PageArgs = { limit: number; after?: string | null; expected_driver?: string | null };
 type Gesture = { parcel: string; intent: string; driver: string };
-type LegacyGesture = Omit<Gesture, "driver"> & { driver?: never };
 type Search = { prefix: string };
 type RouteResult = { remaining: string[]; pending: string[]; complete: boolean };
 type RouteModel = OfflineModel<Route, Gesture, Search, RouteResult>;
@@ -39,14 +38,8 @@ export interface DeliveryQueries {
 }
 
 type Action = ActionSnapshot<"mark_delivered", Delivery, Refusal>;
-const legacyContract = "routes-delivery-v1";
 const contract = "routes-delivery-v2";
 
-// V1 omitted the driver. Name the driver explicitly confirmed by the user
-// in the proof reference, without interpreting a V1 receipt as a V2 result.
-function legacyProofSource(intent: string, driver: string) {
-  return `routes.delivery_proof/${encodeURIComponent(intent)}?driver=${encodeURIComponent(driver)}`;
-}
 export const deliveryDefaults = Object.freeze({
   pageSize: actionLimits.page,
   journalPageSize: actionLimits.defaultPageSize,
@@ -273,33 +266,28 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
   function showError() {
     if (active()) notice.textContent = "Opération interrompue. Consultez le journal local.";
   }
-  function gestureOf(row: Action): Gesture | LegacyGesture | undefined {
-    if (row.alias !== "mark_delivered" || !row.argsJson) return;
+  function gestureOf(row: Action): Gesture | undefined {
+    if (row.contract !== contract || row.alias !== "mark_delivered" || !row.argsJson) return;
     const args = JSON.parse(row.argsJson) as Partial<Gesture> | null;
     if (
       typeof args?.parcel !== "string" ||
       !args.parcel ||
       typeof args.intent !== "string" ||
       !args.intent ||
-      args.intent !== row.intentId
+      args.intent !== row.intentId ||
+      typeof args.driver !== "string" ||
+      !args.driver
     )
       return;
     const { parcel, intent, driver } = args;
-    if (row.contract === legacyContract && driver === undefined) return { parcel, intent };
-    if (row.contract === contract && typeof driver === "string" && driver)
-      return { parcel, intent, driver };
+    return { parcel, intent, driver };
   }
-  function matchesGesture(
-    value: Delivery | null,
-    gesture: Gesture | LegacyGesture,
-  ): value is Delivery {
+  function matchesGesture(value: Delivery | null, gesture: Gesture): value is Delivery {
     return (
       !!value &&
       value.parcel === gesture.parcel &&
       value.intent === gesture.intent &&
-      typeof value.driver === "string" &&
-      !!value.driver &&
-      (gesture.driver === undefined || value.driver === gesture.driver)
+      value.driver === gesture.driver
     );
   }
   function label(row: Action) {
@@ -307,12 +295,6 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
     if (!gesture) return "À vérifier · action incompatible";
     if (row.status === "retired") return "Classée sans livraison";
     if (row.status === "cancelled") return "Annulée sur cet appareil";
-    if (gesture.driver === undefined) {
-      if (row.status === "confirmed")
-        return row.proof ? "Livraison vérifiée" : "Ancienne livraison confirmée";
-      if (row.status === "rejected") return "Ancienne livraison refusée";
-      return "À vérifier · ancienne action sans livreur enregistré";
-    }
     if (row.status === "confirmed") {
       if (row.receipt?.state !== "confirmed" || !matchesGesture(row.receipt.value, gesture))
         return "À vérifier · reçu illisible";
@@ -331,8 +313,17 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
   async function checkProof(row: Action) {
     const gesture = gestureOf(row);
     if (!active() || !gesture) return;
-    const result = await app.query("delivery_proof", { intent: gesture.intent }, { signal });
+    notice.textContent = "";
+    const result = await app.queryWithCredentials(
+      "delivery_proof",
+      { intent: gesture.intent },
+      signal,
+    );
     if (!active()) return;
+    if (!result.ok && result.error.code === "client_credentials_unavailable") {
+      notice.textContent = "Reconnectez-vous pour vérifier la preuve de livraison.";
+      return;
+    }
     if (!result.ok || !result.readToken) {
       notice.textContent = "Impossible de vérifier la preuve de livraison auprès de Flower.";
       return;
@@ -349,38 +340,13 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
       notice.textContent = "Aucune preuve de livraison disponible pour ce geste.";
       return;
     }
-    const evidence = {
+    return queue.reconcile("mark_delivered", row.id, {
       actionId: row.id,
-      state: "confirmed" as const,
+      state: "confirmed",
       value: proof,
       readToken: result.readToken,
       source: `routes.delivery_proof/${proof.intent}`,
-    };
-    if (gesture.driver !== undefined) return queue.reconcile("mark_delivered", row.id, evidence);
-    // V1 stored no driver. Ask the user to check the authorized proof instead
-    // of assuming the current principal owned the original delivery.
-    if (
-      !globalThis.confirm(
-        `Ancienne action pour ${proof.parcel}. Confirmer la livraison par ${proof.driver} ?`,
-      ) ||
-      !active()
-    )
-      return;
-    const legacy = createActionQueue<DeliveryMutations>({
-      ...destination,
-      signal,
-      contract: legacyContract,
-      session: () => currentSession() && scope,
     });
-    legacy.pause();
-    try {
-      await legacy.reconcile("mark_delivered", row.id, {
-        ...evidence,
-        source: legacyProofSource(proof.intent, proof.driver),
-      });
-    } finally {
-      legacy.lock();
-    }
   }
   function observeRoute() {
     stopHeads?.();
@@ -397,13 +363,7 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
         let refresh = false;
         for (const row of confirmed) {
           const gesture = gestureOf(row);
-          if (!gesture || !confirmedHere(row)) continue;
-          if (
-            gesture.driver === undefined
-              ? row.proof !== legacyProofSource(gesture.intent, snapshot.driver)
-              : gesture.driver !== snapshot.driver
-          )
-            continue;
+          if (!gesture || gesture.driver !== snapshot.driver || !confirmedHere(row)) continue;
           const at = confirmedRevision(row);
           if (at <= (delivered.get(gesture.parcel) ?? revision)) continue;
           delivered.set(gesture.parcel, at);
@@ -553,11 +513,7 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
         const gesture = gestureOf(row);
         const li = element("li", `${gesture?.parcel ?? row.id} · ${label(row)} `);
         if (!gesture) return li;
-        if (
-          row.status === "blocked" &&
-          row.reason === "attempt_budget_exhausted" &&
-          gesture.driver !== undefined
-        ) {
+        if (row.status === "blocked" && row.reason === "attempt_budget_exhausted") {
           const button = element("button", "Réessayer la livraison");
           button.onclick = () => void queue.retry("mark_delivered", row.id).catch(showError);
           li.append(button);

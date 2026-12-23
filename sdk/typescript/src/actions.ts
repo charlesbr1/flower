@@ -224,7 +224,6 @@ function frame(row: {
     row.precondition ?? null,
     row.orderKey ?? null,
     row.intentId ?? null,
-    // Preserve the digest of actions recorded before history binding was available.
     ...(row.expectedIncarnation === undefined ? [] : [row.expectedIncarnation]),
   ]);
 }
@@ -662,16 +661,9 @@ export function createActionQueue<M extends Contract<M>>(
 
   async function send(row: StoredAction, identity: RetryIdentity, worker: AbortSignal) {
     const active = () => !worker.aborted && !paused && current();
-    if (!active()) return;
-    if (row.contract !== contract || row.digest !== (await intentDigest(frame(row)))) {
-      await change(
-        row,
-        {
-          status: "blocked",
-          reason: row.contract !== contract ? "contract_changed" : "invalid_envelope",
-        },
-        active,
-      );
+    if (!active() || row.contract !== contract) return;
+    if (row.digest !== (await intentDigest(frame(row)))) {
+      await change(row, { status: "blocked", reason: "invalid_envelope" }, active);
       return;
     }
     const prior = row.certainty === "unknown";
@@ -824,7 +816,7 @@ export function createActionQueue<M extends Contract<M>>(
     const probe = await actionStore.probeScope(scope, active);
     const { gate } = probe;
     if (!active() || (gate && gate.nextAt > Date.now())) return;
-    const rows = await actionStore.due(scope, Date.now(), batch);
+    const rows = await actionStore.due(scope, contract, Date.now(), batch);
     if (!active()) return;
     waitForCredentials(credentials() === undefined);
     if (credentialRetryAt) return;
@@ -886,7 +878,7 @@ export function createActionQueue<M extends Contract<M>>(
       if (hold === false) settledAny = true;
     }
     if (rows.length) {
-      const firstDue = await actionStore.nextDue(scope);
+      const firstDue = await actionStore.nextDue(scope, contract);
       // Another tab can hold every dispatch slot. Avoid a tight claim loop
       // when ready work exists but this worker made no progress.
       if (firstDue !== undefined)
@@ -950,6 +942,7 @@ export function createActionQueue<M extends Contract<M>>(
         const page = await actionStore.authPage(scope, batch, after);
         for (const row of page.items) {
           if (!renewed()) return;
+          if (row.contract !== contract) continue;
           await change(
             row,
             {
@@ -1025,9 +1018,8 @@ export function createActionQueue<M extends Contract<M>>(
     },
     async retire(alias, id) {
       let row = await load(alias, id);
-      // A contract change blocks reuse immediately, even when a server wait
-      // has kept the worker from persisting that decision. Fence the original
-      // generation before retiring it, so a concurrent send always wins.
+      // Only an explicit retirement can persist a cross-contract block.
+      // Fence the original generation first so a concurrent send wins.
       if (
         row?.certainty === "not-executed" &&
         row.contract !== contract &&

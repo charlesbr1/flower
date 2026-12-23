@@ -714,6 +714,61 @@ test("reassigning both the parcel and the same login cannot transfer an offline 
   assert.ok((await call(routes(credentials), "query", "my_route", {})).includes(parcel));
 });
 
+test("delivery proof lookup waits for credentials and sends the checked snapshot", async (t) => {
+  const { browser, proxy, action } = await loseCommitted(t);
+  await expireReceipts();
+  proxy.offline(false);
+  const page = await browser.open();
+  await startQueue(page);
+  await until(page, action.id, ["verify"]);
+  const queries = [];
+  page.on("request", (request) => {
+    if (new URL(request.url()).pathname !== "/a/v1/query") return;
+    const body = request.postDataJSON();
+    if (body.name === "delivery_proof") queries.push(body.credentials === renewed.credentials);
+  });
+  const { account, organization } = sessionAlice;
+  await mountExample(page, { account, organization });
+  const verify = page.getByRole("button", { name: "Rechercher la preuve de livraison" });
+  const login = page.getByText("Reconnectez-vous pour vérifier la preuve de livraison.");
+  const renew = () =>
+    page.evaluate(async (session) => {
+      window.screenSession = session;
+      await window.screenHandle.credentialsChanged();
+    }, renewed);
+  await verify.click();
+  await login.waitFor();
+  assert.deepEqual(queries, []);
+  await renew();
+  await page.getByText("Tournée confirmée par Flower").waitFor();
+  // Credentials can disappear after the button was rendered but before a renewal notification.
+  await page.evaluate(() => {
+    delete window.screenSession.credentials;
+  });
+  await verify.click();
+  await login.waitFor();
+  assert.deepEqual(queries, []);
+  assert.equal((await until(page, action.id, ["verify"])).certainty, "unknown");
+  await renew();
+  // A second read from the provider would now return no token.
+  const reads = await verify.evaluate((button) => {
+    const session = window.screenSession;
+    let reads = 0;
+    window.screenSession = {
+      ...session,
+      get credentials() {
+        return ++reads === 1 ? session.credentials : undefined;
+      },
+    };
+    button.click();
+    window.screenSession = session;
+    return reads;
+  });
+  assert.equal(reads, 1);
+  await page.getByText(/Livraison vérifiée/).waitFor();
+  assert.deepEqual(queries, [true]);
+});
+
 test("a proof for the same parcel and intent under a different driver leaves the action uncertain", async (t) => {
   const { browser, proxy, parcel, intent, action } = await loseCommitted(t);
   await assign(parcel, "Karim");
@@ -764,56 +819,25 @@ test("a driver can retry an exhausted delivery under the original request ID", {
   assert.equal(await count(parcel), 1);
 });
 
-test("an older gesture without a driver can be cancelled or verified but never sent by the new screen", async (t) => {
+test("the delivery screen keeps incompatible actions opaque and reserved", async (t) => {
   const { browser, parcel, intent, proxy } = await fixture(t);
-  const old = browser.page;
-  await mountExample(old);
-  await old.getByText("Tournée confirmée par Flower").waitFor();
-  await old.evaluate(() => window.screenHandle.close());
-  await startQueue(old, { contract: "routes-delivery-v1", fault: "before-fetch" });
-  await old.evaluate(
-    async ({ parcel, intent }) => {
-      const save = (intent) =>
-        window.q.enqueue(
-          "mark_delivered",
-          { parcel, intent },
-          { orderKey: parcel, intentId: intent },
-        );
-      await save(intent);
-      await save(crypto.randomUUID());
-    },
-    { parcel, intent },
-  );
-  await old.waitForFunction(() => window.boundary);
-  await browser.close();
-  // The earlier app left an uncertain dispatch and a never-sent successor.
-  // Only an authorized proof and the driver's confirmation can settle the first.
-  await call(routes(tokens.actionAlice), "mutate", method, { parcel, intent, driver });
-  const page = await browser.open();
-  await page.evaluate(() => {
-    // Proof reads work while the saved route still predates the delivery.
-    const request = window.fetch.bind(window);
-    window.fetch = (url, options) =>
-      new URL(url, location.href).pathname.endsWith("/v1/watch")
-        ? Promise.reject(new TypeError("disconnected"))
-        : request(url, options);
-  });
+  const page = browser.page;
+  await startQueue(page, { contract: "other-contract", fault: "before-fetch" });
+  const action = await enqueue(page, parcel, intent);
+  await page.waitForFunction(() => window.boundary);
+  await page.evaluate(() => window.q.lock());
   await mountExample(page);
-  await page.getByText(/Dernière tournée enregistrée/).waitFor();
+  await page.getByText("Tournée confirmée par Flower").waitFor();
+  const entry = page
+    .locator("main > ul")
+    .nth(1)
+    .getByText(`${action.id} · À vérifier · action incompatible`);
+  await entry.waitFor();
+  assert.equal(await entry.getByRole("button").count(), 0);
   await page.getByRole("searchbox").fill(parcel);
-  await page.getByRole("button", { name: "Classer sans livraison" }).click();
-  await page.getByText(/Annulée sur cet appareil/).waitFor();
-  const verify = page.getByRole("button", { name: "Rechercher la preuve de livraison" });
-  page.once("dialog", async (dialog) => {
-    assert.ok(dialog.message().includes(parcel) && dialog.message().includes(driver));
-    await dialog.accept();
-  });
-  await verify.click();
-  await page.getByText(/Livraison vérifiée/).waitFor();
-  await page.getByText("À livrer : 0 · En attente : 0", { exact: true }).waitFor();
+  await page.getByText("À livrer : 1 · En attente : 0", { exact: true }).waitFor();
   assert.equal(await page.getByRole("button", { name: "Marquer livré" }).count(), 0);
   assert.equal(proxy.mutationCount, 0);
-  assert.equal(await count(parcel), 1);
 });
 
 test("a delivery from another history stays out of the preview until explicitly set aside", async (t) => {

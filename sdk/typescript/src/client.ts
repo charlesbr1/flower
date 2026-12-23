@@ -30,6 +30,7 @@ import {
   credentialsChanged,
   credentialsUnavailable,
   startWatch,
+  unavailableCredentialsError,
   type WatchOptions,
   type WatchSubscription,
 } from "./watch.js";
@@ -169,6 +170,11 @@ type OfflinePageOptions<P, A, T, E> = OfflineWatchOptions<T, E> &
 export function createPagingClient<Q extends Contract<Q>, M extends Contract<M>>(
   options: ClientOptions,
 ): FlowerClient<Q, M> & {
+  queryWithCredentials<K extends Alias<Q>>(
+    name: K,
+    args: NoInfer<Args<Q, K>>,
+    signal: AbortSignal,
+  ): Promise<CallResult<Q[K]["result"], Q[K]["errors"]>>;
   watchOfflinePages<K extends Alias<Q>, T>(
     name: K,
     firstPage: () => NoInfer<Args<Q, K>>,
@@ -219,8 +225,12 @@ export function createPagingClient<Q extends Contract<Q>, M extends Contract<M>>
     }
   }
 
-  function body(name: string, args: unknown, extra: Record<string, unknown> = {}) {
-    const { credential, owner } = currentCredentials();
+  function body(
+    name: string,
+    args: unknown,
+    extra: Record<string, unknown> = {},
+    { credential, owner } = currentCredentials(),
+  ) {
     const payload = serialize({
       db,
       module,
@@ -527,6 +537,18 @@ export function createPagingClient<Q extends Contract<Q>, M extends Contract<M>>
     },
     invalidateOfflineScope(scope: OfflineScope) {
       return invalidateOfflineScope(scopeKey(endpoint, db, module, scope));
+    },
+    async queryWithCredentials<K extends Alias<Q>>(
+      name: K,
+      args: NoInfer<Args<Q, K>>,
+      signal: AbortSignal,
+    ): Promise<CallResult<Q[K]["result"], Q[K]["errors"]>> {
+      if (signal.aborted) return { ok: false, error: cancelled(signal, "not_started") };
+      // Check the same snapshot that goes on the wire, even for a rotating provider.
+      const session = currentCredentials();
+      if (session.credential === undefined)
+        return { ok: false, error: unavailableCredentialsError() };
+      return call("query", body(name, args, {}, session), signal);
     },
     async query<K extends Alias<Q>>(
       name: K,

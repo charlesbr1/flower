@@ -51,9 +51,8 @@ async function policyPage(t) {
     window.probes = 0;
     window.mode = "ok";
     window.login = { account: "alice", organization: "org", credentials: "secret-test-token" };
-    window.openQueue = (contract = "v1", decoders) => {
-      window.q?.lock();
-      window.q = createActionQueue({
+    window.newQueue = (contract, decoders) =>
+      createActionQueue({
         endpoint: new URL("/mount", location.origin),
         db: "route db",
         module: "routes",
@@ -137,6 +136,9 @@ async function policyPage(t) {
           });
         },
       });
+    window.openQueue = (contract = "v1", decoders) => {
+      window.q?.lock();
+      window.q = newQueue(contract, decoders);
       window.q.pause();
     };
     window.drain = async () => {
@@ -253,6 +255,50 @@ test("replaced history requires a new gesture; changing contracts never re-arms 
     after: ["blocked", "contract_changed", "unknown"],
     decided: ["confirmed", "contract_changed", "decided", false, "13"],
     sends: 3,
+  });
+});
+
+test("overlapping contract versions dispatch their own work and share parcel order", async (t) => {
+  const page = await policyPage(t);
+  const result = await page.evaluate(async () => {
+    const newer = newQueue("v2");
+    newer.pause();
+    const fresh = await newer.enqueue("deliver", { seq: 1 });
+    await drain(); // The old worker polls first.
+    const visible = await q.get("deliver", fresh.id);
+    const saved = await newer.get("deliver", fresh.id);
+    await newer.resume();
+    newer.pause();
+    const state = (await newer.get("deliver", fresh.id)).status;
+
+    // A whole batch of legacy commands precedes the next two v2 commands.
+    for (let i = 0; i < 16; i++)
+      await q.enqueue("deliver", { seq: 100 + i }, { orderKey: String(i) });
+    const follower = await newer.enqueue("deliver", { seq: 2 }, { orderKey: "0" });
+    await newer.enqueue("deliver", { seq: 3 }, { orderKey: "other" });
+    await newer.resume();
+    newer.pause();
+    const behind = (await newer.get("deliver", follower.id)).status;
+    const before = calls.map((c) => c.args.seq);
+    await drain();
+    await newer.resume();
+    newer.lock();
+    return {
+      visible: [visible.status, visible.reason],
+      untouched: saved.status === "queued" && saved.generation === fresh.generation,
+      state,
+      behind,
+      before,
+      after: calls.map((c) => c.args.seq),
+    };
+  });
+  assert.deepEqual(result, {
+    visible: ["blocked", "contract_changed"],
+    untouched: true,
+    state: "confirmed",
+    behind: "queued",
+    before: [1, 3],
+    after: [1, 3, ...Array.from({ length: 16 }, (_, i) => 100 + i), 2],
   });
 });
 
@@ -690,6 +736,30 @@ test("renewal releases the authentication waits beyond the first scheduler batch
     };
   });
   assert.deepEqual(result, { before: 17, pausedSends: 0, sends: 17, confirmed: 17 });
+});
+
+test("renewing credentials leaves another contract's authentication wait intact", async (t) => {
+  const page = await policyPage(t);
+  const result = await page.evaluate(async () => {
+    window.mode = "late-denial";
+    window.sent = Promise.withResolvers();
+    window.answer = Promise.withResolvers();
+    answer.resolve();
+    const saved = await q.enqueue("deliver", {});
+    await drain();
+    const held = await q.get("deliver", saved.id);
+    const peer = newQueue("v2");
+    peer.pause();
+    login.credentials = "renewed";
+    await peer.credentialsChanged();
+    peer.lock();
+    const after = await q.get("deliver", saved.id);
+    await q.credentialsChanged();
+    await drain();
+    const done = await q.get("deliver", saved.id);
+    return [after.status, after.generation === held.generation, done.status, calls.length];
+  });
+  assert.deepEqual(result, ["auth", true, "confirmed", 2]);
 });
 
 test("renewing credentials keeps just the server floor of a longer local authorization wait", async (t) => {

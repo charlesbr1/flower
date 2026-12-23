@@ -19,20 +19,20 @@ let channel: BroadcastChannel | undefined;
 
 // A single opaque stamp also fences online-only delivery while IndexedDB is
 // temporarily unreachable. It contains neither view keys nor account data.
-export const stampKey = "flower.offline-revocation.v1";
+const stampKey = "flower.offline-revocation.v1";
 
 function newStamp() {
   return crypto.getRandomValues(new Uint32Array(4)).join("-");
 }
 
-export function revocationStamp(key = stampKey): string | undefined {
+export function revocationStamp(): string | undefined {
   try {
     const storage = globalThis.window?.localStorage;
     if (!storage) return undefined;
-    let stamp = storage.getItem(key);
+    let stamp = storage.getItem(stampKey);
     if (stamp === null) {
       stamp = newStamp();
-      storage.setItem(key, stamp);
+      storage.setItem(stampKey, stamp);
     }
     return stamp;
   } catch {
@@ -40,16 +40,16 @@ export function revocationStamp(key = stampKey): string | undefined {
   }
 }
 
-export function markRevocation(key = stampKey, value = newStamp()): string | undefined {
+export function markRevocation(value = newStamp()): string | undefined {
   try {
     const storage = globalThis.window?.localStorage;
     if (!storage) return;
-    storage.setItem(key, value);
+    storage.setItem(stampKey, value);
     return value;
   } catch {
     // At quota, removing the old stamp also invalidates holders of that stamp.
     try {
-      globalThis.window?.localStorage?.removeItem(key);
+      globalThis.window?.localStorage?.removeItem(stampKey);
     } catch {
       /* Storage is disabled. */
     }

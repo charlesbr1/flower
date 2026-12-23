@@ -23,7 +23,7 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use serde::de::DeserializeOwned;
 
-use crate::client::{FlowerClient, QueryResult, stream_body};
+use crate::client::{FlowerClient, QueryResult, decode_result, stream_body};
 use crate::error::FlowerError;
 use crate::retry::{Retry, backoff};
 use crate::transport::{ByteStream, Credentials};
@@ -735,25 +735,23 @@ pub struct ValueWatch<T> {
     marker: PhantomData<T>,
 }
 
-impl<T: DeserializeOwned> ValueWatch<T> {
+impl<T: DeserializeOwned + 'static> ValueWatch<T> {
     /// Poll the next decoded value: `None` is a clean EOF.
     pub async fn next(&mut self) -> Option<Result<QueryResult<T>, FlowerError>> {
         match self.deltas.next_event().await? {
             Ok(WatchEvent::Snapshot { value, revision })
-            | Ok(WatchEvent::Reset { value, revision }) => Some(
-                serde_json::from_value(value)
-                    .map(|value| QueryResult {
-                        value,
-                        staleness: Some(crate::Staleness::Unknown),
-                        read_token: self.deltas.parser.history.as_ref().and_then(|history| {
-                            self.deltas
-                                .reopen
-                                .as_ref()
-                                .map(|reopen| watch_token(&reopen.db, history, revision))
-                        }),
-                    })
-                    .map_err(|error| FlowerError::Decode(error.to_string())),
-            ),
+            | Ok(WatchEvent::Reset { value, revision }) => {
+                Some(decode_result(value).map(|value| QueryResult {
+                    value,
+                    staleness: Some(crate::Staleness::Unknown),
+                    read_token: self.deltas.parser.history.as_ref().and_then(|history| {
+                        self.deltas
+                            .reopen
+                            .as_ref()
+                            .map(|reopen| watch_token(&reopen.db, history, revision))
+                    }),
+                }))
+            }
             Err(error) => Some(Err(error)),
         }
     }
@@ -776,7 +774,7 @@ pub struct Subscription<T> {
     marker: PhantomData<T>,
 }
 
-impl<T: DeserializeOwned> Subscription<T> {
+impl<T: DeserializeOwned + 'static> Subscription<T> {
     /// Adapt the pull API to a standard futures stream. Dropping it releases its connection.
     pub fn into_stream(self) -> impl futures_util::Stream<Item = Result<Update<T>, FlowerError>> {
         futures_util::stream::unfold(self, |mut subscription| async move {
@@ -913,19 +911,17 @@ impl<T: DeserializeOwned> Subscription<T> {
                 continue;
             }
             self.max_revision = Some(self.max_revision.map_or(revision, |max| max.max(revision)));
-            return Some(
-                serde_json::from_value(value)
-                    .map(|value| Update {
-                        revision,
-                        value,
-                        reset,
-                        read_token: history
-                            .as_ref()
-                            .map(|history| watch_token(&self.db, history, revision)),
-                        history,
-                    })
-                    .map_err(|error| FlowerError::Decode(error.to_string())),
-            );
+            return Some(decode_result(value).map(|value| {
+                Update {
+                    revision,
+                    value,
+                    reset,
+                    read_token: history
+                        .as_ref()
+                        .map(|history| watch_token(&self.db, history, revision)),
+                    history,
+                }
+            }));
         }
     }
 
@@ -1028,7 +1024,9 @@ impl FlowerClient {
     }
 
     /// Open one typed watch: yields decoded values until it ends.
-    pub async fn watch<T: DeserializeOwned>(
+    /// Each result uses the same [literal JSON field handling](Self::query)
+    /// as a unary query.
+    pub async fn watch<T: DeserializeOwned + 'static>(
         &self,
         db: &str,
         module: &str,
@@ -1044,7 +1042,9 @@ impl FlowerClient {
 
     /// Open a reconnecting typed subscription. Connections open
     /// lazily on the first `next`.
-    pub fn subscribe<T: DeserializeOwned>(
+    /// Each result uses the same [literal JSON field handling](Self::query)
+    /// as a unary query.
+    pub fn subscribe<T: DeserializeOwned + 'static>(
         &self,
         db: &str,
         module: &str,
@@ -1080,7 +1080,7 @@ impl FlowerClient {
         options: &SubscribeOptions,
     ) -> Result<Update<T>, FlowerError>
     where
-        T: DeserializeOwned,
+        T: DeserializeOwned + 'static,
         F: FnMut(&T) -> bool,
     {
         let mut subscription = self.subscribe(db, module, name, args, options);

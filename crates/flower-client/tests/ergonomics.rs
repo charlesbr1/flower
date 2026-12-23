@@ -74,6 +74,55 @@ async fn cancelled_before_sending_is_distinguished_from_an_unknown_outcome() {
 }
 
 #[tokio::test]
+async fn calls_and_public_watches_keep_literal_json_keys() {
+    use flower_sdk::Value;
+    use serde_json::Value as Json;
+
+    let json = json!({"nested": [
+        {"$serde_json::private::RawValue": "null"},
+        {"$serde_json::private::Number": "123"},
+        2.5
+    ]});
+    let expected = flower_protocol::json::from_json(&json).unwrap();
+    let events = format!("event: snapshot\ndata: {{\"revision\":1,\"value\":{json}}}\n\n");
+    let mock = MockTransport::scripted([
+        MockReply::ok(json.clone()),
+        MockReply::ok(json.clone()),
+        MockReply::events(&events),
+        MockReply::events(&events),
+        MockReply::events(&events),
+        MockReply::events(&events),
+    ]);
+    let client = mock.client();
+    let query = client
+        .query::<_, Json>("db", "app", "get", &(), &Default::default())
+        .await
+        .unwrap();
+    let mutation = client
+        .mutate::<_, Json>("db", "app", "put", &(), &Default::default())
+        .await
+        .unwrap();
+    assert_eq!(query.value, json);
+    assert_eq!(mutation.value, json);
+    let mut watch = client
+        .watch::<Json>("db", "app", "get", &Json::Null, &Default::default())
+        .await
+        .unwrap();
+    assert_eq!(watch.next().await.unwrap().unwrap().value, json);
+    let mut sub = client.subscribe::<Json>("db", "app", "get", &Json::Null, &Default::default());
+    assert_eq!(sub.next().await.unwrap().unwrap().value, json);
+    let mut typed = client
+        .typed_watch::<_, Value>("db", "app", "get", &Value::Null, &Default::default())
+        .await
+        .unwrap();
+    assert_eq!(typed.next().await.unwrap().unwrap().value, expected);
+    let mut typed_sub = client
+        .typed_subscribe::<_, Value>("db", "app", "get", &Value::Null, &Default::default())
+        .unwrap();
+    assert_eq!(typed_sub.next().await.unwrap().unwrap().value, expected);
+}
+
+#[tokio::test]
 async fn malformed_successes_are_rejected_while_explicit_null_is_valid() {
     let mock = MockTransport::scripted([
         MockReply::json(200, &json!({"ok":true})),

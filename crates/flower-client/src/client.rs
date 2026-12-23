@@ -330,6 +330,22 @@ pub(crate) fn decode_ok<T: DeserializeOwned>(body: &[u8]) -> Result<T, FlowerErr
     serde_json::from_slice(body).map_err(|error| FlowerError::Decode(format!("body: {error}")))
 }
 
+/// Return an already decoded JSON tree as-is for dynamic calls (including
+/// the input to FlowerType codecs). Running Value::deserialize a second
+/// time can reinterpret literal object fields as serde_json type markers.
+pub(crate) fn decode_result<T: DeserializeOwned + 'static>(
+    value: serde_json::Value,
+) -> Result<T, FlowerError> {
+    let mut result = None;
+    if let Some(slot) =
+        (&mut result as &mut dyn std::any::Any).downcast_mut::<Option<serde_json::Value>>()
+    {
+        *slot = Some(value);
+        return Ok(result.expect("just set the JSON result"));
+    }
+    serde_json::from_value(value).map_err(|error| FlowerError::Decode(error.to_string()))
+}
+
 /// One request as the retry loop sends it.
 pub(crate) struct Call<'a> {
     /// HTTP verb.
@@ -927,7 +943,12 @@ impl FlowerClient {
     }
 
     /// Typed query over serde data.
-    pub async fn query<A: Serialize + ?Sized, T: DeserializeOwned>(
+    ///
+    /// A `serde_json::Value` result preserves literal keys. Other result
+    /// types use their own `Deserialize` implementation. For a nested
+    /// `serde_json::Value` field, use `#[serde(deserialize_with = "flower_protocol::json::literal_value")]`
+    /// to preserve keys that serde_json treats as type markers.
+    pub async fn query<A: Serialize + ?Sized, T: DeserializeOwned + 'static>(
         &self,
         db: &str,
         module: &str,
@@ -938,8 +959,7 @@ impl FlowerClient {
         let args =
             serde_json::to_value(args).map_err(|error| FlowerError::Decode(error.to_string()))?;
         let result = self.query_value(db, module, name, &args, options).await?;
-        let value = serde_json::from_value(result.value)
-            .map_err(|error| FlowerError::Decode(error.to_string()))?;
+        let value = decode_result(result.value)?;
         Ok(QueryResult {
             value,
             staleness: result.staleness,
@@ -947,8 +967,9 @@ impl FlowerClient {
         })
     }
 
-    /// Typed mutation over serde data.
-    pub async fn mutate<A: Serialize + ?Sized, T: DeserializeOwned>(
+    /// Typed mutation over serde data. The same [literal JSON field
+    /// handling](Self::query) applies to the result.
+    pub async fn mutate<A: Serialize + ?Sized, T: DeserializeOwned + 'static>(
         &self,
         db: &str,
         module: &str,
@@ -959,8 +980,7 @@ impl FlowerClient {
         let args =
             serde_json::to_value(args).map_err(|error| FlowerError::Decode(error.to_string()))?;
         let result = self.mutate_value(db, module, name, &args, options).await?;
-        let value = serde_json::from_value(result.value)
-            .map_err(|error| FlowerError::Decode(error.to_string()))?;
+        let value = decode_result(result.value)?;
         Ok(MutationResult {
             value,
             revision: result.revision,

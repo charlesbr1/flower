@@ -1,6 +1,6 @@
 //! Decode field names literally, even if a dependency enables serde_json's
-//! raw_value feature. The default Value deserializer interprets a leading
-//! "$serde_json::private::RawValue" field as a serialization marker.
+//! raw_value or arbitrary_precision feature. The default Value deserializer
+//! interprets some leading fields as serialization markers.
 use flower_sdk::value::MAX_VALUE_DEPTH;
 use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Number, Value as Json};
@@ -52,6 +52,40 @@ impl<'de, T: Target> Deserialize<'de> for Literal<T> {
 
 struct Read<T>(usize, PhantomData<T>);
 
+// With arbitrary_precision, serde_json delivers some numbers through a
+// synthetic one-entry MapAccess. Ask for an optional key: JSON object keys
+// are always present (visit_some), whereas the synthetic key is a bare
+// string. Matching the spelling alone would corrupt genuine object fields.
+enum Key {
+    Field(String),
+    Number,
+}
+
+impl<'de> Deserialize<'de> for Key {
+    fn deserialize<D: Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+        struct ReadKey;
+        impl<'de> Visitor<'de> for ReadKey {
+            type Value = Key;
+
+            fn expecting(&self, out: &mut fmt::Formatter) -> fmt::Result {
+                out.write_str("a JSON object key")
+            }
+
+            fn visit_some<D: Deserializer<'de>>(self, input: D) -> Result<Key, D::Error> {
+                String::deserialize(input).map(Key::Field)
+            }
+
+            fn visit_str<E>(self, key: &str) -> Result<Key, E> {
+                Ok(match key {
+                    "$serde_json::private::Number" => Key::Number,
+                    other => Key::Field(other.to_owned()),
+                })
+            }
+        }
+        input.deserialize_option(ReadKey)
+    }
+}
+
 impl<'de, T: Target> de::DeserializeSeed<'de> for Read<T> {
     type Value = T;
 
@@ -86,6 +120,16 @@ impl<'de, T: Target> Visitor<'de> for Read<T> {
         T::number(n.into()).ok_or_else(|| E::custom("invalid JSON integer"))
     }
 
+    // An existing serde_json::Value can expose larger integers directly.
+    // Match the f64 representation used when reading them from JSON text.
+    fn visit_i128<E: de::Error>(self, n: i128) -> Result<T, E> {
+        self.visit_f64(n as f64)
+    }
+
+    fn visit_u128<E: de::Error>(self, n: u128) -> Result<T, E> {
+        self.visit_f64(n as f64)
+    }
+
     fn visit_f64<E: de::Error>(self, n: f64) -> Result<T, E> {
         Number::from_f64(n)
             .and_then(T::number)
@@ -110,7 +154,13 @@ impl<'de, T: Target> Visitor<'de> for Read<T> {
 
     fn visit_map<A: MapAccess<'de>>(self, mut fields: A) -> Result<T, A::Error> {
         let mut values = T::Object::default();
-        while let Some(key) = fields.next_key()? {
+        while let Some(key) = fields.next_key::<Key>()? {
+            let Key::Field(key) = key else {
+                let token: String = fields.next_value()?;
+                // Use the ordinary float parser for decimals, -0, and
+                // integers outside the i64/u64 range in both builds.
+                return self.visit_f64(serde_json::from_str(&token).map_err(de::Error::custom)?);
+            };
             let value = fields.next_value_seed(Read::<T>(self.0 + 1, PhantomData))?;
             values.extend([(key, value)]);
         }

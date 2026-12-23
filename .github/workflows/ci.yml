@@ -69,6 +69,8 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Clippy
         run: cargo clippy --locked --workspace --all-targets --features flower-client/replica,flower-client/conformance -- -D warnings
+      - name: Protocol contracts with downstream serde_json features
+        run: cargo test --locked -p flower-protocol --features serde_json/arbitrary_precision,serde_json/raw_value --test contracts
       - name: Workspace tests (including process faults and S3)
         run: |
           # Each integration test starts its own runtimes and Raft cluster.

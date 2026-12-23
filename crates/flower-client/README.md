@@ -18,6 +18,13 @@ and cancellation carry into the stream. Causal bounds, staleness, deadlines and
 retry overrides are refused before opening a stream; configure reconnects through
 the existing subscription API. Session-bound streams remain unsupported.
 
+The Serde result type for `query`, `mutate`, `watch`, `subscribe` and `wait_until`
+must implement `DeserializeOwned + 'static`. A `serde_json::Value` result
+preserves every field name, including names used internally by Serde JSON.
+For a `serde_json::Value` field inside your own result struct, add
+`#[serde(deserialize_with = "flower_protocol::json::literal_value")]`
+to preserve those names when your struct is deserialized.
+
 `client.database("demo").module("tasks")` binds the address once. Use
 `QueryOp<Args, Result, Error>` and `MutationOp<Args, Result, Error>` from the
 shared contract crate. `#[interface]` generates these as associated constants

@@ -375,7 +375,11 @@ async fn incompatible_builds_neither_replicate_nor_join() {
 
     // Our own listener refuses a dialer of another contract, and one
     // that dialed the wrong node, before reading any request.
-    for (target, contract, status) in [(1u64, "wire0-other", 3u8), (5, contract(), 2)] {
+    for (target, contract, status) in [
+        (1u64, "wire0-other", 3u8),
+        (1, "wire10-state17-snapshot1-value4", 3),
+        (5, contract(), 2),
+    ] {
         let mut socket = tokio::net::TcpStream::connect(&addr1).await.unwrap();
         let mut hello = b"FLRP\x04".to_vec();
         hello.extend_from_slice(&6u16.to_be_bytes());

@@ -1188,6 +1188,66 @@ fn phase(engine: &Engine) -> Option<flower_engine::staging::StagingPhase> {
 }
 
 #[test]
+fn staged_backfills_and_dual_writes_index_literal_json_fields() {
+    use flower_engine::{engine::PrepareOutcome, staging::StagingCommand};
+    let (mut engine, path) = setup("literal-json");
+    let notes = |indexes| {
+        manifest(
+            vec![collection(
+                "notes",
+                str_schema(),
+                object_schema(vec![field("metadata", json_schema(), false)]),
+                indexes,
+            )],
+            vec![definition("note", "mutation")],
+        )
+    };
+    engine
+        .deploy(
+            b"db",
+            "app",
+            [1; 32],
+            b"v1",
+            &notes(vec![]),
+            Box::new(readded_runtime()),
+        )
+        .unwrap();
+    let put = |engine: &mut Engine, key: &str, field: Value, position| {
+        let metadata = obj(vec![("$serde_json::private::RawValue", field)]);
+        let args = arr(vec![s(key), obj(vec![("metadata", metadata)])]);
+        let PrepareOutcome::Patch(prepared) = engine
+            .prepare_mutation(b"db", "app", "note", &args, &default_mutation())
+            .unwrap()
+        else {
+            panic!("expected a patch");
+        };
+        // The row is the only place the marker appears in the patch.
+        assert_eq!(prepared.outcome, Ok(Value::Null));
+        let applied = engine.apply_patch(&prepared.patch, position).unwrap();
+        assert_eq!(applied.result, Ok(Value::Null));
+    };
+    // A state-machine-17 applier could silently skip this entry as null.
+    put(&mut engine, "old", s("null"), 1);
+    let target = notes(vec![index("by_metadata", vec!["metadata"])]);
+    let stage = engine
+        .prepare_stage(b"db", "app", [2; 32], b"v2", &target)
+        .unwrap()
+        .unwrap();
+    apply_steps(&engine, &[stage])[0].as_ref().unwrap();
+    // The same old decoder could fail applying this dual write.
+    put(&mut engine, "new", n(42.0), 2);
+    assert_eq!(index_entry_count(&engine, "app", "notes", "by_metadata"), 1);
+    let advance = StagingCommand::Advance {
+        module: "app".into(),
+        identity: [2; 32],
+        records: 10,
+    };
+    apply_steps(&engine, &[advance])[0].as_ref().unwrap();
+    assert_eq!(index_entry_count(&engine, "app", "notes", "by_metadata"), 2);
+    teardown(engine, path);
+}
+
+#[test]
 fn replicated_staging_builds_alike_on_every_member() {
     use flower_engine::staging::{StagingCommand, StagingPhase};
     let (mut leader, leader_path, mut follower, follower_path) = two_members("replicated");

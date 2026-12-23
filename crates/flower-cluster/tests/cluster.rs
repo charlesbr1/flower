@@ -303,7 +303,8 @@ async fn files_written_under_another_contract_never_open() {
     for (name, file) in [("group", "group.redb"), ("raft", "raft.redb")] {
         let path = dir.path().join(name);
         std::fs::create_dir_all(&path).unwrap();
-        let other = "state0-snapshot0-value0";
+        // The previous release used the same snapshot and value formats.
+        let other = "state17-snapshot1-value4";
         let claimed = if file == "group.redb" {
             GroupStore::create(path.join(file))
                 .unwrap()

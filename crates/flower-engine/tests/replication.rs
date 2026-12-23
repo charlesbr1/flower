@@ -189,54 +189,54 @@ fn unwrap_patch(outcome: PrepareOutcome) -> flower_engine::lane::PreparedPatch {
 }
 
 #[test]
-fn prepare_only_proposes_results_readable_by_older_members() {
+fn replicated_results_and_receipts_preserve_literal_field_names() {
     let (mut engine, path) = setup("literal-result");
-    let options = retry_options(b"literal", 3);
     let marker = "$serde_json::private::RawValue";
-    for method in ["echo", "fail_with_details"] {
-        // Old readers either fail at apply (42) or silently decode null.
-        for field in [n(42.0), s("null")] {
-            let args = obj(vec![("metadata", arr(vec![obj(vec![(marker, field)])]))]);
-            let failure = engine
+    let args = arr(vec![
+        obj(vec![(marker, n(42.0))]),
+        obj(vec![(marker, s("null"))]),
+    ]);
+    for (position, method, expected) in [
+        (1, "echo", Ok(args.clone())),
+        (
+            2,
+            "fail_with_details",
+            Err(flower_sdk::fail_with("BOOM", "it broke", args.clone())),
+        ),
+    ] {
+        let options = retry_options(method.as_bytes(), 3);
+        let prepare = |engine: &mut Engine| {
+            engine
                 .prepare_mutation(b"db", "app", method, &args, &options)
-                .expect_err("an incompatible result must never become a patch");
-            assert_eq!(failure.code, flower_sdk::error::codes::INVALID_VALUE);
-        }
+                .unwrap()
+        };
+        let patch = unwrap_patch(prepare(&mut engine));
+        assert_eq!(
+            engine.apply_patch(&patch.patch, position).unwrap().result,
+            expected
+        );
+        let PrepareOutcome::Replayed(result, _) = prepare(&mut engine) else {
+            panic!("expected receipt replay");
+        };
+        assert_eq!(result, expected);
     }
-    assert_eq!(applied(&engine, b"db"), 0);
     let steps = [MultiStep {
         db: b"db".to_vec(),
         module: "app".into(),
         method: "echo".into(),
-        args: obj(vec![(marker, n(42.0))]),
+        args: args.clone(),
     }];
-    assert_eq!(
-        engine
-            .prepare_transaction_multi(&steps, &default_mutation())
-            .unwrap_err()
-            .code,
-        flower_sdk::error::codes::INVALID_VALUE,
-    );
-    assert_eq!(
-        engine
-            .invoke_transaction_multi(&steps, &default_mutation())
-            .unwrap(),
-        arr(vec![steps[0].args.clone()]),
-    );
-    // The marker is only special as the first field of an object.
-    let safe = obj(vec![("!", s(marker)), (marker, n(42.0))]);
     let prepared = unwrap_patch(
         engine
-            .prepare_mutation(b"db", "app", "echo", &safe, &options)
+            .prepare_transaction_multi(&steps, &default_mutation())
             .unwrap(),
     );
     assert_eq!(
         engine
-            .apply_patch(&prepared.patch, 1)
+            .apply_multi_patch(&prepared.patch, 3)
             .unwrap()
-            .result
-            .unwrap(),
-        safe
+            .results,
+        vec![Ok(args)]
     );
     teardown(engine, path);
 }

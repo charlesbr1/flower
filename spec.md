@@ -531,7 +531,7 @@ Guest ABI/value contracts are explicit: key encoding, number rendering, request 
 
 ## Values, schemas and errors
 
-State machine 17 has a compatibility restriction on replicated mutation results and failure details. Older members can misread an object whose first key in canonical order is `$serde_json::private::RawValue`. Preparation rejects such a result at any nesting depth with `INVALID_VALUE` before proposing the write. Stored records, existing log entries and query results still decode field names literally.
+State machine 18 treats every JSON field name literally, including `$serde_json::private::RawValue`. Older members can misread an object starting with that key in a mutation result, failure detail or stored row. A staged index backfill or dual write can therefore produce different entries on different versions even when the mutation returns null. Members running version 18 refuse peers and data files from version 17. To upgrade, stop writes, take a final full backup on the old build, and [restore that manifest into fresh directories](web/docs/guides/operations.html#upgrades) on the new build.
 
 ### `FlowerType`: the typed wire contract
 
@@ -753,7 +753,7 @@ one-row bound. Numeric keys can have several physical matches, and equality
 buckets have no proven cardinality.
 
 Host operation 35 and decimal schemas were introduced in state machine
-contract 10. Named INNER and LEFT JOINs use contract 17. The stored value
+contract 10. Named INNER and LEFT JOINs use contract 18. The stored value
 format is 4. Indexed equality checks driving selectors against the encoded-byte
 budget and accounts for signed zeros in JSON records written under an earlier
 schema. Members must share the same compatibility contract. A storage contract change requires restoring a backup into a fresh directory.

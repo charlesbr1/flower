@@ -21,7 +21,7 @@
   </tbody>
 </table>
 
-<p>Successful <code>GET /v1/sync</code> responses start with <code>FLSYNC02</code> followed by a checksummed Zstandard frame containing a version 1 CBOR batch. If a device has fallen behind the retained log, a second frame carries the compressed binary snapshot. Patches and snapshot bytes travel directly without JSON or Base64 wrapping. Errors still use JSON.</p>
+<p>Successful <code>GET /v1/sync</code> responses start with <code>FLSYNC02</code> followed by a checksummed Zstandard frame containing a version 2 CBOR batch. The batch version is independent of HTTP discovery. Updated clients also accept version 1 batches from older servers. If a device has fallen behind the retained log, a second frame carries the compressed binary snapshot. Patches and snapshot bytes travel directly without JSON or Base64 wrapping. Errors still use JSON.</p>
 
 <p>¹ The module's authorization component decides; see <a href="#credentials">credentials</a>. ² The page itself is static; it asks for the admin token to call the API.</p>
 

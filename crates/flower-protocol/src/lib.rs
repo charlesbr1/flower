@@ -7,6 +7,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub const VERSION: u32 = 1;
+/// Device sync has its own apply contract. Version 2 requires literal JSON
+/// keys and round-tripping floats, including in patch results and indexes.
+pub const SYNC_VERSION: u32 = 2;
 pub const TOKEN_HEADER: &str = "x-flower-read-token";
 pub const AT_LEAST_HEADER: &str = "x-flower-at-least";
 pub const CONSISTENCY_HEADER: &str = "x-flower-consistency";
@@ -320,8 +323,14 @@ pub struct SyncSnapshot {
     pub bytes: Vec<u8>,
 }
 impl<W> SyncBatch<W> {
+    /// Upgraded devices can still pull from version 1 servers before the
+    /// group restarts. Older devices reject version 2 before applying it.
+    pub fn supported_version(&self) -> bool {
+        matches!(self.version, 1 | SYNC_VERSION)
+    }
+
     pub fn validate(&self, position: u64) -> Result<(), String> {
-        if self.version != VERSION {
+        if !self.supported_version() {
             return Err(format!("unsupported sync version {}", self.version));
         }
         if self.since != position || self.current < self.since {

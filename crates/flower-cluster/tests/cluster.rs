@@ -2255,7 +2255,8 @@ async fn receipt_purge_timing_never_changes_duplicate_verdicts() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn interrupted_snapshot_install_resumes_on_open() {
-    use flower_cluster::logstore::StoredSnapshot;
+    use tokio::io::AsyncWriteExt;
+
     let dir = tempfile::tempdir().unwrap();
     {
         let (_registry, node) = single_node(dir.path()).await;
@@ -2270,38 +2271,42 @@ async fn interrupted_snapshot_install_resumes_on_open() {
         .unwrap();
         node.shutdown().await.unwrap();
     }
-    let stored = {
+    let mut snapshot = {
         let path = dir.path().join("n1");
         let store = GroupStore::open(path.join("group.redb")).unwrap();
         let logs = LogStore::open(&path.join("raft.redb")).unwrap();
         let engine = Arc::new(tokio::sync::Mutex::new(Engine::new(store)));
         let (commits, _) = tokio::sync::broadcast::channel(8);
         let mut machine = StateMachine::new(engine, logs, Arc::new(factory()), commits);
-        let mut snapshot = machine
+        machine
             .get_snapshot_builder()
             .await
             .build_snapshot()
             .await
-            .unwrap();
-        let mut bytes = Vec::new();
-        tokio::io::AsyncReadExt::read_to_end(&mut snapshot.snapshot, &mut bytes)
-            .await
-            .unwrap();
-        StoredSnapshot {
-            meta: serde_json::to_vec(&snapshot.meta).unwrap(),
-            bytes,
-        }
+            .unwrap()
     };
     // A crash right after the install marker: the engine holds
     // nothing of the snapshot yet.
     let fresh = dir.path().join("fresh");
     std::fs::create_dir_all(&fresh).unwrap();
-    let logs = LogStore::open(&fresh.join("raft.redb")).unwrap();
-    logs.claim_contract(flower_cluster::compat::storage_contract())
-        .unwrap()
-        .unwrap();
-    logs.begin_install(&stored).unwrap();
-    drop(logs);
+    {
+        let logs = LogStore::open(&fresh.join("raft.redb")).unwrap();
+        logs.claim_contract(flower_cluster::compat::storage_contract())
+            .unwrap()
+            .unwrap();
+        let store = GroupStore::create(fresh.join("group.redb")).unwrap();
+        let engine = Arc::new(tokio::sync::Mutex::new(Engine::new(store)));
+        let (commits, _) = tokio::sync::broadcast::channel(8);
+        let mut machine = StateMachine::new(engine, logs.clone(), Arc::new(factory()), commits);
+        let mut receiving = machine.begin_receiving_snapshot().await.unwrap();
+        tokio::io::copy(&mut snapshot.snapshot, &mut receiving)
+            .await
+            .unwrap();
+        receiving.flush().await.unwrap();
+        let part = receiving.path().to_owned();
+        drop(receiving);
+        logs.begin_install_image(&snapshot.meta, &part).unwrap();
+    }
     let registry = Registry::new();
     let node = Node::open(
         1,

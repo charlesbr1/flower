@@ -1101,6 +1101,25 @@ impl Node {
         lost: bool,
     ) -> Result<(Engine, LogStore, bool, bool), NodeError> {
         std::fs::create_dir_all(dir).map_err(|error| NodeError::coded("io", error))?;
+        // Reject unsupported snapshots before migrating any group data. A new
+        // Raft file must still wait until we reset the applied positions below.
+        let raft_path = dir.join(RAFT_FILE);
+        let open_logs = || -> Result<LogStore, NodeError> {
+            let raft = files(&raft_path).map_err(|error| NodeError::coded("raft_log", error))?;
+            let logs = LogStore::from_database(raft, Some(&raft_path))
+                .map_err(|error| NodeError::coded("raft_log", error))?;
+            let claimed = logs
+                .claim_contract(compat::storage_contract())
+                .map_err(|error| NodeError::coded("raft_log", error))?;
+            compat::check_store(&raft_path, claimed)
+                .map_err(|message| NodeError::coded(compat::INCOMPATIBLE_STORE, message))?;
+            Ok(logs)
+        };
+        let existing_logs = raft_path
+            .try_exists()
+            .map_err(|error| NodeError::coded("io", error))?
+            .then(open_logs)
+            .transpose()?;
         let group_path = dir.join(GROUP_FILE);
         let group = files(&group_path).map_err(|error| NodeError::coded("io", error))?;
         let mut store =
@@ -1111,26 +1130,21 @@ impl Node {
             .map_err(NodeError::engine)?;
         compat::check_store(&group_path, claimed)
             .map_err(|message| NodeError::coded(compat::INCOMPATIBLE_STORE, message))?;
-        let compact = crate::snapshot_file::compact_storage()
-            .map_err(|error| NodeError::coded("snapshot", error))?;
+        let compact =
+            compat::compact_storage().map_err(|error| NodeError::coded("snapshot", error))?;
         store
             .migrate_record_fields(compat::storage_contract(), compact)
             .map_err(NodeError::engine)?;
         let mut engine = Engine::new(store);
         StateMachine::recover(&mut engine, runtimes)
             .map_err(|message| NodeError::coded("recover", message))?;
-        let raft_path = dir.join(RAFT_FILE);
-        if !raft_path.exists() {
-            Self::reset_applied_positions(&engine)?;
-        }
-        let raft = files(&raft_path).map_err(|error| NodeError::coded("raft_log", error))?;
-        let logs = LogStore::from_database(raft, Some(&raft_path))
-            .map_err(|error| NodeError::coded("raft_log", error))?;
-        let claimed = logs
-            .claim_contract(compat::storage_contract())
-            .map_err(|error| NodeError::coded("raft_log", error))?;
-        compat::check_store(&raft_path, claimed)
-            .map_err(|message| NodeError::coded(compat::INCOMPATIBLE_STORE, message))?;
+        let logs = match existing_logs {
+            Some(logs) => logs,
+            None => {
+                Self::reset_applied_positions(&engine)?;
+                open_logs()?
+            }
+        };
         StateMachine::resume_install(&mut engine, runtimes, &logs)
             .map_err(|error| NodeError::coded("install", error))?;
         let raft_log = |error| NodeError::coded("raft_log", error);

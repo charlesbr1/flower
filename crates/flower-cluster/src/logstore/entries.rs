@@ -289,7 +289,7 @@ mod tests {
             // entry exhausts the budget.
             assert!(pull(last.current, 4, 1).is_err());
             assert!(pull(last.current, 5, 1).is_err());
-            assert_eq!(store.sync_view(0, 3).unwrap().entries.len(), 3);
+            assert_eq!(store.open_sync_view(0, 3, None).unwrap().entries.len(), 3);
             assert_eq!(store.read_entries(1, 4).unwrap().len(), 3);
             assert_eq!(store.read_retained(1, 4).unwrap().len(), 3);
         }

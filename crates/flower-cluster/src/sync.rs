@@ -24,7 +24,7 @@
 //! from another one instead of applying a different history's entries
 //! at its old position.
 
-use openraft::{BasicNode, EntryPayload, LogId, StorageIOError, StoredMembership};
+use openraft::{EntryPayload, StorageIOError};
 
 use crate::logstore::LogStore;
 use crate::types::{ClusterWrite, NodeId};
@@ -33,41 +33,7 @@ use crate::types::{ClusterWrite, NodeId};
 pub const SYNC_SNAPSHOT_VERSION: u32 = 1;
 
 /// Fencing metadata for one database snapshot.
-#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
-pub struct SyncDbMeta {
-    /// Database identifier bytes.
-    pub db: Vec<u8>,
-    /// Committed revision the view was taken at.
-    pub revision: u64,
-    /// Applied log position the view was taken at.
-    pub applied_log: u64,
-    /// History incarnation the view belongs to.
-    pub incarnation: u64,
-}
-
-/// One database inside a sync snapshot file.
-#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
-pub struct SyncDbSnapshot {
-    /// Fencing metadata for the payload.
-    pub meta: SyncDbMeta,
-    /// Encoded engine snapshot payload.
-    pub payload: Vec<u8>,
-}
-
-/// A sync snapshot file: every replicated database plus the group
-/// position and membership the views were taken at. This representation
-/// is retained only for old files and explicit downgrades.
-#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
-pub struct SyncSnapshotFile {
-    /// Wire version, always [`SYNC_SNAPSHOT_VERSION`].
-    pub version: u32,
-    /// Group applied log ID the views cover.
-    pub applied: Option<LogId<NodeId>>,
-    /// Last applied membership.
-    pub membership: StoredMembership<NodeId, BasicNode>,
-    /// One view per database, `$cluster` included.
-    pub dbs: Vec<SyncDbSnapshot>,
-}
+pub use flower_engine::snapshot::SnapshotMeta as SyncDbMeta;
 
 /// One replicated entry for a catching-up replica.
 #[derive(Clone, Debug)]

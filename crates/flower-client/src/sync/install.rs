@@ -8,7 +8,7 @@ use std::io::{self, BufRead};
 use flower_engine::engine::Engine;
 use flower_engine::error::Error;
 use flower_engine::replication;
-use flower_engine::snapshot::{SnapshotMeta, apply_snapshot_in, transport};
+use flower_engine::snapshot::{apply_snapshot_in, transport};
 use flower_engine::storage::{ReadTxn, StagedWrite, WriteTxn, meta};
 
 use super::{
@@ -19,19 +19,8 @@ use super::{
 const SYNC_INSTALL: &[u8] = b"install";
 /// Index and incarnation (big-endian u64 each), then this tag and the
 /// list of installed database names. Older journals carry the full
-/// binary or JSON image in place of the tag and names.
+/// binary image in place of the tag and names.
 const RELOAD: &[u8] = b"FLREADY1";
-
-#[derive(serde::Deserialize)]
-struct LegacyDb {
-    meta: SnapshotMeta,
-    payload: Vec<u8>,
-}
-#[derive(serde::Deserialize)]
-struct LegacyJournal {
-    version: u32,
-    dbs: Vec<LegacyDb>,
-}
 
 fn header(journal: &[u8]) -> Result<(u64, u64, &[u8]), FlowerError> {
     let truncated = || FlowerError::Decode("truncated snapshot journal".into());
@@ -107,7 +96,7 @@ impl SyncClient {
         {
             return read.meta_u64(SYNC_DB, super::SYNC_POS).map_err(engine_err);
         }
-        // Replaying a legacy image or rebuilding a runtime can block.
+        // Replaying a binary image or rebuilding a runtime can block.
         drop(read);
         let client = self.clone();
         tokio::task::spawn_blocking(move || {
@@ -316,19 +305,6 @@ impl SyncClient {
                 Err(ReloadError::Builder(_)) if before_pull => return Ok(()),
                 result => result?,
             }
-        } else if bytes.first() == Some(&b'{') {
-            let legacy: LegacyJournal = serde_json::from_slice(bytes).map_err(journal_error)?;
-            if legacy.version != 1 {
-                return Err(FlowerError::Decode("unsupported snapshot journal".into()));
-            }
-            let staged = engine.store().begin_staged().map_err(engine_err)?;
-            let mut dbs = Vec::new();
-            for db in legacy.dbs {
-                apply_snapshot_in(staged.write(), &db.meta, db.payload.as_slice())
-                    .map_err(image_error)?;
-                dbs.push(db.meta.db);
-            }
-            self.publish(engine, Some(staged), index, adopt, &dbs)?;
         } else {
             self.install_image(engine, index, adopt, bytes)?;
         }
@@ -376,7 +352,7 @@ mod tests {
 
     fn batch<W>(index: u64, bytes: Vec<u8>) -> flower_protocol::SyncBatch<W> {
         flower_protocol::SyncBatch {
-            version: 1,
+            version: flower_protocol::SYNC_VERSION,
             since: 0,
             current: index,
             incarnation: 11,
@@ -439,12 +415,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_version_one_can_seed_a_fresh_replica() {
+    async fn unsupported_sync_versions_cannot_seed_a_fresh_replica() {
         let dir = tempfile::tempdir().unwrap();
         let source = source(&dir);
         let mut client = device(&dir);
         for mut incompatible in [delta(), batch(9, image(&source, &[b"one"], 9, false))] {
-            incompatible.version = 2;
+            incompatible.version = flower_protocol::SYNC_VERSION + 1;
             assert!(matches!(
                 client.apply_batch(&incompatible).await,
                 Err(FlowerError::Unsupported(_))
@@ -458,6 +434,22 @@ mod tests {
         assert!(client.sync_once(32).await.unwrap().snapshot);
         assert_eq!(client.incarnation().await.unwrap(), 11);
         assert_eq!(client.position().await.unwrap(), 9);
+    }
+
+    #[tokio::test]
+    async fn a_version_one_snapshot_can_continue_with_version_two_deltas() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = source(&dir);
+        let client = device(&dir);
+        let mut snapshot = batch(7, image(&source, &[b"one"], 7, false));
+        snapshot.version = 1;
+        client.apply_batch(&snapshot).await.unwrap();
+        let mut next = delta();
+        next.since = 7;
+        assert_eq!(next.version, 2);
+        assert_eq!(client.apply_batch(&next).await.unwrap().current, 9);
+        assert_eq!(client.position().await.unwrap(), 9);
+        assert_eq!(client.incarnation().await.unwrap(), 11);
     }
 
     #[tokio::test]
@@ -847,59 +839,39 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn legacy_json_and_binary_journals_resume_but_corruption_is_atomic() {
-        for (format, corrupt) in [
-            ("json", false),
-            ("binary", false),
-            ("json", true),
-            ("binary", true),
-        ] {
+    async fn binary_journals_resume_or_require_a_covering_snapshot() {
+        for corrupt in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             let source = source(&dir);
             let mut client = device(&dir);
             let mut journal = 9u64.to_be_bytes().to_vec();
             journal.extend_from_slice(&11u64.to_be_bytes());
-            if format == "json" {
-                let (meta, mut payload) = encode_snapshot(&source, b"one").unwrap();
-                if corrupt {
-                    payload.pop();
-                }
-                serde_json::to_writer(
-                    &mut journal,
-                    &serde_json::json!({
-                        "version": 1, "dbs": [{"meta": meta, "payload": payload}]
-                    }),
-                )
-                .unwrap();
-            } else {
-                journal.extend(image(&source, &[b"one", b"two"], 9, false));
-                if corrupt {
-                    journal.pop();
-                }
+            journal.extend(image(&source, &[b"one", b"two"], 9, false));
+            if corrupt {
+                journal.pop();
             }
             let write = client.engine.lock().await.store().begin_write().unwrap();
             write.set_meta(SYNC_DB, SYNC_INSTALL, &journal).unwrap();
             write.commit().unwrap();
             let progress = client.apply_batch(&delta()).await;
-            let read = client.engine.lock().await.store().begin_read().unwrap();
             if corrupt {
                 assert!(matches!(progress, Err(FlowerError::Decode(_))));
                 assert_eq!(client.position().await.unwrap(), 0);
+                let read = client.engine.lock().await.store().begin_read().unwrap();
                 assert!(read.meta(b"one", b"data").unwrap().is_none());
                 assert_eq!(read.meta(SYNC_DB, SYNC_INSTALL).unwrap(), Some(journal));
                 drop(read);
                 client.transport = replacement(&source, &[b"one", b"two"], 9);
                 assert!(client.sync_once(32).await.unwrap().snapshot);
-                assert_eq!(client.position().await.unwrap(), 9);
-                let read = client.engine.lock().await.store().begin_read().unwrap();
-                assert!(read.meta(SYNC_DB, SYNC_INSTALL).unwrap().is_none());
-                assert_eq!(read.meta(b"two", b"data").unwrap().unwrap(), b"new");
             } else {
                 assert_eq!(progress.unwrap().current, 9);
-                assert_eq!(client.incarnation().await.unwrap(), 11);
-                assert_eq!(read.meta(b"one", b"data").unwrap().unwrap(), b"new");
-                assert!(read.meta(SYNC_DB, SYNC_INSTALL).unwrap().is_none());
             }
+            assert_eq!(client.position().await.unwrap(), 9);
+            assert_eq!(client.incarnation().await.unwrap(), 11);
+            let read = client.engine.lock().await.store().begin_read().unwrap();
+            assert!(read.meta(SYNC_DB, SYNC_INSTALL).unwrap().is_none());
+            assert_eq!(read.meta(b"one", b"data").unwrap().unwrap(), b"new");
+            assert_eq!(read.meta(b"two", b"data").unwrap().unwrap(), b"new");
         }
     }
 }

@@ -278,10 +278,11 @@ If a standalone receipt arrives first, preview stops at that intent and the
 device remembers the arrival even after receipt collection. Retry a lost reply
 with the original identity and credentials so the server can authorize the outcome.
 
-Sync batches require `version: 1`, `since`, ordered entries, covered position and
-incarnation. The shared protocol validator checks coverage even for empty
-batches and snapshots. Existing version 1 replicas can continue from their
-saved positions.
+Upgrade device clients before restarting the cluster on peer wire 11.
+This client accepts both version 1 and version 2 sync batches and continues
+from its saved position. New servers emit version 2 so older clients reject
+writes and snapshots that require literal JSON keys and exact float decoding.
+The shared validator checks coverage even for empty batches and snapshots.
 
 For new contracts, `Nullable<T>` means a required member that may be null;
 `Omittable<T>` means an absent or present member. Combine them when both states

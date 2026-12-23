@@ -76,9 +76,6 @@ use crate::snapshot_file::{
     read_header,
 };
 use crate::snapshot_policy::{Accounting, entry_bytes};
-use crate::sync::SyncDbMeta;
-#[cfg(test)]
-use crate::sync::SyncDbSnapshot;
 use crate::telemetry::{
     self, SnapshotOutcome, SnapshotPhase, SnapshotWork, StorageBatch, StorageOperation,
     StorageStage,
@@ -957,18 +954,6 @@ impl StateMachine {
         Ok(())
     }
 
-    /// Install a snapshot file held in memory (see
-    /// [`StateMachine::install_image`]).
-    #[cfg(test)]
-    fn install_file(
-        engine: &mut Engine,
-        runtimes: &Arc<dyn RuntimeFactory>,
-        bytes: &[u8],
-    ) -> Result<(), StorageError<NodeId>> {
-        let header = read_header(bytes).map_err(read_err)?;
-        engine.exclusive(|engine| Self::install_views(engine, runtimes, &header, || Ok(bytes)))
-    }
-
     /// Install an image into the engine: the snapshot replaces the whole
     /// group state. Registered databases the snapshot lacks are wiped
     /// first, then every database view installs as it streams from the
@@ -986,18 +971,18 @@ impl StateMachine {
         path: &Path,
         header: &FileHeader,
     ) -> Result<(), StorageError<NodeId>> {
-        let open = || Ok(BufReader::with_capacity(IMAGE_BUFFER, File::open(path)?));
-        engine.exclusive(|engine| Self::install_views(engine, runtimes, header, open))
+        let image = BufReader::with_capacity(IMAGE_BUFFER, File::open(path).map_err(read_err)?);
+        engine.exclusive(|engine| Self::install_views(engine, runtimes, header, image))
     }
 
     /// The install's body, inside the fence: wipe what the header's
     /// database list lacks, stream every view in, then record the group
     /// position, membership and registry.
-    fn install_views<R: Read>(
+    fn install_views(
         engine: &mut Engine,
         runtimes: &Arc<dyn RuntimeFactory>,
         header: &FileHeader,
-        open: impl FnOnce() -> std::io::Result<R>,
+        image: impl Read,
     ) -> Result<(), StorageError<NodeId>> {
         let read = engine.store().begin_read().map_err(fail_map_read)?;
         let local = registered(&read).map_err(fail_map_read)?;
@@ -1011,13 +996,13 @@ impl StateMachine {
             write.commit().map_err(fail_map)?;
             engine.forget_database(db);
         }
-        let streamed = for_each_payload(open().map_err(read_err)?, header, |meta, payload| {
+        let streamed = for_each_payload(image, header, |meta, payload| {
             Self::install_view(engine, runtimes, meta, payload)
         });
         match streamed {
             Ok(()) => {}
             Err(ViewsError::Install(error)) => return Err(error),
-            Err(ViewsError::Decode(error)) => return Err(ser_read(error)),
+            Err(ViewsError::Decode(error)) => return Err(read_err(error)),
         }
         let write = engine.store().begin_write().map_err(fail_map)?;
         if let Some(applied) = &header.applied {
@@ -1038,22 +1023,16 @@ impl StateMachine {
     fn install_view(
         engine: &mut Engine,
         runtimes: &Arc<dyn RuntimeFactory>,
-        meta: &SyncDbMeta,
+        meta: &SnapshotMeta,
         payload: &mut dyn Read,
     ) -> Result<(), StorageError<NodeId>> {
-        let fenced = SnapshotMeta {
-            db: meta.db.clone(),
-            revision: meta.revision,
-            applied_log: meta.applied_log,
-            incarnation: meta.incarnation,
-        };
-        apply_snapshot_from(engine.store(), &fenced, payload).map_err(fail_map)?;
+        apply_snapshot_from(engine.store(), meta, payload).map_err(fail_map)?;
         // Modules the old rows deployed must not outlive them.
-        engine.forget_database(&fenced.db);
-        if fenced.db.as_slice() != CLUSTER_DB {
-            engine.set_replicated(&fenced.db);
+        engine.forget_database(&meta.db);
+        if meta.db.as_slice() != CLUSTER_DB {
+            engine.set_replicated(&meta.db);
         }
-        Self::reload_db(engine, runtimes, &fenced.db)
+        Self::reload_db(engine, runtimes, &meta.db)
     }
 
     /// Finish a snapshot install a crash interrupted, before Raft
@@ -1791,11 +1770,11 @@ impl StateMachine {
         snapshot: Box<SnapshotFile>,
     ) -> Result<(), StorageError<NodeId>> {
         let received = snapshot.close().await.map_err(write_err)?;
-        let (logs, recorded) = (self.logs.clone(), meta.clone());
+        let (logs, id) = (self.logs.clone(), meta.snapshot_id.clone());
         let checked = tokio::task::spawn_blocking(move || {
-            let (part, recorded) = logs.adopt_image(&received, recorded).map_err(write_err)?;
-            match read_image_header(&part, &recorded.snapshot_id) {
-                Ok(header) => Ok((part, recorded, header)),
+            let part = logs.adopt_image(&received).map_err(write_err)?;
+            match read_image_header(&part, &id) {
+                Ok(header) => Ok((part, header)),
                 Err(error) => {
                     let _ = std::fs::remove_file(&part);
                     Err(error)
@@ -1804,7 +1783,7 @@ impl StateMachine {
         })
         .await
         .map_err(|error| poison(error.to_string()))?;
-        let (part, recorded, header) = checked?;
+        let (part, header) = checked?;
         if header.applied != meta.last_log_id || header.membership != meta.last_membership {
             let _ = std::fs::remove_file(&part);
             return Err(poison(format!(
@@ -1813,7 +1792,7 @@ impl StateMachine {
             )));
         }
         // Durable first: a crash from here on re-installs on restart.
-        let image = self.logs.begin_install_image(&recorded, &part)?;
+        let image = self.logs.begin_install_image(meta, &part)?;
         let runtimes = self.runtimes.clone();
         let (incarnation, catalogs, key_change) = blocking(&self.engine, move |engine| {
             // The image may carry other key catalogs: a key change is in
@@ -1847,16 +1826,14 @@ impl StateMachine {
     }
 }
 
-/// Read and check a sealed image's header from its file, the whole file
-/// and its checksum against the one snapshot `id` names, when it names
-/// one (snapshots built before images were checksummed don't).
+/// Check the whole sealed image against the checksum in its snapshot ID.
 fn read_image_header(path: &Path, id: &str) -> Result<FileHeader, StorageError<NodeId>> {
+    let expected = Checksum::named_in(id)
+        .ok_or_else(|| poison(format!("snapshot {id} has no valid checksum")))?;
     let file = File::open(path).map_err(read_err)?;
     let mut reader = Checksummed::new(BufReader::with_capacity(IMAGE_BUFFER, file));
     let header = read_header(&mut reader).map_err(read_err)?;
-    if let Some(expected) = Checksum::named_in(id)
-        && expected != reader.checksum()
-    {
+    if expected != reader.checksum() {
         return Err(poison(format!(
             "snapshot {id} doesn't match its checksum: corrupt in transit or at rest"
         )));
@@ -1923,7 +1900,7 @@ impl RaftSnapshotBuilder<TypeConfig> for SnapshotBuilder {
                         .map(|db| DbSnapshot::new(&read, db))
                         .collect::<Result<Vec<_>, _>>()
                         .map_err(fail_map_read)?;
-                    let mut writer = BinaryWriter::begin(out, &part, applied, &membership, &views)
+                    let mut writer = BinaryWriter::begin(out, applied, &membership, &views)
                         .map_err(write_err)?;
                     for snapshot in &views {
                         writer.snapshot(snapshot).map_err(write_err)?;
@@ -2007,10 +1984,8 @@ impl RaftSnapshotBuilder<TypeConfig> for SnapshotBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sync::{SYNC_SNAPSHOT_VERSION, SyncSnapshotFile};
     use flower_engine::engine::CallOptions;
     use flower_engine::runtime::{CallKind, ClosureRuntime, HostCall};
-    use flower_engine::snapshot::encode_snapshot;
 
     /// Tests here install snapshots of databases without modules.
     struct NoRuntimes;
@@ -2088,32 +2063,29 @@ mod tests {
         read.get_record(db, 1, b"\"k\"").unwrap()
     }
 
-    #[test]
-    fn install_removes_databases_the_snapshot_lacks() {
+    #[tokio::test]
+    async fn install_removes_databases_the_snapshot_lacks() {
         let dir = tempfile::tempdir().unwrap();
         // The snapshot's history only ever created `a`.
         let source = engine(&dir, "source");
         put(&source, b"a", br#"{"v":"snapshot"}"#);
-        let mut dbs = Vec::new();
-        for db in [b"a".as_slice(), CLUSTER_DB] {
-            let (meta, payload) = encode_snapshot(source.store(), db).unwrap();
-            dbs.push(SyncDbSnapshot {
-                meta: SyncDbMeta {
-                    db: meta.db,
-                    revision: meta.revision,
-                    applied_log: meta.applied_log,
-                    incarnation: meta.incarnation,
-                },
-                payload,
-            });
-        }
-        let file = serde_json::to_vec(&SyncSnapshotFile {
-            version: SYNC_SNAPSHOT_VERSION,
-            applied: None,
-            membership: StoredMembership::default(),
-            dbs,
-        })
-        .unwrap();
+        let runtimes: Arc<dyn RuntimeFactory> = Arc::new(NoRuntimes);
+        let logs = LogStore::open(&dir.path().join("raft.redb")).unwrap();
+        let (commits, _) = tokio::sync::broadcast::channel(8);
+        let mut machine = StateMachine::new(
+            Arc::new(AsyncMutex::new(source)),
+            logs,
+            runtimes.clone(),
+            commits,
+        );
+        let snapshot = machine
+            .get_snapshot_builder()
+            .await
+            .build_snapshot()
+            .await
+            .unwrap();
+        let path = snapshot.snapshot.path();
+        let header = read_image_header(path, &snapshot.meta.snapshot_id).unwrap();
         // This member also holds `b`, with a deployed module serving it.
         let mut target = engine(&dir, "target");
         put(&target, b"a", br#"{"v":"local"}"#);
@@ -2131,8 +2103,7 @@ mod tests {
             .deploy(b"b", "app", [7; 32], b"wasm", &manifest, Box::new(runtime))
             .unwrap();
         target.set_replicated(b"b");
-        let runtimes: Arc<dyn RuntimeFactory> = Arc::new(NoRuntimes);
-        StateMachine::install_file(&mut target, &runtimes, &file).unwrap();
+        StateMachine::install_image(&mut target, &runtimes, path, &header).unwrap();
         assert_eq!(
             record(&target, b"a").as_deref(),
             Some(br#"{"v":"snapshot"}"#.as_slice())
@@ -2151,7 +2122,7 @@ mod tests {
         );
         assert!(query.is_err(), "b's module still serves: {query:?}");
         // Reinstalling, as a crash-interrupted install resumes, is a no-op.
-        StateMachine::install_file(&mut target, &runtimes, &file).unwrap();
+        StateMachine::install_image(&mut target, &runtimes, path, &header).unwrap();
         assert_eq!(record(&target, b"b"), None);
     }
 
@@ -2236,15 +2207,13 @@ mod tests {
             applied_at(&engine, 6);
         }
         release.send(()).unwrap();
-        let mut snapshot = build.await.unwrap().unwrap();
+        let snapshot = build.await.unwrap().unwrap();
         assert_eq!(snapshot.meta.last_log_id.map(|id| id.index), Some(5));
-        let mut bytes = Vec::new();
-        tokio::io::AsyncReadExt::read_to_end(&mut snapshot.snapshot, &mut bytes)
-            .await
-            .unwrap();
+        let path = snapshot.snapshot.path();
+        let header = read_image_header(path, &snapshot.meta.snapshot_id).unwrap();
         let mut target = engine(&dir, "target");
         let runtimes: Arc<dyn RuntimeFactory> = Arc::new(NoRuntimes);
-        StateMachine::install_file(&mut target, &runtimes, &bytes).unwrap();
+        StateMachine::install_image(&mut target, &runtimes, path, &header).unwrap();
         assert_eq!(
             record(&target, b"b").as_deref(),
             Some(br#"{"v":"before"}"#.as_slice())

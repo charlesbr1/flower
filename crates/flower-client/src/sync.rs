@@ -411,7 +411,7 @@ impl SyncClient {
             current: position,
             snapshot: false,
         };
-        if batch.version != flower_protocol::VERSION {
+        if !batch.supported_version() {
             return Err(FlowerError::Unsupported(format!(
                 "sync version {}",
                 batch.version

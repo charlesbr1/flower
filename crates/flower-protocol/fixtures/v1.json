@@ -405,6 +405,25 @@
     }
   },
   {
+    "name": "sync-version-two",
+    "kind": "sync",
+    "since": 12,
+    "valid": true,
+    "payload": {
+      "version": 2,
+      "since": 12,
+      "entries": [
+        {
+          "index": 13,
+          "write": {}
+        }
+      ],
+      "current": 13,
+      "snapshot": null,
+      "incarnation": 9
+    }
+  },
+  {
     "name": "empty-sync-wrong-since",
     "kind": "sync",
     "since": 12,

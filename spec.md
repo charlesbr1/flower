@@ -531,7 +531,7 @@ Guest ABI/value contracts are explicit: key encoding, number rendering, request 
 
 ## Values, schemas and errors
 
-Flower treats every JSON field name literally, including `$serde_json::private::RawValue`. This fix preserves the state machine 17 storage contract. Older builds can misread objects starting with that key, so mixed builds can disagree during staged index backfills or dual writes. If your data uses that key, [upgrade all members and replicas](web/docs/guides/operations.html#upgrades) before processing affected rows.
+Flower treats every JSON field name literally, including `$serde_json::private::RawValue`. It also preserves distinct finite `f64` values across JSON round trips. Both fixes keep the state machine 17 storage contract. Older builds can misread objects starting with that key or round a number differently, so mixed builds can disagree during staged index backfills or dual writes. See the [upgrade notes](web/docs/guides/operations.html#upgrades).
 
 ### `FlowerType`: the typed wire contract
 

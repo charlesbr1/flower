@@ -131,7 +131,7 @@ cargo flower membership \
 
 <pre><code class="language-console">compatibility=wire10-state17-snapshot1-value4 runtime=wasmtime-49.0.7 build=0.0.20261105</code></pre>
 
-<p>The JSON decoding fix keeps the existing state machine 17 files and history. Older builds can misread objects whose first key is <code>$serde_json::private::RawValue</code>. If you use that key, finish upgrading members and device replicas before writing or backfilling those rows. Check any indexes built from affected data.</p>
+<p>The JSON decoding fixes keep the existing state machine 17 files and history. Older builds can misread objects whose first key is <code>$serde_json::private::RawValue</code> or round some numbers differently. For example, an older build can read <code>1.0000000000000007</code> as <code>1.0000000000000009</code>. If either case affects your data, finish upgrading members and replicas before writing or backfilling those rows. Check any indexes built from affected data.</p>
 
 <ul>
   <li><strong>Same contract.</strong> Move leadership away from the member, stop it, start the new binary on the same directory, and wait for readiness and catch-up before proceeding to the next member. This also applies to a runtime upgrade that preserves Flower’s guest validation and execution rules.</li>

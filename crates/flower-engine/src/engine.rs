@@ -3707,7 +3707,8 @@ impl Engine {
     }
 
     /// Settle an intent in the transaction installing its receipt. A
-    /// duplicate delivery cannot change a previously settled outcome.
+    /// standalone receipt arriving before authorization only stops preview.
+    /// A duplicate delivery cannot change a previously settled outcome.
     pub fn settle_intent_in(
         staged: &StagedWrite,
         identity: &[u8],
@@ -3728,7 +3729,7 @@ impl Engine {
     fn mark_intent_in(
         staged: &StagedWrite,
         identity: &[u8],
-        status: IntentStatus,
+        mut status: IntentStatus,
         receipt: bool,
     ) -> HostResult<()> {
         let read = staged.read();
@@ -3739,9 +3740,38 @@ impl Engine {
         let mut intent = Self::find_intent(&read, collection, index, identity)
             .map_err(Failure::from)?
             .ok_or_else(unknown)?;
+        let standalone = identity.starts_with(b"f1:");
+        if intent.status == IntentStatus::Submitted && standalone {
+            let key = intent.arrival_key();
+            if receipt {
+                // The receipt might belong to another principal. Remember
+                // only the successful revision (empty for a refusal), even
+                // if retention removes the row before the HTTP reply.
+                return match status {
+                    IntentStatus::Committed { revision } => {
+                        staged.write().set_meta_u64(INTENT_DB, &key, revision)
+                    }
+                    _ => staged.write().set_meta(INTENT_DB, &key, &[]),
+                }
+                .map_err(Failure::from);
+            }
+            if let Some(arrived) = read.meta(INTENT_DB, &key)? {
+                if status == IntentStatus::Acknowledged && !arrived.is_empty() {
+                    let revision = crate::storage::codec::decode_u64(&arrived)?;
+                    intent.status = IntentStatus::Acknowledged;
+                    status = IntentStatus::Committed { revision };
+                }
+                staged.write().delete_meta(INTENT_DB, &key)?;
+            }
+        }
         if receipt {
             match intent.status {
-                IntentStatus::Acknowledged => {}
+                IntentStatus::Acknowledged => {
+                    // A standalone refusal cannot replace an authorized success.
+                    if standalone && matches!(status, IntentStatus::Failed { .. }) {
+                        return Ok(());
+                    }
+                }
                 IntentStatus::Submitted => intent.status = IntentStatus::Acknowledged,
                 _ => return Ok(()),
             }
@@ -3777,6 +3807,9 @@ impl Engine {
         let write = self.shared.store.begin_write().map_err(Failure::from)?;
         let (collection, index) = ensure_intent_log(&write).map_err(Failure::from)?;
         let key = sequence_key(intent.sequence);
+        if intent.status == IntentStatus::Submitted && identity.starts_with(b"f1:") {
+            write.delete_meta(INTENT_DB, &intent.arrival_key())?;
+        }
         write
             .delete_record(INTENT_DB, collection, &key)
             .map_err(Failure::from)?;

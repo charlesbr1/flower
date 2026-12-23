@@ -4,9 +4,9 @@
 //! the request identity. Intents submit strictly in queue order: the
 //! first one whose outcome stays unknown (transport failure, timeout,
 //! forward) ends the run so later intents never commit ahead of it.
-//! Accepted intents mark acknowledged and keep previewing until the
-//! sync client observes their receipts arriving in the sync-down
-//! stream, which marks them committed; business failures mark failed.
+//! An accepted standalone intent commits once the server acknowledges
+//! the command and sync observes the receipt, in either order. Receipt
+//! arrival stops preview. A recorded refusal marks the intent failed.
 
 use std::sync::Arc;
 
@@ -325,8 +325,8 @@ impl IntentQueue {
                 .await
             {
                 Ok(_) => {
-                    // Keep previewing until the receipt arrives. Sync may
-                    // already have settled this intent during the request.
+                    // Sync may already have observed the receipt during
+                    // the request. Acknowledging then commits immediately.
                     self.mark(intent, IntentStatus::Acknowledged).await?;
                     submitted += 1;
                 }

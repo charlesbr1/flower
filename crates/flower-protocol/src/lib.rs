@@ -59,6 +59,7 @@ pub fn unresolved_outcome(code: &str) -> bool {
         code,
         "wrong_history"
             | "epoch_retired"
+            | "identity_conflict"
             | "receipt_released"
             | "already_acknowledged"
             | "retry_session_closed"

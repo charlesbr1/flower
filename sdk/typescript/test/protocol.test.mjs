@@ -294,6 +294,22 @@ test("a decided refusal to replay a released receipt leaves the original action 
   assert.equal(error.position, 4n);
 });
 
+test("an identity conflict leaves an earlier delivery unknown unless a receipt proves refusal", () => {
+  const conflict = {
+    ok: false,
+    code: "identity_conflict",
+    message: "different owner",
+    revision: 3,
+  };
+  const execution = (fields) =>
+    decodeCall(JSON.stringify({ ...conflict, ...fields }), http(422), true).error.execution;
+  assert.equal(execution({ position: 0 }), "unknown");
+  assert.equal(execution({ position: 7 }), "unknown");
+  assert.equal(execution({ duplicate: true }), "unknown");
+  assert.equal(execution({ position: 7, receipt_recorded: true }), "decided");
+  assert.equal(execution({ position: 7, duplicate: true }), "decided");
+});
+
 test("effective backoff honors Retry-After on both Flower and gateway responses", (t) => {
   const now = Date.UTC(2026, 11, 1, 0, 0, 0);
   t.mock.method(Date, "now", () => now);

@@ -31,21 +31,17 @@ struct Submission {
 impl Pending {
     pub(super) fn load(engine: &Engine) -> Result<Self, FlowerError> {
         let mut pending = Self::default();
+        let read = engine.store().begin_read().map_err(engine_err)?;
         engine
             .visit_intents(|intent| {
                 if !matches!(
                     intent.status,
                     IntentStatus::Submitted | IntentStatus::Acknowledged
-                ) {
+                ) || intent.awaiting_authorization(&read)?
+                {
                     return Ok(());
                 }
                 let identity = intent.identity;
-                // Only the server knows which principal the auth hook selected.
-                // An f1 receipt binds that owner to the call. After a lost reply,
-                // resubmit the same key for authorization before settling it.
-                if identity.starts_with(b"f1:") && intent.status != IntentStatus::Acknowledged {
-                    return Ok(());
-                }
                 let receipt = receipt_identity(&identity)?;
                 // An f2 session stores its owner separately. Recompute the
                 // call fingerprint because older queues used a local digest.
@@ -146,11 +142,6 @@ impl Submission {
         revision: impl FnOnce() -> flower_engine::error::Result<u64>,
     ) -> flower_engine::error::Result<Option<IntentStatus>> {
         let receipt = Receipt::decode(bytes)?;
-        // An acknowledged f1 key has one successful outcome for its database,
-        // history and epoch. Never replace that success with a refusal.
-        if self.identity.starts_with(b"f1:") && !matches!(receipt.result, Some(Outcome::Value(_))) {
-            return Ok(None);
-        }
         if self.fingerprint.is_some_and(|fp| fp != receipt.fingerprint) {
             return Ok(None);
         }
@@ -188,7 +179,8 @@ mod tests {
     #[test]
     fn standalone_receipts_wait_for_an_authorized_success() {
         let dir = tempfile::tempdir().unwrap();
-        let store = GroupStore::create(dir.path().join("device.redb")).unwrap();
+        let path = dir.path().join("device.redb");
+        let store = GroupStore::create(&path).unwrap();
         let mut engine = Engine::new(store);
         let id = request_id(9, 2, &[7; 32]);
         let id = id.as_bytes();
@@ -218,12 +210,26 @@ mod tests {
         };
         let success = Some(Outcome::Value(b"null".to_vec()));
         assert_eq!(reconcile(&engine, success.clone()), IntentStatus::Submitted);
+        drop(engine);
+        let mut engine = Engine::new(GroupStore::open(&path).unwrap());
         engine.mark_intent(id, IntentStatus::Acknowledged).unwrap();
+        assert_eq!(
+            engine.get_intent(id).unwrap().unwrap().status,
+            IntentStatus::Committed { revision: 5 }
+        );
+        // A new enqueue must wait for its own observation of a success.
+        engine.drop_intent(id).unwrap();
+        engine
+            .enqueue_intent(b"db", "app/put", &Value::Null, id, &[0; 32], None, 1)
+            .unwrap();
+        engine.mark_intent(id, IntentStatus::Submitted).unwrap();
         let refusal = Some(Outcome::Failure(FailureData {
             code: "declined".into(),
             message: "rejected".into(),
             details: None,
         }));
+        assert_eq!(reconcile(&engine, refusal.clone()), IntentStatus::Submitted);
+        engine.mark_intent(id, IntentStatus::Acknowledged).unwrap();
         assert_eq!(reconcile(&engine, refusal), IntentStatus::Acknowledged);
         assert_eq!(reconcile(&engine, None), IntentStatus::Acknowledged);
         assert_eq!(

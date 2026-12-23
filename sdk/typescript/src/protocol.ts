@@ -353,6 +353,7 @@ function nativeProblem(problem: WireObject, response: HttpResponse) {
 const unresolvedReceipt = new Set([
   "wrong_history",
   "epoch_retired",
+  "identity_conflict",
   "receipt_released",
   "already_acknowledged",
   "retry_session_closed",
@@ -438,18 +439,22 @@ export function decodeFailure<E>(
     if (!oldMapping && (parsed.origin !== "application" || parsed.execution !== "decided"))
       throw new TypeError("Contradictory duplicate refusal");
   }
+  const decidedReceipt =
+    (response.status === 422 || response.status === 200) &&
+    parsed.origin === "application" &&
+    parsed.execution === "decided" &&
+    info.revision != null &&
+    info.position != null &&
+    (info.position !== 0n || info.duplicate === true);
   if (recorded) {
-    if (
-      (response.status !== 422 && response.status !== 200) ||
-      parsed.origin !== "application" ||
-      parsed.execution !== "decided" ||
-      info.revision == null ||
-      info.position == null ||
-      (info.position === 0n && info.duplicate !== true)
-    )
-      throw new TypeError("Inconsistent recorded refusal");
+    if (!decidedReceipt) throw new TypeError("Inconsistent recorded refusal");
     info.receiptRecorded = true;
-  } else if (write && unresolvedReceipt.has(parsed.code) && parsed.execution !== "unknown") {
+  } else if (
+    write &&
+    unresolvedReceipt.has(parsed.code) &&
+    parsed.execution !== "unknown" &&
+    !(decidedReceipt && info.duplicate === true)
+  ) {
     if (problem) info.reportedExecution = parsed.execution;
     info.execution = "unknown";
   }

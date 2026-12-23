@@ -45,8 +45,9 @@
 //! receipt arrives with the corresponding effects. Session receipts can
 //! settle a submitted call directly. Standalone f1 receipts require a
 //! successful server acknowledgement because only the server can check
-//! the original principal. Retry a lost reply with the same request ID.
-//! Each pull also checks receipts that arrived before acknowledgement.
+//! the original principal. A receipt that arrives first stops preview
+//! and the device remembers the arrival even if retention collects it.
+//! Retry a lost reply with the same request ID.
 
 mod apply;
 mod download;

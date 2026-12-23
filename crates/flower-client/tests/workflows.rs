@@ -190,7 +190,7 @@ async fn a_failed_pre_send_persist_never_submits_and_a_failed_receipt_persist_is
 
 #[tokio::test]
 async fn recorded_guest_refusals_survive_a_native_outbox_reopen() {
-    for code in ["wrong_history", "queue_purging"] {
+    for code in ["wrong_history", "identity_conflict", "queue_purging"] {
         for replay in [false, true] {
             let mut body = json!({
                 "ok": false, "code": code, "message": "guest refused",
@@ -230,6 +230,34 @@ async fn recorded_guest_refusals_survive_a_native_outbox_reopen() {
             assert_eq!(mock.requests().len(), 1);
         }
     }
+}
+
+#[tokio::test]
+async fn an_identity_conflict_on_retry_leaves_the_original_delivery_unresolved() {
+    let mock = MockTransport::scripted([
+        MockReply::hang(),
+        MockReply::failure("identity_conflict", "different principal", None),
+    ]);
+    let scope = mock.client().database("db").module("app");
+    let handle = CommandOutbox::new(Arc::new(MemoryCommandStore::default()))
+        .enqueue(&scope, &PUT, &prepare(&scope))
+        .await
+        .unwrap();
+    handle
+        .execute(&CommandOptions::new().timeout(Duration::from_millis(5)))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        handle.status().await.unwrap().status,
+        CommandStatus::Unknown
+    );
+    handle
+        .retry_uncertain(&CommandOptions::new())
+        .await
+        .unwrap_err();
+    let record = handle.status().await.unwrap();
+    assert_eq!(record.status, CommandStatus::Unresolved);
+    assert_eq!(record.failure.unwrap().execution, Execution::Unknown);
 }
 
 #[tokio::test]

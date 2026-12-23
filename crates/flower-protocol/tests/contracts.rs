@@ -58,6 +58,7 @@ fn retry_advice_and_execution_certainty_are_independent() {
     assert_eq!(proxy.origin, Origin::Host);
     assert_eq!(proxy.execution, Execution::Unknown);
     assert!(unresolved_outcome("receipt_released"));
+    assert!(unresolved_outcome("identity_conflict"));
     assert!(unresolved_outcome("retry_session_closed"));
     assert!(!unresolved_outcome("OUT_OF_STOCK"));
     let uncertain = Problem::from_body(

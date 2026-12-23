@@ -10,8 +10,9 @@
 //! reserved `$intents` collection keyed by big-endian sequence, the
 //! `$intents_by_identity` index maps stable identities to sequences, and
 //! the `$intent_seq`/`$intent_count` meta rows track the allocator and
-//! the bound. Statuses stay readable keyed by identity until the intent
-//! leaves the queue.
+//! the bound. A per-sequence meta row remembers a standalone receipt
+//! observed before its authorized reply. Statuses stay readable keyed
+//! by identity until the intent leaves the queue.
 //!
 //! Lifecycle: `queued` → `submitted` → `acknowledged` → `committed`, with
 //! `failed` terminal from any live state and requeue back to `queued`
@@ -116,6 +117,25 @@ pub struct Intent {
     pub status: IntentStatus,
     /// Enqueue timestamp in milliseconds.
     pub enqueued_ms: u64,
+}
+
+impl Intent {
+    // Only the server can authorize a standalone replay. If sync got
+    // there first, remember the arrival separately from the result.
+    // Key by enqueue sequence so a reused request ID starts clean.
+    pub(crate) fn arrival_key(&self) -> Vec<u8> {
+        [b"arrival\0".as_slice(), &sequence_key(self.sequence)].concat()
+    }
+
+    /// Sync has already seen this submission's effects. Keep retrying the
+    /// same ID for authorization, but stop previewing it and dependent work.
+    pub fn awaiting_authorization(&self, read: &crate::storage::ReadTxn) -> Result<bool> {
+        Ok(self.status == IntentStatus::Submitted
+            && self.identity.starts_with(b"f1:")
+            && read
+                .with_meta(INTENT_DB, &self.arrival_key(), |_| ())?
+                .is_some())
+    }
 }
 
 /// Encode an intent as canonical JSON. Sequences and revisions travel

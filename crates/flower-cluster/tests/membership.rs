@@ -14,7 +14,9 @@ use std::time::Duration;
 
 use flower_cluster::compat::contract;
 use flower_cluster::logstore::LogStore;
-use flower_cluster::network::{InProcessFactory, PeerConfig, PeerFactory, Registry, TcpFactory};
+use flower_cluster::network::{
+    InProcessFactory, PeerConfig, PeerFactory, Registry, TcpFactory, TransferRequest,
+};
 use flower_cluster::node::{
     MEMBERSHIP, MembershipChange, Node, NodeError, TRANSFER_FAILED, TRANSFERRING,
 };
@@ -555,6 +557,39 @@ async fn peer_tls_refuses_untrusted_and_misnamed_certificates_and_plaintext() {
 }
 
 // ----------------------------------------------------- leadership transfer
+
+#[tokio::test]
+async fn the_transfer_target_waits_for_its_log_metrics() {
+    let dir = tempfile::tempdir().unwrap();
+    let (registry, nodes) = cluster(dir.path(), 2).await;
+    let from = wait_leader(&nodes).await;
+    let old = leader_of(&nodes, from);
+    let target = nodes.iter().find(|node| node.id() != from).unwrap();
+    let next = put(old, "before").await.unwrap() + 1;
+    let term = old.status().term;
+    let peers = InProcessFactory::new(registry).peers();
+    let request = TransferRequest {
+        from,
+        to: target.id(),
+        term,
+        last_log_index: Some(next),
+    };
+    let transfer = || peers.transfer(target.id(), "", request.clone(), lease());
+    // A genuinely missing entry must still prevent a campaign.
+    assert!(transfer().await.unwrap_err().contains("holds the log"));
+    // Poll the target before the next index is visible. With two voters
+    // the write needs its acknowledgement to commit.
+    let pending = transfer();
+    tokio::pin!(pending);
+    tokio::select! {
+        biased;
+        result = &mut pending => panic!("premature transfer: {result:?}"),
+        _ = std::future::ready(()) => {}
+    }
+    assert_eq!(put(old, "next").await.unwrap(), next);
+    pending.await.unwrap();
+    wait_until(|| target.status().term > term, "the target to campaign").await;
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn leadership_moves_to_a_caught_up_voter() {

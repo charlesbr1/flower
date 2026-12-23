@@ -97,6 +97,11 @@ async function policyPage(t) {
             );
           }
           if (window.mode === "broken-mutation") return window.brokenReply();
+          if (window.mode === "hook-timeout")
+            return Response.json(
+              { ok: false, code: "deadline_exceeded", message: "hook timed out" },
+              { status: 422 },
+            );
           if (window.mode === "guest-denial" && body.args.seq === 1)
             return Response.json(
               {
@@ -392,6 +397,31 @@ test("Retry-After, jitter and a finite retry budget survive reopen; manual retry
     precise: true,
     clean: true,
   });
+});
+
+test("a first hook timeout can be retired to release its parcel after reopen", async (t) => {
+  const page = await policyPage(t);
+  const result = await page.evaluate(async () => {
+    const first = await q.enqueue("deliver", { seq: 1 }, { orderKey: "parcel" });
+    const next = await q.enqueue("deliver", { seq: 2 }, { orderKey: "parcel" });
+    window.mode = "hook-timeout";
+    await drain();
+    openQueue();
+    const refused = await q.get("deliver", first.id);
+    const held = await q.get("deliver", next.id);
+    await q.retire("deliver", first.id);
+    window.mode = "ok";
+    await drain();
+    const released = await q.get("deliver", next.id);
+    return [
+      refused.status,
+      refused.certainty,
+      held.status,
+      released.status,
+      calls.map((c) => c.args.seq),
+    ];
+  });
+  assert.deepEqual(result, ["blocked", "not-executed", "queued", "confirmed", [1, 2]]);
 });
 
 test("an uncertain head fences its parcel while independent actions run; sourced resolution opens the lane", async (t) => {

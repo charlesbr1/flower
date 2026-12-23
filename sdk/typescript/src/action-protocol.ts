@@ -412,7 +412,13 @@ export function classifyReply(
   if (error.code && transientAdmission.has(error.code)) {
     return { state: "retry", uncertain: previouslyUncertain, reason: error.code, ...wait };
   }
-  if (error.kind === "business" && error.execution === "decided" && error.position === 0n) {
+  // A hook can fail before receipt lookup. Flower then returns HTTP 422
+  // without either counter. decodeCall rejects partial receipt metadata.
+  if (
+    error.kind === "business" &&
+    error.execution === "decided" &&
+    (error.position === 0n || (response.status === 422 && error.position === undefined))
+  ) {
     if (error.code === "ACCESS_DENIED" || error.code === "unauthorized")
       return {
         state: previouslyUncertain ? "verify" : "auth",

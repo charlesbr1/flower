@@ -343,6 +343,32 @@ test("a sourced reconciliation can have its own outcome without inventing server
   assert.equal(isActionDecision({ ...resolved, metadata: {} }), false);
 });
 
+test("a hook limit before admission leaves only earlier attempts uncertain", () => {
+  for (const code of ["deadline_exceeded", "budget_exhausted"]) {
+    const body = { ok: false, code, message: "hook limit" };
+    const problem = {
+      status: 422,
+      code,
+      message: body.message,
+      origin: "application",
+      execution: "decided",
+      retryable: false,
+    };
+    for (const shape of [body, { ...body, problem }]) {
+      for (const prior of [false, true]) {
+        assert.deepEqual(reply(shape, 422, prior), {
+          state: prior ? "verify" : "blocked",
+          uncertain: prior,
+          reason: "admission_refused",
+        });
+      }
+      const recorded = { ...shape, revision: 3, position: 11, receipt_recorded: true };
+      assert.equal(reply(recorded, 422, true).state, "rejected");
+      assert.equal(reply({ ...shape, revision: 3 }, 422).reason, "invalid_response");
+    }
+  }
+});
+
 test("admission at position zero preserves earlier uncertainty; unstamped duplicates prove a receipt", () => {
   const body = {
     ok: false,

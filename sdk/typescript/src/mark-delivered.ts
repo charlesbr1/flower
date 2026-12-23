@@ -12,17 +12,23 @@ type Delivery = { parcel: string; intent: string; driver: string };
 type Route = { driver: string; parcels: string[]; complete: boolean };
 type RoutePage = Pick<Route, "driver" | "parcels"> & VersionedPage;
 type PageArgs = { limit: number; after?: string | null };
-type Gesture = { parcel: string; intent: string };
+type Gesture = { parcel: string; intent: string; driver: string };
+type LegacyGesture = Omit<Gesture, "driver"> & { driver?: never };
 type Search = { prefix: string };
 type RouteResult = { remaining: string[]; pending: string[]; complete: boolean };
 type RouteModel = OfflineModel<Route, Gesture, Search, RouteResult>;
 type Refusal = {
-  code: "INVALID_DELIVERY" | "PARCEL_REASSIGNED" | "DRIVER_REQUIRED" | "DELIVERY_WRITE_FAILED";
+  code:
+    | "INVALID_DELIVERY"
+    | "PARCEL_REASSIGNED"
+    | "DRIVER_REQUIRED"
+    | "DRIVER_CHANGED"
+    | "DELIVERY_WRITE_FAILED";
   message: string;
   details?: Json;
 };
 export interface DeliveryMutations {
-  mark_delivered: { args: { parcel: string; intent: string }; result: Delivery; errors: Refusal };
+  mark_delivered: { args: Gesture; result: Delivery; errors: Refusal };
 }
 export interface DeliveryQueries {
   my_route: { args: Record<never, never>; result: string[]; errors: Json };
@@ -33,7 +39,8 @@ export interface DeliveryQueries {
 }
 
 type Action = ActionSnapshot<"mark_delivered", Delivery, Refusal>;
-const contract = "routes-delivery-v1";
+const legacyContract = "routes-delivery-v1";
+const contract = "routes-delivery-v2";
 export const deliveryDefaults = Object.freeze({
   pageSize: actionLimits.page,
   journalPageSize: actionLimits.defaultPageSize,
@@ -255,54 +262,65 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
   function showError() {
     if (active()) notice.textContent = "Opération interrompue. Consultez le journal local.";
   }
-  function parcelOf(row: Action) {
-    if (row.contract !== contract || row.alias !== "mark_delivered" || !row.argsJson) return;
-    const args = JSON.parse(row.argsJson) as { parcel?: unknown; intent?: unknown } | null;
+  function gestureOf(row: Action): Gesture | LegacyGesture | undefined {
+    if (row.alias !== "mark_delivered" || !row.argsJson) return;
+    const args = JSON.parse(row.argsJson) as Partial<Gesture> | null;
     if (
-      typeof args?.parcel === "string" &&
-      typeof args.intent === "string" &&
-      args.intent === row.intentId
+      typeof args?.parcel !== "string" ||
+      !args.parcel ||
+      typeof args.intent !== "string" ||
+      !args.intent ||
+      args.intent !== row.intentId
     )
-      return args.parcel;
+      return;
+    const { parcel, intent, driver } = args;
+    if (row.contract === legacyContract && driver === undefined) return { parcel, intent };
+    if (row.contract === contract && typeof driver === "string" && driver)
+      return { parcel, intent, driver };
   }
   function matchesGesture(
     value: Delivery | null,
-    parcel: string,
-    intent?: string,
+    gesture: Gesture | LegacyGesture,
   ): value is Delivery {
     return (
       !!value &&
-      value.parcel === parcel &&
-      value.intent === intent &&
-      typeof value.driver === "string"
+      value.parcel === gesture.parcel &&
+      value.intent === gesture.intent &&
+      typeof value.driver === "string" &&
+      !!value.driver &&
+      (gesture.driver === undefined || value.driver === gesture.driver)
     );
   }
   function label(row: Action) {
-    const parcel = parcelOf(row);
-    if (parcel === undefined) return "À vérifier · action incompatible";
+    const gesture = gestureOf(row);
+    if (!gesture) return "À vérifier · action incompatible";
+    if (row.status === "retired") return "Classée sans livraison";
+    if (row.status === "cancelled") return "Annulée sur cet appareil";
+    if (gesture.driver === undefined) {
+      if (row.status === "confirmed")
+        return row.proof ? "Livraison vérifiée" : "Ancienne livraison confirmée";
+      if (row.status === "rejected") return "Ancienne livraison refusée";
+      return "À vérifier · ancienne action sans livreur enregistré";
+    }
     if (row.status === "confirmed") {
-      if (
-        row.receipt?.state !== "confirmed" ||
-        !matchesGesture(row.receipt.value, parcel, row.intentId)
-      )
+      if (row.receipt?.state !== "confirmed" || !matchesGesture(row.receipt.value, gesture))
         return "À vérifier · reçu illisible";
       return row.proof ? "Livraison vérifiée" : "Livraison confirmée";
     }
     if (row.status === "rejected") {
       const code = row.receipt?.state === "rejected" ? row.receipt.refusal.code : row.reason;
+      if (code === "DRIVER_CHANGED") return "Refusé · changement de livreur";
       return code === "PARCEL_REASSIGNED" ? "Refusé · colis réaffecté" : `Refusé · ${code}`;
     }
-    if (row.status === "retired") return "Classée sans livraison";
-    if (row.status === "cancelled") return "Annulée sur cet appareil";
     if (row.status === "verify" || row.status === "blocked") return `À vérifier · ${row.reason}`;
     return row.status === "auth"
       ? "En attente de confirmation · reconnexion requise"
       : "En attente de confirmation";
   }
   async function checkProof(row: Action) {
-    const parcel = parcelOf(row);
-    if (!active() || !row.intentId || parcel === undefined) return;
-    const result = await app.query("delivery_proof", { intent: row.intentId }, { signal });
+    const gesture = gestureOf(row);
+    if (!active() || !gesture) return;
+    const result = await app.query("delivery_proof", { intent: gesture.intent }, { signal });
     if (!active()) return;
     if (!result.ok || !result.readToken) {
       notice.textContent = "Impossible de vérifier la preuve de livraison auprès de Flower.";
@@ -316,16 +334,38 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
       return;
     }
     const proof = result.value;
-    if (!matchesGesture(proof, parcel, row.intentId)) {
+    if (!matchesGesture(proof, gesture)) {
       notice.textContent = "Aucune preuve de livraison disponible pour ce geste.";
       return;
     }
-    await queue.reconcile("mark_delivered", row.id, {
+    const evidence = {
       actionId: row.id,
-      state: "confirmed",
+      state: "confirmed" as const,
       value: proof,
       source: `routes.delivery_proof/${proof.intent}`,
+    };
+    if (gesture.driver !== undefined) return queue.reconcile("mark_delivered", row.id, evidence);
+    // V1 stored no driver. Ask the user to check the authorized proof instead
+    // of assuming the current principal owned the original delivery.
+    if (
+      !globalThis.confirm(
+        `Ancienne action pour ${proof.parcel}. Confirmer la livraison par ${proof.driver} ?`,
+      ) ||
+      !active()
+    )
+      return;
+    const legacy = createActionQueue<DeliveryMutations>({
+      ...destination,
+      signal,
+      contract: legacyContract,
+      session: () => currentSession() && scope,
     });
+    legacy.pause();
+    try {
+      await legacy.reconcile("mark_delivered", row.id, evidence);
+    } finally {
+      legacy.lock();
+    }
   }
   function observeRoute() {
     stopHeads?.();
@@ -365,8 +405,10 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
     const outstanding: { sequence: number; gesture: Gesture }[] = [];
     for (const [parcel, row] of heads) {
       if (!row || row.status === "blocked" || row.status === "verify") continue;
-      if (parcelOf(row) !== parcel || !row.intentId || !sameHistory(row)) continue;
-      outstanding.push({ sequence: row.sequence, gesture: { parcel, intent: row.intentId } });
+      const gesture = gestureOf(row);
+      if (gesture?.parcel !== parcel || gesture.driver !== snapshot.driver || !sameHistory(row))
+        continue;
+      outstanding.push({ sequence: row.sequence, gesture });
     }
     try {
       const result = projectRoute(
@@ -404,14 +446,14 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
         const button = element("button", "Marquer livré");
         button.disabled = !incarnation || !heads.has(parcel) || recording.has(parcel);
         button.onclick = async () => {
-          if (!active() || !incarnation || recording.has(parcel)) return;
+          if (!active() || !incarnation || !snapshot || recording.has(parcel)) return;
           recording.add(parcel);
           button.disabled = true;
           const intent = crypto.randomUUID();
           try {
             await queue.enqueue(
               "mark_delivered",
-              { parcel, intent },
+              { parcel, intent, driver: snapshot.driver },
               { intentId: intent, orderKey: parcel, expectedIncarnation: incarnation },
             );
             if (!active()) return;
@@ -432,11 +474,21 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
     route.replaceChildren(list);
     actions.replaceChildren(
       ...page.map((row) => {
-        const li = element("li", `${parcelOf(row) ?? row.id} · ${label(row)} `);
+        const gesture = gestureOf(row);
+        const li = element("li", `${gesture?.parcel ?? row.id} · ${label(row)} `);
+        if (!gesture) return li;
         if (
           row.status === "blocked" &&
-          row.reason === "wrong_history" &&
-          parcelOf(row) !== undefined
+          row.reason === "attempt_budget_exhausted" &&
+          gesture.driver !== undefined
+        ) {
+          const button = element("button", "Réessayer la livraison");
+          button.onclick = () => void queue.retry("mark_delivered", row.id).catch(showError);
+          li.append(button);
+        }
+        if (
+          row.status === "blocked" &&
+          (row.reason === "wrong_history" || gesture.driver === undefined)
         ) {
           if (row.certainty === "never-sent" || row.certainty === "not-executed") {
             const button = element("button", "Classer sans livraison");
@@ -447,7 +499,7 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
             li.append(button);
           }
         }
-        if (row.certainty === "unknown" && row.intentId && parcelOf(row) !== undefined) {
+        if (row.certainty === "unknown") {
           const button = element("button", "Rechercher la preuve de livraison");
           button.onclick = () => void checkProof(row).catch(showError);
           li.append(button);

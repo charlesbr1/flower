@@ -61,7 +61,7 @@ export async function profile(t, url) {
 
 export async function startQueue(
   page,
-  { session = sessionAlice, mount = "/a", contract = "routes-delivery-v1", db = "sdk", fault } = {},
+  { session = sessionAlice, mount = "/a", contract = "routes-delivery-v2", db = "sdk", fault } = {},
 ) {
   await page.evaluate(
     async ({ session, mount, contract, db, fault }) => {
@@ -129,7 +129,7 @@ export async function enqueue(page, parcel, intent) {
     async ({ parcel, intent }) => {
       const row = await window.q.enqueue(
         "mark_delivered",
-        { parcel, intent },
+        { parcel, intent, driver: "Alice" },
         { intentId: intent, orderKey: parcel },
       );
       window.q.observe("mark_delivered", row.id, (s) => window.events.push(s));

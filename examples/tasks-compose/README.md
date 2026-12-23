@@ -34,6 +34,10 @@ Open <http://127.0.0.1:8080> in two tabs. Wait for **Live** in both, add a task 
 
 Alice and Karim are intentionally selectable identities for this loopback demo. Switching profiles clears the outgoing profile’s saved views and locks its action journal. Returning to that profile reopens its journal, including pending and decided actions. The service worker caches the route page and SDK assets. Flower responses stay outside that cache. Only the server and deployment processes read the operator credential.
 
+The app records the original driver with every delivery. Flower refuses the gesture if the login now belongs to another driver, even when that driver has the parcel. If five submissions fail, choose **Réessayer la livraison** to retry with the same request ID.
+
+Rebuild the guest, app and browser model together when upgrading. The new screen keeps older deliveries without a recorded driver on hold. Use **Classer sans livraison** for a gesture known to have had no effect. If a submission may have succeeded, use **Rechercher la preuve de livraison** and check the driver in the proof before confirming.
+
 ## Change the demo
 
 Edit the pages under `examples/tasks-compose/public/` or the task module in

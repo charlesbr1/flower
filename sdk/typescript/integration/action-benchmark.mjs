@@ -52,7 +52,7 @@ async function configure(page, url, token, scope) {
         endpoint: location.origin,
         module: "routes",
         db: "sdk",
-        contract: "routes-v1",
+        contract: "routes-delivery-v2",
         session: () => ({ account: "alice", organization: scope, credentials: token }),
       });
       window.q.pause();
@@ -122,7 +122,7 @@ test("two Chromium tabs drain installed actions against Flower", {
             const start = performance.now();
             await window.q.enqueue(
               "mark_delivered",
-              { parcel, intent: parcel },
+              { parcel, intent: parcel, driver: "Alice" },
               { intentId: parcel, orderKey: parcel },
             );
             times.push(performance.now() - start);

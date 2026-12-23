@@ -87,7 +87,7 @@ test("offline Wasm projects the authorized route before and after a delivery", {
     complete: true,
   });
 
-  const invalid = { parcel: first, intent: "" };
+  const invalid = { parcel: first, intent: "", driver: driverName };
   await assert.rejects(project(snapshot, [invalid]), invalidView);
   const refusal = await driver.mutate("mark_delivered", invalid, {
     signal: AbortSignal.timeout(10_000),
@@ -97,7 +97,13 @@ test("offline Wasm projects the authorized route before and after a delivery", {
   assert.deepEqual(await search(), before);
   assert.deepEqual(await routePage(driver), original);
 
-  const delivery = { parcel: first, intent: randomUUID() };
+  const delivery = { parcel: first, intent: randomUUID(), driver: driverName };
+  const wrongDriver = { ...delivery, driver: otherName };
+  assert.deepEqual(await project(snapshot, [wrongDriver]), before);
+  const mismatch = await driver.mutate("mark_delivered", wrongDriver);
+  assert.equal(mismatch.ok, false);
+  assert.equal(mismatch.error.code, "DRIVER_CHANGED");
+  assert.deepEqual(await routePage(driver), original);
   const projected = await project(snapshot, [delivery]);
   await call(driver, "mutate", "mark_delivered", delivery);
   assigned.delete(first);

@@ -25,17 +25,21 @@ export async function recover(endpoint: string) {
     endpoint,
     db: "sdk",
     module: "routes",
-    contract: "v1",
+    contract: "routes-delivery-v2",
     session: () => ({ account: "A", organization: "org", credentials: "example" }),
   });
   // @ts-expect-error This query alias does not identify a mutation.
   await queue.enqueue("my_route", {});
-  // @ts-expect-error Delivery requires both the parcel and a business intent.
-  await queue.enqueue("mark_delivered", { parcel: "42" });
+  // @ts-expect-error Delivery requires the driver of the original route.
+  await queue.enqueue("mark_delivered", { parcel: "42", intent: "proof" });
   const alias = Math.random() > 0.5 ? "assign" : "mark_delivered";
   // @ts-expect-error This shape is invalid when the dispatched alias is assign.
-  await queue.enqueue(alias, { parcel: "42", intent: "proof" });
-  const { id } = await queue.enqueue("mark_delivered", { parcel: "42", intent: "proof" });
+  await queue.enqueue(alias, { parcel: "42", intent: "proof", driver: "Alice" });
+  const { id } = await queue.enqueue("mark_delivered", {
+    parcel: "42",
+    intent: "proof",
+    driver: "Alice",
+  });
   const confirmed = { actionId: id, source: "proof", state: "confirmed" } as const;
   const rejected = { ...confirmed, state: "rejected" } as const;
   const delivered = { parcel: "42", intent: "proof", driver: "Alice" };

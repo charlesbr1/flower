@@ -26,6 +26,8 @@ pub struct Snapshot {
 pub struct Action {
     pub parcel: String,
     pub intent: String,
+    /// Driver named by the route at the time of the gesture.
+    pub driver: String,
 }
 
 #[cfg_attr(feature = "server", derive(flower_sdk::FlowerType))]
@@ -50,6 +52,7 @@ pub fn valid_id(id: &str) -> bool {
 #[derive(Debug)]
 pub enum DeliveryError {
     Invalid,
+    DriverChanged,
     Reassigned,
 }
 
@@ -60,8 +63,15 @@ pub fn deliver(
     assigned: Option<&str>,
     action: &Action,
 ) -> Result<Delivery, DeliveryError> {
-    if !valid_id(driver) || !valid_id(&action.parcel) || !valid_id(&action.intent) {
+    if !valid_id(driver)
+        || !valid_id(&action.driver)
+        || !valid_id(&action.parcel)
+        || !valid_id(&action.intent)
+    {
         return Err(DeliveryError::Invalid);
+    }
+    if action.driver != driver {
+        return Err(DeliveryError::DriverChanged);
     }
     if assigned != Some(driver) {
         return Err(DeliveryError::Reassigned);
@@ -99,7 +109,7 @@ pub fn search(snapshot: &Snapshot, actions: &[Action], prefix: &str) -> Option<V
             .then_some(snapshot.driver.as_str());
         let delivery = match deliver(&snapshot.driver, current, action) {
             Ok(delivery) => delivery,
-            Err(DeliveryError::Reassigned) => continue,
+            Err(DeliveryError::DriverChanged | DeliveryError::Reassigned) => continue,
             Err(DeliveryError::Invalid) => return None,
         };
         assigned.remove(delivery.parcel.as_str());
@@ -157,6 +167,7 @@ mod tests {
         Action {
             parcel: parcel.into(),
             intent: intent.into(),
+            driver: "Miles".into(),
         }
     }
 
@@ -182,6 +193,10 @@ mod tests {
             Err(DeliveryError::Invalid)
         ));
         let proof = deliver("Miles", Some("Miles"), &action).unwrap();
+        assert!(matches!(
+            deliver("Ivy", Some("Ivy"), &action),
+            Err(DeliveryError::DriverChanged)
+        ));
         assert_eq!(proof.driver, "Miles");
         assert_eq!(proof.parcel, action.parcel);
         assert_eq!(proof.intent, action.intent);
@@ -251,14 +266,18 @@ mod tests {
             buffers.evaluate(browser::evaluate);
             String::from_utf8(buffers.output().to_vec()).unwrap()
         };
-        let request = r#"{"snapshot":{"driver":"d","parcels":["a"],"complete":false},"actions":[{"parcel":"a","intent":"i"}],"query":{"prefix":""}}"#;
+        let request = r#"{"snapshot":{"driver":"d","parcels":["a"],"complete":false},"actions":[{"parcel":"a","intent":"i","driver":"d"}],"query":{"prefix":""}}"#;
         assert_eq!(
             project(request),
             r#"{"remaining":[],"pending":["a"],"complete":false}"#
         );
         for bad in [
             request.replace(r#"{"prefix":""}"#, r#"[""]"#),
-            request.replace(r#"{"parcel":"a","intent":"i"}"#, r#"["a","i"]"#),
+            request.replace(
+                r#"{"parcel":"a","intent":"i","driver":"d"}"#,
+                r#"["a","i","d"]"#,
+            ),
+            request.replace(r#","driver":"d""#, ""),
             request.replace(
                 r#"{"driver":"d","parcels":["a"],"complete":false}"#,
                 r#"["d",["a"],false]"#,

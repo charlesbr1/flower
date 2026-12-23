@@ -183,7 +183,7 @@ export async function openRouteSearch(signal: AbortSignal) {
 }
 ```
 
-- Only include actions from the same account, deployment, contract and database history. The delivery screen observes the first outstanding action per parcel independently of the visible journal page. Pass the watch snapshot’s decimal `history.incarnation` as `expectedIncarnation` when enqueuing a delivery. This pins even the first offline gesture to that history, before the queue has obtained a retry identity.
+- Only include actions from the same account, deployment, contract, driver and database history. The delivery screen observes the first outstanding action per parcel independently of the visible journal page. Copy the driver from the saved route into the delivery and pass the watch snapshot’s decimal `history.incarnation` as `expectedIncarnation`. This pins even the first offline gesture to that driver and history, before the queue has obtained a retry identity.
 - Show `remaining` and `pending` separately. Search covers every downloaded stop, including those outside the visible page. When `complete` is false, zero matches means no matches **in the saved portion**. Clear the view when the watch becomes empty. Recompute it when the journal or confirmed snapshot changes. Only Flower can authorize a delivery and issue its receipt.
 - Cache the model and application assets together for offline starts. Abort the signal and discard the instance on sign-out. Version the saved view whenever its schema or meaning changes.
 
@@ -213,11 +213,14 @@ import type { Mutations } from "./routes.js";
 declare const readSession: () => ActionSession | undefined;
 declare const login: AbortController;
 declare const parcel: string;
+// Both values come from the route that the driver is looking at.
+declare const driver: string;
+declare const incarnation: string;
 const queue = createActionQueue<Mutations>({
   endpoint: new URL("/flower/", location.origin),
   db: "sdk",
   module: "routes",
-  contract: "routes-delivery-v1",
+  contract: "routes-delivery-v2",
   session: readSession,
   signal: login.signal,
 });
@@ -225,10 +228,11 @@ const queue = createActionQueue<Mutations>({
 const intent = crypto.randomUUID(); // One ID per user gesture.
 const saved = await queue.enqueue(
   "mark_delivered",
-  { parcel, intent },
+  { parcel, intent, driver },
   {
     intentId: intent,
     orderKey: parcel,
+    expectedIncarnation: incarnation,
   },
 );
 // Show the pending state only after the IndexedDB write commits.
@@ -282,6 +286,7 @@ if (
   checked.ok &&
   checked.value?.parcel === parcel &&
   checked.value.intent === intent &&
+  checked.value.driver === driver &&
   pending?.intentId === intent &&
   pending.certainty === "unknown" &&
   history &&
@@ -349,7 +354,11 @@ The example exports `deliveryDefaults` and `deliverySettings(overrides)`. Pass a
 
 Changing the page size preserves the saved view. A smaller route budget also applies to previously saved data. When the next stop would exceed the budget the screen marks the route **Tournée partielle**. The model can evaluate independent stops in smaller groups and reassemble them in order. If even one stop and its action cannot fit, the screen shows the unfiltered saved route with a warning.
 
-The action list displays local gestures and “En attente de confirmation” beside a pending parcel. A parcel can leave a route through reassignment or delivery. Only the server decision or an authorized `delivery_proof` for the gesture establishes the outcome. The guest checks the principal and current assignment inside the mutation. A delivery refused with `PARCEL_REASSIGNED` displays “Refusé · colis réaffecté”, including after reconciliation. Call `screen.credentialsChanged()` on renewal and await `screen.logout()` on the active screen before aborting the login or switching account. This locks the journal, clears the personal view and detaches the DOM. Closing an ordinary screen retains its cache for the next visit.
+The action list displays local gestures and “En attente de confirmation” beside a pending parcel. A parcel can leave a route through reassignment or delivery. Only the server decision or an authorized `delivery_proof` for the gesture establishes the outcome. The guest checks that the original driver matches both the current principal and the current assignment. A reassignment displays “Refusé · colis réaffecté”. If the same credential now identifies another driver, the guest returns `DRIVER_CHANGED`. After five unsuccessful submissions, “Réessayer la livraison” starts another bounded set of attempts with the original request ID.
+
+Upgrade the routes guest, screen and browser model together. The `routes-delivery-v2` contract requires a driver. The screen keeps older `routes-delivery-v1` entries visible and never sends them. Use “Classer sans livraison” for an unsent or definitively unexecuted entry. For an uncertain one, look up its authorized proof under the original account. The screen checks the parcel, intent and database history, then asks you to verify the driver named in the proof because the old gesture omitted that field. Without a matching proof, leave the entry open.
+
+Call `screen.credentialsChanged()` on renewal and await `screen.logout()` on the active screen before aborting the login or switching account. This locks the journal, clears the personal view and detaches the DOM. Closing an ordinary screen retains its cache for the next visit.
 
 If the browser cannot erase the cached route, `screen.logout()` rejects. The screen is already blank and its queue is locked. Retry `screen.logout()` after storage recovers, while the original login is still active. A successful retry completes the physical erase.
 

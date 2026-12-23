@@ -173,7 +173,7 @@ test("a lost committed response, browser exit and two resumed tabs recover one F
   assert.equal(proxy.duplicateCount, 1);
   diagnostic(t, "lost receipt and two tabs", effects, proxy);
   await assertNoSecrets(a);
-  const args = { parcel, intent: first.receipt.value.intent };
+  const args = { parcel, intent: first.receipt.value.intent, driver };
   const otherOwner = await routes(tokens.karim).mutate(method, args, { idempotencyKey: key });
   assert.equal(otherOwner.ok, false);
   assert.equal(otherOwner.error.code, "identity_conflict");
@@ -395,7 +395,7 @@ test("changing the server history under the same mount cannot rebind the pinned 
   // Both histories can answer the same user's query with identical business data.
   // Only the query token can distinguish that the replacement did not execute this action.
   const replacement = routes(tokens.actionRenewed, process.env.FLOWER_SECONDARY_ENDPOINT);
-  const otherDelivery = await call(replacement, "mutate", method, { parcel, intent });
+  const otherDelivery = await call(replacement, "mutate", method, { parcel, intent, driver });
   assert.deepEqual(otherDelivery, { parcel, intent, driver });
   const before = proxy.mutationCount;
   await mountExample(page, renewed);
@@ -468,6 +468,117 @@ test("the installed Marquer livré screen keeps a pending gesture next to the ca
   assert.equal(await count(parcel), 0);
 });
 
+test("reassigning both the parcel and the same login cannot transfer an offline delivery", async (t) => {
+  const { browser, parcel } = await fixture(t);
+  const credentials = randomUUID();
+  await auth(credentials, driver);
+  t.after(() => auth(credentials, null));
+  const session = { account: randomUUID(), credentials };
+  const page = browser.page;
+  await mountExample(page, session);
+  await page.getByText("Tournée confirmée par Flower").waitFor();
+  const item = page.getByRole("listitem").filter({ hasText: parcel });
+  await page.context().setOffline(true);
+  await item.getByRole("button", { name: "Marquer livré" }).click();
+  await page.getByText(/Geste enregistré sur cet appareil/).waitFor();
+  await browser.close();
+  await assign(parcel, "Karim");
+  await auth(credentials, "Karim");
+  const resumed = await browser.open();
+  await mountExample(resumed, session);
+  await resumed.getByText(/Refusé · changement de livreur/).waitFor();
+  assert.equal(await count(parcel), 0);
+  assert.equal(await call(dispatch, "query", "delivery_count", { parcel, driver: "Karim" }), 0);
+  assert.ok((await call(routes(credentials), "query", "my_route", {})).includes(parcel));
+});
+
+test("a proof for the same parcel and intent under a different driver leaves the action uncertain", async (t) => {
+  const { browser, proxy, parcel, intent, action } = await loseCommitted(t);
+  await assign(parcel, "Karim");
+  await call(routes(tokens.karim), "mutate", method, { parcel, intent, driver: "Karim" });
+  const session = { ...sessionAlice, credentials: tokens.karim };
+  proxy.offline(false);
+  const page = await browser.open();
+  await startQueue(page, { session });
+  assert.equal((await until(page, action.id, ["verify"])).reason, "identity_conflict");
+  await mountExample(page, session);
+  await page.getByRole("button", { name: "Rechercher la preuve de livraison" }).click();
+  await page.getByText("Aucune preuve de livraison disponible pour ce geste.").waitFor();
+  assert.equal((await until(page, action.id, ["verify"])).certainty, "unknown");
+});
+
+test("a driver can retry an exhausted delivery under the original request ID", {
+  timeout: 45_000,
+}, async (t) => {
+  const { browser, parcel } = await fixture(t);
+  const page = browser.page;
+  await page.evaluate(() => {
+    const request = window.fetch.bind(window);
+    window.keys = [];
+    window.fetch = async (url, options) => {
+      if (new URL(url, location.href).pathname.endsWith("/v1/mutate")) {
+        window.keys.push(JSON.parse(options.body).idempotency_key);
+        if (window.keys.length <= 5) {
+          return Response.json({ ok: false, code: "overloaded", message: "busy" }, { status: 503 });
+        }
+      }
+      return request(url, options);
+    };
+  });
+  await mountExample(page);
+  await page
+    .getByRole("listitem")
+    .filter({ hasText: parcel })
+    .getByRole("button", { name: "Marquer livré" })
+    .click();
+  const retry = page.getByRole("button", { name: "Réessayer la livraison" });
+  await retry.waitFor({ timeout: 25_000 });
+  assert.equal(await count(parcel), 0);
+  await retry.click();
+  await page.getByText(/Livraison confirmée/).waitFor();
+  const keys = await page.evaluate(() => window.keys);
+  assert.equal(keys.length, 6);
+  assert.equal(new Set(keys).size, 1);
+  assert.equal(await count(parcel), 1);
+});
+
+test("an older gesture without a driver can be cancelled or verified but never sent by the new screen", async (t) => {
+  const { browser, parcel, intent, proxy } = await fixture(t);
+  const old = browser.page;
+  await startQueue(old, { contract: "routes-delivery-v1", fault: "before-fetch" });
+  await old.evaluate(
+    async ({ parcel, intent }) => {
+      const save = (intent) =>
+        window.q.enqueue(
+          "mark_delivered",
+          { parcel, intent },
+          { orderKey: parcel, intentId: intent },
+        );
+      await save(intent);
+      await save(crypto.randomUUID());
+    },
+    { parcel, intent },
+  );
+  await old.waitForFunction(() => window.boundary);
+  await browser.close();
+  // The earlier app left an uncertain dispatch and a never-sent successor.
+  // Only an authorized proof and the driver's confirmation can settle the first.
+  await call(routes(tokens.actionAlice), "mutate", method, { parcel, intent, driver });
+  const page = await browser.open();
+  await mountExample(page);
+  await page.getByRole("button", { name: "Classer sans livraison" }).click();
+  await page.getByText(/Annulée sur cet appareil/).waitFor();
+  const verify = page.getByRole("button", { name: "Rechercher la preuve de livraison" });
+  page.once("dialog", async (dialog) => {
+    assert.ok(dialog.message().includes(parcel) && dialog.message().includes(driver));
+    await dialog.accept();
+  });
+  await verify.click();
+  await page.getByText(/Livraison vérifiée/).waitFor();
+  assert.equal(proxy.mutationCount, 0);
+  assert.equal(await count(parcel), 1);
+});
+
 test("a delivery from another history stays out of the preview until explicitly set aside", async (t) => {
   const { browser, mounts, parcel, intent, proxy } = await fixture(t);
   const page = browser.page;
@@ -478,7 +589,7 @@ test("a delivery from another history stays out of the preview until explicitly 
     ({ parcel, intent, expectedIncarnation }) =>
       window.q.enqueue(
         "mark_delivered",
-        { parcel, intent },
+        { parcel, intent, driver: "Alice" },
         { orderKey: parcel, intentId: intent, expectedIncarnation },
       ),
     { parcel, intent, expectedIncarnation },
@@ -524,7 +635,7 @@ test("the offline preview spans route and action pages after a cold restart", as
       for (const parcel of parcels) {
         await window.q.enqueue(
           "mark_delivered",
-          { parcel, intent: parcel },
+          { parcel, intent: parcel, driver: "mount-driver" },
           { orderKey: parcel, intentId: parcel, expectedIncarnation },
         );
       }
@@ -626,7 +737,7 @@ test("Flower serializes a delivery racing the dispatcher's reassignment", async 
     const before = await count(parcel);
     const intent = randomUUID();
     const [delivery] = await Promise.all([
-      alice.mutate("mark_delivered", { parcel, intent }),
+      alice.mutate("mark_delivered", { parcel, intent, driver }),
       assign(parcel, "Karim"),
     ]);
     if (!delivery.ok) assert.equal(delivery.error.code, "PARCEL_REASSIGNED");

@@ -32,7 +32,7 @@ async function main() {
     endpoint: new URL("/a/", location.origin),
     db: "sdk",
     module: "routes",
-    contract: "routes-delivery-v1",
+    contract: "routes-delivery-v2",
     session: () => login,
     signal: new AbortController().signal,
   };

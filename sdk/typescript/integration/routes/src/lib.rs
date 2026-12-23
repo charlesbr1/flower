@@ -119,6 +119,8 @@ pub enum DeliveryFailure {
     Reassigned,
     #[flower(code = "DRIVER_REQUIRED")]
     DriverRequired,
+    #[flower(code = "DRIVER_CHANGED")]
+    DriverChanged,
     #[flower(code = "DELIVERY_WRITE_FAILED")]
     WriteFailed,
 }
@@ -139,21 +141,28 @@ pub fn mark_delivered(
     ctx: &mut MutationCtx<'_, '_>,
     parcel: String,
     intent: String,
+    driver: String,
 ) -> core::result::Result<Delivery, DeliveryFailure> {
     let failed = |_| DeliveryFailure::WriteFailed;
+    let action = Action {
+        parcel,
+        intent,
+        driver,
+    };
     let driver = ctx
         .principal()
         .map_err(failed)?
         .ok_or(DeliveryFailure::DriverRequired)?
         .subject;
-    let assigned = Assignments::get(ctx, &parcel).map_err(failed)?;
+    let assigned = Assignments::get(ctx, &action.parcel).map_err(failed)?;
     let proof = deliver(
         &driver,
         assigned.as_ref().map(|row| row.driver.as_str()),
-        &Action { parcel, intent },
+        &action,
     )
     .map_err(|error| match error {
         DeliveryError::Invalid => DeliveryFailure::Invalid,
+        DeliveryError::DriverChanged => DeliveryFailure::DriverChanged,
         DeliveryError::Reassigned => DeliveryFailure::Reassigned,
     })?;
     // Read the current assignment and write the effect in the same mutation.

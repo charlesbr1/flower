@@ -104,6 +104,7 @@ test("the delivery screen replaces a whole route when only a later page changes"
   await call(routes(credentials), "mutate", "mark_delivered", {
     parcel: stops[3],
     intent: randomUUID(),
+    driver,
   });
   assigned.delete(stops[3]);
   const current = [stops[1], stops[2], stops[4], stops[5]];

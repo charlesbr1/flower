@@ -224,11 +224,25 @@ for (const incident of ["expired", "revoked"]) {
     });
     await screen.context().setOffline(false);
     await mountExample(screen, renewed);
+    await screen.getByText("Tournée confirmée par Flower").waitFor();
+    // The parcel was reassigned before this proof lookup. An unrelated write
+    // advances the proof query's revision without changing Alice's watch.
+    await assign(randomUUID(), "archive");
     await screen.getByRole("button", { name: "Rechercher la preuve de livraison" }).click();
     await screen.getByText(/Livraison vérifiée/).waitFor();
     const reconciled = await until(screen, action.id, ["confirmed"]);
     assert.equal(reconciled.proof, `routes.delivery_proof/${intent}`);
+    assert.equal(reconciled.proofToken.database, "sdk");
+    assert.equal(BigInt(reconciled.proofToken.incarnation), BigInt(`0x${key.split(":")[1]}`));
     assert.deepEqual(reconciled.receipt.value, { parcel, driver, intent });
+    await screen.getByRole("button", { name: "Effacer du journal" }).waitFor();
+    await screen
+      .locator("main > ul")
+      .first()
+      .getByRole("listitem")
+      .filter({ hasText: parcel })
+      .getByRole("button", { name: "Marquer livré" })
+      .waitFor();
     assert.equal(proxy.mutationCount, before);
     assert.equal(await count(parcel), 1);
   });
@@ -468,6 +482,119 @@ test("the installed Marquer livré screen keeps a pending gesture next to the ca
   assert.equal(await count(parcel), 0);
 });
 
+test("receipts ahead of the watch survive journal paging and offline restart until reassignment", async (t) => {
+  const { browser, proxy, parcel } = await fixture(t);
+  const other = `${parcel}-second`;
+  await assign(other);
+  t.after(() => assign(other, "archive"));
+  const mount = (page) => mountExample(page, sessionAlice, "/a", { journalPageSize: 1 });
+  const deliver = (page) => page.getByRole("button", { name: "Marquer livré" });
+  const forget = (page) => page.getByRole("button", { name: "Effacer du journal" });
+  const filtered = async (page, n) => {
+    await page.getByRole("searchbox").fill(parcel);
+    await page.getByText(`À livrer : ${n} · En attente : 0`, { exact: true }).waitFor();
+    assert.equal(await deliver(page).count(), n);
+  };
+  let page = browser.page;
+  await mount(page);
+  await page.getByText("Tournée confirmée par Flower").waitFor();
+  await filtered(page, 2);
+  // Hold back only the watch. The real server can still confirm both mutations.
+  proxy.disconnect();
+  await page.getByText(/Dernière tournée enregistrée/).waitFor();
+  await deliver(page).first().click();
+  await page.getByText(/Livraison confirmée/).waitFor();
+  await filtered(page, 1);
+  await deliver(page).click();
+  await filtered(page, 0);
+  assert.equal(await forget(page).count(), 0);
+  assert.equal(await count(parcel), 1);
+  assert.equal(await count(other), 1);
+  page = await browser.open(true);
+  await mount(page);
+  await page.getByText(/Dernière tournée enregistrée/).waitFor();
+  await filtered(page, 0);
+  await page.getByRole("button", { name: "Actions suivantes" }).click();
+  await page.getByText(new RegExp(`${other} · Livraison confirmée`)).waitFor();
+  assert.equal(await forget(page).count(), 0);
+  const idle = await page.context().newPage();
+  await idle.goto(proxy.url);
+  await idle.evaluate(() => {
+    const request = window.fetch.bind(window);
+    window.fetch = (url, options) =>
+      new URL(url, location.href).pathname.endsWith("/v1/watch")
+        ? Promise.reject(new TypeError("disconnected"))
+        : request(url, options);
+  });
+  await mount(idle);
+  await filtered(idle, 0);
+  await assign(other);
+  proxy.reconnect();
+  await page.context().setOffline(false);
+  await page.evaluate(() => window.screenHandle.credentialsChanged());
+  await page.getByText("Tournée confirmée par Flower").waitFor();
+  await filtered(page, 1);
+  page.once("dialog", (dialog) => dialog.accept());
+  await forget(page).click();
+  await page.getByText(/Action effacée du journal local/).waitFor();
+  // The idle tab missed the new route. Clearing a receipt in the other tab
+  // cannot make its old route actionable. Resume adopts the newer disk copy.
+  await filtered(idle, 0);
+  await idle.evaluate(() =>
+    window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true })),
+  );
+  await filtered(idle, 1);
+  assert.equal(proxy.mutationCount, 2);
+});
+
+test("a first epoch refusal can be retired and a full journal reused without losing pending work", async (t) => {
+  const { browser, parcel } = await fixture(t);
+  const mount = async (page) => {
+    await page.evaluate(async () => {
+      const { actionLimits } = await import("/sdk/action-store.js");
+      actionLimits.entries = 1;
+    });
+    await mountExample(page, sessionAlice, "/a", { journalPageSize: 1 });
+    await page.getByRole("searchbox").fill(parcel);
+  };
+  let page = browser.page;
+  await page.evaluate(() => {
+    const request = window.fetch.bind(window);
+    window.fetch = async (url, options) => {
+      if (new URL(url, location.href).pathname.endsWith("/v1/mutate"))
+        return Response.json(
+          { ok: false, code: "epoch_retired", message: "expired", revision: 1, position: 0 },
+          { status: 422 },
+        );
+      return request(url, options);
+    };
+  });
+  await mount(page);
+  await page.getByRole("button", { name: "Marquer livré" }).click();
+  await page
+    .locator("main > ul")
+    .last()
+    .getByText(/epoch_retired/)
+    .waitFor();
+  page = await browser.open();
+  await mount(page);
+  const forget = page.getByRole("button", { name: "Effacer du journal" });
+  await page.getByRole("button", { name: "Classer sans livraison" }).waitFor();
+  assert.equal(await forget.count(), 0);
+  assert.equal(await page.getByRole("button", { name: "Marquer livré" }).count(), 0);
+  await page.getByRole("button", { name: "Classer sans livraison" }).click();
+  await page.getByText(/Classée sans livraison/).waitFor();
+  const deliver = page.getByRole("button", { name: "Marquer livré" });
+  await deliver.click();
+  await page.getByText(/Journal plein/).waitFor();
+  page.once("dialog", (dialog) => dialog.accept());
+  await forget.click();
+  await page.getByText(/Action effacée du journal local/).waitFor();
+  await deliver.click();
+  await page.getByText(/Livraison confirmée/).waitFor();
+  assert.equal(await count(parcel), 1);
+});
+
 test("reassigning both the parcel and the same login cannot transfer an offline delivery", async (t) => {
   const { browser, parcel } = await fixture(t);
   const credentials = randomUUID();
@@ -545,6 +672,9 @@ test("a driver can retry an exhausted delivery under the original request ID", {
 test("an older gesture without a driver can be cancelled or verified but never sent by the new screen", async (t) => {
   const { browser, parcel, intent, proxy } = await fixture(t);
   const old = browser.page;
+  await mountExample(old);
+  await old.getByText("Tournée confirmée par Flower").waitFor();
+  await old.evaluate(() => window.screenHandle.close());
   await startQueue(old, { contract: "routes-delivery-v1", fault: "before-fetch" });
   await old.evaluate(
     async ({ parcel, intent }) => {
@@ -565,7 +695,17 @@ test("an older gesture without a driver can be cancelled or verified but never s
   // Only an authorized proof and the driver's confirmation can settle the first.
   await call(routes(tokens.actionAlice), "mutate", method, { parcel, intent, driver });
   const page = await browser.open();
+  await page.evaluate(() => {
+    // Proof reads work while the saved route still predates the delivery.
+    const request = window.fetch.bind(window);
+    window.fetch = (url, options) =>
+      new URL(url, location.href).pathname.endsWith("/v1/watch")
+        ? Promise.reject(new TypeError("disconnected"))
+        : request(url, options);
+  });
   await mountExample(page);
+  await page.getByText(/Dernière tournée enregistrée/).waitFor();
+  await page.getByRole("searchbox").fill(parcel);
   await page.getByRole("button", { name: "Classer sans livraison" }).click();
   await page.getByText(/Annulée sur cet appareil/).waitFor();
   const verify = page.getByRole("button", { name: "Rechercher la preuve de livraison" });
@@ -575,6 +715,8 @@ test("an older gesture without a driver can be cancelled or verified but never s
   });
   await verify.click();
   await page.getByText(/Livraison vérifiée/).waitFor();
+  await page.getByText("À livrer : 0 · En attente : 0", { exact: true }).waitFor();
+  assert.equal(await page.getByRole("button", { name: "Marquer livré" }).count(), 0);
   assert.equal(proxy.mutationCount, 0);
   assert.equal(await count(parcel), 1);
 });

@@ -251,6 +251,8 @@ const stop = queue.observe("mark_delivered", saved.id, (row) => {
 
 Here `showDelivery`, `showReason` and `showPending` are application UI callbacks. `observe` starts with the current durable state, including after reload. Call `stop()` when the screen closes. `get(alias, id)` retrieves one action in the active scope. `page({limit, after})` and `observePage({limit, after}, callback)` traverse actions in local insertion order. Pass a page’s `next` as `after`. The default limit is 32 and you can request up to the journal capacity of 4,096 entries. Use `observeHead(orderKey, callback)` to show the earliest unfinished action next to its parcel even when the history screen displays another page. Use `observeHeads(orderKeys, callback, batchSize)` to read all requested keys in one IndexedDB transaction. The optional batch size defaults to 100 concurrent lookups. It returns a map to the callback with `undefined` for each key that has no outstanding action. Each action in a page or single-action snapshot carries a generation, a machine-readable reason, the attempted delivery count and any next scheduled time (Unix milliseconds).
 
+Use `observeProjection(orderKeys, revision, callback, batchSize)` to combine a saved view with its journal. The callback receives the head map and an array of confirmed actions for those keys whose receipt or proof query is newer than the view's revision. Both come from one IndexedDB transaction, even when the confirmation falls outside the visible journal page. Match each action to the view's history and application identity before using it. Subscribe again when the view changes. Keep the confirmation until the saved view catches up.
+
 Each gesture gets a random local `id`. An optional application `intentId` allows two callers recording the same gesture to recover the existing action. Keep the argument content, alias, contract, order key and precondition stable. Reordered object members can recover the same action and its original wire bytes. Incompatible reuse rejects. Explicit `null` travels as JSON null. An optional `expectedRevision: bigint` pins a u64 precondition. Getters and `toJSON` run when the user records the action. Later edits to the argument object cannot change delivery.
 
 ### A delivery decision
@@ -287,6 +289,7 @@ if (
   checked.value?.parcel === parcel &&
   checked.value.intent === intent &&
   checked.value.driver === driver &&
+  checked.readToken &&
   pending?.intentId === intent &&
   pending.certainty === "unknown" &&
   history &&
@@ -296,6 +299,7 @@ if (
     actionId: saved.id,
     state: "confirmed",
     value: checked.value,
+    readToken: checked.readToken,
     source: `routes.delivery_proof/${intent}`,
   });
 }
@@ -304,6 +308,8 @@ if (
 In this snippet `app` is a routes client using the same login. Flower authenticates the query. The application checks the parcel and intention, then matches the proof query’s read token to the database incarnation in the action’s durable key. This prevents a different history served at the same URL from supplying evidence for this gesture. Reconciliation writes the outcome locally. A rejected outcome takes `{ actionId, state: "rejected", refusal, source }`. A new gesture after a user's decision receives a fresh action and business intention ID. For example, after a first dispatch under an obsolete history returns `wrong_history` with `not-executed` certainty, let the user dismiss it with `retire(alias, id)`. Retirement releases its order key. If the user still wants delivery under the new history, enqueue a new intention. An earlier possible execution instead requires evidence.
 
 ### Scheduling, sessions and storage
+
+If a tab has no credentials or cannot encode them before dispatch, only that worker reports an `auth` wait. A signed-in tab can immediately send the same pending action. A server-imposed wait still applies across the scope. A confirmed reconciliation can include the proof query's `readToken`. The queue checks the database and incarnation and retains it as `proofToken` so projections can use the proof even after a restart.
 
 Give dependent actions the same `orderKey`, for example the parcel ID. Calls to the same queue with that order key retain their invocation order, including when an argument getter enqueues another gesture. Across tabs, the journal’s committed insertion order establishes the sequence. The earliest unfinished action holds it until resolved. A blocked or uncertain parcel can coexist with deliveries for other parcels. Each worker considers up to 16 eligible actions per batch and submits sequentially. A scope shares four active dispatch leases across its tabs. A stalled lease can expire after eight seconds. Another tab can send the identical request while an old reply is in flight. IndexedDB generation checks fence late owners. Flower's scoped receipt protects the business effect.
 
@@ -356,7 +362,9 @@ Changing the page size preserves the saved view. A smaller route budget also app
 
 The action list displays local gestures and “En attente de confirmation” beside a pending parcel. A parcel can leave a route through reassignment or delivery. Only the server decision or an authorized `delivery_proof` for the gesture establishes the outcome. The guest checks that the original driver matches both the current principal and the current assignment. A reassignment displays “Refusé · colis réaffecté”. If the same credential now identifies another driver, the guest returns `DRIVER_CHANGED`. After five unsuccessful submissions, “Réessayer la livraison” starts another bounded set of attempts with the original request ID.
 
-Upgrade the routes guest, screen and browser model together. The `routes-delivery-v2` contract requires a driver. The screen keeps older `routes-delivery-v1` entries visible and never sends them. Use “Classer sans livraison” for an unsent or definitively unexecuted entry. For an uncertain one, look up its authorized proof under the original account. The screen checks the parcel, intent and database history, then asks you to verify the driver named in the proof because the old gesture omitted that field. Without a matching proof, leave the entry open.
+If the receipt arrives before the route refresh, the screen hides the confirmed parcel even on an offline restart. A later assignment can put it back on the route. Use “Classer sans livraison” to release a blocked parcel when the gesture was never sent or Flower established that it did not execute. “Effacer du journal” frees space by deleting a selected settled entry after confirmation. A successful delivery stays in the journal until the saved route catches up. Pending and uncertain actions remain protected.
+
+Upgrade the routes guest, screen and browser model together. The `routes-delivery-v2` contract requires a driver. The screen keeps older `routes-delivery-v1` entries visible and never sends them. For an uncertain one, look up its authorized proof under the original account. The screen checks the parcel, intent and database history, then asks you to verify the driver named in the proof because the old gesture omitted that field. Without a matching proof, leave the entry open.
 
 Call `screen.credentialsChanged()` on renewal and await `screen.logout()` on the active screen before aborting the login or switching account. This locks the journal, clears the personal view and detaches the DOM. Closing an ordinary screen retains its cache for the next visit.
 

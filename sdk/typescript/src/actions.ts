@@ -16,13 +16,20 @@ import {
   type ActionPageOptions,
   actionLimits,
   actionStore,
+  type Projection,
   type StoredAction,
 } from "./action-store.js";
 import type { Alias, Args, Contract } from "./client.js";
 import { normalizeEndpoint } from "./endpoint.js";
 import { encodeExpectedRevision, freezeArgs, type Json } from "./json.js";
 import { type OfflineScope, scopeKey } from "./offline-key.js";
-import { type CallMetadata, decimalCounter, httpInfo } from "./protocol.js";
+import {
+  type CallMetadata,
+  decimalCounter,
+  httpInfo,
+  type ReadToken,
+  readToken,
+} from "./protocol.js";
 
 export interface ActionSession extends OfflineScope {
   /** Omit while signed in locally but unable to authenticate with Flower. */
@@ -81,6 +88,8 @@ export interface ActionSnapshot<K extends string, T, E> {
   readonly attempts: number;
   readonly nextAt?: number;
   readonly proof?: string;
+  /** Position of the query that established a confirmed business effect. */
+  readonly proofToken?: ReadToken;
   readonly receipt?: ActionReceipt<T, E>;
   readonly metadata?: CallMetadata;
 }
@@ -99,7 +108,7 @@ interface ActionPage<M extends Contract<M>> {
 }
 
 export type ActionEvidence<T, E> = { actionId: string; source: string } & (
-  | { state: "confirmed"; value: T }
+  | { state: "confirmed"; value: T; readToken?: ReadToken }
   | { state: "rejected"; refusal: E & { code: string; message: string; details?: Json } }
 );
 
@@ -134,6 +143,16 @@ export interface ActionQueue<M extends Contract<M>> {
   observeHeads(
     orderKeys: readonly string[],
     callback: (heads: ReadonlyMap<string, Listed<M> | undefined>) => void,
+    batchSize?: number,
+  ): () => void;
+  /** Read heads and newer confirmations together. Match the view's history before projecting. */
+  observeProjection(
+    orderKeys: readonly string[],
+    afterRevision: bigint,
+    callback: (
+      heads: ReadonlyMap<string, Listed<M> | undefined>,
+      confirmed: readonly Listed<M>[],
+    ) => void,
     batchSize?: number,
   ): () => void;
   observePage(options: ActionPageOptions, callback: (page: ActionPage<M>) => void): () => void;
@@ -236,6 +255,7 @@ export function createActionQueue<M extends Contract<M>>(
   let nextWake = pollMs;
   let channel: BroadcastChannel | undefined;
   const observers = new Set<() => void>();
+  const confirmedRevisions = new Map<string, bigint>();
   const retryUrl = new URL("v1/retry", endpoint);
   retryUrl.searchParams.set("db", db);
   const mutateUrl = new URL("v1/mutate", endpoint);
@@ -325,6 +345,7 @@ export function createActionQueue<M extends Contract<M>>(
     locked = true;
     pause();
     observers.clear();
+    confirmedRevisions.clear();
     admissions.clear();
     channel?.close();
     channel = undefined;
@@ -355,6 +376,7 @@ export function createActionQueue<M extends Contract<M>>(
       ...(row.intentId !== undefined && { intentId: row.intentId }),
       ...(row.nextAt !== undefined && { nextAt: row.nextAt }),
       ...(row.proof !== undefined && { proof: row.proof }),
+      ...(row.proofToken !== undefined && { proofToken: row.proofToken }),
     };
     if (row.contract !== contract)
       return {
@@ -480,27 +502,46 @@ export function createActionQueue<M extends Contract<M>>(
 
   function observeHeads(
     orderKeys: readonly string[],
-    callback: (heads: ReadonlyMap<string, Listed<M> | undefined>) => void,
+    callback: (
+      heads: ReadonlyMap<string, Listed<M> | undefined>,
+      confirmed: readonly Listed<M>[],
+    ) => void,
     batchSize: number = actionLimits.page,
+    after?: bigint,
   ) {
     if (!Number.isSafeInteger(batchSize) || batchSize < 1)
       throw new RangeError("Invalid action read batch size");
-    const keys = [...new Set(orderKeys)];
+    const unique = new Set(orderKeys);
+    const keys = [...unique];
+    const projection: Projection | undefined =
+      after === undefined
+        ? undefined
+        : { after, keys: unique, revisions: confirmedRevisions, confirmed: new Map() };
     return observe(
       async () => {
         readSession();
-        const rows = await actionStore.heads(scope, keys, batchSize);
+        const rows = await actionStore.heads(scope, keys, batchSize, projection);
         readSession();
         const heads = new Map<string, Listed<M> | undefined>();
         for (const [i, key] of keys.entries()) {
           const row = rows[i];
           heads.set(key, row && (snapshot(row) as Listed<M>));
         }
+        const confirmed: Listed<M>[] = [];
+        if (projection) {
+          for (const row of projection.confirmed.values()) {
+            if (row) confirmed.push(snapshot(structuredClone(row)) as Listed<M>);
+          }
+        }
         readSession();
-        return heads;
+        return { heads, confirmed };
       },
-      (heads) => JSON.stringify([...heads.values()].map((row) => row && [row.id, row.generation])),
-      callback,
+      ({ heads, confirmed }) =>
+        JSON.stringify([
+          [...heads.values()].map((row) => row && [row.id, row.generation, row.status, row.nextAt]),
+          confirmed.map((row) => row.id),
+        ]),
+      ({ heads, confirmed }) => callback(heads, confirmed),
     );
   }
 
@@ -952,7 +993,11 @@ export function createActionQueue<M extends Contract<M>>(
       ),
     waiting,
     observeWaiting: (cb) => observe(waiting, (g) => JSON.stringify(g) ?? "ready", cb),
-    observeHeads,
+    observeHeads: (keys, cb, size) => observeHeads(keys, (heads) => cb(heads), size),
+    observeProjection: (keys, after, cb, size) => {
+      encodeExpectedRevision(after);
+      return observeHeads(keys, cb, size, after);
+    },
     observeHead: (orderKey, cb) => observeHeads([orderKey], (heads) => cb(heads.get(orderKey))),
     observePage: (opts, cb) =>
       observe(
@@ -1019,6 +1064,16 @@ export function createActionQueue<M extends Contract<M>>(
       )
         throw new Error("action_evidence_mismatch");
       const reason = "business_evidence";
+      const proofToken =
+        state === "confirmed" && evidence.readToken !== undefined
+          ? readToken(evidence.readToken)
+          : undefined;
+      if (
+        proofToken &&
+        (proofToken.database !== db ||
+          BigInt(proofToken.incarnation).toString(16).padStart(16, "0") !== row.source?.incarnation)
+      )
+        throw new Error("action_evidence_mismatch");
       const receipt: ActionDecision =
         state === "confirmed"
           ? {
@@ -1040,6 +1095,7 @@ export function createActionQueue<M extends Contract<M>>(
           reason,
           receipt,
           proof: source,
+          ...(proofToken && { proofToken }),
         }))
       )
         throw new Error("action_changed");
@@ -1056,6 +1112,7 @@ export function createActionQueue<M extends Contract<M>>(
       purgeGeneration++;
       admissions.clear();
       await actionStore.purge(scope, current);
+      confirmedRevisions.clear();
       changed();
     },
   };

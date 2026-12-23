@@ -190,7 +190,7 @@ export function counter(body: WireObject, key: string): bigint {
   return BigInt(value);
 }
 
-function readToken(value: unknown): ReadToken {
+export function readToken(value: unknown): ReadToken {
   const token = object(value);
   const { database, group, incarnation } = token;
   if (

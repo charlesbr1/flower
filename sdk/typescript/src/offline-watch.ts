@@ -219,6 +219,23 @@ export function startOfflineWatch<T, E>(
             stamp === undefined ? observedOrder : undefined,
           );
       if (!current) clearStaleLease();
+      else if (resumed && lease && order.history) {
+        // A frozen tab may miss both a receipt and its explicit removal
+        // after another tab saved a newer view. Adopt that view on resume,
+        // but only within this history and while no live write is pending.
+        await restore((entry) => {
+          const next = entry?.snapshot;
+          return (
+            !!next?.history &&
+            !writing &&
+            !pending &&
+            next.history.group === order.history?.group &&
+            next.history.incarnation === order.history.incarnation &&
+            order.revision !== undefined &&
+            next.revision > order.revision
+          );
+        });
+      }
     } catch (error) {
       if (refused) return;
       storageError(error);
@@ -277,7 +294,7 @@ export function startOfflineWatch<T, E>(
     }
   }
 
-  async function restore(show = () => !received) {
+  async function restore(show: (entry?: StoredView<T>) => boolean = () => !received) {
     let entry: StoredView<T> | undefined;
     try {
       if (lease) entry = await store.read<T>(lease);
@@ -285,7 +302,7 @@ export function startOfflineWatch<T, E>(
       if (error instanceof StaleView) return clearStaleLease();
       storageError(error);
     }
-    if (!active || refused || !show()) return;
+    if (!active || refused || !show(entry)) return;
     if (!entry) {
       // Peer ordering metadata can outlive an evicted payload. A failed
       // refresh cannot discard the already known result on this device.
@@ -294,7 +311,7 @@ export function startOfflineWatch<T, E>(
     }
     const cached = entry;
     await deliver("disk", () => {
-      if (show()) {
+      if (show(cached)) {
         missingPeerBaseline = false;
         rememberOrder(cached.snapshot);
         publish({ kind: "cached", ...cached });

@@ -36,6 +36,8 @@ Alice and Karim are intentionally selectable identities for this loopback demo. 
 
 The app records the original driver with every delivery. Flower refuses the gesture if the login now belongs to another driver, even when that driver has the parcel. If five submissions fail, choose **Réessayer la livraison** to retry with the same request ID.
 
+A confirmed delivery disappears from the route even if the watch disconnects before sending the new route. A later reassignment can bring the parcel back. Under **Mes actions**, choose **Effacer du journal** to free space by removing a settled entry from this device. The button appears for confirmed deliveries once the saved route catches up. The journal holds up to 4,096 actions or 32 MiB per profile.
+
 Rebuild the guest, app and browser model together when upgrading. The new screen keeps older deliveries without a recorded driver on hold. Use **Classer sans livraison** for a gesture known to have had no effect. If a submission may have succeeded, use **Rechercher la preuve de livraison** and check the driver in the proof before confirming.
 
 ## Change the demo

@@ -8,7 +8,7 @@ import {
   usableIdentity,
 } from "./action-protocol.js";
 import { parseSortedJson } from "./json.js";
-import { decimalCounter } from "./protocol.js";
+import { decimalCounter, type ReadToken, readToken } from "./protocol.js";
 
 /** Only data crossing this boundary may be written to the journal. */
 interface ActionInput {
@@ -52,6 +52,7 @@ export interface StoredAction extends ActionInput {
   reason: string;
   receipt?: ActionDecision;
   proof?: string;
+  proofToken?: ReadToken;
 }
 
 export interface ActionPageOptions {
@@ -389,6 +390,14 @@ function valid(r: StoredAction) {
   )
     return false;
   if (
+    r.proofToken !== undefined &&
+    (!r.proof ||
+      r.status !== "confirmed" ||
+      BigInt(readToken(r.proofToken).incarnation).toString(16).padStart(16, "0") !==
+        r.source?.incarnation)
+  )
+    return false;
+  if (
     r.key !== undefined &&
     (!r.source ||
       !isScopedKey(r.key) ||
@@ -682,10 +691,71 @@ function charge(e: Envelope) {
   return Math.max(e.bytes, e.reserved ?? 0);
 }
 
+// A confirmation is immutable until forgotten. Poll its primary key, then
+// load only new receipts. Keep no payload for actions outside this projection.
+export interface Projection {
+  after: bigint;
+  keys: ReadonlySet<string>;
+  revisions: Map<string, bigint>;
+  confirmed: Map<string, StoredAction | undefined>;
+}
+
+async function readConfirmations(
+  tx: IDBTransaction,
+  scope: string,
+  batchSize: number,
+  projection: Projection,
+) {
+  const records = tx.objectStore(RECORDS);
+  const ids = (await read(
+    records.index("status").getAllKeys(range([scope, "confirmed"]), actionLimits.entries + 1),
+  )) as [string, string][];
+  if (ids.length > actionLimits.entries) throw new Error("Invalid action journal accounting");
+  const found = new Map<string, StoredAction | undefined>();
+  const missing: [string, string][] = [];
+  for (const key of ids) {
+    const id = key[1];
+    // Resubscribing on each route update should not deserialize the entire
+    // journal each time. Reuse just the immutable revision across observers.
+    const revision = projection.revisions.get(id);
+    if (revision !== undefined && revision <= projection.after) found.set(id, undefined);
+    else if (projection.confirmed.has(id)) found.set(id, projection.confirmed.get(id));
+    else missing.push(key);
+  }
+  for (let i = 0; i < missing.length; i += batchSize) {
+    const entries: Envelope[] = await Promise.all(
+      missing.slice(i, i + batchSize).map((key) => read(records.get(key))),
+    );
+    for (const entry of entries) {
+      const row = unpack(entry);
+      const revision = row.proofToken
+        ? BigInt(row.proofToken.revision)
+        : row.receipt?.metadata?.revision;
+      if (revision != null) projection.revisions.set(entry.id, revision);
+      const applies =
+        row.status === "confirmed" &&
+        row.orderKey &&
+        projection.keys.has(row.orderKey) &&
+        revision != null &&
+        revision > projection.after;
+      found.set(entry.id, applies ? row : undefined);
+    }
+  }
+  for (const id of projection.revisions.keys()) {
+    if (!found.has(id)) projection.revisions.delete(id);
+  }
+  projection.confirmed = found;
+}
+
+export class ActionJournalFull extends Error {
+  constructor() {
+    super("Action journal limit reached");
+  }
+}
+
 function checkLimit(m: Scope) {
   if (!uint(m.count) || !uint(m.bytes)) throw new Error("Invalid action journal accounting");
-  if (m.count > actionLimits.entries || m.bytes > actionLimits.bytes)
-    throw new Error("Action journal limit reached");
+  if (m.count > actionLimits.entries || m.bytes > actionLimits.bytes) throw new ActionJournalFull();
 }
 
 function canonicalArgs(wire: string) {
@@ -844,9 +914,12 @@ export const actionStore = {
     scope: string,
     keys: readonly string[],
     batchSize: number = actionLimits.page,
+    projection?: Projection,
   ): Promise<(StoredAction | undefined)[]> {
     // All parcels in one preview must reflect the same journal snapshot.
     return transaction("readonly", async (tx) => {
+      // A receipt and its released lane must be observed in the same transaction.
+      if (projection) await readConfirmations(tx, scope, batchSize, projection);
       // Avoid two point lookups per parcel when there are no outstanding lanes.
       const [binding, indexed] = await Promise.all([
         read(tx.objectStore(BINDINGS).getKey(range([scope, "lane"]))),

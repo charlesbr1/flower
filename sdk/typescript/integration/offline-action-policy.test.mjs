@@ -512,6 +512,85 @@ test("session abort during initial scope capture fences reads and sends; decoder
   });
 });
 
+test("a new contract can retire a refused old gesture during a server wait", async (t) => {
+  const page = await policyPage(t);
+  const result = await page.evaluate(async () => {
+    const saved = await q.enqueue("deliver", { seq: 1 }, { orderKey: "parcel" });
+    mode = "throttled";
+    await drain();
+    openQueue("v2");
+    const before = await q.get("deliver", saved.id);
+    await q.retire("deliver", saved.id);
+    const after = await q.get("deliver", saved.id);
+    return [
+      before.status,
+      before.certainty,
+      after.status,
+      calls.length,
+      (await q.waiting()).reason,
+    ];
+  });
+  assert.deepEqual(result, ["blocked", "not-executed", "retired", 1, "retry_after"]);
+});
+
+test("a worker without credentials cannot hold due actions for a signed-in peer", async (t) => {
+  const page = await policyPage(t);
+  const result = await page.evaluate(async () => {
+    const { createActionQueue } = await import("/sdk/actions.js");
+    const local = { account: login.account, organization: login.organization };
+    const requests = [];
+    const offline = createActionQueue({
+      endpoint: new URL("/mount", location.origin),
+      db: "route db",
+      module: "routes",
+      contract: "v1",
+      session: () => local,
+      fetch: async (url) => {
+        requests.push(url.pathname);
+        if (local.credentials === "temporary") delete local.credentials;
+        return Response.json(identity);
+      },
+    });
+    offline.pause();
+    const states = [];
+    // Lose credentials before probing, during the probe and after taking a claim.
+    for (const phase of ["missing", "probe", "claim"]) {
+      const saved = await q.enqueue("deliver", { phase }, { orderKey: "parcel" });
+      if (phase === "probe") local.credentials = "temporary";
+      if (phase === "claim")
+        local.credentials = {
+          toJSON() {
+            delete local.credentials;
+            return "revoked";
+          },
+        };
+      if (phase !== "missing") await offline.credentialsChanged();
+      await offline.resume();
+      offline.pause();
+      const own = await offline.get("deliver", saved.id);
+      const shared = await q.get("deliver", saved.id);
+      if (!!shared.requestId !== (phase === "claim")) throw new Error("Unexpected claim");
+      await drain();
+      const done = await q.get("deliver", saved.id);
+      states.push([
+        own.status,
+        shared.status,
+        shared.certainty,
+        shared.attempts,
+        done.status,
+        done.attempts,
+      ]);
+    }
+    offline.lock();
+    return { states, requests, sent: calls.map((c) => c.args.phase) };
+  });
+  assert.deepEqual(result, {
+    states: Array(3).fill(["auth", "queued", "never-sent", 0, "confirmed", 1]),
+    requests: ["/mount/v1/retry", "/mount/v1/retry"],
+    sent: ["missing", "probe", "claim"],
+  });
+});
+
 test("a credential failure before fetch preserves certainty, cancellation and the original attempt count", async (t) => {
   const page = await policyPage(t);
   const result = await page.evaluate(async () => {

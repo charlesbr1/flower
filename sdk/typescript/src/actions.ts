@@ -224,6 +224,7 @@ export function createActionQueue<M extends Contract<M>>(
   let locked = false;
   let paused = false;
   let credentialGeneration = 0;
+  let credentialRetryAt = 0;
   let purgeGeneration = 0;
   const admissions = new Map<string, Promise<void>>();
   let controller = new AbortController();
@@ -258,6 +259,13 @@ export function createActionQueue<M extends Contract<M>>(
     } catch {
       return undefined;
     }
+  }
+  // Credentials belong to this worker. A peer with the same account may be
+  // ready to send immediately, so never put this delay in the shared journal.
+  function waitForCredentials(wait: boolean) {
+    const previous = credentialRetryAt;
+    credentialRetryAt = wait ? Date.now() + 60_000 : 0;
+    if (credentialRetryAt !== previous) for (const refresh of observers) refresh();
   }
   function current() {
     try {
@@ -357,6 +365,17 @@ export function createActionQueue<M extends Contract<M>>(
             : "blocked",
         ...(row.receipt?.metadata && { metadata: row.receipt.metadata }),
         reason: row.version === 0 ? row.reason : "contract_changed",
+      };
+    if (
+      credentialRetryAt &&
+      (row.status === "queued" || row.status === "retry") &&
+      (row.nextAt ?? 0) <= Date.now()
+    )
+      return {
+        ...base,
+        status: "auth",
+        reason: "credentials_unavailable",
+        nextAt: credentialRetryAt,
       };
     const r = row.receipt;
     if (!r) return base;
@@ -557,13 +576,6 @@ export function createActionQueue<M extends Contract<M>>(
     if (updated && current()) changed();
     return updated;
   }
-  function awaitCredentials(row: StoredAction, active: () => boolean) {
-    return change(
-      row,
-      { status: "auth", reason: "credentials_unavailable", nextAt: Date.now() + 60_000 },
-      active,
-    );
-  }
   // An HTTP fetch and its body are both bounded, even with an injected transport
   // that ignores abort. Only the worker that still owns the generation can settle.
   async function exchange(url: URL, init: RequestInit, worker: AbortSignal, dispatch?: () => void) {
@@ -644,8 +656,8 @@ export function createActionQueue<M extends Contract<M>>(
     }
     if (!active()) return;
     if (credentials() === undefined) {
-      await awaitCredentials(row, active);
-      return;
+      waitForCredentials(true);
+      return true;
     }
     const claim = await change(
       row,
@@ -697,22 +709,23 @@ export function createActionQueue<M extends Contract<M>>(
       );
       decision = classifyReply(raw, response, db, prior);
     } catch {
-      decision = started
-        ? networkFailure()
-        : { state: "auth", reason: "credentials_unavailable", uncertain: prior };
+      if (!started) {
+        // Only this owner can prove it lost credentials or paused before fetch.
+        // Release the claim without charging an attempt or delaying a peer.
+        if (!current()) return;
+        if (!worker.aborted && generation === credentialGeneration) waitForCredentials(true);
+        await change(claim, {
+          status: row.certainty === "never-sent" ? "queued" : "retry",
+          certainty: row.certainty,
+          attempts: row.attempts,
+          nextAt: Date.now(),
+          reason: "dispatch_paused",
+        });
+        return true;
+      }
+      decision = networkFailure();
     }
     if (!current()) return;
-    if (!started && worker.aborted) {
-      // Only the current owner can prove it paused before calling fetch.
-      await change(claim, {
-        status: row.certainty === "never-sent" ? "queued" : "retry",
-        certainty: row.certainty,
-        attempts: row.attempts,
-        nextAt: Date.now(),
-        reason: "dispatch_paused",
-      });
-      return;
-    }
     const denied =
       decision.state === "auth" ||
       (decision.state === "verify" && decision.reason === "access_denied");
@@ -720,7 +733,7 @@ export function createActionQueue<M extends Contract<M>>(
     const auth = denied && !renewed;
     // A denial for the old token preserves the request ID and any prior uncertainty.
     if (renewed) decision = { ...decision, state: "retry", reason: "credentials_renewed" };
-    const attempts = renewed ? 0 : started ? claim.attempts : row.attempts;
+    const attempts = renewed ? 0 : claim.attempts;
     const nextAt = renewed ? Date.now() : delay(Math.max(1, attempts), decision.retryAfterMs ?? 0n);
     const state = decision.state === "retry" && attempts >= budget ? "blocked" : decision.state;
     const waiting = state === "retry" || state === "auth";
@@ -742,13 +755,7 @@ export function createActionQueue<M extends Contract<M>>(
           ...rest,
           status: state,
           attempts,
-          certainty: !started
-            ? row.certainty
-            : definitive
-              ? "decided"
-              : decision.uncertain
-                ? "unknown"
-                : "not-executed",
+          certainty: definitive ? "decided" : decision.uncertain ? "unknown" : "not-executed",
           reason: state !== decision.state ? "attempt_budget_exhausted" : decision.reason,
           ...(waiting && { nextAt: gate?.nextAt ?? nextAt }),
           ...(definitive && { receipt: decision }),
@@ -764,16 +771,14 @@ export function createActionQueue<M extends Contract<M>>(
 
   async function drain(worker: AbortSignal) {
     const active = () => !paused && !worker.aborted && current();
-    if (!active()) return;
+    if (!active() || credentialRetryAt > Date.now()) return;
     const probe = await actionStore.probeScope(scope, active);
     const { gate } = probe;
     if (!active() || (gate && gate.nextAt > Date.now())) return;
     const rows = await actionStore.due(scope, Date.now(), batch);
     if (!active()) return;
-    if (credentials() === undefined) {
-      for (const row of rows) await awaitCredentials(row, active);
-      return;
-    }
+    waitForCredentials(credentials() === undefined);
+    if (credentialRetryAt) return;
     if (!rows.length && Date.now() - lastProbe < 60_000) return;
     const generation = credentialGeneration;
     let identity: RetryIdentity;
@@ -883,7 +888,8 @@ export function createActionQueue<M extends Contract<M>>(
   async function credentialsChanged() {
     const generation = ++credentialGeneration;
     const owner = controller.signal;
-    if (credentials() === undefined) return;
+    waitForCredentials(credentials() === undefined);
+    if (credentialRetryAt) return;
     const renewed = () => !owner.aborted && generation === credentialGeneration && current();
     try {
       const gate = await actionStore.gate(scope);
@@ -941,7 +947,7 @@ export function createActionQueue<M extends Contract<M>>(
     observe: (alias, id, cb) =>
       observe(
         () => get(alias, id),
-        (s) => (s ? String(s.generation) : "absent"),
+        (s) => (s ? `${s.generation}:${s.status}:${s.nextAt}` : "absent"),
         cb,
       ),
     waiting,
@@ -951,7 +957,8 @@ export function createActionQueue<M extends Contract<M>>(
     observePage: (opts, cb) =>
       observe(
         () => page(opts),
-        (p) => JSON.stringify([p.next, p.items.map((a) => [a.id, a.generation])]),
+        (p) =>
+          JSON.stringify([p.next, p.items.map((a) => [a.id, a.generation, a.status, a.nextAt])]),
         cb,
       ),
     async cancel(alias, id) {
@@ -964,7 +971,16 @@ export function createActionQueue<M extends Contract<M>>(
         throw new Error("action_cannot_cancel");
     },
     async retire(alias, id) {
-      const row = await load(alias, id);
+      let row = await load(alias, id);
+      // A contract change blocks reuse immediately, even when a server wait
+      // has kept the worker from persisting that decision. Fence the original
+      // generation before retiring it, so a concurrent send always wins.
+      if (
+        row?.certainty === "not-executed" &&
+        row.contract !== contract &&
+        row.status !== "blocked"
+      )
+        row = await change(row, { status: "blocked", reason: "contract_changed" });
       if (
         row?.status !== "blocked" ||
         row.certainty !== "not-executed" ||

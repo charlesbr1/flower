@@ -225,10 +225,7 @@ impl SyncClient {
             }
         };
         match modules {
-            Ok(_) => {
-                Self::finish_install(staged.write(), index, adopt, dbs)?;
-                Pending::install(engine, &staged)?;
-            }
+            Ok(_) => Self::finish_install(staged.write(), index, adopt, dbs)?,
             Err(error @ ReloadError::Invalid(_)) => return Err(error),
             Err(ReloadError::Builder(_)) => {
                 let mut marker = index.to_be_bytes().to_vec();
@@ -241,6 +238,9 @@ impl SyncClient {
                     .map_err(engine_err)?;
             }
         }
+        // Even a failed reload publishes verified rows. A replacement image
+        // can arrive after retention has collected their receipts.
+        Pending::install(engine, &staged)?;
         engine.exclusive(|engine| {
             staged.commit().map_err(engine_err)?;
             for db in dbs {
@@ -717,6 +717,78 @@ mod tests {
         assert!(p.snapshot);
         assert_eq!(client.position().await.unwrap(), 12);
         assert_eq!(client.incarnation().await.unwrap(), 11);
+    }
+
+    #[tokio::test]
+    async fn a_replacement_keeps_receipt_arrivals_from_a_failed_reload() {
+        use flower_engine::{
+            intent::IntentStatus,
+            retry::{Committed, Outcome, Receipt},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let source = source(&dir);
+        let mut client = device(&dir);
+        client.build_runtime = Arc::new(|_, _, _| Err("unavailable".into()));
+        // The standalone POST lost its reply. Only sync has seen the receipt.
+        let id = flower_protocol::request_id(11, 1, &[7; 32]);
+        let id = id.as_bytes();
+        let key = crate::queue::receipt_identity(id).unwrap();
+        {
+            let mut engine = client.engine.lock().await;
+            engine
+                .enqueue_intent(
+                    b"two",
+                    "app/put",
+                    &flower_sdk::Value::Null,
+                    id,
+                    &[0; 32],
+                    None,
+                    1,
+                )
+                .unwrap();
+            engine.mark_intent(id, IntentStatus::Submitted).unwrap();
+        }
+        let receipt = Receipt {
+            result: Some(Outcome::Value(b"null".to_vec())),
+            fingerprint: [42; 32],
+            floor: 1,
+            expires_at: 0,
+            committed: Some(Committed {
+                revision: 5,
+                position: 8,
+            }),
+        };
+        let write = source.begin_write().unwrap();
+        add_module(&write);
+        write.set_meta_u64(b"two", meta::REVISION, 5).unwrap();
+        write.set_meta_u64(b"two", meta::APPLIED_LOG, 8).unwrap();
+        write
+            .put_receipt(b"two", &key, &receipt.encode().unwrap())
+            .unwrap();
+        write.commit().unwrap();
+        let views: &[&[u8]] = &[b"one", b"two"];
+        let snapshot = batch(9, image(&source, views, 9, false));
+        assert!(matches!(
+            client.apply_batch(&snapshot).await,
+            Err(FlowerError::Engine(_))
+        ));
+
+        // The next image removes the unavailable module and collects the
+        // receipt. The device must still suppress the mutation's preview.
+        let write = source.begin_write().unwrap();
+        write
+            .delete_meta(b"one", &crate::sync::code_identity_key("app"))
+            .unwrap();
+        write.delete_receipt(b"two", &key).unwrap();
+        write.commit().unwrap();
+        client.transport = replacement(&source, views, 12);
+        assert!(client.sync_once(32).await.unwrap().snapshot);
+        let engine = client.engine.lock().await;
+        let read = engine.store().begin_read().unwrap();
+        assert!(read.get_receipt(b"two", &key).unwrap().is_none());
+        let intent = engine.get_intent(id).unwrap().unwrap();
+        assert!(intent.awaiting_authorization(&read).unwrap());
     }
 
     #[tokio::test]

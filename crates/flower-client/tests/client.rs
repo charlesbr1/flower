@@ -1492,6 +1492,48 @@ async fn sync_reopens_an_activation_committed_before_its_first_position() {
 }
 
 #[tokio::test]
+async fn sync_reactivating_the_current_module_closes_device_staging() {
+    use flower_engine::staging::StagingPhase;
+
+    let (dir, served) = serve_node(true).await;
+    let manifest = flower_protocol::json::from_json(&manifest()).unwrap();
+    let node = &served.node;
+    node.establish_incarnation().await.unwrap();
+    node.deploy(b"db", "app", [1; 32], b"{}", &manifest)
+        .await
+        .unwrap();
+    let engine = device_engine(dir.path(), "device.redb");
+    let sync = sync_client(&served.base, engine.clone(), device_builder());
+    sync.sync_catch_up(64).await.unwrap();
+    node.stage_deployment(b"db", "app", [1; 32], b"{}", &manifest)
+        .await
+        .unwrap();
+    let mut steps = 0;
+    while !node
+        .advance_deployment(b"db", "app", 100)
+        .await
+        .unwrap()
+        .status
+        .unwrap()
+        .ready
+    {
+        steps += 1;
+        assert!(steps < 10, "staging never became ready");
+    }
+    sync.sync_catch_up(64).await.unwrap();
+    let staged = engine.lock().await.staging_status(b"db", "app").unwrap();
+    assert!(staged.unwrap().ready);
+
+    let activation = node.activate_deployment(b"db", "app").await.unwrap();
+    let progress = sync.sync_catch_up(64).await.unwrap();
+    assert!(progress.current >= activation.position);
+    let server = node.reader().staging_status(b"db", "app").unwrap();
+    let device = engine.lock().await.staging_status(b"db", "app").unwrap();
+    assert!(server.is_none_or(|s| s.phase == StagingPhase::Gc));
+    assert_eq!(device, server);
+}
+
+#[tokio::test]
 async fn sync_resumes_after_mid_batch_failure() {
     use flower_client::sync::WireWrite;
     let (dir, served) = serve_node(true).await;

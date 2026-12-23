@@ -531,6 +531,7 @@ impl SyncClient {
                     .map_err(engine_err)?
                     .is_some();
             if !refused && active.as_deref() == Some(identity.as_slice()) {
+                engine.cancel_open_staging(db, module).map_err(engine_err)?;
                 // A crash after the first activation may leave the code
                 // durable but the database absent from the registry.
                 // Recover the runtime without advancing its code era.

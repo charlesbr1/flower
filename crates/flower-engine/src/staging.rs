@@ -158,8 +158,7 @@ pub fn code_identity_key(module: &str) -> Vec<u8> {
     key
 }
 
-/// Meta name for a module's code era: the code identity its derived
-/// outcomes carry, minted afresh by every activation.
+/// Meta name for a module's code era, minted afresh by every activation.
 pub fn code_era_key(module: &str) -> Vec<u8> {
     let mut key = Vec::with_capacity(CODE_ERA_PREFIX.len() + module.len());
     key.extend_from_slice(CODE_ERA_PREFIX);
@@ -167,13 +166,11 @@ pub fn code_era_key(module: &str) -> Vec<u8> {
     key
 }
 
-/// The code identity the `minted`-th activation of a database stamps on
-/// its module's derived outcomes: a domain-separated hash, so it never
-/// equals a module's content identity or an aggregate lineage. The same
-/// code activated again (A, then B, then A) gets a new era: what A
-/// cached the first time read structures B retired, collected or left
-/// unmaintained, and what A's backfill and purges rewrote since
-/// invalidated nothing.
+/// The `minted`-th activation in a database gets a fresh code era.
+/// Domain separation keeps it distinct from a module's content identity
+/// and aggregate lineages. Reactivating A after B must invalidate A's
+/// earlier outcomes because B may have retired or stopped maintaining
+/// structures that A read.
 pub fn code_era(minted: u64) -> [u8; HASH_LEN] {
     use sha2::Digest as _;
     let mut hasher = sha2::Sha256::new();
@@ -187,7 +184,7 @@ pub fn code_era(minted: u64) -> [u8; HASH_LEN] {
 pub const AGGREGATE_LINEAGE_PREFIX: &[u8] = b"aggregate_lineage\x00";
 
 /// Meta name for one versioned aggregate's lineage. Its cached values
-/// carry the lineage as their code identity, so they outlive every
+/// use the lineage in their code identity, so they outlive every
 /// activation that keeps the aggregate's version, source and index
 /// fields, and no value from an earlier run of the same version (one
 /// removed and declared again, say) ever serves.
@@ -201,14 +198,26 @@ pub fn aggregate_lineage_key(module: &str, name: &str) -> Vec<u8> {
     key
 }
 
-/// The code identity the `begun`-th aggregate lineage of a database
-/// stamps on its values: a domain-separated hash, so it never equals a
-/// module's code identity.
+/// The `begun`-th aggregate lineage of a database uses a domain-separated
+/// hash so it never equals a module's code identity.
 pub fn aggregate_lineage(begun: u64) -> [u8; HASH_LEN] {
     use sha2::Digest as _;
     let mut hasher = sha2::Sha256::new();
     hasher.update(b"flower aggregate lineage\0");
     hasher.update(begun.to_be_bytes());
+    hasher.finalize().into()
+}
+
+/// Bind an active era, staged identity or aggregate lineage to the JSON
+/// semantics used to evaluate it. Wire 10 stored the bare identity and
+/// could read numbers and literal object keys differently. Those outcomes
+/// must recompute even on a device installing an old snapshot. Keeping the
+/// rows lets the normal refresh path preserve their pins.
+pub(crate) fn outcome_identity(code: [u8; HASH_LEN]) -> [u8; HASH_LEN] {
+    use sha2::Digest as _;
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(b"flower literal JSON\0");
+    hasher.update(code);
     hasher.finalize().into()
 }
 

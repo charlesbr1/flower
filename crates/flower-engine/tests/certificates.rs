@@ -389,6 +389,44 @@ fn scans_see_rows_inserted_into_their_range() {
 }
 
 #[test]
+fn a_wire_10_snapshot_refreshes_derived_values_and_preserves_pins() {
+    use flower_engine::snapshot::{apply_snapshot, encode_snapshot};
+    use flower_engine::staging::code_era;
+    use flower_engine::storage::codec::{DerivedOutcome, OutcomeBody, OutcomeTime};
+
+    let mut source = Fixture::new("old-decoder");
+    source.put("a", 1.0000000000000007);
+    // Wire 10 stored the bare activation era and rounded this row up
+    // while reading it to compute the derived value.
+    let write = source.engine.store().begin_write().unwrap();
+    let id = write.intern_id(b"db", b"app\0cell").unwrap().unwrap();
+    let args = br#"{"key":"a"}"#;
+    let old = DerivedOutcome {
+        pinned: true,
+        code: code_era(1),
+        time: OutcomeTime::Always,
+        body: OutcomeBody::Value(b"1.0000000000000009".to_vec()),
+    };
+    write.put_derived(b"db", id, args, &old).unwrap();
+    write.commit().unwrap();
+
+    let (meta, payload) = encode_snapshot(source.engine.store(), b"db").unwrap();
+    let device = Fixture::new("new-decoder");
+    apply_snapshot(device.engine.store(), &meta, &payload).unwrap();
+    let direct = device.query("get", key("a"));
+    assert_eq!(direct, n(1.0000000000000007));
+    assert_eq!(device.query("via", key("a")), direct);
+    let read = device.engine.store().begin_read().unwrap();
+    let fresh = read.get_derived(b"db", id, args).unwrap().unwrap();
+    assert!(fresh.pinned);
+    assert_ne!(fresh.code, old.code);
+    assert_eq!(
+        fresh.body,
+        OutcomeBody::Value(b"1.0000000000000007".to_vec())
+    );
+}
+
+#[test]
 fn derived_reads_expire_with_what_they_read() {
     let mut fixture = Fixture::new("derived");
     fixture.put("a", 1.0);

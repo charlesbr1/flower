@@ -27,8 +27,8 @@ use crate::runtime::Runtime;
 use crate::session::{CallerKind, Invocation, StagedGraph};
 use crate::staging::{
     GraphCursor, GraphDef, GraphOutcome, RetiredKind, STAGING_PREFIX, StagingCommand, StagingPhase,
-    StagingState, decode_state, diff_plan, open_stagings, staged_definition, staging_key,
-    target_names,
+    StagingState, decode_state, diff_plan, open_stagings, outcome_identity, staged_definition,
+    staging_key, target_names,
 };
 use crate::storage::codec::{DerivedOutcome, decode_outcome};
 use crate::storage::keys::{DEP_DERIVED, HASH_LEN, decode_derived_key, encode_record_key};
@@ -236,6 +236,8 @@ pub(crate) fn move_staged_graph(
     era: [u8; HASH_LEN],
 ) -> Result<(), Error> {
     let graph = &state.graph;
+    let staged_code = outcome_identity(state.identity);
+    let active_code = outcome_identity(era);
     let staged: HashMap<u32, u32> = graph.iter().map(|def| (def.staged, def.active)).collect();
     for def in graph {
         let always = target.retention(&def.name) == MaterializePolicy::Always;
@@ -258,9 +260,10 @@ pub(crate) fn move_staged_graph(
                     .iter()
                     .map(|edge| remap_dependency(edge, &staged))
                     .collect();
-                // A versioned aggregate's lineage stays as it is.
-                let code = if outcome.code == state.identity {
-                    era
+                // Preserve aggregate lineages and leave any staged
+                // outcomes computed with an older decoder stale.
+                let code = if outcome.code == staged_code {
+                    active_code
                 } else {
                     outcome.code
                 };

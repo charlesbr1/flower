@@ -139,6 +139,8 @@ cargo flower membership \
 
 <p>On first startup, wire 11 refuses a member with unapplied wire 10 entries. If that happens, use the saved directories to bring the group up on wire 10 and let it catch up. A member with retained entries builds a snapshot of its applied state before starting Raft. Allow time and disk space for that build. The member then advances the Raft purge point through the snapshot so new peers and devices cannot replay those entries with different JSON rules. Backup holds still apply. Take a fresh backup after upgrading and use wire 10 for point-in-time recovery from earlier archives.</p>
 
+<p>Members and devices recompute cached derived values and aggregates from wire 10 on first use, including those restored from snapshots. Pins survive the upgrade. The first reads of large aggregates may take longer.</p>
+
 <ul>
   <li><strong>Same contract.</strong> Move leadership away from the member, stop it, start the new binary on the same directory, and wait for readiness and catch-up before proceeding to the next member. This also applies to a runtime upgrade that preserves Flower’s guest validation and execution rules.</li>
   <li><strong>Wire change only.</strong> Different wire versions refuse each other’s connections. Take a backup, stop writes, wait for the replicas to catch up, stop all members and restart them together on their existing directories. Wire 11 retains binary snapshot segments and compressed Raft entries. Both the compressed frame and decoded entries must fit the peer frame limit. The Wasmtime version is diagnostic.</li>

@@ -202,7 +202,7 @@ struct ReportRequest {
     /// For complete: keep the item as completed with this result
     /// (checked against the queue's declared result contracts) instead
     /// of deleting it.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "flower_protocol::json::optional_value")]
     result: Option<serde_json::Value>,
     /// For complete, fail and kill: claim the reporter's next items
     /// over the state the report leaves, in the same commit, answered
@@ -530,4 +530,26 @@ async fn get_item(
         ),
         Err(failure) => Outcome::failed(failure, serde_json::json!({})),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ReportRequest;
+    use serde_json::json;
+
+    #[test]
+    fn completion_results_keep_literal_json_keys() {
+        let mut body = json!({"db": "db", "queue": "jobs", "id": "job", "token": "lease"});
+        let decode = |body: &serde_json::Value| {
+            serde_json::from_slice::<ReportRequest>(&serde_json::to_vec(body).unwrap())
+                .unwrap()
+                .result
+        };
+        assert_eq!(decode(&body), None);
+        body["result"] = json!(null);
+        assert_eq!(decode(&body), None);
+        let result = json!({"$serde_json::private::RawValue": "null"});
+        body["result"] = result.clone();
+        assert_eq!(decode(&body), Some(result));
+    }
 }

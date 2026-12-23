@@ -517,7 +517,9 @@ test("legacy duplicate receipts reject contradictory explicit outcomes", () => {
     [422, "REASSIGNED", "application", "not_started", false],
     [422, "REASSIGNED", "application", "unknown", false],
     [422, "overloaded", "admission", "not_started", true],
-    [422, "queue_purging", "host", "not_started", true],
+    [200, "overloaded", "admission", "not_started", false],
+    [200, "queue_purging", "host", "not_started", false],
+    [422, "queue_purging", "host", "not_started", false],
     [413, "transaction_too_large", "protocol", "not_started", true],
   ]) {
     const message = "previous delivery";

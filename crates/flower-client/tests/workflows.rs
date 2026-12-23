@@ -320,23 +320,29 @@ async fn an_uncertified_history_refusal_does_not_decide_a_native_outbox_command(
 
 #[tokio::test]
 async fn contradictory_proof_cannot_decide_a_native_mutation() {
-    for explicit in [false, true] {
+    for (status, code, origin, explicit) in [
+        (422, "wrong_history", "admission", false),
+        (422, "wrong_history", "admission", true),
+        (200, "overloaded", "admission", false),
+        (200, "queue_purging", "host", false),
+        (422, "queue_purging", "host", false),
+    ] {
         let mut body = json!({
-            "ok": false, "code": "wrong_history", "message": "history changed", "revision": 3,
+            "ok": false, "code": code, "message": "refused", "revision": 3,
             "position": 11, "duplicate": !explicit,
-            "problem": {"status": 422, "code": "wrong_history", "message": "history changed",
-                        "origin": "admission", "execution": "not_started", "retryable": false}
+            "problem": {"status": status, "code": code, "message": "refused",
+                        "origin": origin, "execution": "not_started", "retryable": false}
         });
         if explicit {
             body["receipt_recorded"] = true.into();
         }
-        let mock = MockTransport::scripted([MockReply::json(422, &body)]);
+        let mock = MockTransport::scripted([MockReply::json(status, &body)]);
         let scope = mock.client().database("db").module("app");
         let error = scope
             .execute(&prepare(&scope), &CommandOptions::new())
             .await
             .unwrap_err();
-        assert_eq!(error.execution, Execution::Unknown);
+        assert_eq!(error.execution, Execution::Unknown, "{status} {code}");
         assert!(matches!(error.source.source(), FlowerError::Decode(_)));
     }
 }
@@ -369,7 +375,6 @@ async fn older_peers_can_report_a_replayed_guest_refusal_using_a_reserved_status
     for (status, code, origin) in [
         (413, "transaction_too_large", "protocol"),
         (422, "overloaded", "admission"),
-        (422, "queue_purging", "host"),
     ] {
         let body = json!({
             "ok": false, "code": code, "message": "guest refused", "revision": 7, "position": 0,

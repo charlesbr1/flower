@@ -1100,8 +1100,8 @@ fn decode_call(reply: &Reply, mutation: bool) -> Result<CallResponse, FlowerErro
     }
 }
 
-// Earlier nodes mapped some reserved guest codes to their admission problem
-// even when duplicate and the original coordinates proved the outcome.
+// Before the receipt marker, two guest codes could be reported as
+// not_started even when a duplicate proved the original mutation ran.
 fn recorded_refusal(
     reply: &Reply,
     call: &CallResponse,
@@ -1125,8 +1125,7 @@ fn recorded_refusal(
             && p.execution == Execution::NotStarted
             && matches!(
                 (p.status, p.code.as_str(), p.origin),
-                (200 | 422, "overloaded", Origin::Admission)
-                    | (200 | 422, "queue_purging", Origin::Host)
+                (422, "overloaded", Origin::Admission)
                     | (413, "transaction_too_large", Origin::Protocol)
             );
         if p.status != reply.status

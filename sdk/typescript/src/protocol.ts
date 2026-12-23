@@ -435,8 +435,7 @@ export function decodeFailure<E>(
       ((response.status === 413 &&
         code === "transaction_too_large" &&
         parsed.origin === "protocol") ||
-        (response.status !== 413 && code === "queue_purging" && parsed.origin === "host") ||
-        (response.status !== 413 && code === "overloaded" && parsed.origin === "admission"));
+        (response.status === 422 && code === "overloaded" && parsed.origin === "admission"));
     if (!oldMapping && (parsed.origin !== "application" || parsed.execution !== "decided"))
       throw new TypeError("Contradictory duplicate refusal");
   }

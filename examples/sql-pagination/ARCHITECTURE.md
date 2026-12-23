@@ -149,6 +149,12 @@ backups using earlier value formats require their own compatible binary.
 
 ## Choose a consistency contract
 
+Check for `sql_pagination` in `GET /v1/protocol` on each serving endpoint.
+A page cursor identifies a window within a database history. It carries no
+causal log position, so page reads and page watches reject `x-flower-at-least`.
+For a query that needs a causal lower bound, check both `read_tokens` and
+`causal_read_ack` before using the ordinary query endpoint.
+
 The browser’s [versioned download](../../sdk/typescript/src/offline-pages.ts)
 watches the first page of an application query and collects matching
 continuations. A newer first page cancels that work. Only a complete view

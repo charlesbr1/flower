@@ -39,6 +39,21 @@ export function isWatchScopeChanged<E>(error: CallError<E>): boolean {
   return error.origin === "host" && error.status === 503 && error.code === "watch_scope_changed";
 }
 
+// Apply the same reconnect policy to the stream and its page requests. An
+// intermediary may return its own error page before Flower can answer.
+export function watchFailure<E>(error: CallError<E>) {
+  const revoked =
+    error.kind === "authorization" ||
+    error.status === 401 ||
+    error.status === 403 ||
+    isWatchScopeChanged(error);
+  const gatewayFailure =
+    error.kind === "invalid-response" &&
+    !error.headers?.has("x-flower-protocol-version") &&
+    [429, 502, 503, 504].includes(error.status ?? 0);
+  return { revoked, retry: !revoked && (error.retryable || gatewayFailure) };
+}
+
 function snapshot<T>(text: string, reset: boolean): WatchSnapshot<T> {
   const body = parseWireObject(text);
   if (!Object.hasOwn(body, "value")) throw new TypeError("Watch snapshot has no value");
@@ -323,17 +338,7 @@ export function startWatch<T, E>(
         request.abort();
       }
       if (signal.aborted) return;
-      const revoked =
-        error.kind === "authorization" ||
-        error.status === 401 ||
-        error.status === 403 ||
-        isWatchScopeChanged(error);
-      // An intermediary may send its own 502/503 page before Flower answers.
-      const gatewayFailure =
-        error.kind === "invalid-response" &&
-        !error.headers?.has("x-flower-protocol-version") &&
-        [429, 502, 503, 504].includes(error.status ?? 0);
-      const retry = !revoked && (error.retryable || gatewayFailure);
+      const { revoked, retry } = watchFailure(error);
       const hint = error.retryAfterMs ?? 0n;
       if (revoked) latest = undefined;
       // A terminal callback may rotate credentials synchronously.

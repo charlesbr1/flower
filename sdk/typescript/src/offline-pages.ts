@@ -2,7 +2,12 @@ import type { Json } from "./json.js";
 import { superseded } from "./offline-store.js";
 import type { CallError, CallResult } from "./protocol.js";
 import { invalidResponse, transportError } from "./protocol.js";
-import type { WatchOptions, WatchSnapshot, WatchSubscription } from "./watch.js";
+import {
+  type WatchOptions,
+  type WatchSnapshot,
+  type WatchSubscription,
+  watchFailure,
+} from "./watch.js";
 
 /** Only the server can certify that pages of a changing query belong together. */
 export interface VersionedPage {
@@ -52,11 +57,7 @@ export function watchPages<P, A, T, E>(
   function restart(error: CallError<E>) {
     stream?.cancel();
     collecting?.abort();
-    const reconnect =
-      error.retryable &&
-      error.kind !== "authorization" &&
-      error.status !== 401 &&
-      error.status !== 403;
+    const { retry: reconnect } = watchFailure(error);
     observer.onError?.(error, reconnect);
     if (!closed && reconnect) {
       const hint = error.retryAfterMs ?? 0n;

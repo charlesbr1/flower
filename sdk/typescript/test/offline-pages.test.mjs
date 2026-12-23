@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { setImmediate as settled } from "node:timers/promises";
 import { watchPages } from "../dist/offline-pages.js";
+import { decodeCall } from "../dist/protocol.js";
 
 const history = { group: "routes", incarnation: "12" };
 const head = (row, cursor = null, changes = {}) => ({
@@ -192,6 +193,46 @@ test("the continuation deadline survives a transport that ignores abort", async 
     [["recovered"]],
   );
   assert.equal(errors.length, 1);
+});
+
+for (const status of [429, 502, 503, 504]) {
+  test(`a gateway ${status} during pagination retries from the head after Retry-After`, async (t) => {
+    const { streams, requests, errors, snapshots } = open(t);
+    streams[0].onSnapshot(head("saved"));
+    await settled();
+    streams[0].onSnapshot(head("partial", "next"));
+    const response = new Response("Maintenance", { status, headers: { "Retry-After": "2" } });
+    requests[0].resolve(decodeCall(await response.text(), response, false));
+    await settled();
+    assert.equal(errors[0].reconnecting, true);
+    assert.equal(streams[0].cancel.mock.callCount(), 1);
+    t.mock.timers.tick(1999);
+    assert.equal(streams.length, 1);
+    t.mock.timers.tick(1);
+    assert.equal(streams.length, 2);
+    streams[1].onSnapshot(head("new", "after-new"));
+    assert.deepEqual(requests[1].args, { cursor: "after-new" });
+    requests[1].resolve(page("tail"));
+    await settled();
+    assert.deepEqual(
+      snapshots.map((s) => s.value),
+      [["saved"], ["new", "tail"]],
+    );
+  });
+}
+
+test("a continuation with an incompatible Flower protocol stops even on 503", async (t) => {
+  const { streams, requests, errors } = open(t);
+  streams[0].onSnapshot(head("a", "next"));
+  const response = new Response("Unsupported", {
+    status: 503,
+    headers: { "x-flower-protocol-version": "2" },
+  });
+  requests[0].resolve(decodeCall(await response.text(), response, false));
+  await settled();
+  assert.equal(errors[0].reconnecting, false);
+  t.mock.timers.tick(10_000);
+  assert.equal(streams.length, 1);
 });
 
 test("authorization refusal on a continuation stops even if retry is advised", async (t) => {

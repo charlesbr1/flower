@@ -168,7 +168,7 @@ mod tests {
     #[tokio::test]
     async fn read_across_both_frames_after_spilling() {
         let batch = SyncBatch::<()> {
-            version: 1,
+            version: flower_protocol::STATE_MACHINE_VERSION,
             since: 0,
             current: 7,
             incarnation: 1,
@@ -270,7 +270,7 @@ mod incremental_tests {
             SyncEntry { index, write: last },
         ];
         transport::batch_prefix(&SyncBatch {
-            version: 1,
+            version: flower_protocol::STATE_MACHINE_VERSION,
             since: 0,
             entries,
             current: 5,

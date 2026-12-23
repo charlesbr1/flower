@@ -1302,6 +1302,13 @@ async fn sync_status_and_metrics() {
     assert_eq!(response.status(), 200);
     let batch = sync_response(response).await;
     assert!(batch.entries.len() >= 2);
+    // Older devices compare this field with 1 before adopting a history.
+    assert_ne!(batch.version, 1);
+    assert_eq!(
+        batch.version,
+        flower_cluster::compat::compatibility().state_machine
+    );
+    batch.validate(0).unwrap();
     let current = batch.current;
     assert!(current >= 1);
     let response = http
@@ -1311,6 +1318,7 @@ async fn sync_status_and_metrics() {
         .unwrap();
     let batch = sync_response(response).await;
     assert!(batch.entries.is_empty());
+    batch.validate(current).unwrap();
 
     let response = http
         .get(format!("{}/v1/status", served.base))

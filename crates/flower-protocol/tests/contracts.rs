@@ -130,7 +130,7 @@ fn missing_values_do_not_become_null_or_successful_writes() {
 #[test]
 fn sync_coverage_is_checked_even_for_empty_batches() {
     let mut batch: SyncBatch<serde_json::Value> = SyncBatch {
-        version: VERSION,
+        version: STATE_MACHINE_VERSION,
         since: 4,
         current: 7,
         entries: vec![],

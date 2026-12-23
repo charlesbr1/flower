@@ -396,8 +396,22 @@
     "since": 12,
     "valid": true,
     "payload": {
-      "version": 1,
+      "version": 18,
       "since": 12,
+      "entries": [],
+      "current": 15,
+      "snapshot": null,
+      "incarnation": 9
+    }
+  },
+  {
+    "name": "legacy-sync-cannot-seed-a-new-replica",
+    "kind": "sync",
+    "since": 0,
+    "valid": false,
+    "payload": {
+      "version": 1,
+      "since": 0,
       "entries": [],
       "current": 15,
       "snapshot": null,
@@ -410,7 +424,7 @@
     "since": 12,
     "valid": false,
     "payload": {
-      "version": 1,
+      "version": 18,
       "since": 11,
       "entries": [],
       "current": 15,
@@ -424,7 +438,7 @@
     "since": 12,
     "valid": false,
     "payload": {
-      "version": 1,
+      "version": 18,
       "since": 12,
       "entries": [
         {

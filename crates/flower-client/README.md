@@ -280,8 +280,9 @@ with the original identity and credentials so the server can authorize the outco
 
 Sync batches require `version`, `since`, ordered entries, covered position and
 incarnation. The shared protocol validator checks coverage even for empty
-batches and snapshots. Upgrade the server before a new replica client; old
-responses without the required metadata are refused explicitly.
+batches and snapshots. Upgrade servers and replicas together. The batch
+`version` must match the replica's state machine, including on the first
+pull. Rebuild device replicas after restoring a cluster into a new history.
 
 For new contracts, `Nullable<T>` means a required member that may be null;
 `Omittable<T>` means an absent or present member. Combine them when both states

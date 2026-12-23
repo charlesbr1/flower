@@ -219,7 +219,7 @@ pub fn compatibility() -> &'static Compatibility {
         // 18: decode JSON field names literally, including in patch
         // outcomes, staged index maintenance and backfills. A 17 applier
         // can omit an entry or fail applying the same committed record.
-        state_machine: 18,
+        state_machine: flower_protocol::STATE_MACHINE_VERSION,
         snapshot_format: SYNC_SNAPSHOT_VERSION,
         // 2: `$queue` rows split into ready (scope, priority, turn,
         // due), waiting, claimed, dead and completed classes under a

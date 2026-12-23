@@ -376,7 +376,7 @@ mod tests {
 
     fn batch<W>(index: u64, bytes: Vec<u8>) -> flower_protocol::SyncBatch<W> {
         flower_protocol::SyncBatch {
-            version: 1,
+            version: flower_protocol::STATE_MACHINE_VERSION,
             since: 0,
             current: index,
             incarnation: 11,
@@ -436,6 +436,45 @@ mod tests {
             body: MockBody::Full(bytes),
             ..MockReply::ok(serde_json::Value::Null)
         }])
+    }
+
+    #[tokio::test]
+    async fn incompatible_sync_cannot_seed_a_fresh_replica() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = source(&dir);
+        let mut client = device(&dir);
+        let snapshot = image(&source, &[b"one"], 9, false);
+        // State machine 17 advertised protocol version 1 for both kinds
+        // of sync response. A fresh replica cannot rely on history checks.
+        for version in [1, flower_protocol::STATE_MACHINE_VERSION + 1] {
+            for with_snapshot in [false, true] {
+                let mut header = batch::<()>(9, Vec::new());
+                header.version = version;
+                if !with_snapshot {
+                    header.snapshot = None;
+                }
+                let mut body = transport::batch_prefix(&header).unwrap();
+                if with_snapshot {
+                    body.extend_from_slice(&snapshot);
+                }
+                client.transport = MockTransport::scripted([MockReply {
+                    body: MockBody::Full(body),
+                    ..MockReply::ok(serde_json::Value::Null)
+                }]);
+                assert!(matches!(
+                    client.sync_once(32).await,
+                    Err(FlowerError::Unsupported(_))
+                ));
+                assert_eq!(client.position().await.unwrap(), 0);
+                assert_eq!(client.incarnation().await.unwrap(), 0);
+                let read = client.engine.lock().await.store().begin_read().unwrap();
+                assert_eq!(read.meta(b"one", b"data").unwrap(), None);
+            }
+        }
+        client.transport = replacement(&source, &[b"one"], 9);
+        assert!(client.sync_once(32).await.unwrap().snapshot);
+        assert_eq!(client.incarnation().await.unwrap(), 11);
+        assert_eq!(client.position().await.unwrap(), 9);
     }
 
     #[tokio::test]

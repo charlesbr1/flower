@@ -1518,7 +1518,7 @@ async fn get_sync(
             .open_sync(params.since, params.limit.unwrap_or(512))
             .map_err(ApiError::node)?;
         let dto = flower_protocol::SyncBatch {
-            version: flower_protocol::VERSION,
+            version: flower_protocol::STATE_MACHINE_VERSION,
             since: batch.since,
             entries: batch
                 .entries

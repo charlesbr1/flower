@@ -362,15 +362,22 @@ impl<T: FlowerType, E: BusinessError> CommandHandle<T, E> {
             }
             Err(error) => {
                 let source = error.source.source().clone();
-                sent.status = if error.execution == Execution::Unknown
+                // A refusal before receipt lookup only speaks for this retry.
+                let execution = if prior_uncertainty
+                    && (error.execution == Execution::NotStarted || source.unrecorded_refusal())
+                {
+                    Execution::Unknown
+                } else {
+                    error.execution
+                };
+                sent.status = if execution == Execution::Unknown
                     && source
                         .code()
                         .is_some_and(flower_protocol::unresolved_outcome)
                 {
                     CommandStatus::Unresolved
                 } else {
-                    match error.execution {
-                        Execution::NotStarted if prior_uncertainty => CommandStatus::Unknown,
+                    match execution {
                         Execution::NotStarted => CommandStatus::Pending,
                         Execution::Unknown => CommandStatus::Unknown,
                         Execution::Decided if crate::typed::call_failure(&source).is_some() => {
@@ -379,14 +386,7 @@ impl<T: FlowerType, E: BusinessError> CommandHandle<T, E> {
                         Execution::Decided => CommandStatus::Unresolved,
                     }
                 };
-                sent.failure = Some(StoredFailure {
-                    execution: if prior_uncertainty && error.execution == Execution::NotStarted {
-                        Execution::Unknown
-                    } else {
-                        error.execution
-                    },
-                    source,
-                });
+                sent.failure = Some(StoredFailure { execution, source });
             }
         }
         self.transition(generation + 1, sent).await?;

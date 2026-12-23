@@ -298,6 +298,78 @@ async fn an_identity_conflict_on_retry_leaves_the_original_delivery_unresolved()
     assert_eq!(record.failure.unwrap().execution, Execution::Unknown);
 }
 
+#[tokio::test(start_paused = true)]
+async fn an_unrecorded_refusal_cannot_decide_an_uncertain_outbox_delivery() {
+    for automatic in [false, true] {
+        for status in [200, 422, 403] {
+            let mock = MockTransport::scripted([
+                MockReply::error(502, "bad_gateway", "lost reply"),
+                MockReply::error(status, "deadline_exceeded", "authorization timed out"),
+                MockReply::error(502, "bad_gateway", "lost reply"),
+                MockReply::json(
+                    422,
+                    &json!({
+                        "ok": false, "code": "deadline_exceeded", "message": "guest refused",
+                        "revision": 8, "position": 11, "receipt_recorded": true
+                    }),
+                ),
+            ]);
+            let scope = mock.client().database("db").module("app");
+            let handle = CommandOutbox::new(Arc::new(MemoryCommandStore::default()))
+                .enqueue(&scope, &PUT, &prepare(&scope))
+                .await
+                .unwrap();
+            let options = CommandOptions::new();
+            let error = if automatic {
+                handle
+                    .execute(&CommandOptions::retrying())
+                    .await
+                    .unwrap_err()
+            } else {
+                handle.execute(&options).await.unwrap_err();
+                handle.retry_uncertain(&options).await.unwrap_err()
+            };
+            assert!(
+                matches!(error, OutboxError::Command(error) if error.execution == Execution::Unknown)
+            );
+            let record = handle.status().await.unwrap();
+            assert_eq!(record.status, CommandStatus::Unknown);
+            let failure = record.failure.unwrap();
+            assert_eq!(failure.execution, Execution::Unknown);
+            assert_eq!(failure.source.code(), Some("deadline_exceeded"));
+            assert_eq!(failure.source.is_auth(), status == 403);
+            if automatic {
+                assert!(matches!(
+                    failure.source,
+                    FlowerError::RetryFailed {
+                        attempts: 2,
+                        execution: Execution::Unknown,
+                        ..
+                    }
+                ));
+            }
+            handle.execute(&options).await.unwrap_err();
+            assert_eq!(mock.requests().len(), 2);
+
+            // A recorded refusal settles even a second lost attempt.
+            handle
+                .retry_uncertain(&CommandOptions::retrying())
+                .await
+                .unwrap_err();
+            let record = handle.status().await.unwrap();
+            assert_eq!(record.status, CommandStatus::Rejected);
+            assert_eq!(record.failure.unwrap().execution, Execution::Decided);
+            let requests = mock.requests();
+            assert_eq!(requests.len(), 4);
+            assert!(
+                requests
+                    .iter()
+                    .all(|request| request.body == requests[0].body)
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn an_uncertified_history_refusal_does_not_decide_a_native_outbox_command() {
     let mock = MockTransport::scripted([MockReply::json(

@@ -346,6 +346,12 @@ impl IntentQueue {
                     // Retain the original key and preserve delivery order.
                     break;
                 }
+                // A previous attempt within this POST may have committed.
+                Err(FlowerError::RetryFailed {
+                    last,
+                    execution: flower_protocol::Execution::Unknown,
+                    ..
+                }) if last.unrecorded_refusal() => break,
                 Err(FlowerError::Business {
                     code,
                     message,
@@ -515,17 +521,19 @@ mod tests {
     use crate::testing::{MockReply, MockTransport};
     use flower_engine::GroupStore;
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn an_unrecorded_refusal_cannot_overwrite_an_uncertain_delivery() {
         enum Arrival {
             BeforeRetry,
             DuringPost,
             AfterRefusal,
+            AfterAutomaticRetry,
         }
         for arrival in [
             Arrival::BeforeRetry,
             Arrival::DuringPost,
             Arrival::AfterRefusal,
+            Arrival::AfterAutomaticRetry,
         ] {
             let dir = tempfile::tempdir().unwrap();
             let store = GroupStore::create(dir.path().join("device.redb")).unwrap();
@@ -557,7 +565,8 @@ mod tests {
             };
             // A receipt racing the first POST must protect it too, even
             // though the initial queue snapshot still says Queued.
-            if !matches!(arrival, Arrival::DuringPost) {
+            let automatic = matches!(arrival, Arrival::AfterAutomaticRetry);
+            if !automatic && !matches!(arrival, Arrival::DuringPost) {
                 engine
                     .mark_intent(first.as_bytes(), IntentStatus::Submitted)
                     .unwrap();
@@ -570,7 +579,7 @@ mod tests {
                 r#"{"ok":false,"code":"deadline_exceeded","message":"hook timed out"}"#,
             );
             refusal.status = 422;
-            let mock = MockTransport::scripted([
+            let mut replies = vec![
                 refusal,
                 MockReply::json(
                     200,
@@ -578,8 +587,17 @@ mod tests {
                         "ok": true, "value": null, "revision": 17, "position": 20, "duplicate": true
                     }),
                 ),
-            ]);
-            let queue = IntentQueue::new(mock.client(), engine.clone());
+            ];
+            if automatic {
+                replies.insert(0, MockReply::error(502, "bad_gateway", "lost reply"));
+            }
+            let mock = MockTransport::scripted(replies);
+            let client = FlowerClient::builder("http://mock")
+                .transport(mock.clone())
+                .retry(automatic)
+                .build()
+                .unwrap();
+            let queue = IntentQueue::new(client, engine.clone());
             let mut run = std::pin::pin!(queue.submit_pending(2));
             assert!(futures_util::poll!(&mut run).is_pending());
             if matches!(arrival, Arrival::DuringPost) {
@@ -589,9 +607,13 @@ mod tests {
             let result = run.await.unwrap();
             assert_eq!(result.failed_business, 0);
             assert_eq!(result.still_pending, 2);
-            assert_eq!(mock.requests().len(), 1);
+            let requests = mock.requests();
+            assert_eq!(requests.len(), if automatic { 2 } else { 1 });
+            if automatic {
+                assert_eq!(requests[0].json(), requests[1].json());
+            }
             assert_eq!(queue.prune_finished(0).await.unwrap(), 0);
-            if matches!(arrival, Arrival::AfterRefusal) {
+            if automatic || matches!(arrival, Arrival::AfterRefusal) {
                 observe(&*engine.lock().await);
             }
             assert_eq!(queue.submit_pending(1).await.unwrap().submitted, 1);

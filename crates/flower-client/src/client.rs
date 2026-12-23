@@ -366,10 +366,30 @@ pub(crate) struct Call<'a> {
 /// A successful HTTP exchange or a 422 call envelope.
 pub(crate) struct Reply {
     status: u16,
+    /// Attempt count if an earlier mutation attempt may have committed.
+    uncertain_attempts: Option<u32>,
     /// Response body.
     pub(crate) body: Vec<u8>,
     /// Response headers the transport reported.
     pub(crate) headers: Headers,
+}
+
+// A retry can fail authorization before the peer even looks up the
+// original mutation. Only a recorded refusal can settle that delivery.
+fn retry_refusal(error: FlowerError, uncertain_attempts: Option<u32>) -> FlowerError {
+    use flower_protocol::Execution;
+    if let Some(attempts) = uncertain_attempts
+        && (error.execution() == Execution::NotStarted
+            || (error.execution() == Execution::Decided && error.unrecorded_refusal()))
+    {
+        return FlowerError::RetryFailed {
+            last: Box::new(error),
+            attempts,
+            reason: crate::error::RetryStop::Refused,
+            execution: Execution::Unknown,
+        };
+    }
+    error
 }
 
 /// Where each database's leader serves its API, as the last reply for it
@@ -626,29 +646,24 @@ pub(crate) async fn send_call(
         if let (Some(routing), Ok(Ok((_, headers)))) = (routing, &outcome) {
             routing.learn(call.db, headers);
         }
+        let uncertain_attempts = (uncertain && call.path == "/v1/mutate").then_some(attempt + 1);
         let (error, retry_after_ms, misrouted, overloaded) = match outcome {
             Err(_) => (FlowerError::Timeout, None, true, false),
             Ok(Err(error)) if error.retryable() => (error, None, true, false),
-            Ok(Err(error)) => return Err(error),
+            Ok(Err(error)) => return Err(retry_refusal(error, uncertain_attempts)),
             Ok(Ok((response, headers))) => match response.status {
                 // A call's own failure is an answer too: its envelope
                 // says `ok: false`, and decoding it makes it a business
                 // failure, never retried. A 422 that is no envelope
                 // (a proxy's, a framework's) is the server's failure.
-                200 => {
-                    return Ok(Reply {
-                        status: response.status,
-                        body: response.body,
-                        headers,
-                    });
-                }
-                422 | 413
-                    if (response.status == 422 && call_envelope(&response.body))
-                        || (response.status == 413
-                            && legacy_limit_replay(call.path, &response.body)) =>
+                status
+                    if status == 200
+                        || (status == 422 && call_envelope(&response.body))
+                        || (status == 413 && legacy_limit_replay(call.path, &response.body)) =>
                 {
                     return Ok(Reply {
-                        status: response.status,
+                        status,
+                        uncertain_attempts,
                         body: response.body,
                         headers,
                     });
@@ -688,7 +703,10 @@ pub(crate) async fn send_call(
                             response.retry_after_ms,
                         );
                         if !problem.retryable {
-                            return Err(FlowerError::Http(Box::new(problem)));
+                            return Err(retry_refusal(
+                                FlowerError::Http(Box::new(problem)),
+                                uncertain_attempts,
+                            ));
                         }
                         (
                             FlowerError::Http(Box::new(problem)),
@@ -698,10 +716,12 @@ pub(crate) async fn send_call(
                         )
                     }
                 }
-                401 | 403 => {
-                    return Err(status_error(response.status, &response.body));
+                status => {
+                    return Err(retry_refusal(
+                        status_error(status, &response.body),
+                        uncertain_attempts,
+                    ));
                 }
-                status => return Err(status_error(status, &response.body)),
             },
         };
         if overloaded && let Some(overloads) = bounds.overloads {
@@ -767,7 +787,7 @@ pub(crate) async fn send_call(
             });
         }
         cancellable(bounds.cancel, tokio::time::sleep(delay)).await?;
-        last = Some(error);
+        last = Some(retry_refusal(error, uncertain_attempts));
         attempt += 1;
     }
 }
@@ -1089,14 +1109,15 @@ fn decode_call(reply: &Reply, mutation: bool) -> Result<CallResponse, FlowerErro
         call.validate(mutation && call.receipt_recorded)
             .map_err(FlowerError::Decode)?;
         let receipt_recorded = recorded_refusal(reply, &call, mutation)?;
-        Err(FlowerError::Business {
+        let error = FlowerError::Business {
             code: call.code.unwrap_or_else(|| "business".to_string()),
             message: call.message.unwrap_or_default(),
             revision: call.revision,
             position: call.position,
             receipt_recorded,
             details: call.details,
-        })
+        };
+        Err(retry_refusal(error, reply.uncertain_attempts))
     }
 }
 

@@ -102,8 +102,12 @@ States are `Pending`, `Sending`, `Succeeded`, `Rejected`, `Unknown` and
 `Unresolved`. An abandoned `Sending` state has no known outcome. `execute` never
 automatically replays `Sending` or `Unknown`; `retry_uncertain` is the explicit
 choice to resend the same command under its original ID. Earlier uncertainty
-survives a later cancellation or authorization refusal. Retired epochs and lost
-history become `Unresolved` and cannot be retried through the outbox. `resolve`
+survives a later cancellation or authorization refusal. If an automatic retry
+is refused before the server can check the original receipt, the client reports
+`RetryStop::Refused` with `Execution::Unknown`. A recorded guest refusal can
+still settle the command, even when it uses the same error code as the hook.
+Retired epochs and lost history become `Unresolved` and cannot be retried
+through the outbox. `resolve`
 requires nonempty evidence establishing the business outcome, and performs no
 network mutation. Establish a decided outcome before asserting rejection; the
 absence of a business row while an earlier delivery can still run is not proof.

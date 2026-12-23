@@ -125,12 +125,24 @@ pub enum RetryStop {
     Attempts,
     Deadline,
     OverloadBudget,
+    /// A retry was refused without establishing an earlier attempt's outcome.
+    Refused,
 }
 
 impl FlowerError {
     /// Whether the retry loop may try again.
     pub(crate) fn retryable(&self) -> bool {
         matches!(self, FlowerError::Transport(_) | FlowerError::Timeout)
+    }
+
+    pub(crate) fn unrecorded_refusal(&self) -> bool {
+        matches!(
+            self,
+            Self::Business {
+                receipt_recorded: false,
+                ..
+            }
+        )
     }
 
     /// Whether the failure may clear if the same request is sent again:
@@ -198,10 +210,13 @@ impl FlowerError {
     }
 
     pub fn is_auth(&self) -> bool {
-        matches!(self, Self::Auth(_))
-            || self
+        match self {
+            Self::RetryFailed { last, .. } => last.is_auth(),
+            Self::Auth(_) => true,
+            _ => self
                 .problem()
-                .is_some_and(|p| p.origin == flower_protocol::Origin::Authorization)
+                .is_some_and(|p| p.origin == flower_protocol::Origin::Authorization),
+        }
     }
 
     pub fn is_timeout(&self) -> bool {

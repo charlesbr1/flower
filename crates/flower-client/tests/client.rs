@@ -2176,7 +2176,7 @@ async fn sync_reads_receipt_expiry_at_the_server_clock() {
         .map(|(offset, write)| serde_json::json!({"index": offset + 1, "write": write}))
         .collect();
     let batch: flower_client::sync::WireBatch = serde_json::from_value(serde_json::json!({
-        "version": 1,
+        "version": flower_protocol::SYNC_VERSION,
         "since": 0,
         "incarnation": 0,
         "entries": entries,
@@ -2216,7 +2216,7 @@ async fn sync_moves_the_head_past_key_changes() {
         proposed_ms: 5_000,
     };
     let batch: flower_client::sync::WireBatch = serde_json::from_value(serde_json::json!({
-        "version": 1,
+        "version": flower_protocol::SYNC_VERSION,
         "since": 0,
         "incarnation": 0,
         "entries": [{"index": 1, "write": keys}],
@@ -2300,7 +2300,7 @@ async fn sync_drops_derived_values_that_resolved_a_key() {
         proposed_ms: 5_000,
     };
     let batch: flower_client::sync::WireBatch = serde_json::from_value(serde_json::json!({
-        "version": 1,
+        "version": flower_protocol::SYNC_VERSION,
         "since": 0,
         "incarnation": 0,
         "entries": [{"index": 1, "write": keys}],

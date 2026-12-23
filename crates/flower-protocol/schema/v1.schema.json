@@ -394,7 +394,21 @@
         "current",
         "incarnation",
         "entries"
-      ]
+      ],
+      "if": {
+        "properties": {
+          "version": {
+            "const": 1
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "entries": {
+            "maxItems": 0
+          }
+        }
+      }
     },
     "WatchSnapshot": {
       "type": "object",

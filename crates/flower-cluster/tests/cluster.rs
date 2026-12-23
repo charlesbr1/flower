@@ -298,6 +298,107 @@ async fn literal_json_fix_reopens_existing_state_17_files() {
     node.shutdown().await.unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn wire_ten_entries_cross_the_upgrade_only_as_a_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("n1");
+    let registry = Registry::new();
+    let node = open_single_node(dir.path(), &registry).await;
+    wait_leader(&[&node]).await;
+    let history = node.establish_incarnation().await.unwrap();
+    node.deploy(b"db", "app", [9; 32], b"wasm-v1", &app_manifest())
+        .await
+        .unwrap();
+    let old = node
+        .mutate(
+            b"db",
+            "app",
+            "put",
+            &put_args("old", "first"),
+            &MutationOptions::default(),
+        )
+        .await
+        .unwrap()
+        .position;
+    wait_applied(&node, old).await;
+    assert!(!node.sync_since(0, 100).unwrap().entries.is_empty());
+    // Keep the old bytes for backup even when the Raft prefix is purged.
+    node.logs().hold_purges(None).await.unwrap();
+    registry.unregister(1);
+    node.shutdown().await.unwrap();
+    {
+        // Wire 10 uses the same files without the sync upgrade marker.
+        let db = flower_engine::storage::database_builder()
+            .open(path.join("raft.redb"))
+            .unwrap();
+        let tx = db.begin_write().unwrap();
+        tx.open_table(redb::TableDefinition::<&[u8], &[u8]>::new("raft_meta"))
+            .unwrap()
+            .remove(b"sync_v2".as_slice())
+            .unwrap()
+            .unwrap();
+        tx.commit().unwrap();
+    }
+    let reopen = || {
+        Node::open(
+            1,
+            &path,
+            config(),
+            InProcessFactory::new(registry.clone()),
+            Arc::new(factory()),
+        )
+    };
+    let node = reopen().await.unwrap();
+    registry.register(1, node.raft().clone());
+    wait_leader(&[&node]).await;
+    let batch = node.sync_since(old - 1, 1).unwrap();
+    assert_eq!(batch.incarnation, history);
+    assert!(batch.entries.is_empty());
+    let snapshot = batch.snapshot.unwrap();
+    assert_eq!(snapshot.last_index, old);
+    let device = GroupStore::create(dir.path().join("device.redb")).unwrap();
+    transport::visit::<std::io::Error>(&snapshot.bytes, old, |meta, payload| {
+        apply_snapshot_from(&device, meta, payload).map_err(std::io::Error::other)
+    })
+    .unwrap();
+    assert_eq!(
+        Engine::new(device).reader().revision(b"db").unwrap(),
+        node.reader().revision(b"db").unwrap()
+    );
+    assert!(node.logs().read_entries(old, old + 1).unwrap().is_empty());
+    assert_eq!(node.logs().read_retained(old, old + 1).unwrap().len(), 1);
+    let new = node
+        .mutate(
+            b"db",
+            "app",
+            "put",
+            &put_args("new", "second"),
+            &MutationOptions::default(),
+        )
+        .await
+        .unwrap()
+        .position;
+    registry.unregister(1);
+    node.shutdown().await.unwrap();
+
+    // A normal restart must preserve the new tail for incremental replay.
+    let node = reopen().await.unwrap();
+    wait_applied(&node, new).await;
+    let batch = node.sync_since(old, 100).unwrap();
+    assert!(batch.snapshot.is_none());
+    assert_eq!(batch.entries.len(), 1);
+    assert_eq!(batch.entries[0].index, new);
+    assert_eq!(
+        node.sync_since(0, 100)
+            .unwrap()
+            .snapshot
+            .unwrap()
+            .last_index,
+        old
+    );
+    node.shutdown().await.unwrap();
+}
+
 /// A member's files record the storage contract they were written under
 /// and never open under another: an in-place upgrade across a contract
 /// bump fails at start, naming both, rather than reading old values or

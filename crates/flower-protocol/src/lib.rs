@@ -329,10 +329,11 @@ pub struct SyncSnapshot {
     pub bytes: Vec<u8>,
 }
 impl<W> SyncBatch<W> {
-    /// Upgraded devices can still pull from version 1 servers before the
-    /// group restarts. Older devices reject version 2 before applying it.
+    /// Version 1 snapshots and empty ranges require no entry replay.
+    /// Replaying version 1 writes under the current JSON rules can build
+    /// different indexes from the same rows.
     pub fn supported_version(&self) -> bool {
-        matches!(self.version, 1 | SYNC_VERSION)
+        self.version == SYNC_VERSION || (self.version == 1 && self.entries.is_empty())
     }
 
     pub fn validate(&self, position: u64) -> Result<(), String> {

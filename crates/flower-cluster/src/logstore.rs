@@ -120,6 +120,9 @@ const CLEAN_KEY: &[u8] = b"clean_shutdown";
 /// The storage contract the file was written under (see
 /// [`LogStore::claim_contract`]).
 const CONTRACT_KEY: &[u8] = b"contract";
+/// All entries still available for replication use the wire 11 JSON rules.
+/// Older logs acquire this mark only after snapshotting their applied prefix.
+const SYNC_V2_KEY: &[u8] = b"sync_v2";
 
 /// OpenRaft's snapshot metadata for this cluster.
 pub type RaftSnapshotMeta = openraft::SnapshotMeta<NodeId, openraft::BasicNode>;
@@ -1233,6 +1236,8 @@ impl LogStore {
                     } else {
                         meta.insert(CONTRACT_KEY, contract.as_bytes())
                             .map_err(write_logs)?;
+                        meta.insert(SYNC_V2_KEY, b"1".as_slice())
+                            .map_err(write_logs)?;
                         Ok(())
                     }
                 }
@@ -1243,6 +1248,16 @@ impl LogStore {
             self.migrate_entries(contract, self.inner.compact_entries)?;
         }
         Ok(claimed)
+    }
+
+    pub(crate) fn needs_sync_upgrade(&self) -> Result<bool, StorageIOError<NodeId>> {
+        let read = self.inner.db.begin_read().map_err(read_logs)?;
+        let meta = read.open_table(META).map_err(read_logs)?;
+        Ok(meta.get(SYNC_V2_KEY).map_err(read_logs)?.is_none())
+    }
+
+    pub(crate) fn finish_sync_upgrade(&self) -> Result<(), StorageIOError<NodeId>> {
+        self.set_mark(SYNC_V2_KEY, true)
     }
 
     /// Whether this file holds any Raft state: a vote, an entry, a purge
@@ -2069,6 +2084,28 @@ mod tests {
                 .await
                 .unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn a_wire_ten_tail_must_be_applied_before_upgrading() {
+        use crate::statemachine::StateMachine;
+        use flower_engine::{GroupStore, engine::Engine};
+        let dir = tempfile::tempdir().unwrap();
+        let mut logs = LogStore::open(&dir.path().join("raft.redb")).unwrap();
+        append_blanks(&mut logs, 1).await;
+        let group = GroupStore::create(dir.path().join("group.redb")).unwrap();
+        let mut machine = StateMachine::new(
+            Arc::new(tokio::sync::Mutex::new(Engine::new(group))),
+            logs.clone(),
+            Arc::new(crate::wasm::WasmFactory::default()),
+            tokio::sync::broadcast::channel(8).0,
+        );
+        let error = machine.upgrade_sync().await.unwrap_err();
+        assert!(error.to_string().contains("unapplied wire 10"), "{error}");
+        assert!(logs.needs_sync_upgrade().unwrap());
+        assert_eq!(logs.last_purged().unwrap(), None);
+        assert!(logs.current_image().unwrap().is_none());
+        assert_eq!(logs.read_entries(1, 2).unwrap().len(), 1);
     }
 
     async fn swept(store: &LogStore) {

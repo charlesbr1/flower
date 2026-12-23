@@ -405,6 +405,25 @@
     }
   },
   {
+    "name": "sync-version-one-with-writes",
+    "kind": "sync",
+    "since": 12,
+    "valid": false,
+    "payload": {
+      "version": 1,
+      "since": 12,
+      "entries": [
+        {
+          "index": 13,
+          "write": {}
+        }
+      ],
+      "current": 13,
+      "snapshot": null,
+      "incarnation": 9
+    }
+  },
+  {
     "name": "sync-version-two",
     "kind": "sync",
     "since": 12,
@@ -443,7 +462,7 @@
     "since": 12,
     "valid": false,
     "payload": {
-      "version": 1,
+      "version": 2,
       "since": 12,
       "entries": [
         {

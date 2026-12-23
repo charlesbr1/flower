@@ -145,7 +145,7 @@ mod tests {
     fn entries_batch() -> SyncBatch<BatchItem> {
         SyncBatch {
             since: 0,
-            version: 1,
+            version: flower_protocol::SYNC_VERSION,
             entries: (1..=16)
                 .map(|index| SyncEntry {
                     index,
@@ -200,7 +200,7 @@ mod tests {
         for (name, n) in [
             ("extra", 5),
             ("incarnation", 7),
-            ("version", 1),
+            ("version", batch.version),
             ("current", 20),
             ("since", 0),
         ] {

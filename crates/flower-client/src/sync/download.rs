@@ -251,7 +251,7 @@ mod incremental_tests {
         Unknown,
     }
 
-    fn batch(last: Write, index: u64) -> Vec<u8> {
+    fn delta(last: Write, index: u64) -> SyncBatch<Write> {
         let entries = vec![
             SyncEntry {
                 index: 1,
@@ -269,15 +269,18 @@ mod incremental_tests {
             },
             SyncEntry { index, write: last },
         ];
-        transport::batch_prefix(&SyncBatch {
-            version: 1,
+        SyncBatch {
+            version: flower_protocol::SYNC_VERSION,
             since: 0,
             entries,
             current: 5,
             incarnation: 7,
             snapshot: None,
-        })
-        .unwrap()
+        }
+    }
+
+    fn batch(last: Write, index: u64) -> Vec<u8> {
+        transport::batch_prefix(&delta(last, index)).unwrap()
     }
 
     fn device(dir: &tempfile::TempDir, bodies: impl IntoIterator<Item = Vec<u8>>) -> SyncClient {
@@ -335,6 +338,45 @@ mod incremental_tests {
         }
         *bytes.last_mut().unwrap() ^= 1;
         assert!(read_large(&mut bytes.as_slice(), file(), 1 << 20).is_err());
+    }
+
+    #[tokio::test]
+    async fn v1_writes_are_refused_before_buffered_or_incremental_apply() {
+        let mut db = vec![0; super::MEMORY];
+        fastrand::Rng::with_seed(42).fill(&mut db);
+        let mut legacy = delta(
+            Write::Keys {
+                db,
+                proposed_ms: 30,
+            },
+            4,
+        );
+        legacy.version = 1;
+        // Exercise both replay paths: large on the wire and large only
+        // after decompression. One small entry fits the buffered path.
+        let large = transport::batch_prefix(&legacy).unwrap();
+        assert!(large.len() > super::MEMORY);
+        legacy.entries.truncate(2);
+        let compressed = transport::batch_prefix(&legacy).unwrap();
+        assert!(compressed.len() < super::MEMORY);
+        legacy.entries.truncate(1);
+        let small = transport::batch_prefix(&legacy).unwrap();
+        legacy.entries.clear();
+        let blanks = transport::batch_prefix(&legacy).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let sync = device(&dir, [large, compressed, small, blanks]);
+        for _ in 0..3 {
+            assert!(matches!(
+                sync.sync_once(32).await,
+                Err(FlowerError::Unsupported(_))
+            ));
+            assert_eq!(sync.position().await.unwrap(), 0);
+            assert_eq!(sync.incarnation().await.unwrap(), 0);
+        }
+        let progress = sync.sync_once(32).await.unwrap();
+        assert_eq!(progress.applied, 0);
+        assert_eq!(progress.current, 5);
+        assert_eq!(sync.incarnation().await.unwrap(), 7);
     }
 
     #[tokio::test]

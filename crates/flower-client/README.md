@@ -292,11 +292,12 @@ with the original identity and credentials so the server can authorize the outco
 If authorization times out before the server can look up the receipt, the
 intent stays pending and continues to block later submissions.
 
-Upgrade device clients before restarting the cluster on peer wire 11.
-This client accepts both version 1 and version 2 sync batches and continues
-from its saved position. New servers emit version 2 so older clients reject
-writes and snapshots that require literal JSON keys and exact float decoding.
-The shared validator checks coverage even for empty batches and snapshots.
+Pause sync during the coordinated upgrade to wire 11. Upgrade clients before
+resuming sync. They accept version 1 snapshots and empty ranges, but return
+`FlowerError::Unsupported` for version 1 writes without advancing the device.
+After the restart, pull from the saved position. A device behind the upgrade
+receives a snapshot before resuming incremental sync. Wire 11 servers emit
+version 2 batches so older clients reject them before applying any changes.
 
 For new contracts, `Nullable<T>` means a required member that may be null;
 `Omittable<T>` means an absent or present member. Combine them when both states

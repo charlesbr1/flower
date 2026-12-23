@@ -60,7 +60,7 @@ use flower_engine::staging::{CODE_IDENTITY_PREFIX, code_identity_key};
 use flower_engine::storage::{GroupStore, ReadTxn, StagedWrite, WriteTxn, meta};
 use flower_sdk::abi::encode_err;
 use flower_sdk::{Failure, Value, fail};
-use openraft::storage::{RaftSnapshotBuilder, RaftStateMachine};
+use openraft::storage::{RaftLogStorage, RaftSnapshotBuilder, RaftStateMachine};
 use openraft::{
     BasicNode, EntryPayload, LogId, Membership, OptionalSend, Snapshot,
     SnapshotMeta as RaftSnapshotMeta, StorageError, StorageIOError, StoredMembership,
@@ -311,6 +311,47 @@ impl StateMachine {
     /// The snapshot accounting this machine reports into.
     pub fn snapshot_accounting(&self) -> Arc<Accounting> {
         self.accounting.clone()
+    }
+
+    /// Establish a snapshot boundary before any wire 11 replay, including
+    /// Raft startup and newly joining followers. Old staging entries can
+    /// build different indexes when replayed with the new JSON decoder.
+    pub(crate) async fn upgrade_sync(&mut self) -> Result<(), StorageError<NodeId>> {
+        let logs = self.logs.clone();
+        let pending = blocking(&self.engine, move |engine| {
+            if !logs.needs_sync_upgrade()? {
+                return Ok(None);
+            }
+            let applied = Self::group_applied(engine).map_err(fail_read)?;
+            let position = applied.map(|id| id.index);
+            if logs.last_log_index()? > position || logs.committed()? > applied {
+                return Err(poison(
+                    "unapplied wire 10 log entries. Let all members catch up on wire 10 \
+                     before upgrading"
+                        .into(),
+                ));
+            }
+            if applied.is_none() || logs.last_purged()? == applied {
+                logs.finish_sync_upgrade()?;
+                return Ok(None);
+            }
+            Ok(applied)
+        })
+        .await?;
+        let Some(applied) = pending else {
+            return Ok(());
+        };
+        // The builder publishes durably before purge. A crash before the
+        // final mark repeats the build or observes the completed purge.
+        let snapshot = self.get_snapshot_builder().await.build_snapshot().await?;
+        if snapshot.meta.last_log_id != Some(applied) {
+            return Err(poison(
+                "upgrade snapshot does not match applied position".into(),
+            ));
+        }
+        self.logs.purge(applied).await?;
+        let logs = self.logs.clone();
+        blocking(&self.engine, move |_| Ok(logs.finish_sync_upgrade()?)).await
     }
 
     /// The published applied incarnation. Raft reads the applied state

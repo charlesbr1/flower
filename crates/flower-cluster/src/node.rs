@@ -886,7 +886,7 @@ impl Node {
         let accounting = Arc::new(accounting);
         let keys = Arc::new(KeyCatalogCell::default());
         let catalog = Arc::new(CatalogChanges::default());
-        let machine = StateMachine::new(
+        let mut machine = StateMachine::new(
             engine.clone(),
             logs.clone(),
             runtimes.clone(),
@@ -896,6 +896,10 @@ impl Node {
         .with_key_catalog(keys.clone())
         .with_catalog_changes(catalog.clone())
         .with_apply_durability(applies.clone());
+        machine
+            .upgrade_sync()
+            .await
+            .map_err(|error| NodeError::coded("sync", error))?;
         let incarnation = machine.incarnation_handle();
         let files_released = machine.files_released();
         // OpenRaft re-applies the remembered committed prefix in here.

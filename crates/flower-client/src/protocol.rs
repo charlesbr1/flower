@@ -164,3 +164,43 @@ impl FlowerClient {
         Ok(info)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::{MockReply, MockTransport};
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn causal_reads_require_bound_acknowledgment_even_on_peers_with_read_tokens() {
+        // Wire 10 and wire 11 both serve HTTP protocol version 1.
+        let client = MockTransport::scripted([
+            MockReply::json(
+                200,
+                &json!({
+                    "version": 1,
+                    "capabilities": ["read_tokens", "scoped_commands", "watch_history", "sync_since"]
+                }),
+            ),
+            MockReply::json(
+                200,
+                &json!({
+                    "version": flower_protocol::VERSION,
+                    "capabilities": flower_protocol::CAPABILITIES
+                }),
+            ),
+        ])
+        .client();
+        let requirements =
+            ProtocolRequirements::requiring([Capability::ReadTokens, Capability::CausalReadAck]);
+        let options = RequestOptions::new();
+        let Err(NegotiationError::Incompatible(report)) =
+            client.negotiate(&requirements, &options).await
+        else {
+            panic!("wire 10 cannot acknowledge a causal bound");
+        };
+        assert_eq!(report.missing, [Capability::CausalReadAck]);
+        let peer = client.negotiate(&requirements, &options).await.unwrap();
+        peer.require(&["read_tokens", "causal_read_ack"]).unwrap();
+    }
+}

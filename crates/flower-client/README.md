@@ -141,8 +141,14 @@ server's unscoped receipt retention and are not history fences.
 
 ## Consistency and protocol capabilities
 
-`client.protocol(options).await?.require(&["read_tokens"])` checks optional peer
-capabilities. `RequestOptions::at_least(token)` requires a query to include the
+Before using `at_least` or a causal session, check
+`client.protocol(options).await?.require(&["read_tokens", "causal_read_ack"])`.
+Wire 10 servers issue read tokens but do not echo the validated bound. During
+a client-first upgrade, wait for every serving endpoint to advertise
+`causal_read_ack` before enabling bounded queries. A missing acknowledgment
+returns `FlowerError::Unsupported`.
+
+`RequestOptions::at_least(token)` requires a query to include the
 committed database state in the token. The server proves a fresh read and checks
 the token's history and counters. It echoes the validated bound in the response's
 `x-flower-at-least` header. Clients require both that acknowledgment and a read
@@ -164,7 +170,7 @@ context after reconciliation. Tokens are in memory unless the application stores
 them. Session-bound watches and subscriptions are refused; use a separate stream
 and explicitly observe its tokens instead of assuming an unproved causal bound.
 
-`ProtocolRequirements::requiring([Capability::ReadTokens, ...])` and
+`ProtocolRequirements::requiring([Capability::ReadTokens, Capability::CausalReadAck])` and
 `client.negotiate` report missing capabilities, unknown extensions and version
 compatibility as structured data. `inspect_protocol` can inspect a newer peer
 without accepting its wire format. Widening a requested version range does not

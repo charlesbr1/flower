@@ -18,16 +18,20 @@ pub const CAPABILITIES: &[&str] = &[
     "scoped_commands",
     "watch_history",
     "sync_since",
+    "causal_read_ack",
 ];
 pub const ACK_LIMIT: u64 = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Capability {
+    /// The peer issues read tokens. Bounded queries also need `CausalReadAck`.
     ReadTokens,
     ScopedCommands,
     WatchHistory,
     SyncSince,
+    /// Successful queries echo the exact validated `x-flower-at-least` bound.
+    CausalReadAck,
 }
 impl Capability {
     pub const fn as_str(self) -> &'static str {
@@ -36,6 +40,7 @@ impl Capability {
             Self::ScopedCommands => "scoped_commands",
             Self::WatchHistory => "watch_history",
             Self::SyncSince => "sync_since",
+            Self::CausalReadAck => "causal_read_ack",
         }
     }
     pub const ALL: &'static [Self] = &[
@@ -43,6 +48,7 @@ impl Capability {
         Self::ScopedCommands,
         Self::WatchHistory,
         Self::SyncSince,
+        Self::CausalReadAck,
     ];
 }
 

@@ -1541,8 +1541,10 @@ The legacy value-only `call` remains, with `call_result` retaining its metadata.
 
 `ReadToken` binds database, group, history incarnation, database revision and log
 position, with full-width counters encoded as canonical decimal strings.
-`at_least(token)` takes a fresh-read barrier and validates history and counters;
-wrong history is refused. The client verifies the response acknowledges the bound.
+For `at_least(token)` and causal sessions, require both `read_tokens` and
+`causal_read_ack` in discovery. Wire 10 only advertises the former. The server
+takes a fresh-read barrier, validates history and counters and echoes the
+accepted `x-flower-at-least` header. The client verifies that acknowledgment.
 Headers must survive custom transports; default implementations refuse instead of
 silently discarding consistency or deadline constraints. Plain HTTP has explicit
 `TransportOptions::direct()` and `proxy()` presets; TLS negotiates through ALPN.

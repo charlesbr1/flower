@@ -35,12 +35,30 @@ pub struct CommandRecord {
     pub version: u32,
     pub generation: u64,
     pub attempts: u64,
+    #[serde(deserialize_with = "flower_protocol::json::literal_value")]
     pub command: serde_json::Value,
     pub status: CommandStatus,
+    #[serde(default, deserialize_with = "stored_outcome")]
     pub outcome: Option<CommandResult<serde_json::Value>>,
     pub failure: Option<StoredFailure>,
     pub evidence: Option<String>,
 }
+
+// The generic CommandResult is also used for typed values. Only the journal
+// stores its payload as literal application JSON.
+fn stored_outcome<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<CommandResult<serde_json::Value>>, D::Error> {
+    #[derive(serde::Deserialize)]
+    #[serde(transparent)]
+    struct Literal(
+        #[serde(deserialize_with = "flower_protocol::json::literal_value")] serde_json::Value,
+    );
+
+    let outcome: Option<CommandResult<Literal>> = serde::Deserialize::deserialize(d)?;
+    Ok(outcome.map(|result| result.map(|value| value.0)))
+}
+
 impl CommandRecord {
     pub fn request_id(&self) -> Result<&str, StoreError> {
         self.command["request_id"]
@@ -146,7 +164,7 @@ impl CommandOutbox {
             version: 1,
             generation: 0,
             attempts: 0,
-            command: serde_json::from_slice(&bytes).map_err(StoreError::from)?,
+            command: flower_protocol::json::parse_json(&bytes).map_err(StoreError::from)?,
             status: CommandStatus::Pending,
             outcome: None,
             failure: None,

@@ -36,7 +36,7 @@ pub async fn decorate(request: Request, next: Next) -> Response {
             return Response::from_parts(parts, Body::from(body.to_string()));
         }
     };
-    let Ok(mut json) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+    let Ok(mut json) = flower_protocol::json::parse_json(&bytes) else {
         return Response::from_parts(parts, Body::from(bytes));
     };
     if json.get("ok").and_then(serde_json::Value::as_bool) != Some(false) {

@@ -79,7 +79,7 @@ use flower_engine::auth::UNAUTHORIZED;
 use flower_engine::descriptors::MAX_STALENESS_MS;
 use flower_engine::engine::{CallOptions, Engine, MutationOptions};
 use flower_engine::error::IO_FAILURE;
-use flower_engine::json::{canonicalize, parse_value, render};
+use flower_engine::json::{canonicalize, parse_value};
 use flower_engine::query_cache::Encoded;
 use flower_sdk::abi::decode_envelope;
 use flower_sdk::error::codes;
@@ -997,8 +997,7 @@ fn value_response(value: &Encoded) -> Response {
 
 /// Convert an engine value to response JSON.
 pub(crate) fn value_to_json(value: &Value) -> Result<serde_json::Value, ApiError> {
-    let bytes = render(value).map_err(render_failure)?;
-    serde_json::from_slice(&bytes).map_err(render_failure)
+    flower_protocol::json::to_json(value).map_err(render_failure)
 }
 
 /// Map a patch/mutation write response to the call contract.
@@ -1008,7 +1007,7 @@ pub(crate) fn response_from(
     use flower_cluster::types::ResponseOutcome;
     match &response.outcome {
         ResponseOutcome::Value(bytes) => {
-            let value: serde_json::Value = serde_json::from_slice(bytes).map_err(render_failure)?;
+            let value = flower_protocol::json::parse_json(bytes).map_err(render_failure)?;
             Ok(CallResponse(flower_protocol::CallEnvelope {
                 ok: true,
                 value: Some(value),
@@ -1476,7 +1475,9 @@ fn hub_event(
             details,
         } => {
             let mut body = serde_json::json!({"ok": false, "code": code, "message": message});
-            if let Some(details) = details.and_then(|json| serde_json::from_str(&json).ok()) {
+            if let Some(details) =
+                details.and_then(|json| flower_protocol::json::parse_json(json.as_bytes()).ok())
+            {
                 body["details"] = details;
             }
             let problem = flower_protocol::Problem::from_body(
@@ -2160,6 +2161,7 @@ async fn post_backup(State(state): State<AppState>) -> Result<Json<serde_json::V
 #[cfg(test)]
 mod tests {
     use super::*;
+    use flower_engine::json::render;
 
     #[test]
     fn identities_decode_hex_and_reject_non_ascii_without_panicking() {
@@ -2262,6 +2264,38 @@ mod tests {
             response.extensions().get::<FailureCode>().unwrap().0,
             "partition_moved"
         );
+    }
+
+    #[test]
+    fn responses_preserve_literal_json_fields_in_results_and_failure_details() {
+        use flower_cluster::types::WriteResponse;
+        use flower_protocol::{CallEnvelope, Problem};
+        let bytes = br#"{"metadata":[{"$serde_json::private::RawValue":42},{"$serde_json::private::RawValue":"null"}]}"#;
+        let value = parse_value(bytes).unwrap();
+        let request = format!(
+            r#"{{"db":"db","module":"app","name":"echo","args":{}}}"#,
+            std::str::from_utf8(bytes).unwrap()
+        );
+        let request: MutateRequest = serde_json::from_str(&request).unwrap();
+        assert_eq!(serde_json::to_vec(&request.call.args).unwrap(), bytes);
+        assert_eq!(Encoded::render(&value).unwrap().bytes(), bytes);
+
+        let write = WriteResponse::value(bytes.to_vec(), u64::MAX, 17);
+        let call = response_from(&write).ok().unwrap();
+        let body = serde_json::to_vec(&call).unwrap();
+        let decoded: CallEnvelope = serde_json::from_slice(&body).unwrap();
+        assert_eq!(decoded.revision, Some(u64::MAX));
+        assert_eq!(serde_json::to_vec(&decoded.value).unwrap(), bytes);
+
+        let failure = flower_sdk::fail_with("declined", "no", value);
+        let encoded = render(&flower_sdk::abi::encode_err(&failure)).unwrap();
+        let write = WriteResponse::failure(encoded, 4, 17);
+        let call = response_from(&write).ok().unwrap();
+        let body = serde_json::to_vec(&call).unwrap();
+        let decoded: CallEnvelope = serde_json::from_slice(&body).unwrap();
+        assert_eq!(serde_json::to_vec(&decoded.details).unwrap(), bytes);
+        let problem = Problem::from_body(422, &body, None);
+        assert_eq!(problem.details, decoded.details);
     }
 
     #[test]

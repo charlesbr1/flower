@@ -256,7 +256,7 @@ pub(crate) struct Envelope {
     #[serde(default)]
     pub(crate) leader: Option<u64>,
     /// Failure details: only a call's own failure carries any.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "flower_protocol::json::optional_value")]
     pub(crate) details: Option<serde_json::Value>,
 }
 
@@ -1096,7 +1096,7 @@ fn recorded_refusal(
     if !call.receipt_recorded && !replay {
         return Ok(false);
     }
-    let body: serde_json::Value = serde_json::from_slice(&reply.body)
+    let body = flower_protocol::json::parse_json(&reply.body)
         .map_err(|error| FlowerError::Decode(format!("recorded refusal: {error}")))?;
     if let Some(value) = body.get("problem") {
         let p: flower_protocol::Problem =

@@ -16,6 +16,7 @@ pub struct QueryRequest {
     pub db: String,
     pub module: String,
     pub name: String,
+    #[serde(deserialize_with = "crate::json::literal_value")]
     pub args: Value,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub principal: Option<CallPrincipal>,
@@ -61,7 +62,7 @@ pub struct TransactionStep {
     pub db: String,
     pub module: String,
     pub method: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::json::literal_value")]
     pub args: Value,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]

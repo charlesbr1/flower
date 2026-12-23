@@ -1,5 +1,29 @@
 //! Conversion between JSON and the guest's bounded, canonical value model.
+mod literal;
 use flower_sdk::{Value, value::MAX_VALUE_DEPTH};
+pub use literal::{parse_json, parse_value};
+
+/// Deserialize application data without interpreting object keys.
+pub fn literal_value<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<serde_json::Value, D::Error> {
+    use serde::Deserialize;
+    literal::Literal::deserialize(d).map(|literal| literal.0)
+}
+
+pub(crate) fn present_value<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<serde_json::Value>, D::Error> {
+    literal_value(d).map(Some)
+}
+
+/// Deserialize optional application data without interpreting object keys.
+pub fn optional_value<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<serde_json::Value>, D::Error> {
+    use serde::Deserialize;
+    Option::<literal::Literal<_>>::deserialize(d).map(|value| value.map(|literal| literal.0))
+}
 
 pub fn from_json(json: &serde_json::Value) -> Result<Value, String> {
     convert(json, 0)
@@ -31,5 +55,5 @@ fn convert(json: &serde_json::Value, depth: usize) -> Result<Value, String> {
 }
 pub fn to_json(value: &Value) -> Result<serde_json::Value, String> {
     let text = value.canonical_json().map_err(|e| e.message)?;
-    serde_json::from_str(&text).map_err(|e| e.to_string())
+    parse_json(text.as_bytes()).map_err(|e| e.to_string())
 }

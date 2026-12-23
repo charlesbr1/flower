@@ -38,6 +38,7 @@ pub enum FlowerError {
         receipt_recorded: bool,
         /// Structured details, when the failure carries any (a declared
         /// error variant's payload).
+        #[serde(default, deserialize_with = "flower_protocol::json::optional_value")]
         details: Option<serde_json::Value>,
     },
     /// The server is not the leader.

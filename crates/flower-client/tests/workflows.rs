@@ -115,6 +115,44 @@ async fn durable_unknown_delivery_recovers_the_exact_command_and_caches_the_rece
     assert_eq!(requests[0].json(), requests[1].json());
 }
 
+#[tokio::test]
+async fn durable_commands_preserve_literal_json_in_arguments_and_results() {
+    use flower_sdk::Value;
+    const ECHO: MutationOp<Value, Value> = MutationOp::new("echo");
+    let json = json!({"nested": [{"$serde_json::private::RawValue": "42"}]});
+    let args = flower_protocol::json::from_json(&json).unwrap();
+    let mock = MockTransport::scripted([MockReply::ok(json.clone())]);
+    let scope = mock.client().database("db").module("app");
+    let legacy = json!({
+        "version": 1, "database": "db", "module": "app", "method": "echo",
+        "args": json, "request_id": prepare(&scope).request_id(),
+        "expected_revision": 7,
+    });
+    let command = scope
+        .migrate_legacy(&ECHO, &serde_json::to_vec(&legacy).unwrap())
+        .unwrap();
+    assert_eq!(serde_json::to_value(&command).unwrap()["args"], json);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("commands.journal");
+    let open = || CommandOutbox::new(Arc::new(FileCommandStore::open(&path).unwrap()));
+    open().enqueue(&scope, &ECHO, &command).await.unwrap();
+    for _ in 0..2 {
+        let handle = open()
+            .resume(&scope, &ECHO, command.request_id())
+            .await
+            .unwrap();
+        let outcome = handle.execute(&CommandOptions::new()).await.unwrap();
+        assert_eq!(outcome.request_id, legacy["request_id"]);
+        assert_eq!(outcome.value, args);
+    }
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 1);
+    let sent = flower_protocol::json::parse_json(&requests[0].body).unwrap();
+    assert_eq!(sent["args"], json);
+    assert_eq!(sent["idempotency_key"], legacy["request_id"]);
+    assert_eq!(sent["expected_revision"], 7);
+}
+
 struct FailingStore {
     inner: MemoryCommandStore,
     status: CommandStatus,

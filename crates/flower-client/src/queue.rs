@@ -312,9 +312,7 @@ impl IntentQueue {
             };
             let db = String::from_utf8(intent.db.clone())
                 .map_err(|_| FlowerError::Decode("intent database is not UTF-8".to_string()))?;
-            let rendered = render(&intent.args).map_err(engine_err)?;
-            let args: serde_json::Value = serde_json::from_slice(&rendered)
-                .map_err(|error| FlowerError::Decode(error.to_string()))?;
+            let args = crate::typed::value_json(&intent.args)?;
             let mut options = MutationOptions::new().request_id(id);
             if let Some(revision) = intent.expected_revision {
                 options = options.expected_revision(revision);

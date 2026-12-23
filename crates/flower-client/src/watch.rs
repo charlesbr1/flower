@@ -321,7 +321,7 @@ impl SseParser {
         }
         data.pop();
         if matches!(kind.as_slice(), b"snapshot" | b"reset") {
-            let history = serde_json::from_slice::<serde_json::Value>(&data)
+            let history = flower_protocol::json::parse_json(&data)
                 .ok()
                 .and_then(|v| v.get("history").cloned())
                 .filter(|v| !v.is_null());
@@ -355,7 +355,7 @@ impl SseParser {
 }
 
 fn stream_error(data: &[u8]) -> FlowerError {
-    let mut json = match serde_json::from_slice::<serde_json::Value>(data) {
+    let mut json = match flower_protocol::json::parse_json(data) {
         Ok(serde_json::Value::Object(fields)) => serde_json::Value::Object(fields),
         _ => return FlowerError::Decode("invalid watch error envelope".into()),
     };
@@ -375,7 +375,7 @@ fn stream_error(data: &[u8]) -> FlowerError {
 
 /// Parse an event's JSON payload object.
 fn payload(data: &[u8]) -> Result<serde_json::Map<String, serde_json::Value>, FlowerError> {
-    match serde_json::from_slice(data) {
+    match flower_protocol::json::parse_json(data) {
         Ok(serde_json::Value::Object(fields)) => Ok(fields),
         Ok(_) => Err(FlowerError::Decode(
             "watch event is not an object".to_string(),
@@ -1170,6 +1170,24 @@ mod tests {
             None,
             true,
         )
+    }
+
+    #[test]
+    fn watch_values_and_failure_details_keep_literal_field_names() {
+        let snapshot = br#"{"revision":7,"value":{"$serde_json::private::RawValue":"null"}}"#;
+        let Wire::Value { value, .. } = decode_value(snapshot, false).unwrap() else {
+            panic!("expected a snapshot");
+        };
+        assert_eq!(value["$serde_json::private::RawValue"], "null");
+        let error =
+            br#"{"code":"refusal","message":"no","details":{"$serde_json::private::RawValue":42}}"#;
+        let FlowerError::Http(problem) = stream_error(error) else {
+            panic!("expected a watch failure");
+        };
+        assert_eq!(
+            problem.details.unwrap()["$serde_json::private::RawValue"],
+            42
+        );
     }
 
     #[test]

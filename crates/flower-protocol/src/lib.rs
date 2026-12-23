@@ -75,7 +75,7 @@ pub struct CallEnvelope {
     pub ok: bool,
     #[serde(
         default,
-        deserialize_with = "present_value",
+        deserialize_with = "json::present_value",
         skip_serializing_if = "Option::is_none"
     )]
     pub value: Option<Value>,
@@ -87,7 +87,11 @@ pub struct CallEnvelope {
     pub code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "json::optional_value",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub details: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revisions: Option<std::collections::BTreeMap<String, u64>>,
@@ -100,9 +104,6 @@ pub struct CallEnvelope {
     pub receipt_recorded: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_token: Option<ReadToken>,
-}
-fn present_value<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
-    Value::deserialize(d).map(Some)
 }
 impl CallEnvelope {
     pub fn validate(&self, write: bool) -> Result<(), String> {
@@ -210,7 +211,11 @@ pub struct Problem {
     pub origin: Origin,
     pub execution: Execution,
     pub retryable: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "json::optional_value",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub details: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_after_ms: Option<u64>,
@@ -239,7 +244,7 @@ impl Problem {
     }
     /// Conservative semantics for older peers that do not send extensions.
     pub fn from_body(status: u16, body: &[u8], retry_after_ms: Option<u64>) -> Self {
-        let json: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+        let json: Value = json::parse_json(body).unwrap_or(Value::Null);
         let decided = status == 422
             && json["ok"] == false
             && json["code"].is_string()

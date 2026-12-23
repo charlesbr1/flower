@@ -54,6 +54,7 @@ pub struct PreparedCommand<T, E = flower_sdk::Failure> {
     pub(crate) database: String,
     pub(crate) module: String,
     pub(crate) method: String,
+    #[serde(deserialize_with = "flower_protocol::json::literal_value")]
     pub(crate) args: serde_json::Value,
     pub(crate) request_id: String,
     pub(crate) expected_revision: Option<u64>,
@@ -68,6 +69,7 @@ struct LegacyCommand {
     database: String,
     module: String,
     method: String,
+    #[serde(deserialize_with = "flower_protocol::json::literal_value")]
     args: serde_json::Value,
     request_id: String,
     expected_revision: Option<u64>,
@@ -151,6 +153,18 @@ pub struct CommandResult<T> {
     pub duplicate: bool,
     pub request_id: String,
     pub read_token: Option<flower_protocol::ReadToken>,
+}
+impl<T> CommandResult<T> {
+    pub(crate) fn map<U>(self, f: impl FnOnce(T) -> U) -> CommandResult<U> {
+        CommandResult {
+            value: f(self.value),
+            revision: self.revision,
+            position: self.position,
+            duplicate: self.duplicate,
+            request_id: self.request_id,
+            read_token: self.read_token,
+        }
+    }
 }
 impl<T> From<MutationResult<T>> for CommandResult<T> {
     fn from(result: MutationResult<T>) -> Self {
@@ -338,14 +352,7 @@ impl ModuleClient {
                 execution: flower_protocol::Execution::Decided,
                 source: crate::typed::declared(error),
             })?;
-        Ok(CommandResult {
-            value,
-            revision: result.revision,
-            position: result.position,
-            duplicate: result.duplicate,
-            request_id: result.request_id,
-            read_token: result.read_token,
-        })
+        Ok(result.map(|_| value))
     }
     pub(crate) async fn execute_raw<T: FlowerType, E: BusinessError>(
         &self,

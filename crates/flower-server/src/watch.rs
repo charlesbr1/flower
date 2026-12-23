@@ -685,8 +685,8 @@ fn delta(previous: &HubEvent, next: &[u8]) -> Option<Delta> {
     if previous.value == next {
         return None;
     }
-    let before: serde_json::Value = serde_json::from_slice(&previous.value).ok()?;
-    let after: serde_json::Value = serde_json::from_slice(next).ok()?;
+    let before = flower_protocol::json::parse_json(&previous.value).ok()?;
+    let after = flower_protocol::json::parse_json(next).ok()?;
     let operations = crate::json_patch::diff(&before, &after)?;
     let patch = serde_json::to_string(&operations).ok()?;
     (patch.len() < next.len()).then(|| Delta {
@@ -1936,6 +1936,17 @@ mod tests {
                 base: 20,
                 patch: "[1]".into(),
             })
+        );
+    }
+
+    #[test]
+    fn delta_targets_literal_json_fields() {
+        let before = r#"{"metadata":{"$serde_json::private::RawValue":"null"},"title":"a long enough title to prefer a delta over a snapshot"}"#;
+        let after = before.replace("null", "42");
+        let delta = delta(&event_with(1, before, 5), after.as_bytes()).unwrap();
+        assert_eq!(
+            &*delta.patch,
+            r#"[{"op":"replace","path":"/metadata/$serde_json::private::RawValue","value":"42"}]"#
         );
     }
 

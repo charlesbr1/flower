@@ -110,6 +110,7 @@ struct SessionRequest {
     /// Calling principal; honored for trusted gateways only.
     principal: Option<PrincipalDto>,
     /// Credentials for the authorization hook.
+    #[serde(default, deserialize_with = "flower_protocol::json::optional_value")]
     credentials: Option<serde_json::Value>,
 }
 
@@ -250,5 +251,29 @@ fn outcome(answer: Result<Value, Failure>, field: &str) -> Result<Json<Outcome>,
             serde_json::json!({ field: value_to_json(&value)? }),
         )),
         Err(failure) => Ok(Outcome::failed(failure, serde_json::json!({}))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SessionRequest;
+    use flower_protocol::request::MutationRequest;
+    use serde_json::json;
+
+    #[test]
+    fn session_credentials_keep_literal_json_keys_like_mutations() {
+        let body = br#"{
+            "db":"db", "module":"app",
+            "operation":"open", "session":"0123456789abcdef0123456789abcdef",
+            "name":"save", "args":null,
+            "credentials":{"$serde_json::private::RawValue":"null"}
+        }"#;
+        let session: SessionRequest = serde_json::from_slice(body).unwrap();
+        let mutation: MutationRequest = serde_json::from_slice(body).unwrap();
+        assert_eq!(session.credentials, mutation.call.credentials);
+        assert_eq!(
+            session.credentials,
+            Some(json!({"$serde_json::private::RawValue": "null"}))
+        );
     }
 }

@@ -1433,6 +1433,65 @@ async fn device_get(engine: &Arc<tokio::sync::Mutex<Engine>>, key: &str) -> Valu
 }
 
 #[tokio::test]
+async fn sync_reopens_an_activation_committed_before_its_first_position() {
+    use flower_client::sync::WireWrite;
+    use flower_engine::{engine::Activation, storage::meta};
+    let (dir, served) = serve_node(true).await;
+    seed_rows(&admin_client(&served.base), &[]).await;
+    let batch = pull_batch(&served.base, 0).await;
+    let deploy = batch
+        .entries
+        .iter()
+        .find(|e| matches!(e.write, WireWrite::Deploy { .. }))
+        .unwrap();
+    let WireWrite::Deploy {
+        db,
+        module,
+        wasm,
+        manifest,
+        identity,
+        bindings,
+        ..
+    } = &deploy.write
+    else {
+        unreachable!()
+    };
+    let path = dir.path().join("activated.redb");
+    let era = {
+        let mut engine = Engine::new(GroupStore::create(&path).unwrap());
+        let value = flower_engine::json::parse_value(manifest).unwrap();
+        let runtime = device_builder()(module, wasm, &value).unwrap();
+        engine
+            .apply_activation(
+                db,
+                module,
+                wasm,
+                &value,
+                &Activation {
+                    identity: *identity,
+                    bindings: bindings.clone(),
+                },
+                runtime,
+            )
+            .unwrap();
+        engine
+            .store()
+            .begin_read()
+            .unwrap()
+            .meta_u64(db, meta::CODE_ERAS)
+            .unwrap()
+    };
+    let engine = Arc::new(tokio::sync::Mutex::new(Engine::new(
+        GroupStore::open(path).unwrap(),
+    )));
+    let sync = sync_client(&served.base, engine.clone(), device_builder());
+    sync.apply_batch(&batch).await.unwrap();
+    assert_eq!(device_get(&engine, "a").await, Value::Null);
+    let read = engine.lock().await.store().begin_read().unwrap();
+    assert_eq!(read.meta_u64(db, meta::CODE_ERAS).unwrap(), era);
+}
+
+#[tokio::test]
 async fn sync_resumes_after_mid_batch_failure() {
     use flower_client::sync::WireWrite;
     let (dir, served) = serve_node(true).await;
@@ -1643,6 +1702,52 @@ async fn acknowledged_intent_previews_until_receipt_syncs() {
             .previewed
             .is_empty()
     );
+}
+
+#[tokio::test]
+async fn replica_intents_distinguish_recorded_refusals_from_a_new_history() {
+    use flower_client::testing::{MockReply, MockTransport};
+    use flower_engine::intent::IntentStatus;
+    let mut body = serde_json::json!({
+        "ok": false, "code": "wrong_history", "message": "refused",
+        "revision": 3, "position": 11, "duplicate": false
+    });
+    let restored = MockReply::json(422, &body);
+    body["receipt_recorded"] = true.into();
+    let transport = MockTransport::scripted([MockReply::json(422, &body), restored]);
+    let dir = tempfile::tempdir().unwrap();
+    let engine = device_engine(dir.path(), "queue.redb");
+    let queue = IntentQueue::new(transport.client(), engine.clone());
+    queue
+        .bind_identity(
+            b"db",
+            &flower_client::RetryIdentity {
+                incarnation: 9,
+                epoch: 0,
+                min_epoch: 0,
+                epoch_ms: None,
+                initialized: true,
+            },
+        )
+        .await
+        .unwrap();
+    for key in ["recorded", "old-history"] {
+        queue
+            .enqueue(
+                b"db",
+                "app",
+                "put",
+                &obj(vec![("key", s(key)), ("title", s(key))]),
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    let summary = queue.submit_pending(2).await.unwrap();
+    assert_eq!(summary.failed_business, 1);
+    let records = engine.lock().await.list_intents(None).unwrap();
+    assert!(matches!(records[0].status, IntentStatus::Failed { .. }));
+    assert!(matches!(records[1].status, IntentStatus::Unresolved { .. }));
 }
 
 #[tokio::test]
@@ -2338,10 +2443,23 @@ async fn persisted_offline_commands_replay_and_retired_history_requires_resoluti
     let handle = queue.enqueue_command(&command).await.unwrap();
     assert_eq!(queue.enqueue_command(&command).await.unwrap(), handle);
     // The first delivery committed, but its consumer lost the acknowledgement.
+    engine
+        .lock()
+        .await
+        .mark_intent(handle.identity(), IntentStatus::Submitted)
+        .unwrap();
     let first = scope
         .execute(&command, &CommandOptions::new())
         .await
         .unwrap();
+    // Seeing an owner-bound receipt cannot authorize the caller. Even if
+    // sync races ahead of the POST, retry under the original identity.
+    let sync = sync_client(&served.base, engine.clone(), device_builder());
+    sync.sync_catch_up(64).await.unwrap();
+    assert_eq!(
+        queue.intent(&handle).await.unwrap().unwrap().status,
+        IntentStatus::Submitted
+    );
     // A separate durable consumer recovers the same server receipt, without a new effect.
     let outbox = flower_client::CommandOutbox::new(Arc::new(
         flower_client::FileCommandStore::open(dir.path().join("outbox.journal")).unwrap(),
@@ -2363,6 +2481,13 @@ async fn persisted_offline_commands_replay_and_retired_history_requires_resoluti
         .unwrap();
     assert!(read.read_token.unwrap().revision >= first.revision);
     assert_eq!(queue.submit_pending(8).await.unwrap().submitted, 1);
+    sync.sync_catch_up(64).await.unwrap();
+    assert_eq!(
+        queue.intent(&handle).await.unwrap().unwrap().status,
+        IntentStatus::Committed {
+            revision: first.revision.0
+        }
+    );
     let replay = scope
         .execute(&command, &CommandOptions::new())
         .await
@@ -2778,6 +2903,25 @@ async fn device_installs_the_binary_http_snapshot_then_resumes_from_entries() {
     let installed = sync.sync_once(64).await.unwrap();
     assert!(installed.snapshot);
     assert_eq!(installed.current, upto);
+    // A second device loses its runtime builder after the rows commit.
+    // The compressed snapshot is no longer needed, even after reopening.
+    let interrupted = dir.path().join("interrupted.redb");
+    {
+        let device = device_engine(dir.path(), "interrupted.redb");
+        let failing = sync_client(
+            &served.base,
+            device.clone(),
+            Arc::new(|_, _, _| Err("runtime unavailable".into())),
+        );
+        assert!(matches!(
+            failing.sync_once(64).await,
+            Err(FlowerError::Engine(_))
+        ));
+        assert_eq!(failing.position().await.unwrap(), 0);
+        let read = device.lock().await.store().begin_read().unwrap();
+        let journal = read.meta(b"$sync", b"install").unwrap().unwrap();
+        assert!(journal.len() < broken.snapshot.as_ref().unwrap().bytes.len());
+    }
     assert_eq!(
         device_get(&engine, "a").await,
         obj(vec![("title", s("first"))])
@@ -2792,9 +2936,41 @@ async fn device_installs_the_binary_http_snapshot_then_resumes_from_entries() {
         )
         .await
         .unwrap();
+    // A clean reopen has a position but no reload marker or runtimes.
+    drop(sync);
+    drop(engine);
+    let engine = Arc::new(tokio::sync::Mutex::new(Engine::new(
+        GroupStore::open(dir.path().join("snapshot.redb")).unwrap(),
+    )));
+    let sync = sync_client(&served.base, engine.clone(), device_builder());
     let delta = sync.sync_once(64).await.unwrap();
     assert!(!delta.snapshot);
     assert!(delta.current > upto);
+    assert_eq!(
+        engine
+            .lock()
+            .await
+            .invoke_mutation(b"db", "app", "put", &Value::Null, &Default::default())
+            .unwrap_err()
+            .code,
+        "replicated_db"
+    );
+    let reopened = Arc::new(tokio::sync::Mutex::new(Engine::new(
+        GroupStore::open(interrupted).unwrap(),
+    )));
+    let resumed = sync_client(&served.base, reopened.clone(), device_builder());
+    // Asking from zero would receive another snapshot instead of this delta.
+    assert_eq!(resumed.sync_once(64).await.unwrap(), delta);
+    assert_eq!(
+        resumed.incarnation().await.unwrap(),
+        sync.incarnation().await.unwrap()
+    );
+    assert_eq!(
+        device_get(&reopened, "c").await,
+        obj(vec![("title", s("later"))])
+    );
+    let read = reopened.lock().await.store().begin_read().unwrap();
+    assert!(read.meta(b"$sync", b"install").unwrap().is_none());
     assert_eq!(
         device_get(&engine, "c").await,
         obj(vec![("title", s("later"))])

@@ -88,9 +88,32 @@ pub struct SyncSnapshot {
     pub bytes: Vec<u8>,
 }
 
+/// An open Raft file. Replacing the current snapshot leaves this view intact.
+#[derive(Debug)]
+pub struct DeviceImage {
+    pub(crate) file: std::fs::File,
+    pub(crate) meta: crate::logstore::RaftSnapshotMeta,
+}
+
+impl DeviceImage {
+    /// Last log index covered by this image.
+    pub fn last_index(&self) -> u64 {
+        self.meta.last_log_id.map_or(0, |id| id.index)
+    }
+
+    /// Convert to a device image, preserving compressed Parquet frames.
+    /// Discard any partial output if the source or sink fails.
+    pub fn write_to(self, out: impl std::io::Write) -> std::io::Result<()> {
+        crate::snapshot_file::device_image(self.file, &self.meta, out)
+    }
+}
+
+/// A batch with the complete snapshot bytes, if present.
+pub type SyncBatch = PreparedSync<SyncSnapshot>;
+
 /// One sync batch: data entries plus the highest index covered.
 #[derive(Clone, Debug)]
-pub struct SyncBatch {
+pub struct PreparedSync<S> {
     /// The position the batch continues from, echoed so a replica can
     /// check the batch starts exactly at its own position.
     pub since: u64,
@@ -102,7 +125,7 @@ pub struct SyncBatch {
     pub current: u64,
     /// Snapshot when the requested position fell out of the retained
     /// window; entries stay empty until the replica installs it.
-    pub snapshot: Option<SyncSnapshot>,
+    pub snapshot: Option<S>,
     /// The serving member's applied group incarnation, zero until the
     /// group establishes one. Read after the applied position bounding
     /// the batch, so it covers every entry the batch carries.
@@ -112,8 +135,12 @@ pub struct SyncBatch {
 /// Most entries one batch covers, whatever the caller asked for.
 pub const MAX_SYNC_LIMIT: u64 = 4096;
 
+/// Soft byte limit for decoded log entries. The last entry may exceed it.
+pub(crate) const SYNC_BYTES: u64 = 16 << 20;
+
 /// Serve up to `limit` (capped at [`MAX_SYNC_LIMIT`]) entries after
-/// `since`, never past `applied`: only entries this member applied,
+/// `since`, stopping after the entry that reaches 16 MiB of decoded
+/// log data. Never go past `applied`: only entries this member applied,
 /// hence committed, ship, so a device never applies a write a new
 /// leader could still overwrite. Purge point, snapshot and entries come
 /// from one consistent read, and the covered range is checked gapless.
@@ -128,9 +155,58 @@ pub fn serve_since(
     applied: u64,
     incarnation: u64,
 ) -> Result<SyncBatch, StorageIOError<NodeId>> {
+    open_since(logs, since, limit, applied, incarnation)?.into_owned()
+}
+
+impl PreparedSync<DeviceImage> {
+    pub(crate) fn into_owned(self) -> Result<SyncBatch, StorageIOError<NodeId>> {
+        let snapshot = match self.snapshot {
+            Some(image) => {
+                let last_index = image.last_index();
+                let mut bytes = Vec::new();
+                image
+                    .write_to(&mut bytes)
+                    .map_err(|error| StorageIOError::read_snapshot(None, &error))?;
+                Some(SyncSnapshot { last_index, bytes })
+            }
+            None => None,
+        };
+        Ok(SyncBatch {
+            since: self.since,
+            entries: self.entries,
+            current: self.current,
+            snapshot,
+            incarnation: self.incarnation,
+        })
+    }
+}
+
+/// As [`serve_since`], leaving the optional snapshot open for streaming.
+pub fn open_since(
+    logs: &LogStore,
+    since: u64,
+    limit: u64,
+    applied: u64,
+    incarnation: u64,
+) -> Result<PreparedSync<DeviceImage>, StorageIOError<NodeId>> {
+    try_open_since(logs, since, limit, applied, incarnation, SYNC_BYTES)?
+        .ok_or_else(|| invariant(format!("snapshot ahead of applied index {applied}")))
+}
+
+/// A pending install may already have published its file. The node can
+/// ask a device to retry once the applied watermark catches up.
+pub(crate) fn try_open_since(
+    logs: &LogStore,
+    since: u64,
+    limit: u64,
+    applied: u64,
+    incarnation: u64,
+    budget: u64,
+) -> Result<Option<PreparedSync<DeviceImage>>, StorageIOError<NodeId>> {
     let limit = limit.clamp(1, MAX_SYNC_LIMIT);
     let last = applied.min(since.saturating_add(limit));
-    let view = logs.sync_view(since, last)?;
+    let mut remaining = budget.max(1);
+    let view = logs.open_sync_view(since, last, Some(&mut remaining))?;
     if let Some(purged) = view.purged
         && since < purged.index
     {
@@ -140,26 +216,28 @@ pub fn serve_since(
                 purged.index
             )));
         };
-        // The metadata records the position the image covers, so the
-        // image itself ships undecoded.
-        let meta: crate::logstore::RaftSnapshotMeta = serde_json::from_slice(&stored.meta)
-            .map_err(|error| StorageIOError::read_snapshot(None, &error))?;
-        let last_index = meta.last_log_id.map(|id| id.index).unwrap_or(0);
-        return Ok(SyncBatch {
+        let last_index = stored.last_index();
+        if last_index < purged.index {
+            return Err(invariant(format!(
+                "snapshot at {last_index} behind purge point {}",
+                purged.index
+            )));
+        }
+        if last_index > applied {
+            return Ok(None);
+        }
+        return Ok(Some(PreparedSync {
             since,
             entries: Vec::new(),
             current: last_index,
-            snapshot: Some(SyncSnapshot {
-                last_index,
-                bytes: stored.bytes,
-            }),
+            snapshot: Some(stored),
             incarnation,
-        });
+        }));
     }
     let mut entries = Vec::new();
     let mut current = since;
     for entry in view.entries {
-        if entry.log_id.index != current + 1 {
+        if entry.log_id.index > last || entry.log_id.index != current + 1 {
             return Err(invariant(format!(
                 "log gap after {current}: next retained entry is {}",
                 entry.log_id.index
@@ -188,18 +266,20 @@ pub fn serve_since(
             });
         }
     }
-    if last > since && current != last {
+    // A short read is valid only when we deliberately stopped at the
+    // byte limit. Every returned index was still checked above.
+    if remaining != 0 && last > since && current != last {
         return Err(invariant(format!(
             "log ends at {current} but {last} is applied"
         )));
     }
-    Ok(SyncBatch {
+    Ok(Some(PreparedSync {
         since,
         entries,
         current,
         snapshot: None,
         incarnation,
-    })
+    }))
 }
 
 /// A sync-serving invariant violation, reported as a snapshot read

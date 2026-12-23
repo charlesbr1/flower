@@ -1,0 +1,162 @@
+import type { Json } from "./json.js";
+import { superseded } from "./offline-store.js";
+import type { CallError, CallResult } from "./protocol.js";
+import { invalidResponse, transportError } from "./protocol.js";
+import type { WatchOptions, WatchSnapshot, WatchSubscription } from "./watch.js";
+
+/** Only the server can certify that pages of a changing query belong together. */
+export interface VersionedPage {
+  version: string;
+  cursor: string | null;
+}
+
+export interface PagePlan<P, A, T> {
+  /** Logical view parameters. Transport page size and cursors do not identify data. */
+  cacheArgs: Json;
+  /** The continuation must have the same version as the first page. */
+  collect(first: P, next: (args: A) => Promise<P>): Promise<T>;
+  /** Time allowed per continuation, including the response body. */
+  pageTimeoutMs: number;
+  retryDelayMs: number;
+  maxRetryDelayMs: number;
+  /** Called while assembling a new view. The last saved view remains intact. */
+  onSyncing?(): void;
+}
+
+// Keep reading the live stream during continuation requests. A newer first
+// page cancels the old traversal. Only a finished traversal reaches the cache.
+export function watchPages<P, A, T, E>(
+  subscribe: (observer: WatchOptions<P, E>) => WatchSubscription<P>,
+  read: (args: A, signal: AbortSignal) => Promise<CallResult<P, E>>,
+  plan: PagePlan<P, A, T>,
+  observer: WatchOptions<T, E>,
+): WatchSubscription<T> {
+  let stream: WatchSubscription<P> | undefined;
+  let latest: WatchSnapshot<T> | undefined;
+  let head: WatchSnapshot<P> | undefined;
+  let collecting: AbortController | undefined;
+  let retry: ReturnType<typeof setTimeout> | undefined;
+  let reset = false;
+  let closed = false;
+  let delay = plan.retryDelayMs;
+
+  function cancel() {
+    closed = true;
+    clearTimeout(retry);
+    collecting?.abort();
+    stream?.cancel();
+    latest = undefined;
+    head = undefined;
+  }
+
+  function restart(error: CallError<E>) {
+    stream?.cancel();
+    collecting?.abort();
+    const reconnect =
+      error.retryable &&
+      error.kind !== "authorization" &&
+      error.status !== 401 &&
+      error.status !== 403;
+    observer.onError?.(error, reconnect);
+    if (!closed && reconnect) {
+      const hint = error.retryAfterMs ?? 0n;
+      schedule(hint > BigInt(delay) ? hint : BigInt(delay));
+      delay = Math.min(delay * 2, Math.max(plan.maxRetryDelayMs, plan.retryDelayMs));
+    }
+  }
+
+  // A server's Retry-After can exceed a single browser timer.
+  function schedule(remaining: bigint) {
+    if (closed) return;
+    const step = remaining > 0x7fff_ffffn ? 0x7fff_ffffn : remaining;
+    retry = setTimeout(() => {
+      if (remaining > step) schedule(remaining - step);
+      else open();
+    }, Number(step));
+  }
+
+  async function assemble(first: WatchSnapshot<P>, signal: AbortSignal) {
+    const { history, value } = first;
+    const page = value as VersionedPage | null;
+    const version = page?.version;
+    let failure: CallError<E> | undefined;
+    async function next(args: A) {
+      signal.throwIfAborted();
+      const request = new AbortController();
+      const stop = () => request.abort();
+      signal.addEventListener("abort", stop, { once: true });
+      const timeout = setTimeout(stop, plan.pageTimeoutMs);
+      try {
+        const aborted = new Promise<never>((_, reject) => {
+          request.signal.addEventListener("abort", () => reject(request.signal.reason), {
+            once: true,
+          });
+        });
+        const result = await Promise.race([read(args, request.signal), aborted]).catch((cause) => {
+          failure = transportError(
+            request.signal.aborted ? new Error("Page request timed out") : cause,
+          );
+          throw failure;
+        });
+        signal.throwIfAborted();
+        if (!result.ok) {
+          failure = result.error;
+          throw failure;
+        }
+        const token = result.readToken;
+        if (
+          !history ||
+          token?.group !== history.group ||
+          token.incarnation !== history.incarnation ||
+          BigInt(token.revision) < first.revision ||
+          (result.value as VersionedPage | null)?.version !== version
+        ) {
+          failure = transportError(new Error("The view changed during pagination"));
+          throw failure;
+        }
+        return result.value;
+      } finally {
+        clearTimeout(timeout);
+        signal.removeEventListener("abort", stop);
+      }
+    }
+    try {
+      if (!version || typeof version !== "string") throw new Error("Missing page version");
+      if (page.cursor !== null) plan.onSyncing?.();
+      const result = await plan.collect(value, next);
+      if (signal.aborted) return;
+      if (failure) return restart(failure);
+      latest = { ...first, value: result, reset };
+      delay = plan.retryDelayMs;
+      reset = false;
+      observer.onSnapshot(latest);
+    } catch {
+      if (!signal.aborted) restart(failure ?? invalidResponse("Invalid paged view"));
+    }
+  }
+
+  function open() {
+    if (closed) return;
+    stream = subscribe({
+      onSnapshot(first) {
+        if (closed || (head && superseded(first, head))) return;
+        head = first;
+        reset ||= first.reset;
+        collecting?.abort();
+        collecting = new AbortController();
+        void assemble(first, collecting.signal);
+      },
+      onError(error, reconnecting) {
+        collecting?.abort();
+        if (!closed) observer.onError?.(error, reconnecting);
+      },
+    });
+  }
+  open();
+  return {
+    get latest() {
+      return latest;
+    },
+    cancel,
+  };
+}

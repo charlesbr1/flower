@@ -1,0 +1,15 @@
+[package]
+name = "flower-offline"
+version = "0.1.0"
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Bounded JSON adapter for a local Flower preview model in browser Wasm"
+
+[dependencies]
+serde = "1"
+serde_json = "1"
+
+[lints]
+workspace = true

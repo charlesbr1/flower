@@ -98,7 +98,12 @@ pub async fn add_milk(client: &FlowerClient) -> Result<Vec<tasks::OpenTask>, Flo
         .await
         .map_err(|error| error.source().clone())?;
     client
-        .call("demo", "tasks", &OPEN_TASKS, &OpenTasksArgs {})
+        .call(
+            "demo",
+            "tasks",
+            &OPEN_TASKS,
+            &OpenTasksArgs { page_size: None },
+        )
         .await
         .map_err(|error| error.source().clone())
 }

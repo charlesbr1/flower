@@ -151,14 +151,31 @@ pub struct SnapshotImage {
     pub path: PathBuf,
 }
 
+impl SnapshotImage {
+    /// Pin the file or retry if publication overtook the lookup.
+    fn open(self) -> Result<Option<crate::sync::DeviceImage>, StorageIOError<NodeId>> {
+        match std::fs::File::open(self.path) {
+            Ok(file) => Ok(Some(crate::sync::DeviceImage {
+                file,
+                meta: self.meta,
+            })),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(read_logs(error)),
+        }
+    }
+}
+
 /// One consistent sync-down view of the log.
+pub type SyncView = SyncLogView<StoredSnapshot>;
+
+/// Log view with either buffered bytes or an open snapshot file.
 #[derive(Debug)]
-pub struct SyncView {
+pub struct SyncLogView<S> {
     /// The last purged log ID, if any.
     pub purged: Option<LogId<NodeId>>,
     /// The stored snapshot, loaded only when the requested position
     /// fell below the purge point.
-    pub snapshot: Option<StoredSnapshot>,
+    pub snapshot: Option<S>,
     /// Retained entries in the requested range, otherwise.
     pub entries: Vec<Entry<TypeConfig>>,
 }
@@ -389,8 +406,13 @@ fn decode_row<T: DeserializeOwned>(
     }
 }
 
-/// Entries in a `u64` range of an open log table, decoded.
-fn entries_in<T, R>(table: &T, range: R) -> Result<Vec<Entry<TypeConfig>>, StorageIOError<NodeId>>
+/// Charge the sync budget after each complete entry so a single large
+/// write always makes progress. Raft and archive reads have no budget.
+fn entries_in<T, R>(
+    table: &T,
+    range: R,
+    mut remaining: Option<&mut u64>,
+) -> Result<Vec<Entry<TypeConfig>>, StorageIOError<NodeId>>
 where
     T: ReadableTable<&'static [u8], &'static [u8]>,
     R: RangeBounds<u64>,
@@ -410,7 +432,14 @@ where
     let mut entries = Vec::new();
     for row in rows {
         let (_, value) = row.map_err(read_logs)?;
-        entries.push(entries::decode(value.value()).map_err(read_logs)?);
+        let (entry, bytes) = entries::decode_sized(value.value()).map_err(read_logs)?;
+        entries.push(entry);
+        if let Some(left) = remaining.as_deref_mut() {
+            *left = left.saturating_sub(bytes);
+            if *left == 0 {
+                break;
+            }
+        }
     }
     Ok(entries)
 }
@@ -597,15 +626,30 @@ impl LogStore {
     /// Reopen with compression off before downgrading. Keep the image
     /// and any pending install intact until the plain copy is durable.
     fn expand_image(&self, image: SnapshotImage) -> Result<(), StorageIOError<NodeId>> {
-        let (part, file) = self.inner.images.part(false).map_err(write_logs)?;
-        let mut writer = std::io::BufWriter::new(file);
-        let source = std::fs::File::open(image.path).map_err(read_logs)?;
-        let meta = Self::legacy_image(source, image.meta, &mut writer).map_err(write_logs)?;
-        writer
-            .into_inner()
-            .map_err(|error| write_logs(error.into_error()))?;
+        let (part, meta) = self
+            .legacy_part(&image.path, image.meta)
+            .map_err(write_logs)?;
         self.publish_image(&meta, &part)?;
         Ok(())
+    }
+
+    fn legacy_part(
+        &self,
+        path: &Path,
+        meta: RaftSnapshotMeta,
+    ) -> std::io::Result<(PathBuf, RaftSnapshotMeta)> {
+        let source = std::fs::File::open(path)?;
+        let (part, file) = self.inner.images.part(false)?;
+        let convert = || -> std::io::Result<_> {
+            let mut writer = std::io::BufWriter::new(file);
+            let meta = Self::legacy_image(source, meta, &mut writer)?;
+            writer.into_inner().map_err(|error| error.into_error())?;
+            Ok(meta)
+        };
+        let translated = convert().inspect_err(|_| {
+            let _ = std::fs::remove_file(&part);
+        })?;
+        Ok((part, translated))
     }
 
     /// Recompute the snapshot ID when translating the bytes it covers.
@@ -1067,6 +1111,29 @@ impl LogStore {
     /// gap between them. A snapshot replaced between reading its record
     /// and opening its file is read again from the new record.
     pub fn sync_view(&self, since: u64, last: u64) -> Result<SyncView, StorageIOError<NodeId>> {
+        let view = self.open_sync_view(since, last, None)?;
+        let snapshot = match view.snapshot {
+            Some(image) => {
+                let meta = serde_json::to_vec(&image.meta).map_err(read_logs)?;
+                let mut bytes = Vec::new();
+                image.write_to(&mut bytes).map_err(read_logs)?;
+                Some(StoredSnapshot { meta, bytes })
+            }
+            None => None,
+        };
+        Ok(SyncView {
+            purged: view.purged,
+            snapshot,
+            entries: view.entries,
+        })
+    }
+
+    pub(crate) fn open_sync_view(
+        &self,
+        since: u64,
+        last: u64,
+        remaining: Option<&mut u64>,
+    ) -> Result<SyncLogView<crate::sync::DeviceImage>, StorageIOError<NodeId>> {
         for _ in 0..IMAGE_READ_ATTEMPTS {
             let read = self.inner.db.begin_read().map_err(read_logs)?;
             let meta = read.open_table(META).map_err(read_logs)?;
@@ -1076,12 +1143,12 @@ impl LogStore {
                 drop(read);
                 let snapshot = match record {
                     None => None,
-                    Some(record) => match self.read_device_image(&record)? {
+                    Some(record) => match self.image(record)?.open()? {
                         Some(snapshot) => Some(snapshot),
                         None => continue,
                     },
                 };
-                return Ok(SyncView {
+                return Ok(SyncLogView {
                     purged,
                     snapshot,
                     entries: Vec::new(),
@@ -1089,11 +1156,11 @@ impl LogStore {
             }
             let entries = if last > since {
                 let table = read.open_table(LOG).map_err(read_logs)?;
-                entries_in(&table, since + 1..=last)?
+                entries_in(&table, since + 1..=last, remaining)?
             } else {
                 Vec::new()
             };
-            return Ok(SyncView {
+            return Ok(SyncLogView {
                 purged,
                 snapshot: None,
                 entries,
@@ -1129,10 +1196,21 @@ impl LogStore {
         self.inner.images.sync_all()
     }
 
-    /// A part file of the image directory holding `received`: itself
-    /// when it is one, else a copy.
-    pub(crate) fn adopt_image(&self, received: &Path) -> std::io::Result<PathBuf> {
-        self.inner.images.adopt(received)
+    /// A compact leader may send a binary image after this follower has
+    /// already rolled back to legacy storage. Verify the source checksum
+    /// during translation and name the bytes we will actually install.
+    pub(crate) fn adopt_image(
+        &self,
+        received: &Path,
+        meta: RaftSnapshotMeta,
+    ) -> std::io::Result<(PathBuf, RaftSnapshotMeta)> {
+        let part = self.inner.images.adopt(received)?;
+        if !self.inner.images.compress && crate::snapshot_file::binary_image(&part)? {
+            let translated = self.legacy_part(&part, meta);
+            let _ = std::fs::remove_file(part);
+            return translated;
+        }
+        Ok((part, meta))
     }
 
     /// Record a built image as the current snapshot unless a newer one
@@ -1145,33 +1223,7 @@ impl LogStore {
         part: &Path,
     ) -> Result<SnapshotImage, StorageIOError<NodeId>> {
         let file = self.inner.images.seal(part).map_err(write_logs)?;
-        let write = self.inner.db.begin_write().map_err(write_logs)?;
-        let current = {
-            let mut table = write.open_table(SNAPSHOT).map_err(write_logs)?;
-            let current = image_in(&table)?;
-            match current {
-                Some(current) if current.meta.last_log_id > meta.last_log_id => Some(current),
-                _ => {
-                    insert_image(&mut table, meta, &file)?;
-                    None
-                }
-            }
-        };
-        self.commit_durable(write).map_err(write_logs)?;
-        let record = match current {
-            Some(newer) => {
-                self.inner.images.retain(Some(&newer.file));
-                newer
-            }
-            None => {
-                self.inner.images.retain(Some(&file));
-                ImageRecord {
-                    meta: meta.clone(),
-                    file,
-                }
-            }
-        };
-        self.image(record)
+        self.record_image(meta, file, false)
     }
 
     /// Record a received image as the current snapshot plus the install
@@ -1182,23 +1234,50 @@ impl LogStore {
         part: &Path,
     ) -> Result<SnapshotImage, StorageIOError<NodeId>> {
         let file = self.inner.images.seal(part).map_err(write_logs)?;
+        self.record_image(meta, file, true)
+    }
+
+    fn record_image(
+        &self,
+        meta: &RaftSnapshotMeta,
+        file: String,
+        installing: bool,
+    ) -> Result<SnapshotImage, StorageIOError<NodeId>> {
         let write = self.inner.db.begin_write().map_err(write_logs)?;
-        insert_image(
-            &mut write.open_table(SNAPSHOT).map_err(write_logs)?,
-            meta,
-            &file,
-        )?;
-        write
-            .open_table(META)
-            .map_err(write_logs)?
-            .insert(INSTALLING_KEY, b"1".as_slice())
-            .map_err(write_logs)?;
+        let (record, obsolete) = {
+            let mut table = write.open_table(SNAPSHOT).map_err(write_logs)?;
+            match image_in(&table)? {
+                Some(newer) if !installing && newer.meta.last_log_id > meta.last_log_id => {
+                    (newer, Some(file))
+                }
+                previous => {
+                    insert_image(&mut table, meta, &file)?;
+                    let record = ImageRecord {
+                        meta: meta.clone(),
+                        file,
+                    };
+                    (record, previous.map(|old| old.file))
+                }
+            }
+        };
+        if installing {
+            write
+                .open_table(META)
+                .map_err(write_logs)?
+                .insert(INSTALLING_KEY, b"1".as_slice())
+                .map_err(write_logs)?;
+        }
         self.commit_durable(write).map_err(write_logs)?;
-        self.inner.images.retain(Some(&file));
-        self.image(ImageRecord {
-            meta: meta.clone(),
-            file,
-        })
+        // A concurrent build or install may already have sealed its own
+        // image and be waiting for this transaction. Delete only the file
+        // we displaced or rejected. Startup sweeps any orphaned images.
+        if let Some(old) = obsolete
+            && old != record.file
+            && let Ok(path) = self.inner.images.path(&old)
+        {
+            let _ = std::fs::remove_file(path);
+        }
+        self.image(record)
     }
 
     /// Persist a snapshot held in memory as the current one.
@@ -1429,18 +1508,21 @@ impl LogStore {
         Ok(self.current_image()?.map(|image| image.meta))
     }
 
-    /// Load the current snapshot into memory, if any: what sync serving
-    /// ships to devices.
+    /// Load the current Raft snapshot into memory, if any.
     pub fn load_snapshot(&self) -> Result<Option<StoredSnapshot>, StorageIOError<NodeId>> {
         for _ in 0..IMAGE_READ_ATTEMPTS {
-            let read = self.inner.db.begin_read().map_err(read_logs)?;
-            let Some(record) = image_in(&read.open_table(SNAPSHOT).map_err(read_logs)?)? else {
+            let Some(current) = self.current_image()? else {
                 return Ok(None);
             };
-            drop(read);
-            if let Some(snapshot) = self.read_image(&record)? {
-                return Ok(Some(snapshot));
-            }
+            let Some(image) = current.open()? else {
+                continue;
+            };
+            let mut bytes = Vec::new();
+            let meta = Self::legacy_image(image.file, image.meta, &mut bytes).map_err(read_logs)?;
+            return Ok(Some(StoredSnapshot {
+                meta: serde_json::to_vec(&meta).map_err(read_logs)?,
+                bytes,
+            }));
         }
         Err(read_logs(std::io::Error::other(
             "the snapshot kept changing while loading it",
@@ -1455,44 +1537,6 @@ impl LogStore {
         })
     }
 
-    /// Read a recorded image into memory; `None` when a newer snapshot
-    /// replaced (and deleted) it since its record was read.
-    fn read_device_image(
-        &self,
-        record: &ImageRecord,
-    ) -> Result<Option<StoredSnapshot>, StorageIOError<NodeId>> {
-        let path = self.inner.images.path(&record.file).map_err(read_logs)?;
-        let file = match std::fs::File::open(path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(read_logs(error)),
-        };
-        let bytes = crate::snapshot_file::device_image(file, &record.meta).map_err(read_logs)?;
-        Ok(Some(StoredSnapshot {
-            meta: serde_json::to_vec(&record.meta).map_err(read_logs)?,
-            bytes,
-        }))
-    }
-
-    fn read_image(
-        &self,
-        record: &ImageRecord,
-    ) -> Result<Option<StoredSnapshot>, StorageIOError<NodeId>> {
-        let path = self.inner.images.path(&record.file).map_err(read_logs)?;
-        let mut bytes = Vec::new();
-        let meta = match std::fs::File::open(&path) {
-            Ok(file) => {
-                Self::legacy_image(file, record.meta.clone(), &mut bytes).map_err(read_logs)?
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(read_logs(error)),
-        };
-        Ok(Some(StoredSnapshot {
-            meta: serde_json::to_vec(&meta).map_err(read_logs)?,
-            bytes,
-        }))
-    }
-
     /// Entries in a `u64` range above the purge point, decoded.
     fn entries<R: RangeBounds<u64>>(
         &self,
@@ -1502,7 +1546,7 @@ impl LogStore {
         let purged = purged_in(&read.open_table(META).map_err(read_logs)?)?;
         let table = read.open_table(LOG).map_err(read_logs)?;
         let start = above_purged(range.start_bound(), purged);
-        entries_in(&table, (start, range.end_bound().cloned()))
+        entries_in(&table, (start, range.end_bound().cloned()), None)
     }
 
     /// The last stored log ID by index order, if any.
@@ -1658,7 +1702,7 @@ impl LogStore {
     ) -> Result<Vec<Entry<TypeConfig>>, StorageIOError<NodeId>> {
         let read = self.inner.db.begin_read().map_err(read_logs)?;
         let table = read.open_table(LOG).map_err(read_logs)?;
-        entries_in(&table, start..end)
+        entries_in(&table, start..end, None)
     }
 
     /// Lock the purge hold.
@@ -2323,6 +2367,61 @@ mod tests {
         names
     }
 
+    #[tokio::test]
+    async fn device_snapshots_must_cover_the_purge_and_be_applied() {
+        use crate::sync::{open_since, try_open_since};
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = LogStore::open(&dir.path().join("raft.redb")).unwrap();
+        store.save_snapshot(&snapshot_at(4, b"old")).unwrap();
+        store.purge(log_id(7)).await.unwrap();
+        assert!(open_since(&store, 0, 10, 10, 1).is_err());
+        store.begin_install(&snapshot_at(80, b"new")).unwrap();
+        assert!(
+            try_open_since(&store, 0, 10, 10, 1, 1024)
+                .unwrap()
+                .is_none()
+        );
+        assert!(open_since(&store, 0, 10, 10, 1).is_err());
+        store.finish_install().unwrap();
+        let served = open_since(&store, 0, 10, 80, 2).unwrap();
+        assert_eq!((served.current, served.incarnation), (80, 2));
+        store.stop_purging().await;
+    }
+
+    #[test]
+    fn publishing_preserves_another_sealed_image_awaiting_its_transaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("raft.redb");
+        let store = LogStore::open(&path).unwrap();
+        store.save_snapshot(&snapshot_at(4, b"four")).unwrap();
+
+        // Pause the install between sealing its image and taking the log
+        // writer. A successful build and a rejected one both finish first.
+        let (meta, part) = store.spool(&snapshot_at(10, b"ten")).unwrap();
+        let file = store.inner.images.seal(&part).unwrap();
+        store.save_snapshot(&snapshot_at(6, b"six")).unwrap();
+        store.save_snapshot(&snapshot_at(5, b"five")).unwrap();
+        assert_eq!(image_files(dir.path()).len(), 2);
+
+        // A slower builder has also sealed its file when the install commits.
+        let (older, part) = store.spool(&snapshot_at(8, b"eight")).unwrap();
+        let built = store.inner.images.seal(&part).unwrap();
+        let installed = store.record_image(&meta, file, true).unwrap();
+        assert_eq!(std::fs::read(&installed.path).unwrap(), b"ten");
+        assert_eq!(
+            std::fs::read(store.inner.images.path(&built).unwrap()).unwrap(),
+            b"eight"
+        );
+        let current = store.record_image(&older, built, false).unwrap();
+        assert_eq!(current.path, installed.path);
+        assert_eq!(image_files(dir.path()).len(), 1);
+        drop(store);
+        let store = LogStore::open(&path).unwrap();
+        let pending = store.pending_install().unwrap().unwrap();
+        assert_eq!(pending.meta, meta);
+        assert_eq!(std::fs::read(pending.path).unwrap(), b"ten");
+    }
+
     /// A build that finishes after a newer snapshot was recorded (an
     /// install overtook it) leaves the newer one current: sync serving
     /// would otherwise ship an image older than the purge point.
@@ -2395,6 +2494,76 @@ mod tests {
         // New images never reuse a number seen in the directory.
         let (part, _) = store.image_part().unwrap();
         assert_eq!(part.file_name().unwrap(), "92.zst.part");
+    }
+
+    #[test]
+    fn a_legacy_follower_keeps_received_binary_images_downgradeable() {
+        use crate::snapshot_file::{BinaryWriter, Checksum, Checksummed, read_header};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("raft.redb");
+        let mut store = LogStore::open(&path).unwrap();
+        Arc::get_mut(&mut store.inner).unwrap().images.compress = false;
+        let mut meta: RaftSnapshotMeta = serde_json::from_slice(&snapshot_at(4, b"").meta).unwrap();
+        let receive = || {
+            let (part, file) = store.image_part().unwrap();
+            let out = BinaryWriter::begin(
+                Checksummed::new(file),
+                Path::new("sender.zst.part"),
+                meta.last_log_id,
+                &meta.last_membership,
+                &[],
+            )
+            .unwrap()
+            .finish()
+            .unwrap();
+            (part, out.checksum().id("test"))
+        };
+        let (part, id) = receive();
+        meta.snapshot_id = format!("{id}-0000000000000000");
+        assert!(store.adopt_image(&part, meta.clone()).is_err());
+        assert!(store.pending_install().unwrap().is_none());
+        assert!(image_files(dir.path()).is_empty());
+
+        let (part, id) = receive();
+        meta.snapshot_id = id;
+        let (part, translated) = store.adopt_image(&part, meta.clone()).unwrap();
+        assert_ne!(translated.snapshot_id, meta.snapshot_id);
+        let image = store.begin_install_image(&translated, &part).unwrap();
+        assert!(!crate::snapshot_file::compressed(&image.path));
+        assert_eq!(image_files(dir.path()).len(), 1);
+        drop(store);
+
+        let reopened = LogStore::open(&path).unwrap();
+        let pending = reopened.pending_install().unwrap().unwrap();
+        assert_eq!(pending.meta, translated);
+        let bytes = std::fs::read(&pending.path).unwrap();
+        assert_eq!(bytes.first(), Some(&b'{'));
+        let mut reader = Checksummed::new(bytes.as_slice());
+        let header = read_header(&mut reader).unwrap();
+        assert_eq!(header.applied, meta.last_log_id);
+        assert_eq!(header.membership, meta.last_membership);
+        assert_eq!(
+            Checksum::named_in(&pending.meta.snapshot_id),
+            Some(reader.checksum())
+        );
+
+        // The legacy image must also pass the device stream's late
+        // checksum verification, even after reopening the store.
+        let open = |meta| crate::sync::DeviceImage {
+            file: std::fs::File::open(&pending.path).unwrap(),
+            meta,
+        };
+        let mut device = Vec::new();
+        open(pending.meta).write_to(&mut device).unwrap();
+        let views = flower_engine::snapshot::transport::visit::<std::io::Error>(
+            &device,
+            4,
+            |_, _| unreachable!(),
+        )
+        .unwrap();
+        assert!(views.is_empty());
+        // The sender's checksum describes the original binary file.
+        assert!(open(meta).write_to(std::io::sink()).is_err());
     }
 
     #[test]

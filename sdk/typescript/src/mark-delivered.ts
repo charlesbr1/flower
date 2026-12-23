@@ -1,0 +1,622 @@
+import { actionLimits } from "./action-store.js";
+import { type ActionSession, type ActionSnapshot, createActionQueue } from "./actions.js";
+import { createPagingClient } from "./client.js";
+import type { Json } from "./json.js";
+import { defaultOfflineModelBytes, loadOfflineModel, type OfflineModel } from "./offline-model.js";
+import type { VersionedPage } from "./offline-pages.js";
+import type { OfflineSubscription } from "./offline-watch.js";
+
+// Public subset of the routes guest. The pack test checks this signature against
+// the generated manifest. A production app imports its own generated contract.
+type Delivery = { parcel: string; intent: string; driver: string };
+type Route = { driver: string; parcels: string[]; complete: boolean };
+type RoutePage = Pick<Route, "driver" | "parcels"> & VersionedPage;
+type PageArgs = { limit: number; after?: string | null };
+type Gesture = { parcel: string; intent: string };
+type Search = { prefix: string };
+type RouteResult = { remaining: string[]; pending: string[]; complete: boolean };
+type RouteModel = OfflineModel<Route, Gesture, Search, RouteResult>;
+type Refusal = {
+  code: "INVALID_DELIVERY" | "PARCEL_REASSIGNED" | "DRIVER_REQUIRED" | "DELIVERY_WRITE_FAILED";
+  message: string;
+  details?: Json;
+};
+export interface DeliveryMutations {
+  mark_delivered: { args: { parcel: string; intent: string }; result: Delivery; errors: Refusal };
+}
+export interface DeliveryQueries {
+  my_route: { args: Record<never, never>; result: string[]; errors: Json };
+  route_snapshot: { args: Record<never, never>; result: Route; errors: Json };
+  route_page: { args: PageArgs; result: RoutePage; errors: Json };
+  search_route: { args: Search; result: RouteResult; errors: Json };
+  delivery_proof: { args: { intent: string }; result: Delivery | null; errors: Json };
+}
+
+type Action = ActionSnapshot<"mark_delivered", Delivery, Refusal>;
+const contract = "routes-delivery-v1";
+export const deliveryDefaults = Object.freeze({
+  pageSize: actionLimits.page,
+  journalPageSize: actionLimits.defaultPageSize,
+  maxRouteBytes: defaultOfflineModelBytes,
+  maxModelBytes: defaultOfflineModelBytes,
+  pageTimeoutMs: 20_000,
+  retryDelayMs: 250,
+  maxRetryDelayMs: 5_000,
+});
+
+export type DeliverySettings = { [K in keyof typeof deliveryDefaults]: number };
+
+export interface DeliveryScreenOptions extends Partial<DeliverySettings> {
+  endpoint: string | URL;
+  db: string;
+  module: string;
+  session: () => ActionSession | undefined;
+  /** Defaults to /sdk/route-model.wasm on the application origin. */
+  model?: URL | WebAssembly.Module;
+  /** The sign-in flow aborts this signal before changing account or deployment. */
+  signal: AbortSignal;
+}
+
+function setting(name: keyof typeof deliveryDefaults, value: number | undefined, maximum: number) {
+  const n = value === undefined ? deliveryDefaults[name] : value;
+  if (!Number.isSafeInteger(n) || n < 1 || n > maximum)
+    throw new RangeError(`${name} must be an integer from 1 to ${maximum}`);
+  return n;
+}
+
+/** Resolve the application's settings before starting a queue or loading code. */
+export function deliverySettings(options: Partial<DeliverySettings>): DeliverySettings {
+  const maxRouteBytes = setting("maxRouteBytes", options.maxRouteBytes, Number.MAX_SAFE_INTEGER);
+  if (maxRouteBytes < 2) throw new RangeError("maxRouteBytes must fit an empty JSON array");
+  return {
+    pageSize: setting("pageSize", options.pageSize, 10_000), // Flower index scan maximum
+    journalPageSize: setting("journalPageSize", options.journalPageSize, actionLimits.entries),
+    maxRouteBytes,
+    maxModelBytes: setting("maxModelBytes", options.maxModelBytes, 0x7fff_ffff),
+    pageTimeoutMs: setting("pageTimeoutMs", options.pageTimeoutMs, 0x7fff_ffff),
+    retryDelayMs: setting("retryDelayMs", options.retryDelayMs, 0x7fff_ffff),
+    maxRetryDelayMs: setting("maxRetryDelayMs", options.maxRetryDelayMs, 0x7fff_ffff),
+  };
+}
+
+// The same budget applies when reopening a route saved with different settings.
+function routeBuffer(driver: string, maxBytes: number) {
+  if (typeof driver !== "string" || !driver) throw new Error("Missing driver");
+  const encoder = new TextEncoder();
+  const parcels = new Set<string>();
+  let bytes = 2; // JSON array brackets
+  return {
+    append(ids: string[]) {
+      if (!Array.isArray(ids)) throw new Error("Missing stops");
+      for (const id of ids) {
+        if (typeof id !== "string" || !id || parcels.has(id)) throw new Error("Invalid stop");
+        bytes += encoder.encode(JSON.stringify(id)).byteLength + (parcels.size ? 1 : 0);
+        if (bytes > maxBytes) return false;
+        parcels.add(id);
+      }
+      return true;
+    },
+    finish(complete: boolean) {
+      return { driver, parcels: [...parcels], complete };
+    },
+  };
+}
+
+async function collectRoute(
+  first: RoutePage,
+  next: (args: PageArgs) => Promise<RoutePage>,
+  limit: number,
+  maxBytes: number,
+): Promise<Route> {
+  const route = routeBuffer(first.driver, maxBytes);
+  const cursors = new Set<string>();
+  let page = first;
+  for (;;) {
+    if (page.driver !== first.driver || page.parcels.length > limit)
+      throw new Error("Invalid route page");
+    if (!route.append(page.parcels)) return route.finish(false);
+    const after = page.cursor;
+    if (after === null) return route.finish(true);
+    if (typeof after !== "string" || !after || !page.parcels.length || cursors.has(after))
+      throw new Error("Invalid route cursor");
+    cursors.add(after);
+    page = await next({ limit, after });
+  }
+}
+
+// Stops are independent in this model. A smaller Wasm budget should change
+// the number of evaluations, never which stops a prefix can find.
+function projectRoute(
+  model: RouteModel,
+  snapshot: Route,
+  actions: Gesture[],
+  query: Search,
+): RouteResult {
+  try {
+    return model.evaluate({ snapshot, actions, query });
+  } catch (error) {
+    if (!(error instanceof RangeError) || snapshot.parcels.length < 2) throw error;
+    const midpoint = Math.floor(snapshot.parcels.length / 2);
+    const left = snapshot.parcels.slice(0, midpoint);
+    const right = snapshot.parcels.slice(midpoint);
+    const first = new Set(left);
+    const a = projectRoute(
+      model,
+      { ...snapshot, parcels: left },
+      actions.filter((action) => first.has(action.parcel)),
+      query,
+    );
+    const b = projectRoute(
+      model,
+      { ...snapshot, parcels: right },
+      actions.filter((action) => !first.has(action.parcel)),
+      query,
+    );
+    const pending = new Set(a.pending.concat(b.pending));
+    return {
+      remaining: a.remaining.concat(b.remaining),
+      pending: actions.map((action) => action.parcel).filter((id) => pending.has(id)),
+      complete: a.complete && b.complete,
+    };
+  }
+}
+
+function element<K extends keyof HTMLElementTagNameMap>(tag: K, text = "") {
+  const node = document.createElement(tag);
+  node.textContent = text;
+  return node;
+}
+
+/** Mount one account's route, local gestures and authorized reconciliation. */
+export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOptions) {
+  const { signal, db, module } = options;
+  const {
+    pageSize,
+    journalPageSize,
+    maxRouteBytes,
+    maxModelBytes,
+    pageTimeoutMs,
+    retryDelayMs,
+    maxRetryDelayMs,
+  } = deliverySettings(options);
+  const destination = { endpoint: String(options.endpoint), db, module };
+  const readSession = options.session.bind(options);
+  const session = readSession();
+  if (!session || signal.aborted) throw new Error("Session requise");
+  const scope = {
+    account: session.account,
+    ...(session.organization !== undefined && { organization: session.organization }),
+  };
+  let state: "open" | "logging-out" | "closed" = "open";
+  function matchingSession() {
+    if (signal.aborted) return undefined;
+    try {
+      const current = readSession();
+      if (current?.account === scope.account && current.organization === scope.organization)
+        return current;
+    } catch {
+      // An unavailable login cannot authorize this screen.
+    }
+    return undefined;
+  }
+  function currentSession() {
+    return state === "open" ? matchingSession() : undefined;
+  }
+  const notice = element("output");
+  const route = element("ul");
+  const prefix = element("input");
+  prefix.type = "search";
+  prefix.placeholder = "Filtrer les colis";
+  prefix.setAttribute("aria-label", prefix.placeholder);
+  let visible = pageSize;
+  const more = element("button", "Afficher plus de colis");
+  more.hidden = true;
+  const syncing = element("output");
+  const summary = element("output");
+  summary.dataset.testid = "route-preview";
+  const modelLifetime = new AbortController();
+  let model: RouteModel | undefined;
+  let modelFailed = false;
+  const updated = element("p");
+  const actions = element("ul");
+  const older = element("button", "Actions suivantes");
+  const first = element("button", "Premières actions");
+  const app = createPagingClient<DeliveryQueries, DeliveryMutations>({
+    ...destination,
+    credentials: () => {
+      const current = currentSession();
+      if (!current) throw new Error("Session fermée");
+      return current.credentials;
+    },
+  });
+  const queue = createActionQueue<DeliveryMutations>({
+    ...destination,
+    signal,
+    session: currentSession,
+    contract,
+    onError: () => {
+      if (active()) notice.textContent = "Le journal local est indisponible.";
+    },
+  });
+  let snapshot: Route | undefined;
+  let incarnation: string | undefined;
+  let page: Action[] = [];
+  let heads: ReadonlyMap<string, Action | undefined> = new Map();
+  let stopHeads: (() => void) | undefined;
+  const recording = new Set<string>();
+  let stop = () => {};
+  let watch: OfflineSubscription<Route> | undefined;
+  function active() {
+    if (state !== "open") return false;
+    if (currentSession()) return true;
+    close();
+    return false;
+  }
+  function showError() {
+    if (active()) notice.textContent = "Opération interrompue. Consultez le journal local.";
+  }
+  function parcelOf(row: Action) {
+    if (row.contract !== contract || row.alias !== "mark_delivered" || !row.argsJson) return;
+    const args = JSON.parse(row.argsJson) as { parcel?: unknown; intent?: unknown } | null;
+    if (
+      typeof args?.parcel === "string" &&
+      typeof args.intent === "string" &&
+      args.intent === row.intentId
+    )
+      return args.parcel;
+  }
+  function matchesGesture(
+    value: Delivery | null,
+    parcel: string,
+    intent?: string,
+  ): value is Delivery {
+    return (
+      !!value &&
+      value.parcel === parcel &&
+      value.intent === intent &&
+      typeof value.driver === "string"
+    );
+  }
+  function label(row: Action) {
+    const parcel = parcelOf(row);
+    if (parcel === undefined) return "À vérifier · action incompatible";
+    if (row.status === "confirmed") {
+      if (
+        row.receipt?.state !== "confirmed" ||
+        !matchesGesture(row.receipt.value, parcel, row.intentId)
+      )
+        return "À vérifier · reçu illisible";
+      return row.proof ? "Livraison vérifiée" : "Livraison confirmée";
+    }
+    if (row.status === "rejected") {
+      const code = row.receipt?.state === "rejected" ? row.receipt.refusal.code : row.reason;
+      return code === "PARCEL_REASSIGNED" ? "Refusé · colis réaffecté" : `Refusé · ${code}`;
+    }
+    if (row.status === "retired") return "Classée sans livraison";
+    if (row.status === "cancelled") return "Annulée sur cet appareil";
+    if (row.status === "verify" || row.status === "blocked") return `À vérifier · ${row.reason}`;
+    return row.status === "auth"
+      ? "En attente de confirmation · reconnexion requise"
+      : "En attente de confirmation";
+  }
+  async function checkProof(row: Action) {
+    const parcel = parcelOf(row);
+    if (!active() || !row.intentId || parcel === undefined) return;
+    const result = await app.query("delivery_proof", { intent: row.intentId }, { signal });
+    if (!active()) return;
+    if (!result.ok || !result.readToken) {
+      notice.textContent = "Impossible de vérifier la preuve de livraison auprès de Flower.";
+      return;
+    }
+    // The query token names the history that actually evaluated the proof.
+    // A replacement behind the same URL can contain the same business IDs.
+    const history = BigInt(result.readToken.incarnation).toString(16).padStart(16, "0");
+    if (!row.requestId?.startsWith(`f1:${history}:`)) {
+      notice.textContent = "La preuve provient d’un autre historique Flower.";
+      return;
+    }
+    const proof = result.value;
+    if (!matchesGesture(proof, parcel, row.intentId)) {
+      notice.textContent = "Aucune preuve de livraison disponible pour ce geste.";
+      return;
+    }
+    await queue.reconcile("mark_delivered", row.id, {
+      actionId: row.id,
+      state: "confirmed",
+      value: proof,
+      source: `routes.delivery_proof/${proof.intent}`,
+    });
+  }
+  function observeRoute() {
+    stopHeads?.();
+    heads = new Map();
+    if (!snapshot?.parcels.length) return;
+    stopHeads = queue.observeHeads(
+      snapshot.parcels,
+      (current) => {
+        if (!active()) return;
+        heads = current;
+        render();
+      },
+      pageSize,
+    );
+  }
+  function sameHistory(row: Action): boolean {
+    if (!incarnation) return false;
+    if (row.expectedIncarnation !== undefined && row.expectedIncarnation !== incarnation)
+      return false;
+    if (!row.requestId) return row.expectedIncarnation === incarnation;
+    return row.requestId.startsWith(`f1:${BigInt(incarnation).toString(16).padStart(16, "0")}:`);
+  }
+  // Only the first outstanding gesture for each parcel can be previewed.
+  // Read these independently of the visible page of the action journal.
+  function preview(): string[] {
+    prefix.disabled = !model || !snapshot;
+    if (!snapshot) {
+      summary.textContent = "";
+      return [];
+    }
+    const partial = snapshot.complete ? "" : " · Tournée partielle";
+    if (!model) {
+      summary.textContent =
+        (modelFailed ? "Aperçu hors ligne indisponible." : "Chargement de l’aperçu…") + partial;
+      return snapshot.parcels;
+    }
+    const outstanding: { sequence: number; gesture: Gesture }[] = [];
+    for (const [parcel, row] of heads) {
+      if (!row || row.status === "blocked" || row.status === "verify") continue;
+      if (parcelOf(row) !== parcel || !row.intentId || !sameHistory(row)) continue;
+      outstanding.push({ sequence: row.sequence, gesture: { parcel, intent: row.intentId } });
+    }
+    try {
+      const result = projectRoute(
+        model,
+        snapshot,
+        outstanding.sort((a, b) => a.sequence - b.sequence).map(({ gesture }) => gesture),
+        { prefix: prefix.value },
+      );
+      summary.textContent =
+        heads.size === snapshot.parcels.length
+          ? `À livrer : ${result.remaining.length} · En attente : ${result.pending.length}${partial}`
+          : "Lecture du journal local…" + partial;
+      return result.remaining.concat(result.pending);
+    } catch {
+      summary.textContent = "Aperçu indisponible. Tournée sans filtre." + partial;
+      return snapshot.parcels;
+    }
+  }
+
+  function render() {
+    const matches = preview();
+    more.hidden = matches.length <= visible;
+    const list = document.createDocumentFragment();
+    for (const parcel of matches.slice(0, visible)) {
+      const li = element("li", `${parcel} `);
+      const pending = heads.get(parcel);
+      if (pending) {
+        li.append(
+          element(
+            "span",
+            sameHistory(pending) ? label(pending) : "À vérifier · historique différent ou inconnu",
+          ),
+        );
+      } else {
+        const button = element("button", "Marquer livré");
+        button.disabled = !incarnation || !heads.has(parcel) || recording.has(parcel);
+        button.onclick = async () => {
+          if (!active() || !incarnation || recording.has(parcel)) return;
+          recording.add(parcel);
+          button.disabled = true;
+          const intent = crypto.randomUUID();
+          try {
+            await queue.enqueue(
+              "mark_delivered",
+              { parcel, intent },
+              { intentId: intent, orderKey: parcel, expectedIncarnation: incarnation },
+            );
+            if (!active()) return;
+            notice.textContent = `${parcel} · Geste enregistré sur cet appareil.`;
+            // Read the committed head. Another tab may already have decided it.
+            if (snapshot?.parcels.includes(parcel)) observeRoute();
+          } catch {
+            showError();
+          } finally {
+            recording.delete(parcel);
+            if (active()) render();
+          }
+        };
+        li.append(button);
+      }
+      list.append(li);
+    }
+    route.replaceChildren(list);
+    actions.replaceChildren(
+      ...page.map((row) => {
+        const li = element("li", `${parcelOf(row) ?? row.id} · ${label(row)} `);
+        if (
+          row.status === "blocked" &&
+          row.reason === "wrong_history" &&
+          parcelOf(row) !== undefined
+        ) {
+          if (row.certainty === "never-sent" || row.certainty === "not-executed") {
+            const button = element("button", "Classer sans livraison");
+            button.onclick = () => {
+              const finish = row.certainty === "never-sent" ? queue.cancel : queue.retire;
+              void finish("mark_delivered", row.id).catch(showError);
+            };
+            li.append(button);
+          }
+        }
+        if (row.certainty === "unknown" && row.intentId && parcelOf(row) !== undefined) {
+          const button = element("button", "Rechercher la preuve de livraison");
+          button.onclick = () => void checkProof(row).catch(showError);
+          li.append(button);
+        }
+        return li;
+      }),
+    );
+  }
+  function openPage(after?: number) {
+    if (!active()) return;
+    stop();
+    stop = queue.observePage(
+      { limit: journalPageSize, ...(after !== undefined && { after }) },
+      (result) => {
+        if (!active()) return;
+        page = result.items;
+        older.disabled = result.next === undefined;
+        older.onclick = () => openPage(result.next);
+        first.disabled = after === undefined;
+        render();
+      },
+    );
+  }
+  function openRoute() {
+    if (!active()) return;
+    watch?.cancel();
+    watch = app.watchOfflinePages<"route_page", Route>(
+      "route_page",
+      { limit: pageSize },
+      {
+        scope,
+        version: "route-model-v2",
+        cacheArgs: {},
+        pageTimeoutMs,
+        retryDelayMs,
+        maxRetryDelayMs,
+        collect: (first, next) => collectRoute(first, next, pageSize, maxRouteBytes),
+        onSyncing() {
+          if (active()) syncing.textContent = "Synchronisation de la tournée en cours…";
+        },
+        onError(_, reconnecting) {
+          if (active())
+            syncing.textContent = reconnecting
+              ? "Synchronisation interrompue. Nouvelle tentative…"
+              : "Synchronisation interrompue.";
+        },
+        signal,
+        onState(view) {
+          if (!active()) return;
+          snapshot = undefined;
+          if (view.kind !== "empty") {
+            const value = view.snapshot.value;
+            if (view.kind === "confirmed") snapshot = value;
+            else if (typeof value?.complete === "boolean") {
+              try {
+                const cached = routeBuffer(value.driver, maxRouteBytes);
+                snapshot = cached.finish(cached.append(value.parcels) && value.complete);
+              } catch {
+                // Unreadable IndexedDB values must never enable a new delivery.
+              }
+            }
+          }
+          if (view.kind !== "cached") syncing.textContent = "";
+          incarnation = view.kind === "empty" ? undefined : view.snapshot.history?.incarnation;
+          observeRoute();
+          updated.textContent =
+            !snapshot && view.kind !== "empty"
+              ? "Tournée illisible."
+              : view.kind === "empty"
+                ? "Aucune tournée enregistrée."
+                : view.kind === "cached"
+                  ? `Dernière tournée enregistrée · ${new Date(view.confirmedAt).toLocaleString()}`
+                  : "Tournée confirmée par Flower";
+          render();
+        },
+        onStorageError: showError,
+      },
+    );
+  }
+  function detach(next: "logging-out" | "closed") {
+    const wasOpen = state === "open";
+    state = next;
+    if (!wasOpen) return;
+    modelLifetime.abort();
+    model = undefined;
+    snapshot = undefined;
+    heads = new Map();
+    page = [];
+    queue.lock();
+    app.invalidateIdentity();
+    watch?.cancel();
+    stopHeads?.();
+    stopHeads = undefined;
+    stop();
+    if (route.parentNode === root) root.replaceChildren();
+    signal.removeEventListener("abort", close);
+  }
+  function close() {
+    detach("closed");
+  }
+  let loggingOut: Promise<void> | undefined;
+  root.replaceChildren(
+    element("h2", "Ma tournée"),
+    updated,
+    syncing,
+    prefix,
+    summary,
+    route,
+    more,
+    element("h2", "Mes actions"),
+    actions,
+    first,
+    older,
+    notice,
+  );
+  signal.addEventListener("abort", close, { once: true });
+  first.onclick = () => openPage();
+  more.onclick = () => {
+    if (!active()) return;
+    visible += pageSize;
+    render();
+  };
+  prefix.oninput = () => {
+    visible = pageSize;
+    if (active()) render();
+  };
+  void loadOfflineModel<Route, Gesture, Search, RouteResult>(
+    options.model ?? new URL("/sdk/route-model.wasm", location.origin),
+    { signal: modelLifetime.signal, maxBytes: maxModelBytes },
+  ).then(
+    (loaded) => {
+      if (!active()) return;
+      model = loaded;
+      render();
+    },
+    () => {
+      if (!active()) return;
+      modelFailed = true;
+      render();
+    },
+  );
+  try {
+    openPage();
+    openRoute();
+  } catch (error) {
+    close();
+    throw error;
+  }
+  return {
+    close,
+    async credentialsChanged() {
+      if (!active()) return;
+      openRoute();
+      await queue.credentialsChanged();
+    },
+    async logout() {
+      if (loggingOut) return loggingOut;
+      if (state === "closed" || !matchingSession()) {
+        close();
+        return;
+      }
+      detach("logging-out");
+      loggingOut = app.invalidateOfflineScope(scope);
+      try {
+        await loggingOut;
+        close();
+      } finally {
+        loggingOut = undefined;
+      }
+    },
+  };
+}

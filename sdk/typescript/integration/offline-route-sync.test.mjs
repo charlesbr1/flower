@@ -1,0 +1,163 @@
+import assert from "node:assert/strict";
+import { hash, randomUUID } from "node:crypto";
+import test from "node:test";
+import { call, profile, routes } from "./action-harness.mjs";
+import { harness } from "./harness.mjs";
+
+async function mount(page, session, maxRouteBytes) {
+  await page.evaluate(
+    async ({ session, maxRouteBytes }) => {
+      const { mountDeliveryScreen } = await import("/sdk/mark-delivered.js");
+      const request = window.fetch.bind(window);
+      window.fetch = async (url, options) => {
+        if (window.denyNextPage && new URL(url, location.href).pathname === "/v1/query") {
+          const { name, args } = JSON.parse(options.body);
+          if (name === "route_page" && args.after) {
+            return new Response(new ReadableStream({}), { status: 403 });
+          }
+        }
+        if (window.holdNextPage && new URL(url, location.href).pathname === "/v1/query") {
+          const { name, args } = JSON.parse(options.body);
+          if (name === "route_page" && args.after) {
+            window.holdNextPage = false;
+            const response = await request(url, options);
+            // Buffer the real response so it can arrive even after cancellation.
+            const bytes = await response.arrayBuffer();
+            window.heldSignal = options.signal;
+            await new Promise((resolve) => {
+              window.releasePage = resolve;
+            });
+            return new Response(bytes, response);
+          }
+        }
+        return request(url, options);
+      };
+      const main = document.body.appendChild(document.createElement("main"));
+      mountDeliveryScreen(main, {
+        endpoint: location.origin,
+        db: "sdk",
+        module: "routes",
+        session: () => session,
+        signal: new AbortController().signal,
+        pageSize: 2,
+        maxRouteBytes,
+      });
+      const list = main.querySelector("ul");
+      window.stops = () => Array.from(list.children, (li) => li.firstChild.textContent.trim());
+      window.renders = [];
+      new MutationObserver(() => window.renders.push(window.stops())).observe(list, {
+        childList: true,
+      });
+    },
+    { session, maxRouteBytes },
+  );
+}
+
+async function displayed(page, parcels, partial = false) {
+  const suffix = partial ? " · Tournée partielle" : "";
+  const summary = `À livrer : ${parcels.length} · En attente : 0${suffix}`;
+  await page.waitForFunction(
+    (expected) => document.querySelector('[data-testid="route-preview"]').textContent === expected,
+    summary,
+  );
+  const more = page.getByRole("button", { name: "Afficher plus de colis" });
+  for (let visible = 2; visible < parcels.length && (await more.isVisible()); visible += 2)
+    await more.click();
+  assert.deepEqual(await page.evaluate(() => window.stops()), parcels);
+}
+
+test("the delivery screen replaces a whole route when only a later page changes", {
+  timeout: 90_000,
+}, async (t) => {
+  const dispatch = routes();
+  const driver = randomUUID();
+  const credentials = randomUUID();
+  const digest = hash("sha256", credentials);
+  const session = { account: driver, credentials };
+  await call(dispatch, "mutate", "grant", { digest, driver });
+  t.after(() => call(dispatch, "mutate", "grant", { digest, driver: null }));
+  const prefix = `${randomUUID()}-${"é".repeat(24)}-`;
+  const stops = Array.from({ length: 6 }, (_, i) => `${prefix}${i}`);
+  const assigned = new Set(stops);
+  const assign = (driver, parcels) => call(dispatch, "mutate", "assign_batch", { driver, parcels });
+  t.after(() => assign("archive", [...assigned]));
+  await assign(driver, stops.slice(0, 5));
+
+  const proxy = await harness(t);
+  const browser = await profile(t, proxy.url);
+  const page = browser.page;
+  await mount(page, session);
+  await displayed(page, stops.slice(0, 5));
+  await assign(driver, [stops[5]]);
+  await displayed(page, stops);
+
+  // Hold page two of [1,2,3,4,5]. The prior [0,1,2,3,4,5] must stay visible
+  // until a newer traversal finishes, even though its first page also reads [1,2].
+  await page.evaluate(() => {
+    window.renders = [];
+    window.holdNextPage = true;
+  });
+  await assign("archive", [stops[0]]);
+  assigned.delete(stops[0]);
+  await page.waitForFunction(() => typeof window.releasePage === "function");
+  assert.deepEqual(await page.evaluate(() => window.stops()), stops);
+  await call(routes(credentials), "mutate", "mark_delivered", {
+    parcel: stops[3],
+    intent: randomUUID(),
+  });
+  assigned.delete(stops[3]);
+  const current = [stops[1], stops[2], stops[4], stops[5]];
+  await displayed(page, current);
+  const renders = await page.evaluate(async () => {
+    window.releasePage();
+    await new Promise(requestAnimationFrame);
+    return { cancelled: window.heldSignal.aborted, lists: window.renders };
+  });
+  assert.equal(renders.cancelled, true);
+  let replaced = false;
+  for (const list of renders.lists) {
+    if (list.length === current.length) replaced = true;
+    assert.deepEqual(list, replaced ? current : stops);
+  }
+  assert.ok(replaced);
+
+  const offline = await browser.open(true);
+  await mount(offline, session);
+  await offline.getByText(/Dernière tournée enregistrée/).waitFor();
+  await displayed(offline, current);
+
+  // The byte budget ends in the middle of page two. Four IDs fit by JS
+  // character count, but only three fit in the UTF-8 encoded JSON array.
+  const subset = current.slice(0, 3);
+  const maxRouteBytes = Buffer.byteLength(JSON.stringify(subset));
+  const smaller = await browser.open(true);
+  await mount(smaller, session, maxRouteBytes);
+  await displayed(smaller, subset, true);
+  const limited = await browser.open();
+  await mount(limited, session, maxRouteBytes);
+  await limited.getByText("Tournée confirmée par Flower", { exact: true }).waitFor();
+  await displayed(limited, subset, true);
+  const cached = await browser.open(true);
+  await mount(cached, session, maxRouteBytes);
+  await cached.getByText(/Dernière tournée enregistrée/).waitFor();
+  await displayed(cached, subset, true);
+  await cached.getByRole("searchbox").fill(current[3]);
+  await displayed(cached, [], true);
+
+  // A denial while refreshing a later page erases the entire saved snapshot,
+  // including when the error body never arrives.
+  const denied = await browser.open();
+  await mount(denied, session);
+  await denied.getByText("Tournée confirmée par Flower", { exact: true }).waitFor();
+  await displayed(denied, current);
+  await denied.evaluate(() => {
+    window.denyNextPage = true;
+  });
+  await assign("archive", [current[3]]);
+  await denied.getByText("Synchronisation interrompue.", { exact: true }).waitFor();
+  assert.deepEqual(await denied.evaluate(() => window.stops()), []);
+  const reopened = await browser.open(true);
+  await mount(reopened, session, maxRouteBytes);
+  await reopened.getByText("Aucune tournée enregistrée.", { exact: true }).waitFor();
+  assert.deepEqual(await reopened.evaluate(() => window.stops()), []);
+});

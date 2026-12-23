@@ -58,6 +58,28 @@ async fn backup_restore_roundtrip() {
     write.set_meta(b"db", b"large", large.as_bytes()).unwrap();
     write.commit().unwrap();
     let (_, payload) = flower_engine::snapshot::encode_snapshot(engine.store(), b"db").unwrap();
+    // Three-byte keys alone can occur by chance in a large binary object.
+    // Include their stored length and check the markers against the source.
+    let markers = [
+        "app\0tasks",
+        "\"first\"",
+        "\"second\"",
+        "\"title\"",
+        "\0\0\0\x03\"a\"",
+        "\0\0\0\x03\"b\"",
+        &large[..32],
+    ];
+    let contains = |bytes: &[u8], marker: &str| {
+        bytes
+            .windows(marker.len())
+            .any(|part| part == marker.as_bytes())
+    };
+    for marker in markers {
+        assert!(
+            contains(&payload, marker),
+            "missing fixture marker {marker:?}"
+        );
+    }
     let store = Arc::new(InMemory::new());
     let logs = LogStore::open(&dir.path().join("raft.redb")).unwrap();
     let driver = Driver::new(
@@ -88,11 +110,10 @@ async fn backup_restore_roundtrip() {
                 || name.starts_with("flower-backup/v1/manifest/"),
             "unexpected object {name}"
         );
-        let text = String::from_utf8_lossy(bytes);
-        for marker in ["tasks", "first", "second", "title", "\"a\"", "\"b\""] {
+        for marker in markers {
             assert!(
-                !text.contains(marker),
-                "plaintext marker {marker} in {name}"
+                !contains(bytes, marker),
+                "plaintext marker {marker:?} in {name}"
             );
         }
         assert!(!name.contains("tasks"), "business data in {name}");
@@ -649,10 +670,11 @@ async fn gc_spares_views_of_a_backup_in_progress() {
 
     // Two bases can share a millisecond and sort by random ID. Restore
     // the one whose views were exposed to collection.
-    collector
+    let restored = collector
         .restore_backup(&restore_target(dir.path(), "r"), &summary.manifest)
         .await
         .unwrap();
+    assert_eq!(restored.objects, summary.objects);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

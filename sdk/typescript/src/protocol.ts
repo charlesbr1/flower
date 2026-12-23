@@ -15,6 +15,8 @@ export interface CallMetadata {
   revision?: bigint | null;
   position?: bigint | null;
   duplicate?: boolean;
+  /** Flower proved this refusal by storing or replaying its own outcome. */
+  receiptRecorded?: true;
   revisions?: Record<string, bigint> | null;
   positions?: Record<string, bigint> | null;
   readToken?: ReadToken | null;
@@ -190,23 +192,48 @@ export function counter(body: WireObject, key: string): bigint {
 
 function readToken(value: unknown): ReadToken {
   const token = object(value);
+  const { database, group, incarnation } = token;
   if (
     counter(token, "version") !== 1n ||
-    typeof token.database !== "string" ||
-    !token.database ||
-    typeof token.group !== "string" ||
-    !token.group ||
-    token.incarnation === "0"
+    typeof database !== "string" ||
+    !database ||
+    typeof group !== "string" ||
+    !group ||
+    incarnation === "0"
   ) {
     throw new TypeError("Invalid or unsupported read token");
   }
   return {
     version: 1,
-    database: token.database,
-    group: token.group,
-    incarnation: decimalCounter(token.incarnation),
+    database,
+    group,
+    incarnation: decimalCounter(incarnation),
     revision: decimalCounter(token.revision),
     position: decimalCounter(token.position),
+  };
+}
+
+export function encodeReadBound(value: ReadToken, database: string) {
+  const token = readToken(value);
+  if (token.database !== database)
+    throw new TypeError("Read token belongs to a different database");
+  if (token.database.length + token.group.length > 6144)
+    throw new TypeError("Read token too large");
+  if (hasUnpairedSurrogate(token.database) || hasUnpairedSurrogate(token.group)) {
+    throw new TypeError("Invalid Unicode in read token");
+  }
+  const bytes = new TextEncoder().encode(JSON.stringify(token));
+  // Flower accepts up to 8192 unpadded base64url characters.
+  if (bytes.length > 6144) throw new TypeError("Read token too large");
+  const header = btoa(String.fromCharCode(...bytes))
+    .replace(/=/g, "")
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_");
+  return {
+    header,
+    group: token.group,
+    revision: BigInt(token.revision),
+    position: BigInt(token.position),
   };
 }
 
@@ -277,7 +304,7 @@ function oneOf<T extends string>(value: unknown, choices: readonly T[]): value i
   return choices.some((choice) => choice === value);
 }
 
-function httpInfo(
+export function httpInfo(
   response?: HttpResponse,
 ): Pick<FailureInfo, "status" | "headers" | "retryAfterMs"> {
   if (!response) return {};
@@ -334,7 +361,7 @@ const unresolvedReceipt = new Set([
   "outcome_unavailable",
 ]);
 
-function legacyProblem(code: string, message: string, status: number) {
+function legacyProblem(code: string, message: string, status: number, recorded: boolean) {
   let origin: Origin = "host";
   let execution: Execution = "unknown";
   let retryable = [429, 502, 503, 504].includes(status) && code !== "unavailable";
@@ -348,11 +375,11 @@ function legacyProblem(code: string, message: string, status: number) {
     origin = "protocol";
     execution = "not_started";
   }
-  if (code === "overloaded") {
+  if (code === "overloaded" && !recorded) {
     origin = "admission";
     execution = "not_started";
   }
-  if (code === "queue_purging") {
+  if (code === "queue_purging" && !recorded) {
     origin = "host";
     execution = "not_started";
     retryable = true;
@@ -373,10 +400,16 @@ export function decodeFailure<E>(
   if (typeof code !== "string" || typeof message !== "string") {
     throw new TypeError("Failed call has no code or message");
   }
+  if (
+    "receipt_recorded" in body &&
+    (typeof body.receipt_recorded !== "boolean" || (body.receipt_recorded && !write))
+  )
+    throw new TypeError("Invalid recorded receipt marker");
+  const recorded = write && body.receipt_recorded === true;
   const problem = "problem" in body ? object(body.problem) : undefined;
   const parsed = problem
     ? nativeProblem(problem, response)
-    : legacyProblem(code, message, response.status);
+    : legacyProblem(code, message, response.status, recorded);
   if (problem && (parsed.code !== code || ("message" in body && parsed.message !== message))) {
     throw new TypeError("Contradictory failure code or message in Flower problem");
   }
@@ -385,7 +418,38 @@ export function decodeFailure<E>(
     ...httpInfo(response),
     ...ordering(body, response),
   };
-  if (write && unresolvedReceipt.has(parsed.code) && parsed.execution !== "unknown") {
+  // Older peers reported certain guest codes as admission faults even when
+  // replaying an existing receipt. Only those specific mappings are compatible.
+  if (
+    write &&
+    !recorded &&
+    problem &&
+    info.duplicate === true &&
+    [200, 413, 422].includes(response.status) &&
+    parsed.origin !== "authorization"
+  ) {
+    const oldMapping =
+      parsed.execution === "not_started" &&
+      ((response.status === 413 &&
+        code === "transaction_too_large" &&
+        parsed.origin === "protocol") ||
+        (response.status !== 413 && code === "queue_purging" && parsed.origin === "host") ||
+        (response.status !== 413 && code === "overloaded" && parsed.origin === "admission"));
+    if (!oldMapping && (parsed.origin !== "application" || parsed.execution !== "decided"))
+      throw new TypeError("Contradictory duplicate refusal");
+  }
+  if (recorded) {
+    if (
+      (response.status !== 422 && response.status !== 200) ||
+      parsed.origin !== "application" ||
+      parsed.execution !== "decided" ||
+      info.revision == null ||
+      info.position == null ||
+      (info.position === 0n && info.duplicate !== true)
+    )
+      throw new TypeError("Inconsistent recorded refusal");
+    info.receiptRecorded = true;
+  } else if (write && unresolvedReceipt.has(parsed.code) && parsed.execution !== "unknown") {
     if (problem) info.reportedExecution = parsed.execution;
     info.execution = "unknown";
   }
@@ -516,6 +580,8 @@ export function decodeCall<T, E>(
       if (write && error.revision != null && error.position != null) checkReceiptToken(error);
       return { ok: false, error };
     }
+    if ("receipt_recorded" in body && body.receipt_recorded !== false)
+      throw new TypeError("Successful response carries a recorded refusal");
     for (const key of ["code", "message"]) {
       if (key in body && body[key] !== null && typeof body[key] !== "string") {
         throw new TypeError(`Invalid ${key} in call outcome`);

@@ -50,14 +50,12 @@ fn request_id(identity: &[u8]) -> String {
     hex(identity)
 }
 
-/// The receipt identity the cloud stores for an intent's
-/// submission: the unscoped idempotency namespace over its request
-/// identity. Sync-down delivers the receipt under this identity.
-pub(crate) fn receipt_identity(identity: &[u8]) -> Result<Vec<u8>, FlowerError> {
+/// The encoded scoped identity or a legacy unscoped idempotency key.
+pub(crate) fn receipt_identity(identity: &[u8]) -> flower_engine::error::Result<Vec<u8>> {
     if let Ok(text) = std::str::from_utf8(identity)
         && let Some(Ok(scoped)) = flower_engine::retention::parse_request_id(text)
     {
-        return scoped.encode().map_err(engine_err);
+        return scoped.encode();
     }
     Ok(unscoped_identity_key(request_id(identity).as_bytes()))
 }
@@ -77,6 +75,15 @@ impl IntentHandle {
     pub fn identity(&self) -> &[u8] {
         self.request_id.as_bytes()
     }
+}
+
+// A finished intent may be pruned and its command enqueued again with
+// the same request ID. Only the local sequence identifies this enqueue.
+fn current(engine: &Engine, id: &[u8], sequence: u64) -> Result<Option<Intent>, FlowerError> {
+    Ok(engine
+        .get_intent(id)
+        .map_err(engine_err)?
+        .filter(|intent| intent.sequence == sequence))
 }
 
 impl IntentQueue {
@@ -116,11 +123,8 @@ impl IntentQueue {
     }
 
     pub async fn intent(&self, handle: &IntentHandle) -> Result<Option<Intent>, FlowerError> {
-        self.engine
-            .lock()
-            .await
-            .get_intent(handle.identity())
-            .map_err(engine_err)
+        let engine = self.engine.lock().await;
+        current(&engine, handle.identity(), handle.sequence)
     }
     /// Persist an observed identity before going offline. Existing commands keep their identity.
     pub async fn bind_identity(
@@ -240,46 +244,36 @@ impl IntentQueue {
     /// stays pending and the run stops, so no later intent commits
     /// ahead of it. Auth, server and decode failures abort the run.
     pub async fn submit_pending(&self, limit: usize) -> Result<SubmitSummary, FlowerError> {
-        let intents = {
-            self.engine
-                .lock()
-                .await
-                .list_intents(None)
-                .map_err(engine_err)?
-        };
-        let pending_at_start = intents
-            .iter()
-            .filter(|intent| {
-                matches!(
+        let mut intents = Vec::new();
+        let mut pending_at_start = 0;
+        self.engine
+            .lock()
+            .await
+            .visit_intents(|intent| {
+                if matches!(
                     intent.status,
                     IntentStatus::Queued
                         | IntentStatus::Submitted
                         | IntentStatus::Unresolved { .. }
-                )
+                ) {
+                    pending_at_start += 1;
+                    if intents.len() < limit {
+                        intents.push(intent);
+                    }
+                }
+                Ok(())
             })
-            .count();
+            .map_err(engine_err)?;
         let mut submitted = 0usize;
         let mut failed_business = 0usize;
-        for intent in intents
-            .iter()
-            .filter(|intent| {
-                matches!(
-                    intent.status,
-                    IntentStatus::Queued
-                        | IntentStatus::Submitted
-                        | IntentStatus::Unresolved { .. }
-                )
-            })
-            .take(limit)
-        {
+        for intent in &intents {
             if matches!(intent.status, IntentStatus::Unresolved { .. }) {
                 break;
             }
-            if !request_id(&intent.identity).starts_with("f1:")
-                && !request_id(&intent.identity).starts_with("f2:")
-            {
+            let id = request_id(&intent.identity);
+            if !id.starts_with("f1:") && !id.starts_with("f2:") {
                 self.mark(
-                    &intent.identity,
+                    intent,
                     IntentStatus::Unresolved {
                         failure: fail(
                             "unscoped_intent",
@@ -290,12 +284,24 @@ impl IntentQueue {
                 .await?;
                 break;
             }
-            if intent.status == IntentStatus::Queued {
-                self.mark(&intent.identity, IntentStatus::Submitted).await?;
+            {
+                let mut engine = self.engine.lock().await;
+                // Another submitter or a pull can overtake our queue snapshot.
+                // Stop at the first changed item to preserve submission order.
+                if current(&engine, &intent.identity, intent.sequence)?
+                    .is_none_or(|row| row.status != intent.status)
+                {
+                    break;
+                }
+                if intent.status == IntentStatus::Queued {
+                    engine
+                        .mark_intent(&intent.identity, IntentStatus::Submitted)
+                        .map_err(engine_err)?;
+                }
             }
             let Some((module, name)) = intent.alias.split_once('/') else {
                 self.mark(
-                    &intent.identity,
+                    intent,
                     IntentStatus::Failed {
                         failure: fail("corrupt", "intent alias is not module/name"),
                     },
@@ -309,7 +315,7 @@ impl IntentQueue {
             let rendered = render(&intent.args).map_err(engine_err)?;
             let args: serde_json::Value = serde_json::from_slice(&rendered)
                 .map_err(|error| FlowerError::Decode(error.to_string()))?;
-            let mut options = MutationOptions::new().request_id(request_id(&intent.identity));
+            let mut options = MutationOptions::new().request_id(id);
             if let Some(revision) = intent.expected_revision {
                 options = options.expected_revision(revision);
             }
@@ -319,34 +325,31 @@ impl IntentQueue {
                 .await
             {
                 Ok(_) => {
-                    // Acknowledged, not committed: the effect stays
-                    // previewed until sync-down delivers the receipt,
-                    // so it never flickers out in between.
-                    self.mark(&intent.identity, IntentStatus::Acknowledged)
-                        .await?;
+                    // Keep previewing until the receipt arrives. Sync may
+                    // already have settled this intent during the request.
+                    self.mark(intent, IntentStatus::Acknowledged).await?;
                     submitted += 1;
+                }
+                Err(error) if error.is_transient() => {
+                    // Retain the original key and preserve delivery order.
+                    break;
                 }
                 Err(FlowerError::Business {
                     code,
                     message,
                     details,
+                    receipt_recorded,
                     ..
                 }) => {
                     let mut failure = fail(&code, &message);
                     failure.details = details.as_ref().map(crate::typed::json_value).transpose()?;
-                    if flower_protocol::unresolved_outcome(&code) {
-                        self.mark(&intent.identity, IntentStatus::Unresolved { failure })
+                    if !receipt_recorded && flower_protocol::unresolved_outcome(&code) {
+                        self.mark(intent, IntentStatus::Unresolved { failure })
                             .await?;
                         break;
                     }
-                    self.mark(&intent.identity, IntentStatus::Failed { failure })
-                        .await?;
+                    self.mark(intent, IntentStatus::Failed { failure }).await?;
                     failed_business += 1;
-                }
-                Err(error) if error.is_transient() => {
-                    // Unknown outcome: this intent stays pending and
-                    // the run stops, preserving queue order.
-                    break;
                 }
                 Err(error) => return Err(error),
             }
@@ -385,40 +388,173 @@ impl IntentQueue {
 
     /// Drop finished intents but the newest `keep`.
     pub async fn prune_finished(&self, keep: usize) -> Result<usize, FlowerError> {
-        let intents = {
-            self.engine
-                .lock()
-                .await
-                .list_intents(None)
-                .map_err(engine_err)?
-        };
-        let mut finished: Vec<&Intent> = intents
-            .iter()
-            .filter(|intent| {
-                matches!(
+        let mut finished = Vec::new();
+        self.engine
+            .lock()
+            .await
+            .visit_intents(|intent| {
+                if matches!(
                     intent.status,
                     IntentStatus::Committed { .. } | IntentStatus::Failed { .. }
-                )
+                ) {
+                    finished.push((intent.identity, intent.sequence));
+                }
+                Ok(())
             })
-            .collect();
-        finished.sort_by_key(|intent| intent.sequence);
+            .map_err(engine_err)?;
         let drop_count = finished.len().saturating_sub(keep);
         let mut dropped = 0usize;
-        for intent in finished.iter().take(drop_count) {
+        for (id, sequence) in finished.into_iter().take(drop_count) {
             let mut engine = self.engine.lock().await;
-            if engine.drop_intent(&intent.identity).map_err(engine_err)? {
+            if current(&engine, &id, sequence)?.is_some()
+                && engine.drop_intent(&id).map_err(engine_err)?
+            {
                 dropped += 1;
             }
         }
         Ok(dropped)
     }
 
-    /// Mark an intent's status.
-    async fn mark(&self, identity: &[u8], status: IntentStatus) -> Result<(), FlowerError> {
-        self.engine
-            .lock()
-            .await
-            .mark_intent(identity, status)
+    /// Resolve a submission only while this enqueue still exists.
+    async fn mark(&self, intent: &Intent, status: IntentStatus) -> Result<(), FlowerError> {
+        let mut engine = self.engine.lock().await;
+        let Some(row) = current(&engine, &intent.identity, intent.sequence)? else {
+            return Ok(());
+        };
+        // Sync can already have applied this outcome during the POST.
+        if status == row.status
+            || (status == IntentStatus::Acknowledged
+                && matches!(row.status, IntentStatus::Committed { .. }))
+        {
+            return Ok(());
+        }
+        engine
+            .mark_intent(&intent.identity, status)
             .map_err(engine_err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::{MockReply, MockTransport};
+    use flower_engine::GroupStore;
+
+    #[tokio::test]
+    async fn a_pruned_submission_cannot_acknowledge_a_new_enqueue() {
+        for requeue in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = GroupStore::create(dir.path().join("device.redb")).unwrap();
+            let mut engine = Engine::new(store);
+            let id = flower_protocol::request_id(9, 1, &[7; 32]);
+            let enqueue = |engine: &mut Engine| {
+                engine
+                    .enqueue_intent(
+                        b"db",
+                        "app/put",
+                        &Value::Null,
+                        id.as_bytes(),
+                        &[0; 32],
+                        None,
+                        1,
+                    )
+                    .unwrap()
+            };
+            let old = IntentHandle {
+                sequence: enqueue(&mut engine),
+                request_id: id.clone(),
+            };
+            let engine = Arc::new(tokio::sync::Mutex::new(engine));
+            let (response, held) =
+                MockReply::event_stream(r#"{"ok":true,"value":true,"revision":17,"position":20}"#);
+            let mock = MockTransport::scripted([response]);
+            let queue = IntentQueue::new(mock.client(), engine.clone());
+            let mut post = std::pin::pin!(queue.submit_pending(1));
+            assert!(futures_util::poll!(&mut post).is_pending());
+            assert_eq!(mock.requests().len(), 1);
+            let mut device = engine.lock().await;
+            device
+                .mark_intent(old.identity(), IntentStatus::Acknowledged)
+                .unwrap();
+            device
+                .mark_intent(old.identity(), IntentStatus::Committed { revision: 17 })
+                .unwrap();
+            // FIFO lock order lets a second pruner run between the first
+            // pruner's scan and deletion, with the POST still outstanding.
+            let mut prune = std::pin::pin!(queue.prune_finished(0));
+            let mut turn = std::pin::pin!(engine.lock());
+            assert!(futures_util::poll!(&mut prune).is_pending());
+            assert!(futures_util::poll!(&mut turn).is_pending());
+            drop(device);
+            assert!(futures_util::poll!(&mut prune).is_pending());
+            let mut device = turn.await;
+            assert!(device.drop_intent(old.identity()).unwrap());
+            if requeue {
+                assert_ne!(enqueue(&mut device), old.sequence);
+                device
+                    .mark_intent(old.identity(), IntentStatus::Submitted)
+                    .unwrap();
+            }
+            drop(device);
+            assert_eq!(prune.await.unwrap(), 0);
+            drop(held);
+            assert_eq!(post.await.unwrap().submitted, 1);
+            assert!(queue.intent(&old).await.unwrap().is_none());
+            let current = engine.lock().await.get_intent(old.identity()).unwrap();
+            assert_eq!(
+                current.map(|row| row.status),
+                requeue.then_some(IntentStatus::Submitted)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn late_replies_preserve_synced_outcomes_and_report_conflicts() {
+        for failed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = GroupStore::create(dir.path().join("device.redb")).unwrap();
+            let mut engine = Engine::new(store);
+            let id = b"f1:0000000000000001:1:01";
+            engine
+                .enqueue_intent(b"db", "app/put", &Value::Null, id, &[0; 32], None, 1)
+                .unwrap();
+            let engine = Arc::new(tokio::sync::Mutex::new(engine));
+            let device = engine.clone();
+            let expected = if failed {
+                IntentStatus::Failed {
+                    failure: fail("declined", "rejected"),
+                }
+            } else {
+                IntentStatus::Committed { revision: 17 }
+            };
+            let synced = expected.clone();
+            let mock = MockTransport::with_handler(move |_| {
+                // Sync sees the receipt before the submission's POST returns.
+                let mut device = device.try_lock().unwrap();
+                if !failed {
+                    device.mark_intent(id, IntentStatus::Acknowledged).unwrap();
+                }
+                device.mark_intent(id, synced.clone()).unwrap();
+                if failed {
+                    MockReply::failure("declined", "rejected", None)
+                } else {
+                    MockReply::ok(serde_json::json!(true))
+                }
+            });
+            let queue = IntentQueue::new(mock.client(), engine.clone());
+            let summary = queue.submit_pending(1).await.unwrap();
+            assert_eq!(summary.submitted, usize::from(!failed));
+            assert_eq!(summary.failed_business, usize::from(failed));
+            assert_eq!(summary.still_pending, 0);
+            let conflict = IntentStatus::Failed {
+                failure: fail("different", "another outcome"),
+            };
+            let intent = engine.lock().await.get_intent(id).unwrap().unwrap();
+            assert!(queue.mark(&intent, conflict).await.is_err());
+            assert_eq!(
+                engine.lock().await.get_intent(id).unwrap().unwrap().status,
+                expected
+            );
+        }
     }
 }

@@ -207,7 +207,8 @@ pub(crate) fn to_sync_json(reader: impl Read, mut out: impl Write) -> io::Result
 pub(crate) fn device_image(
     mut file: std::fs::File,
     meta: &crate::logstore::RaftSnapshotMeta,
-) -> io::Result<Vec<u8>> {
+    sink: impl Write,
+) -> io::Result<()> {
     use super::{Checksum, Checksummed};
     use std::io::Seek;
     let compact = is_binary(&mut BufReader::new(&file))?;
@@ -241,7 +242,7 @@ pub(crate) fn device_image(
         })
         .collect();
     let index = header.applied.map_or(0, |id| id.index);
-    let bytes = transport::image(index, &views, |out| {
+    transport::image_to(sink, index, &views, |out| {
         let mut raw = |meta: &SyncDbMeta, input: &mut dyn Read| {
             let mut chunks = frames::Frames::new(&mut *out, &meta.db);
             io::copy(input, &mut chunks)?;
@@ -259,5 +260,5 @@ pub(crate) fn device_image(
     {
         return Err(invalid("invalid device snapshot checksum"));
     }
-    Ok(bytes)
+    Ok(())
 }

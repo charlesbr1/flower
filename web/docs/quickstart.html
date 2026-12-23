@@ -1,5 +1,18 @@
 <h1>Quickstart</h1>
-<p class="lede">Build a to-do module in Rust, serve it on a one-node cluster, and call it over HTTP. Every command and output on this page was run against the current Flower code.</p>
+<p class="lede">Try a shared task list in two browser tabs, record a delivery offline or build a task module in Rust and call it over HTTP.</p>
+
+<h2 id="compose-demo">Try the tasks demo</h2>
+
+<p>On Linux or macOS, <code>nix develop</code> provides the build tools and demo dependencies. For manual setup, follow the <a href="#prerequisites">prerequisites</a> and install <a href="https://github.com/F1bonacc1/process-compose">Process Compose</a>, Caddy 2.11 or newer, Bash and Node.js 24 with npm. <a href="#install">Install the Flower CLI</a>, then from the root of the checkout, build the demo in a new directory and start it.</p>
+
+<pre><code class="language-bash">npm ci --prefix sdk/typescript
+bash scripts/build-tasks-demo.sh ../flower-tasks-demo
+cd ../flower-tasks-demo
+process-compose up --no-server</code></pre>
+
+<p>Open <code>http://127.0.0.1:8080</code> in two tabs. When both say <strong>Live</strong>, add a task in one tab and check it off in the other. Press Ctrl-C to stop. Tasks persist when you restart from the same directory.</p>
+<p>For offline delivery, follow <strong>Tournées et livraisons hors ligne</strong> and select Alice. Wait for the confirmed route and the offline-ready message. Set that tab offline in developer tools, mark the parcel delivered and reload. The saved route and pending delivery reappear. In <strong>Filtrer les colis</strong>, try <code>OLIS</code> and then <code>COLIS-0</code>. The <a href="guides/browser-client.html#local-queries">local Wasm model</a> finds the pending parcel only for the second prefix.</p>
+<p>Open <code>/dispatch.html</code> in an online window, assign the parcel to Karim, then reconnect Alice. Flower rejects her pending delivery. Select Karim to finish it.</p>
 
 <h2 id="prerequisites">Prerequisites</h2>
 

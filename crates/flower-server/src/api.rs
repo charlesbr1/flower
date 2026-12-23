@@ -918,7 +918,9 @@ impl IntoResponse for CallResponse {
     fn into_response(self) -> Response {
         let status = if self.ok {
             StatusCode::OK
-        } else if self.code.as_deref() == Some(flower_engine::patch::TRANSACTION_TOO_LARGE) {
+        } else if !self.receipt_recorded
+            && self.code.as_deref() == Some(flower_engine::patch::TRANSACTION_TOO_LARGE)
+        {
             StatusCode::PAYLOAD_TOO_LARGE
         } else {
             StatusCode::UNPROCESSABLE_ENTITY
@@ -945,6 +947,7 @@ impl CallResponse {
             positions: positions_from(response),
             details: None,
             duplicate: response.duplicate,
+            receipt_recorded: response.receipt_recorded || response.duplicate,
             read_token: None,
         })
     }
@@ -1017,6 +1020,7 @@ pub(crate) fn response_from(
                 positions: positions_from(response),
                 details: None,
                 duplicate: response.duplicate,
+                receipt_recorded: false,
                 read_token: None,
             }))
         }
@@ -1026,7 +1030,10 @@ pub(crate) fn response_from(
                 Err(failure) => (failure.code, failure.message, failure.details),
                 Ok(_) => ("business".to_string(), "business failure".to_string(), None),
             };
-            if crate::groups::placement_status(&code).is_some() {
+            if !response.receipt_recorded
+                && !response.duplicate
+                && crate::groups::placement_status(&code).is_some()
+            {
                 return Err(ApiError::Failure { code, message });
             }
             let mut failed = CallResponse::failed(code, message, response);
@@ -1144,6 +1151,11 @@ async fn post_query(
                     ApiError::BadRequest(e.to_string())
                 })?,
         );
+    }
+    if let Some(bound) = headers.get(flower_protocol::AT_LEAST_HEADER) {
+        response
+            .headers_mut()
+            .insert(flower_protocol::AT_LEAST_HEADER, bound.clone());
     }
     let consistency = if matches!(served, Served::Fresh) {
         "linearizable"
@@ -1487,7 +1499,7 @@ async fn get_sync(
     let (prefix, image) = tokio::task::spawn_blocking(move || {
         let batch = state
             .node
-            .sync_since(params.since, params.limit.unwrap_or(512))
+            .open_sync(params.since, params.limit.unwrap_or(512))
             .map_err(ApiError::node)?;
         let dto = flower_protocol::SyncBatch {
             version: flower_protocol::VERSION,
@@ -1501,21 +1513,24 @@ async fn get_sync(
                 })
                 .collect(),
             current: batch.current,
-            snapshot: batch.snapshot.map(|s| flower_protocol::SyncSnapshot {
-                last_index: s.last_index,
-                bytes: s.bytes,
-            }),
+            snapshot: batch
+                .snapshot
+                .as_ref()
+                .map(|s| flower_protocol::SyncSnapshot {
+                    last_index: s.last_index(),
+                    bytes: Vec::new(),
+                }),
             incarnation: batch.incarnation,
         };
         let prefix = transport::batch_prefix(&dto).map_err(render_failure)?;
-        Ok::<_, ApiError>((prefix, dto.snapshot.map(|s| s.bytes)))
+        Ok::<_, ApiError>((prefix, batch.snapshot))
     })
     .await
     .map_err(render_failure)??;
-    let parts = std::iter::once(prefix)
-        .chain(image)
-        .map(Ok::<_, std::convert::Infallible>);
-    let body = axum::body::Body::from_stream(futures_util::stream::iter(parts));
+    let body = match image {
+        None => axum::body::Body::from(prefix),
+        Some(image) => crate::sync_body::snapshot(prefix, move |out| image.write_to(out))?,
+    };
     Ok(([(axum::http::header::CONTENT_TYPE, transport::MIME)], body).into_response())
 }
 
@@ -2247,6 +2262,47 @@ mod tests {
             response.extensions().get::<FailureCode>().unwrap().0,
             "partition_moved"
         );
+    }
+
+    #[test]
+    fn recorded_guest_refusals_retain_their_receipt_across_code_collisions() {
+        use flower_cluster::types::WriteResponse;
+        for code in [
+            "partition_moving",
+            "partition_moved",
+            "partition_retired",
+            "transaction_too_large",
+            "overloaded",
+        ] {
+            let failure = flower_sdk::fail(code, "decided by the guest");
+            let bytes = render(&flower_sdk::abi::encode_err(&failure)).unwrap();
+            let mut response = WriteResponse::failure(bytes, 4, 17);
+            for replay in [false, true] {
+                response.receipt_recorded = !replay;
+                response.duplicate = replay;
+                let call = response_from(&response)
+                    .ok()
+                    .expect("a decided business refusal");
+                assert_eq!(call.code.as_deref(), Some(code));
+                assert_eq!(call.position, Some(17));
+                assert_eq!(call.revision, Some(4));
+                assert!(call.receipt_recorded);
+                assert_eq!(call.duplicate, replay);
+                let body = serde_json::to_vec(&call).unwrap();
+                let status = call.into_response().status();
+                assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+                let problem = flower_protocol::Problem::from_body(status.as_u16(), &body, None);
+                assert_eq!(problem.origin, flower_protocol::Origin::Application);
+                assert_eq!(problem.execution, flower_protocol::Execution::Decided);
+            }
+            response.duplicate = false;
+            if crate::groups::placement_status(code).is_some() {
+                assert!(matches!(
+                    response_from(&response),
+                    Err(ApiError::Failure { .. })
+                ));
+            }
+        }
     }
 
     #[tokio::test]

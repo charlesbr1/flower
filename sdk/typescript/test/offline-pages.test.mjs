@@ -1,0 +1,255 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { setImmediate as settled } from "node:timers/promises";
+import { watchPages } from "../dist/offline-pages.js";
+
+const history = { group: "routes", incarnation: "12" };
+const head = (row, cursor = null, changes = {}) => ({
+  value: { rows: [row], version: "v1", cursor },
+  revision: 8n,
+  history,
+  id: 17n,
+  reset: true,
+  ...changes,
+});
+const page = (row, cursor = null) => ({
+  ok: true,
+  value: { rows: [row], version: "v1", cursor },
+  readToken: { ...history, version: 1, database: "demo", revision: "9", position: "16" },
+});
+const pageTimeoutMs = 50;
+const retryDelayMs = 400;
+
+function open(t) {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const streams = [];
+  const requests = [];
+  const snapshots = [];
+  const errors = [];
+  const syncing = t.mock.fn();
+  const subscription = watchPages(
+    (observer) => {
+      const stream = { ...observer, cancel: t.mock.fn() };
+      streams.push(stream);
+      return stream;
+    },
+    (args, signal) => {
+      const request = Promise.withResolvers();
+      requests.push({ ...request, args, signal });
+      return request.promise;
+    },
+    {
+      pageTimeoutMs,
+      retryDelayMs,
+      maxRetryDelayMs: retryDelayMs * 4,
+      onSyncing: syncing,
+      async collect(first, next) {
+        const rows = [...first.rows];
+        let current = first;
+        while (current.cursor !== null) {
+          current = await next({ cursor: current.cursor });
+          rows.push(...current.rows);
+        }
+        return rows;
+      },
+    },
+    {
+      onSnapshot: (snapshot) => snapshots.push(snapshot),
+      onError: (error, reconnecting) => errors.push({ error, reconnecting }),
+    },
+  );
+  t.after(() => subscription.cancel());
+  return { streams, requests, snapshots, errors, syncing, subscription };
+}
+
+test("only complete traversals replace the last view and keep the first page metadata", async (t) => {
+  const { streams, requests, snapshots, syncing, subscription } = open(t);
+  streams[0].onSnapshot(head("saved"));
+  await settled();
+  const prior = subscription.latest;
+  assert.deepEqual(prior.value, ["saved"]);
+  const first = head("a", "after-a", { revision: 9n, id: 18n, reset: false });
+  streams[0].onSnapshot(first);
+  await settled();
+  assert.deepEqual(requests[0].args, { cursor: "after-a" });
+  t.mock.timers.tick(pageTimeoutMs - 1);
+  requests[0].resolve(page("b", "after-b"));
+  await settled();
+  assert.deepEqual(requests[1].args, { cursor: "after-b" });
+  assert.equal(subscription.latest, prior);
+  assert.deepEqual(snapshots, [prior]);
+  // The deadline starts afresh for each page.
+  t.mock.timers.tick(pageTimeoutMs - 1);
+  assert.equal(requests[1].signal.aborted, false);
+  requests[1].resolve(page("c"));
+  await settled();
+  assert.deepEqual(snapshots, [prior, { ...first, value: ["a", "b", "c"] }]);
+  assert.equal(subscription.latest, snapshots[1]);
+  assert.equal(syncing.mock.callCount(), 1);
+});
+
+test("cancelling an in-flight traversal aborts the read and ignores a late page", async (t) => {
+  const { streams, requests, snapshots, errors, subscription } = open(t);
+  streams[0].onSnapshot(head("a", "next"));
+  await settled();
+  subscription.cancel();
+  assert.equal(requests[0].signal.aborted, true);
+  assert.equal(streams[0].cancel.mock.callCount(), 1);
+  requests[0].resolve(page("late", "more"));
+  await settled();
+  t.mock.timers.tick(10_000);
+  assert.equal(requests.length, 1);
+  assert.equal(streams.length, 1);
+  assert.equal(subscription.latest, undefined);
+  assert.deepEqual(snapshots, []);
+  assert.deepEqual(errors, []);
+});
+
+test("a newer head inherits the interrupted history reset exactly once", async (t) => {
+  const { streams, requests, snapshots, errors } = open(t);
+  const stream = streams[0];
+  stream.onSnapshot(head("old"));
+  await settled();
+  const replacement = { ...history, incarnation: "13" };
+  stream.onSnapshot(head("partial", "next", { history: replacement, revision: 1n }));
+  await settled();
+  const newer = head("new", null, { history: replacement, revision: 2n, reset: false });
+  stream.onSnapshot(newer);
+  await settled();
+  assert.equal(requests[0].signal.aborted, true);
+  const stale = page("stale");
+  stale.readToken.incarnation = replacement.incarnation;
+  requests[0].resolve(stale);
+  await settled();
+  stream.onSnapshot(head("last", null, { history: replacement, revision: 3n, reset: false }));
+  await settled();
+  assert.deepEqual(
+    snapshots.map(({ value, reset }) => [value, reset]),
+    [
+      [["old"], true],
+      [["new"], true],
+      [["last"], false],
+    ],
+  );
+  assert.deepEqual(errors, []);
+});
+
+const tail = page("b");
+for (const [reason, change] of [
+  ["a different version", { value: { ...tail.value, version: "v2" } }],
+  ["a different group", { readToken: { ...tail.readToken, group: "other" } }],
+  ["a different incarnation", { readToken: { ...tail.readToken, incarnation: "13" } }],
+  ["an older revision", { readToken: { ...tail.readToken, revision: "7" } }],
+  ["a missing token", { readToken: null }],
+]) {
+  test(`a continuation with ${reason} cannot publish a mixed view`, async (t) => {
+    const { streams, requests, snapshots, errors, subscription } = open(t);
+    streams[0].onSnapshot(head("a", "next"));
+    await settled();
+    requests[0].resolve({ ...tail, ...change });
+    await settled();
+    assert.deepEqual(snapshots, []);
+    assert.equal(subscription.latest, undefined);
+    assert.equal(errors.length, 1);
+    assert.equal(errors[0].reconnecting, true);
+    assert.equal(streams[0].cancel.mock.callCount(), 1);
+    subscription.cancel();
+    t.mock.timers.tick(10_000);
+    assert.equal(streams.length, 1);
+  });
+}
+
+test("a missing first-page version stops before reading any continuation", async (t) => {
+  const { streams, requests, snapshots, errors } = open(t);
+  const invalid = head("a", "next");
+  invalid.value.version = "";
+  streams[0].onSnapshot(invalid);
+  await settled();
+  assert.deepEqual(requests, []);
+  assert.deepEqual(snapshots, []);
+  assert.equal(errors[0].error.kind, "invalid-response");
+  assert.equal(errors[0].reconnecting, false);
+});
+
+test("the continuation deadline survives a transport that ignores abort", async (t) => {
+  const { streams, requests, snapshots, errors } = open(t);
+  streams[0].onSnapshot(head("a", "next"));
+  await settled();
+  t.mock.timers.tick(pageTimeoutMs);
+  await settled();
+  assert.equal(requests[0].signal.aborted, true);
+  assert.equal(errors.length, 1);
+  assert.equal(errors[0].error.kind, "transport");
+  assert.equal(errors[0].reconnecting, true);
+  t.mock.timers.tick(retryDelayMs);
+  await settled();
+  assert.equal(streams.length, 2);
+  streams[1].onSnapshot(head("recovered"));
+  requests[0].resolve(page("late"));
+  await settled();
+  assert.deepEqual(
+    snapshots.map((s) => s.value),
+    [["recovered"]],
+  );
+  assert.equal(errors.length, 1);
+});
+
+test("authorization refusal on a continuation stops even if retry is advised", async (t) => {
+  const { streams, requests, snapshots, errors } = open(t);
+  streams[0].onSnapshot(head("a", "next"));
+  await settled();
+  const error = { kind: "authorization", status: 403, code: "ACCESS_DENIED", retryable: true };
+  requests[0].resolve({ ok: false, error });
+  await settled();
+  assert.deepEqual(errors, [{ error, reconnecting: false }]);
+  assert.equal(streams[0].cancel.mock.callCount(), 1);
+  t.mock.timers.tick(10_000);
+  assert.equal(streams.length, 1);
+  assert.deepEqual(snapshots, []);
+});
+
+test("losing access on the live stream fences an in-flight continuation", async (t) => {
+  const { streams, requests, snapshots, errors } = open(t);
+  streams[0].onSnapshot(head("a", "next"));
+  await settled();
+  const error = { kind: "authorization", status: 401, code: "unauthorized", retryable: false };
+  streams[0].onError(error, false);
+  assert.equal(requests[0].signal.aborted, true);
+  requests[0].resolve(page("b"));
+  await settled();
+  assert.deepEqual(errors, [{ error, reconnecting: false }]);
+  assert.deepEqual(snapshots, []);
+});
+
+for (const retryAfterMs of [0n, 900n]) {
+  test(`a transient error restarts from the head with Retry-After ${retryAfterMs} ms`, async (t) => {
+    const { streams, requests, snapshots, errors } = open(t);
+    streams[0].onSnapshot(head("a", "next"));
+    await settled();
+    const error = {
+      kind: "server",
+      status: 503,
+      code: "overloaded",
+      retryable: true,
+      retryAfterMs,
+    };
+    requests[0].resolve({ ok: false, error });
+    await settled();
+    assert.deepEqual(errors, [{ error, reconnecting: true }]);
+    t.mock.timers.tick(Math.max(retryDelayMs, Number(retryAfterMs)) - 1);
+    await settled();
+    assert.equal(streams.length, 1);
+    t.mock.timers.tick(1);
+    await settled();
+    assert.equal(streams.length, 2);
+    streams[1].onSnapshot(head("fresh", "after-fresh"));
+    await settled();
+    assert.deepEqual(requests[1].args, { cursor: "after-fresh" });
+    requests[1].resolve(page("tail"));
+    await settled();
+    assert.deepEqual(
+      snapshots.map((s) => s.value),
+      [["fresh", "tail"]],
+    );
+  });
+}

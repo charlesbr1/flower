@@ -112,6 +112,12 @@ pub(crate) fn compressed(path: &Path) -> bool {
         .is_some_and(|ext| ext == "zst")
 }
 
+// A received part's suffix reflects the receiver's mode. The sender
+// determines the actual encoding.
+pub(crate) fn binary_image(path: &Path) -> io::Result<bool> {
+    binary::is_binary(&mut io::BufReader::new(std::fs::File::open(path)?))
+}
+
 /// Image file names end in this once complete.
 const IMAGE_SUFFIX: &str = ".snapshot";
 /// Image file names end in this while being built or received.
@@ -209,11 +215,7 @@ impl Images {
             .filter(|stem| image_number(stem).is_some())
             .ok_or_else(|| io::Error::other(format!("{} is not a part file", part.display())))?;
         // Transfers can deliver either a legacy image or a new one.
-        let codec = if binary::is_binary(&mut io::BufReader::new(std::fs::File::open(part)?))? {
-            ".zst"
-        } else {
-            ""
-        };
+        let codec = if binary_image(part)? { ".zst" } else { "" };
         let number = image_number(name).ok_or_else(|| io::Error::other("invalid image name"))?;
         let image = format!("{number}{codec}{IMAGE_SUFFIX}");
         if self.sync() {

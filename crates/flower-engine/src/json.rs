@@ -21,42 +21,91 @@ use crate::error::{Error, Result};
 /// last occurrence; numbers become finite `f64`s (integers beyond the safe
 /// range may round); nesting beyond [`MAX_VALUE_DEPTH`] fails.
 pub fn parse_value(text: &[u8]) -> Result<Value> {
-    let json: serde_json::Value =
-        serde_json::from_slice(text).map_err(|_| Error::corrupt("stored bytes are not JSON"))?;
-    convert(&json, 0)
+    use serde::de::DeserializeSeed;
+    let mut input = serde_json::Deserializer::from_slice(text);
+    let value = ReadValue(0)
+        .deserialize(&mut input)
+        .map_err(|_| Error::corrupt("stored bytes are not JSON"))?;
+    input
+        .end()
+        .map_err(|_| Error::corrupt("trailing bytes after JSON"))?;
+    Ok(value)
 }
 
-fn convert(json: &serde_json::Value, depth: usize) -> Result<Value> {
-    if depth > MAX_VALUE_DEPTH {
-        return Err(Error::corrupt("JSON exceeds depth bound"));
+// Decode directly into the guest model. With serde_json's raw_value feature,
+// an intermediate serde_json::Value can interpret an ordinary field named
+// "$serde_json::private::RawValue" as a serialization marker.
+#[derive(Clone, Copy)]
+struct ReadValue(usize);
+
+impl<'de> serde::de::DeserializeSeed<'de> for ReadValue {
+    type Value = Value;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        input: D,
+    ) -> std::result::Result<Value, D::Error> {
+        if self.0 > MAX_VALUE_DEPTH {
+            return Err(serde::de::Error::custom("JSON exceeds depth bound"));
+        }
+        input.deserialize_any(self)
     }
-    match json {
-        serde_json::Value::Null => Ok(Value::Null),
-        serde_json::Value::Bool(flag) => Ok(Value::Bool(*flag)),
-        serde_json::Value::Number(number) => {
-            let value = number
-                .as_f64()
-                .ok_or_else(|| Error::corrupt("JSON number is not a finite f64"))?;
-            if !value.is_finite() {
-                return Err(Error::corrupt("JSON number is not a finite f64"));
-            }
-            Ok(Value::Number(value))
+}
+
+impl<'de> serde::de::Visitor<'de> for ReadValue {
+    type Value = Value;
+
+    fn expecting(&self, out: &mut std::fmt::Formatter) -> std::fmt::Result {
+        out.write_str("a JSON value")
+    }
+
+    fn visit_unit<E>(self) -> std::result::Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_bool<E>(self, flag: bool) -> std::result::Result<Value, E> {
+        Ok(Value::Bool(flag))
+    }
+
+    fn visit_i64<E>(self, n: i64) -> std::result::Result<Value, E> {
+        Ok(Value::Number(n as f64))
+    }
+
+    fn visit_u64<E>(self, n: u64) -> std::result::Result<Value, E> {
+        Ok(Value::Number(n as f64))
+    }
+
+    fn visit_f64<E: serde::de::Error>(self, n: f64) -> std::result::Result<Value, E> {
+        if !n.is_finite() {
+            return Err(E::custom("nonfinite JSON number"));
         }
-        serde_json::Value::String(text) => Ok(Value::String(text.clone())),
-        serde_json::Value::Array(items) => {
-            let mut out = Vec::with_capacity(items.len());
-            for item in items {
-                out.push(convert(item, depth + 1)?);
-            }
-            Ok(Value::Array(out))
+        Ok(Value::Number(n))
+    }
+
+    fn visit_str<E>(self, text: &str) -> std::result::Result<Value, E> {
+        Ok(Value::from(text))
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(
+        self,
+        mut items: A,
+    ) -> std::result::Result<Value, A::Error> {
+        let mut values = Vec::new();
+        while let Some(value) = items.next_element_seed(ReadValue(self.0 + 1))? {
+            values.push(value);
         }
-        serde_json::Value::Object(map) => {
-            let mut out = std::collections::BTreeMap::new();
-            for (key, item) in map {
-                out.insert(key.clone(), convert(item, depth + 1)?);
-            }
-            Ok(Value::Object(out))
+        Ok(Value::Array(values))
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(
+        self,
+        mut fields: A,
+    ) -> std::result::Result<Value, A::Error> {
+        let mut values = std::collections::BTreeMap::new();
+        while let Some(key) = fields.next_key()? {
+            values.insert(key, fields.next_value_seed(ReadValue(self.0 + 1))?);
         }
+        Ok(Value::Object(values))
     }
 }
 
@@ -213,6 +262,15 @@ mod tests {
             assert!(key_fits(&value, size));
             assert!(!key_fits(&value, size - 1));
         }
+    }
+
+    #[test]
+    fn stored_fields_are_literal_even_with_raw_json_enabled() {
+        let rows =
+            br#"[{"$serde_json::private::RawValue":"null"},{"$serde_json::private::Number":"42"}]"#;
+        assert_eq!(canonicalize(rows).unwrap(), rows);
+        assert_eq!(canonicalize(br#"{"a":1,"a":-0}"#).unwrap(), br#"{"a":-0}"#);
+        assert!(parse_value(b"null true").is_err());
     }
 
     #[test]

@@ -1,0 +1,229 @@
+//! Bridge a blocking snapshot encoder to HTTP. Backpressure limits the
+//! queue to one chunk. Dropping the body unblocks the producer.
+
+use std::io::{self, Write};
+use std::sync::LazyLock;
+use std::time::Duration;
+
+use axum::body::Body;
+use flower_cluster::deadline;
+use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio::time::Instant;
+use tokio_stream::{StreamExt, wrappers::ReceiverStream};
+
+use crate::api::ApiError;
+
+const CHUNK: usize = 256 << 10;
+const IDLE: Duration = Duration::from_secs(60);
+
+// A process can host many groups. Bound their combined compression work
+// separately from query admission and the workers needed for Raft I/O.
+static ENCODERS: LazyLock<Semaphore> =
+    LazyLock::new(|| Semaphore::new(std::thread::available_parallelism().map_or(1, usize::from)));
+
+// A caller may set a long deadline for a large image. It cannot
+// extend the idle allowance for any single blocked send.
+fn send_budget(deadline: Option<Instant>, now: Instant) -> Duration {
+    deadline.map_or(IDLE, |at| IDLE.min(at.saturating_duration_since(now)))
+}
+
+struct Chunks {
+    tx: mpsc::Sender<Vec<u8>>,
+    tail: Vec<u8>,
+    runtime: tokio::runtime::Handle,
+    deadline: Option<Instant>,
+}
+
+impl Write for Chunks {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.deadline.is_some_and(|at| Instant::now() >= at) {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        if self.tx.is_closed() {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        if self.tail.len() == CHUNK && !bytes.is_empty() {
+            let chunk = std::mem::replace(&mut self.tail, Vec::with_capacity(CHUNK));
+            match self.tx.try_send(chunk) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    return Err(io::ErrorKind::BrokenPipe.into());
+                }
+                Err(mpsc::error::TrySendError::Full(chunk)) => {
+                    let wait = send_budget(self.deadline, Instant::now());
+                    self.runtime
+                        .block_on(async { self.tx.send_timeout(chunk, wait).await })
+                        .map_err(|e| match e {
+                            mpsc::error::SendTimeoutError::Timeout(_) => io::ErrorKind::TimedOut,
+                            mpsc::error::SendTimeoutError::Closed(_) => io::ErrorKind::BrokenPipe,
+                        })?;
+                }
+            }
+        }
+        let n = bytes.len().min(CHUNK - self.tail.len());
+        self.tail.extend_from_slice(&bytes[..n]);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Release the final chunk only on success. A late read or checksum
+/// failure, or even a panic in the producer, must fail the HTTP body.
+pub(crate) fn snapshot(
+    prefix: Vec<u8>,
+    encode: impl FnOnce(&mut dyn Write) -> io::Result<()> + Send + 'static,
+) -> Result<Body, ApiError> {
+    let permit = ENCODERS.try_acquire().map_err(|_| ApiError::Overloaded {
+        message: "all snapshot encoders are busy".to_string(),
+        retry_after_ms: 1000,
+    })?;
+    stream(prefix, move |out| {
+        let _permit = permit;
+        encode(out)
+    })
+    .map_err(|e| ApiError::Unavailable(format!("starting snapshot encoder: {e}")))
+}
+
+fn stream(
+    prefix: Vec<u8>,
+    encode: impl FnOnce(&mut dyn Write) -> io::Result<()> + Send + 'static,
+) -> io::Result<Body> {
+    let (tx, rx) = mpsc::channel(1);
+    let (done, result) = oneshot::channel();
+    let mut out = Chunks {
+        tx,
+        tail: Vec::with_capacity(CHUNK),
+        runtime: tokio::runtime::Handle::current(),
+        deadline: deadline::current(),
+    };
+    // A client in this same runtime may need the last blocking worker
+    // to spool its response before reading another chunk.
+    std::thread::Builder::new()
+        .name("flower-sync".into())
+        .spawn(move || {
+            let encoded = encode(&mut out).map(|()| out.tail);
+            let _ = done.send(encoded);
+        })?;
+    let first = tokio_stream::once(Ok(prefix));
+    let chunks = ReceiverStream::new(rx).map(Ok);
+    let last = futures_util::stream::once(async move { result.await.map_err(io::Error::other)? });
+    Ok(Body::from_stream(first.chain(chunks).chain(last)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn bounds_chunks_and_withholds_the_end_on_error() {
+        for fail in [false, true] {
+            for tail in [5, CHUNK] {
+                let body = stream(vec![1], move |out| {
+                    out.write_all(&vec![2; 2 * CHUNK + tail])?;
+                    if fail {
+                        return Err(io::Error::other("bad checksum"));
+                    }
+                    Ok(())
+                })
+                .unwrap();
+                let mut chunks = body.into_data_stream();
+                assert_eq!(chunks.next().await.unwrap().unwrap().as_ref(), &[1]);
+                for _ in 0..2 {
+                    assert_eq!(
+                        chunks.next().await.unwrap().unwrap().as_ref(),
+                        &vec![2; CHUNK]
+                    );
+                }
+                let last = chunks.next().await.unwrap();
+                if fail {
+                    assert!(last.is_err());
+                } else {
+                    assert_eq!(last.unwrap().as_ref(), vec![2; tail]);
+                }
+                assert!(chunks.next().await.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn slow_consumer_does_not_hold_the_last_blocking_worker() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (ready, waiting) = oneshot::channel();
+                let body = stream(vec![1], move |out| {
+                    out.write_all(&vec![2; 2 * CHUNK])?;
+                    ready.send(()).unwrap();
+                    out.write_all(&[3])
+                })
+                .unwrap();
+                waiting.await.unwrap();
+                let progress = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    tokio::task::spawn_blocking(|| 42),
+                )
+                .await;
+                drop(body);
+                assert_eq!(progress.unwrap().unwrap(), 42);
+            });
+    }
+
+    #[test]
+    fn a_long_deadline_cannot_extend_the_idle_limit() {
+        let now = Instant::now();
+        assert_eq!(send_budget(None, now), IDLE);
+        assert_eq!(send_budget(Some(now + 2 * IDLE), now), IDLE);
+        assert_eq!(send_budget(Some(now + IDLE / 2), now), IDLE / 2);
+        assert_eq!(send_budget(Some(now), now), Duration::ZERO);
+    }
+
+    #[tokio::test]
+    async fn stalled_download_expires_at_the_request_deadline() {
+        let (done, stopped) = oneshot::channel();
+        let body = deadline::scoped(
+            Some(Instant::now() + Duration::from_millis(100)),
+            async move {
+                stream(vec![1], move |out| {
+                    let error = out.write_all(&vec![2; 3 * CHUNK]).unwrap_err();
+                    done.send(error.kind()).unwrap();
+                    Err(error)
+                })
+                .unwrap()
+            },
+        )
+        .await;
+        let reason = tokio::time::timeout(Duration::from_secs(3), stopped)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reason, io::ErrorKind::TimedOut);
+        drop(body);
+    }
+
+    #[tokio::test]
+    async fn dropping_body_unblocks_snapshot_encoding() {
+        let (ready, waiting) = tokio::sync::oneshot::channel();
+        let (done, stopped) = tokio::sync::oneshot::channel();
+        let body = stream(vec![1], move |out| {
+            out.write_all(&vec![2; 2 * CHUNK])?;
+            ready.send(()).unwrap();
+            let result = out.write_all(&[3]);
+            done.send(result.unwrap_err().kind()).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        waiting.await.unwrap();
+        drop(body);
+        let reason = tokio::time::timeout(std::time::Duration::from_secs(5), stopped)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reason, io::ErrorKind::BrokenPipe);
+    }
+}

@@ -240,9 +240,9 @@ impl IntentQueue {
     /// Accepted intents mark acknowledged: they keep previewing until
     /// [`crate::sync::SyncClient`] applies the batch carrying their
     /// effects. Transport failures, timeouts, exhausted overload
-    /// retries and forwards leave the outcome unknown: that intent
-    /// stays pending and the run stops, so no later intent commits
-    /// ahead of it. Auth, server and decode failures abort the run.
+    /// retries and forwards stop the run with the intent still pending.
+    /// A first delivery known not to have started returns to the queue.
+    /// Auth, server and decode failures abort the run.
     /// If another run is already submitting from this device, report
     /// the pending count without sending any requests.
     pub async fn submit_pending(&self, limit: usize) -> Result<SubmitSummary, FlowerError> {
@@ -342,10 +342,16 @@ impl IntentQueue {
                         .await?;
                     break;
                 }
-                Err(error) if error.is_transient() => {
-                    // Retain the original key and preserve delivery order.
+                Err(error) if error.execution() == flower_protocol::Execution::NotStarted => {
+                    if intent.status == IntentStatus::Queued {
+                        self.requeue_unstarted(intent).await?;
+                    }
+                    if !error.is_transient() {
+                        return Err(error);
+                    }
                     break;
                 }
+                Err(error) if error.is_transient() => break,
                 // A previous attempt within this POST may have committed.
                 Err(FlowerError::RetryFailed {
                     last,
@@ -448,6 +454,22 @@ impl IntentQueue {
         Ok(dropped)
     }
 
+    // Admission refused this first delivery. Sync may still have learned
+    // about a receipt for the same command while the POST was in flight.
+    async fn requeue_unstarted(&self, intent: &Intent) -> Result<(), FlowerError> {
+        let mut engine = self.engine.lock().await;
+        let Some(row) = current(&engine, &intent.identity, intent.sequence)? else {
+            return Ok(());
+        };
+        if row.status == IntentStatus::Submitted {
+            let read = engine.store().begin_read().map_err(engine_err)?;
+            if !row.awaiting_authorization(&read).map_err(engine_err)? {
+                Self::mark_current(&mut engine, &row, IntentStatus::Queued)?;
+            }
+        }
+        Ok(())
+    }
+
     async fn acknowledge(
         &self,
         intent: &Intent,
@@ -520,6 +542,94 @@ mod tests {
     use super::*;
     use crate::testing::{MockReply, MockTransport};
     use flower_engine::GroupStore;
+
+    #[tokio::test]
+    async fn an_overload_requeues_only_an_unstarted_first_delivery() {
+        enum Delivery {
+            First,
+            LostReply,
+            SyncedDuringPost,
+        }
+        for delivery in [
+            Delivery::First,
+            Delivery::LostReply,
+            Delivery::SyncedDuringPost,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = GroupStore::create(dir.path().join("device.redb")).unwrap();
+            let mut engine = Engine::new(store);
+            let first = flower_protocol::request_id(9, 1, &[7; 32]);
+            let later = flower_protocol::request_id(9, 1, &[8; 32]);
+            for (id, revision) in [(&first, Some(1)), (&later, None)] {
+                engine
+                    .enqueue_intent(
+                        b"db",
+                        "app/put",
+                        &Value::Null,
+                        id.as_bytes(),
+                        &[0; 32],
+                        revision,
+                        2,
+                    )
+                    .unwrap();
+            }
+            let engine = Arc::new(tokio::sync::Mutex::new(engine));
+            let (mut overload, held) = MockReply::event_stream(
+                r#"{"ok":false,"code":"overloaded","message":"try again"}"#,
+            );
+            overload.status = 503;
+            let mut replies = vec![
+                overload,
+                MockReply::error(422, "stale_revision", "database advanced"),
+                MockReply::ok(serde_json::Value::Null),
+            ];
+            if matches!(delivery, Delivery::LostReply) {
+                replies.insert(0, MockReply::error(502, "bad_gateway", "lost reply"));
+            }
+            let mock = MockTransport::scripted(replies);
+            let queue = IntentQueue::new(mock.client(), engine.clone());
+            if matches!(delivery, Delivery::LostReply) {
+                assert_eq!(queue.submit_pending(2).await.unwrap().still_pending, 2);
+            }
+            let mut run = std::pin::pin!(queue.submit_pending(2));
+            assert!(futures_util::poll!(&mut run).is_pending());
+            if matches!(delivery, Delivery::SyncedDuringPost) {
+                let device = engine.lock().await;
+                let staged = device.store().begin_staged().unwrap();
+                Engine::settle_intent_in(
+                    &staged,
+                    first.as_bytes(),
+                    IntentStatus::Committed { revision: 2 },
+                )
+                .unwrap();
+                staged.commit().unwrap();
+            }
+            drop(held);
+            assert_eq!(run.await.unwrap().still_pending, 2);
+            let summary = queue.submit_pending(2).await.unwrap();
+            let requests = mock.requests();
+            assert_eq!(requests[0].json(), requests[1].json());
+            let device = engine.lock().await;
+            let rows = device.list_intents(None).unwrap();
+            if matches!(delivery, Delivery::First) {
+                assert_eq!(summary.failed_business, 1);
+                assert_eq!(summary.submitted, 1);
+                assert_eq!(summary.still_pending, 0);
+                assert_eq!(requests[2].json()["idempotency_key"], later);
+                assert!(matches!(rows[0].status, IntentStatus::Failed { .. }));
+                assert_eq!(rows[1].status, IntentStatus::Acknowledged);
+            } else {
+                assert_eq!(summary.still_pending, 2);
+                assert_eq!(rows[0].status, IntentStatus::Submitted);
+                assert_eq!(rows[1].status, IntentStatus::Queued);
+                let read = device.store().begin_read().unwrap();
+                assert_eq!(
+                    rows[0].awaiting_authorization(&read).unwrap(),
+                    matches!(delivery, Delivery::SyncedDuringPost)
+                );
+            }
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn an_unrecorded_refusal_cannot_overwrite_an_uncertain_delivery() {

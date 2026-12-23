@@ -225,7 +225,10 @@ impl SyncClient {
             }
         };
         match modules {
-            Ok(_) => Self::finish_install(staged.write(), index, adopt, dbs)?,
+            Ok(_) => {
+                Self::finish_install(staged.write(), index, adopt, dbs)?;
+                Pending::install(engine, &staged)?;
+            }
             Err(error @ ReloadError::Invalid(_)) => return Err(error),
             Err(ReloadError::Builder(_)) => {
                 let mut marker = index.to_be_bytes().to_vec();
@@ -261,17 +264,11 @@ impl SyncClient {
         let read = engine.store().begin_read().map_err(engine_err)?;
         // Even a pre-upgrade journal may be a whole image. Borrow it
         // from the old transaction while replacing it in the new one.
-        if read
-            .with_meta(SYNC_DB, SYNC_INSTALL, |bytes| {
-                self.resume_journal(engine, bytes, before_pull)
-            })
-            .map_err(engine_err)?
-            .transpose()?
-            == Some(true)
-        {
-            drop(read);
-            Pending::load(engine)?.reconcile(engine)?;
-        }
+        read.with_meta(SYNC_DB, SYNC_INSTALL, |bytes| {
+            self.resume_journal(engine, bytes, before_pull)
+        })
+        .map_err(engine_err)?
+        .transpose()?;
         Ok(())
     }
 
@@ -280,7 +277,7 @@ impl SyncClient {
         engine: &mut Engine,
         journal: &[u8],
         before_pull: bool,
-    ) -> Result<bool, FlowerError> {
+    ) -> Result<(), FlowerError> {
         let (index, adopt, bytes) = header(journal)?;
         if index < read_position(engine)? {
             return Err(FlowerError::Decode(
@@ -297,7 +294,7 @@ impl SyncClient {
         match self.finish_journal(engine, index, adopt, bytes, before_pull) {
             // A damaged body with a known index and lineage can be
             // replaced by a covering snapshot. Deltas still fail closed.
-            Err(FlowerError::Decode(_)) if before_pull => Ok(false),
+            Err(FlowerError::Decode(_)) if before_pull => Ok(()),
             result => result,
         }
     }
@@ -309,14 +306,14 @@ impl SyncClient {
         adopt: u64,
         bytes: &[u8],
         before_pull: bool,
-    ) -> Result<bool, FlowerError> {
+    ) -> Result<(), FlowerError> {
         if let Some(names) = bytes.strip_prefix(RELOAD) {
             let dbs: Vec<Vec<u8>> = serde_json::from_slice(names).map_err(journal_error)?;
             match self.publish(engine, None, index, adopt, &dbs) {
                 // A module unavailable on this device may disappear in a
                 // newer snapshot. Ask from the old durable position, but
                 // never let an entry batch bypass an unfinished reload.
-                Err(ReloadError::Builder(_)) if before_pull => return Ok(false),
+                Err(ReloadError::Builder(_)) if before_pull => return Ok(()),
                 result => result?,
             }
         } else if bytes.first() == Some(&b'{') {
@@ -335,7 +332,7 @@ impl SyncClient {
         } else {
             self.install_image(engine, index, adopt, bytes)?;
         }
-        Ok(true)
+        Ok(())
     }
 
     fn finish_install(
@@ -439,6 +436,87 @@ mod tests {
             body: MockBody::Full(bytes),
             ..MockReply::ok(serde_json::Value::Null)
         }])
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_can_cover_an_authorized_write_after_receipt_collection() {
+        use crate::IntentQueue;
+        use flower_engine::intent::IntentStatus;
+
+        for (history, revision, applied, covered) in [
+            (11, 6, 9, true),
+            (12, 6, 9, false), // subsequent restore
+            (11, 4, 9, false), // revision not yet reached
+            (11, 6, 7, false), // log position not yet reached
+        ] {
+            for snapshot_first in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let source = source(&dir);
+                let write = source.begin_write().unwrap();
+                write
+                    .set_meta_u64(b"one", meta::REVISION, revision)
+                    .unwrap();
+                write
+                    .set_meta_u64(b"one", meta::APPLIED_LOG, applied)
+                    .unwrap();
+                write.commit().unwrap();
+                let mut snapshot = batch(10, image(&source, &[b"one"], 10, false));
+                snapshot.incarnation = history;
+                let client = device(&dir);
+                let id = flower_protocol::request_id(11, 1, &[7; 32]);
+                client
+                    .engine
+                    .lock()
+                    .await
+                    .enqueue_intent(
+                        b"one",
+                        "app/put",
+                        &flower_sdk::Value::Null,
+                        id.as_bytes(),
+                        &[0; 32],
+                        None,
+                        1,
+                    )
+                    .unwrap();
+                let (response, held) = MockReply::event_stream(
+                    r#"{"ok":true,"value":null,"revision":5,"position":8}"#,
+                );
+                let transport = MockTransport::scripted([response]);
+                {
+                    let queue = IntentQueue::new(transport.client(), client.engine.clone());
+                    let mut run = std::pin::pin!(queue.submit_pending(1));
+                    assert!(futures_util::poll!(&mut run).is_pending());
+                    if snapshot_first {
+                        client.apply_batch(&snapshot).await.unwrap();
+                    }
+                    drop(held);
+                    assert_eq!(run.await.unwrap().submitted, 1);
+                }
+                // In the acknowledgement-first case the coordinates must
+                // survive a restart until the next snapshot arrives.
+                drop(client);
+                let store = GroupStore::open(dir.path().join("device.redb")).unwrap();
+                let client = SyncClient::test_device(store);
+                if !snapshot_first {
+                    client.apply_batch(&snapshot).await.unwrap();
+                }
+                let expected = if covered {
+                    IntentStatus::Committed { revision: 5 }
+                } else {
+                    IntentStatus::Acknowledged
+                };
+                let intent = client
+                    .engine
+                    .lock()
+                    .await
+                    .get_intent(id.as_bytes())
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(intent.status, expected);
+                let queue = IntentQueue::new(transport.client(), client.engine.clone());
+                assert_eq!(queue.prune_finished(0).await.unwrap(), usize::from(covered));
+            }
+        }
     }
 
     #[tokio::test]

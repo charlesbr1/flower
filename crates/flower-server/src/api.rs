@@ -731,7 +731,9 @@ fn failure_status(code: &str) -> StatusCode {
         // ran past its own deadline (`deadline_exceeded`) is its own failure,
         // 422.
         StatusCode::SERVICE_UNAVAILABLE
-    } else if own_failure(code) {
+    } else if code == "outcome_unavailable" || own_failure(code) {
+        // A replay without a verifiable receipt has the same outcome as
+        // a refusal at admission, even when discovered after waiting.
         StatusCode::UNPROCESSABLE_ENTITY
     } else {
         StatusCode::INTERNAL_SERVER_ERROR
@@ -2249,6 +2251,16 @@ mod tests {
             status("module_unavailable"),
             StatusCode::SERVICE_UNAVAILABLE
         );
+    }
+
+    #[test]
+    fn an_unverifiable_replay_is_an_unrecorded_refusal() {
+        let response = ApiError::node(NodeError::Failure {
+            code: "outcome_unavailable".into(),
+            message: "no matching committed receipt".into(),
+        })
+        .into_response();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
     }
 
     #[test]

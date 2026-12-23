@@ -5,13 +5,13 @@
 //! first one whose outcome stays unknown (transport failure, timeout,
 //! forward) ends the run so later intents never commit ahead of it.
 //! An accepted standalone intent commits once the server acknowledges
-//! the command and sync observes the receipt, in either order. Receipt
+//! the command and sync observes the effects, in either order. Receipt
 //! arrival stops preview. A recorded refusal marks the intent failed.
 
 use std::sync::Arc;
 
 use flower_engine::engine::Engine;
-use flower_engine::intent::{Intent, IntentStatus};
+use flower_engine::intent::{Intent, IntentAcknowledgement, IntentStatus};
 use flower_engine::json::render;
 use flower_engine::retry::unscoped_identity_key;
 use flower_sdk::{Value, fail};
@@ -27,7 +27,7 @@ const INTENT_BOUND: usize = 4096;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SubmitSummary {
     /// Intents the server accepted. They stay acknowledged, and
-    /// previewed, until sync-down delivers their receipts.
+    /// previewed, until sync-down delivers their effects.
     pub submitted: usize,
     /// Intents decided as business failures.
     pub failed_business: usize,
@@ -239,16 +239,20 @@ impl IntentQueue {
     /// Submit pending intents in sequence order, up to `limit`.
     /// Accepted intents mark acknowledged: they keep previewing until
     /// [`crate::sync::SyncClient`] applies the batch carrying their
-    /// receipts. Transport failures, timeouts, exhausted overload
+    /// effects. Transport failures, timeouts, exhausted overload
     /// retries and forwards leave the outcome unknown: that intent
     /// stays pending and the run stops, so no later intent commits
     /// ahead of it. Auth, server and decode failures abort the run.
+    /// If another run is already submitting from this device, report
+    /// the pending count without sending any requests.
     pub async fn submit_pending(&self, limit: usize) -> Result<SubmitSummary, FlowerError> {
         let mut intents = Vec::new();
         let mut pending_at_start = 0;
-        self.engine
-            .lock()
-            .await
+        let mut engine = self.engine.lock().await;
+        // A second queue may have different credentials. Its retry must
+        // never turn a success from this run into an identity conflict.
+        let submission = engine.try_begin_intent_submission();
+        engine
             .visit_intents(|intent| {
                 if matches!(
                     intent.status,
@@ -257,13 +261,14 @@ impl IntentQueue {
                         | IntentStatus::Unresolved { .. }
                 ) {
                     pending_at_start += 1;
-                    if intents.len() < limit {
+                    if submission.is_some() && intents.len() < limit {
                         intents.push(intent);
                     }
                 }
                 Ok(())
             })
             .map_err(engine_err)?;
+        drop(engine);
         let mut submitted = 0usize;
         let mut failed_business = 0usize;
         for intent in &intents {
@@ -286,7 +291,7 @@ impl IntentQueue {
             }
             {
                 let mut engine = self.engine.lock().await;
-                // Another submitter or a pull can overtake our queue snapshot.
+                // A pull can overtake our queue snapshot.
                 // Stop at the first changed item to preserve submission order.
                 if current(&engine, &intent.identity, intent.sequence)?
                     .is_none_or(|row| row.status != intent.status)
@@ -322,11 +327,20 @@ impl IntentQueue {
                 .mutate_value(&db, module, name, &args, &options)
                 .await
             {
-                Ok(_) => {
-                    // Sync may already have observed the receipt during
-                    // the request. Acknowledging then commits immediately.
-                    self.mark(intent, IntentStatus::Acknowledged).await?;
+                Ok(result) => {
+                    self.acknowledge(intent, result).await?;
                     submitted += 1;
+                }
+                // Some peers report a missing replay receipt as a host
+                // failure. Its original delivery is equally uncertain.
+                Err(FlowerError::Http(problem))
+                    if problem.execution == flower_protocol::Execution::Unknown
+                        && problem.code == "outcome_unavailable" =>
+                {
+                    let failure = fail(problem.code, problem.message);
+                    self.mark(intent, IntentStatus::Unresolved { failure })
+                        .await?;
+                    break;
                 }
                 Err(error) if error.is_transient() => {
                     // Retain the original key and preserve delivery order.
@@ -413,6 +427,49 @@ impl IntentQueue {
         Ok(dropped)
     }
 
+    async fn acknowledge(
+        &self,
+        intent: &Intent,
+        result: crate::MutationResult<serde_json::Value>,
+    ) -> Result<(), FlowerError> {
+        let mut engine = self.engine.lock().await;
+        let Some(row) = current(&engine, &intent.identity, intent.sequence)? else {
+            return Ok(());
+        };
+        if matches!(
+            row.status,
+            IntentStatus::Acknowledged | IntentStatus::Committed { .. }
+        ) {
+            return Ok(());
+        }
+        // A replay can follow a database move. The token expresses the
+        // minimum position in the serving group's log, which may be zero.
+        let (incarnation, position) = if let Some(token) = result.read_token {
+            if token.database.as_bytes() != intent.db || token.revision.0 != result.revision {
+                return Err(FlowerError::Decode("mutation read token mismatch".into()));
+            }
+            (token.incarnation.0, token.position.0)
+        } else if let Some(Ok(scoped)) =
+            flower_engine::retention::parse_request_id(&result.request_id)
+        {
+            (scoped.incarnation, result.position)
+        } else {
+            return engine
+                .mark_intent(&intent.identity, IntentStatus::Acknowledged)
+                .map_err(engine_err);
+        };
+        engine
+            .acknowledge_intent(
+                &intent.identity,
+                IntentAcknowledgement {
+                    incarnation,
+                    revision: result.revision,
+                    position,
+                },
+            )
+            .map_err(engine_err)
+    }
+
     /// Resolve a submission only while this enqueue still exists.
     async fn mark(&self, intent: &Intent, status: IntentStatus) -> Result<(), FlowerError> {
         let mut engine = self.engine.lock().await;
@@ -420,10 +477,7 @@ impl IntentQueue {
             return Ok(());
         };
         // Sync can already have applied this outcome during the POST.
-        if status == row.status
-            || (status == IntentStatus::Acknowledged
-                && matches!(row.status, IntentStatus::Committed { .. }))
-        {
+        if status == row.status {
             return Ok(());
         }
         engine
@@ -437,6 +491,99 @@ mod tests {
     use super::*;
     use crate::testing::{MockReply, MockTransport};
     use flower_engine::GroupStore;
+
+    #[tokio::test]
+    async fn concurrent_queues_share_one_submission_until_completion_or_cancellation() {
+        for cancel in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = GroupStore::create(dir.path().join("device.redb")).unwrap();
+            let mut engine = Engine::new(store);
+            let id = flower_protocol::request_id(9, 1, &[7; 32]);
+            engine
+                .enqueue_intent(
+                    b"db",
+                    "app/put",
+                    &Value::Null,
+                    id.as_bytes(),
+                    &[0; 32],
+                    None,
+                    1,
+                )
+                .unwrap();
+            let engine = Arc::new(tokio::sync::Mutex::new(engine));
+            let (response, held) =
+                MockReply::event_stream(r#"{"ok":true,"value":true,"revision":17,"position":20}"#);
+            let first = MockTransport::scripted([response]);
+            let other = MockTransport::scripted([MockReply::error(
+                422,
+                "identity_conflict",
+                "different owner",
+            )]);
+            let queue = IntentQueue::new(first.client(), engine.clone());
+            let peer = IntentQueue::new(other.client(), engine.clone());
+            let mut run = Box::pin(queue.submit_pending(1));
+            assert!(futures_util::poll!(&mut run).is_pending());
+            assert_eq!(first.requests().len(), 1);
+            assert_eq!(peer.submit_pending(1).await.unwrap().still_pending, 1);
+            assert!(other.requests().is_empty());
+            if cancel {
+                drop(run);
+                assert_eq!(peer.submit_pending(1).await.unwrap().still_pending, 1);
+                assert_eq!(other.requests().len(), 1);
+            } else {
+                drop(held);
+                assert_eq!(run.await.unwrap().submitted, 1);
+                assert_eq!(peer.submit_pending(1).await.unwrap().still_pending, 0);
+                assert!(other.requests().is_empty());
+                assert_eq!(
+                    engine
+                        .lock()
+                        .await
+                        .get_intent(id.as_bytes())
+                        .unwrap()
+                        .unwrap()
+                        .status,
+                    IntentStatus::Acknowledged
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unverifiable_replay_can_be_resolved_explicitly() {
+        for status in [422, 500] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = GroupStore::create(dir.path().join("device.redb")).unwrap();
+            let mut engine = Engine::new(store);
+            let id = flower_protocol::request_id(9, 1, &[7; 32]);
+            engine
+                .enqueue_intent(
+                    b"db",
+                    "app/put",
+                    &Value::Null,
+                    id.as_bytes(),
+                    &[0; 32],
+                    None,
+                    1,
+                )
+                .unwrap();
+            let engine = Arc::new(tokio::sync::Mutex::new(engine));
+            let mock = MockTransport::scripted([MockReply::error(
+                status,
+                "outcome_unavailable",
+                "no receipt",
+            )]);
+            let queue = IntentQueue::new(mock.client(), engine);
+            assert_eq!(queue.submit_pending(1).await.unwrap().still_pending, 1);
+            assert_eq!(queue.submit_pending(1).await.unwrap().still_pending, 1);
+            assert_eq!(mock.requests().len(), 1);
+            queue
+                .resolve(id.as_bytes(), Ok(flower_protocol::Revision(10)))
+                .await
+                .unwrap();
+            assert_eq!(queue.prune_finished(0).await.unwrap(), 1);
+        }
+    }
 
     #[tokio::test]
     async fn a_pruned_submission_cannot_acknowledge_a_new_enqueue() {

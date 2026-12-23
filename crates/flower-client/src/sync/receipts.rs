@@ -12,7 +12,7 @@ use flower_engine::{
     patch::Patch,
     retention::request_fingerprint,
     retry::{HASH_LEN, Outcome, Receipt},
-    storage::{StagedWrite, meta},
+    storage::{ReadTxn, StagedWrite, meta},
 };
 use flower_sdk::fail;
 use std::collections::HashMap;
@@ -26,21 +26,27 @@ pub(super) struct Pending {
 struct Submission {
     identity: Vec<u8>,
     fingerprint: Option<[u8; HASH_LEN]>,
+    covered_revision: Option<u64>,
 }
 
 impl Pending {
     pub(super) fn load(engine: &Engine) -> Result<Self, FlowerError> {
-        let mut pending = Self::default();
         let read = engine.store().begin_read().map_err(engine_err)?;
+        Self::load_in(engine, &read)
+    }
+
+    fn load_in(engine: &Engine, read: &ReadTxn) -> Result<Self, FlowerError> {
+        let mut pending = Self::default();
         engine
             .visit_intents(|intent| {
                 if !matches!(
                     intent.status,
                     IntentStatus::Submitted | IntentStatus::Acknowledged
-                ) || intent.awaiting_authorization(&read)?
+                ) || intent.awaiting_authorization(read)?
                 {
                     return Ok(());
                 }
+                let covered_revision = intent.covered_revision(read)?;
                 let identity = intent.identity;
                 let receipt = receipt_identity(&identity)?;
                 // An f2 session stores its owner separately. Recompute the
@@ -62,6 +68,7 @@ impl Pending {
                     Submission {
                         identity,
                         fingerprint,
+                        covered_revision,
                     },
                 );
                 Ok(())
@@ -70,31 +77,57 @@ impl Pending {
         Ok(pending)
     }
 
-    /// Reconcile snapshot rows and any receipts left by an older client.
+    /// Publish the snapshot and the corresponding preview changes together.
+    /// A crash between separate commits could leave an old overlay on disk.
+    pub(super) fn install(engine: &Engine, staged: &StagedWrite) -> Result<(), FlowerError> {
+        let read = staged.read();
+        Self::load_in(engine, &read)?.reconcile_in(&read, |id, next| {
+            Engine::settle_intent_in(staged, id, next).map_err(engine_err)
+        })
+    }
+
+    /// Reconcile any receipts left by an older client.
     pub(super) fn reconcile(&self, engine: &Engine) -> Result<(), FlowerError> {
         if self.by_db.is_empty() {
             return Ok(());
         }
         let read = engine.store().begin_read().map_err(engine_err)?;
         let mut staged = None;
-        for (db, pending) in &self.by_db {
-            for (receipt, submission) in pending {
-                if let Some(bytes) = read.get_receipt(db, receipt).map_err(engine_err)?
-                    && let Some(next) = submission
-                        .outcome(&bytes, || read.meta_u64(db, meta::REVISION))
-                        .map_err(engine_err)?
-                {
-                    let write = match &staged {
-                        Some(write) => write,
-                        None => staged.insert(engine.store().begin_staged().map_err(engine_err)?),
-                    };
-                    Engine::settle_intent_in(write, &submission.identity, next)
-                        .map_err(engine_err)?;
-                }
-            }
-        }
+        self.reconcile_in(&read, |id, next| {
+            let write = match &staged {
+                Some(write) => write,
+                None => staged.insert(engine.store().begin_staged().map_err(engine_err)?),
+            };
+            Engine::settle_intent_in(write, id, next).map_err(engine_err)
+        })?;
         if let Some(write) = staged {
             write.commit().map_err(engine_err)?;
+        }
+        Ok(())
+    }
+
+    fn reconcile_in(
+        &self,
+        read: &ReadTxn,
+        mut settle: impl FnMut(&[u8], IntentStatus) -> Result<(), FlowerError>,
+    ) -> Result<(), FlowerError> {
+        for (db, pending) in &self.by_db {
+            for (receipt, submission) in pending {
+                let next = if let Some(revision) = submission.covered_revision {
+                    // This snapshot covers the authorized write even if
+                    // the server no longer retains the receipt.
+                    Some(IntentStatus::Committed { revision })
+                } else if let Some(bytes) = read.get_receipt(db, receipt).map_err(engine_err)? {
+                    submission
+                        .outcome(&bytes, || read.meta_u64(db, meta::REVISION))
+                        .map_err(engine_err)?
+                } else {
+                    None
+                };
+                if let Some(next) = next {
+                    settle(&submission.identity, next)?;
+                }
+            }
         }
         Ok(())
     }

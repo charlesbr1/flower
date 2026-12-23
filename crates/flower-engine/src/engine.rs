@@ -42,8 +42,8 @@ use crate::error::{Error, HostResult};
 use crate::history::{EmptyHistory, HistoryProvider};
 use crate::host::{Env, PermissivePolicy, Policy};
 use crate::intent::{
-    INTENT_DB, Intent, IntentStatus, check_bound, count_meta, decode_intent, encode_intent,
-    ensure_intent_log, intent_counters, intent_ids, seq_meta, sequence_key,
+    INTENT_DB, Intent, IntentAcknowledgement, IntentStatus, check_bound, count_meta, decode_intent,
+    encode_intent, ensure_intent_log, intent_counters, intent_ids, seq_meta, sequence_key,
 };
 use crate::json::{parse_value, render};
 use crate::lane::{self, CommitSpec, PlannedCall, ReceiptSpec, Target, next_revision};
@@ -1617,6 +1617,12 @@ impl StoredReceipt {
     }
 }
 
+enum IntentSource {
+    Local,
+    Reply(IntentAcknowledgement),
+    Receipt,
+}
+
 /// The single-node engine and writer lane: store, modules, history,
 /// policy, dedup cache. Everything that commits runs through `&mut
 /// Engine`; [`Engine::reader`] hands out the read side for queries
@@ -1630,6 +1636,8 @@ pub struct Engine {
     /// catalog's write lock; it publishes when it ends.
     exclusive: bool,
     replicated: HashSet<Vec<u8>>,
+    /// One intent submission at a time across all queues sharing this device.
+    intent_submission: std::sync::Weak<()>,
     /// The unscoped idempotency fast path, shared with speculative
     /// preparations ([`Engine::speculation`]), which only read it.
     dedup: Arc<RwLock<UnscopedDedup>>,
@@ -1669,6 +1677,7 @@ impl Engine {
             catalog,
             exclusive: false,
             replicated: HashSet::new(),
+            intent_submission: std::sync::Weak::new(),
             dedup: Arc::new(RwLock::new(UnscopedDedup::new(DEFAULT_DEDUP_CAPACITY))),
             staged: None,
             recording: None,
@@ -3698,11 +3707,40 @@ impl Engine {
         Ok(intents)
     }
 
+    /// Claim submission of the device queue without holding the writer
+    /// across network I/O. Dropping the claim (including cancellation)
+    /// allows another submitter to recover any still-submitted intent.
+    pub fn try_begin_intent_submission(&mut self) -> Option<Arc<()>> {
+        if self.intent_submission.strong_count() != 0 {
+            return None;
+        }
+        let claim = Arc::new(());
+        self.intent_submission = Arc::downgrade(&claim);
+        Some(claim)
+    }
+
     /// Move an intent through its lifecycle, rejecting unknown intents
     /// and illegal transitions loudly.
     pub fn mark_intent(&mut self, identity: &[u8], status: IntentStatus) -> HostResult<()> {
         let staged = self.shared.store.begin_staged().map_err(Failure::from)?;
-        Self::mark_intent_in(&staged, identity, status, false)?;
+        Self::mark_intent_in(&staged, identity, status, IntentSource::Local)?;
+        staged.commit().map_err(Failure::from)
+    }
+
+    /// Remember the authorized result atomically with the status. A
+    /// snapshot may already have applied this write and collected its receipt.
+    pub fn acknowledge_intent(
+        &mut self,
+        identity: &[u8],
+        ack: IntentAcknowledgement,
+    ) -> HostResult<()> {
+        let staged = self.shared.store.begin_staged()?;
+        Self::mark_intent_in(
+            &staged,
+            identity,
+            IntentStatus::Acknowledged,
+            IntentSource::Reply(ack),
+        )?;
         staged.commit().map_err(Failure::from)
     }
 
@@ -3723,14 +3761,14 @@ impl Engine {
                 "expected a terminal receipt outcome",
             ));
         }
-        Self::mark_intent_in(staged, identity, status, true)
+        Self::mark_intent_in(staged, identity, status, IntentSource::Receipt)
     }
 
     fn mark_intent_in(
         staged: &StagedWrite,
         identity: &[u8],
         mut status: IntentStatus,
-        receipt: bool,
+        source: IntentSource,
     ) -> HostResult<()> {
         let read = staged.read();
         let unknown = || fail(codes::INVALID_VALUE, "unknown intent");
@@ -3741,6 +3779,7 @@ impl Engine {
             .map_err(Failure::from)?
             .ok_or_else(unknown)?;
         let standalone = identity.starts_with(b"f1:");
+        let receipt = matches!(source, IntentSource::Receipt);
         if intent.status == IntentStatus::Submitted && standalone {
             let key = intent.arrival_key();
             if receipt {
@@ -3779,6 +3818,25 @@ impl Engine {
         if !intent.status.can_transition_to(&status) {
             return Err(fail(codes::INVALID_VALUE, "illegal intent transition"));
         }
+        if let IntentSource::Reply(ack) = source
+            && status == IntentStatus::Acknowledged
+        {
+            if ack.covered(&read, &intent.db)? {
+                status = IntentStatus::Committed {
+                    revision: ack.revision,
+                };
+            } else {
+                let bytes = serde_json::to_vec(&ack)
+                    .map_err(|error| Error::corrupt(format!("intent acknowledgement: {error}")))?;
+                staged
+                    .write()
+                    .set_meta(INTENT_DB, &intent.acknowledgement_key(), &bytes)?;
+            }
+        } else if intent.status == IntentStatus::Acknowledged {
+            staged
+                .write()
+                .delete_meta(INTENT_DB, &intent.acknowledgement_key())?;
+        }
         intent.status = status;
         staged
             .write()
@@ -3809,6 +3867,9 @@ impl Engine {
         let key = sequence_key(intent.sequence);
         if intent.status == IntentStatus::Submitted && identity.starts_with(b"f1:") {
             write.delete_meta(INTENT_DB, &intent.arrival_key())?;
+        }
+        if intent.status == IntentStatus::Acknowledged {
+            write.delete_meta(INTENT_DB, &intent.acknowledgement_key())?;
         }
         write
             .delete_record(INTENT_DB, collection, &key)

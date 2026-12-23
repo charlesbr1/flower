@@ -42,7 +42,8 @@
 //! `$cluster` view, clock included.
 //!
 //! Intent receipts. An acknowledged intent keeps previewing until its
-//! receipt arrives with the corresponding effects. Session receipts can
+//! receipt arrives with the corresponding effects or a snapshot of the
+//! same history covers the acknowledged revision and position. Session receipts can
 //! settle a submitted call directly. Standalone f1 receipts require a
 //! successful server acknowledgement because only the server can check
 //! the original principal. A receipt that arrives first stops preview
@@ -433,7 +434,6 @@ impl SyncClient {
         batch.validate(position).map_err(FlowerError::Decode)?;
         if let Some(snapshot) = &batch.snapshot {
             self.install_snapshot(engine, snapshot.last_index, adopt.unwrap_or(0), image)?;
-            receipts::Pending::load(engine)?.reconcile(engine)?;
             return Ok(SyncProgress {
                 applied: 0,
                 current: snapshot.last_index,

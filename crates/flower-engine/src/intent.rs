@@ -10,8 +10,9 @@
 //! reserved `$intents` collection keyed by big-endian sequence, the
 //! `$intents_by_identity` index maps stable identities to sequences, and
 //! the `$intent_seq`/`$intent_count` meta rows track the allocator and
-//! the bound. A per-sequence meta row remembers a standalone receipt
-//! observed before its authorized reply. Statuses stay readable keyed
+//! the bound. Per-sequence meta rows remember a standalone receipt
+//! observed before its authorized reply or a reply still awaiting sync.
+//! Statuses stay readable keyed
 //! by identity until the intent leaves the queue.
 //!
 //! Lifecycle: `queued` → `submitted` → `acknowledged` → `committed`, with
@@ -43,7 +44,7 @@ pub enum IntentStatus {
     Queued,
     /// Submitted, awaiting acknowledgement.
     Submitted,
-    /// Acknowledged by the cloud, awaiting its receipt.
+    /// Acknowledged by the cloud, awaiting its effects on the replica.
     Acknowledged,
     /// Retry history is unavailable. Application evidence must resolve it; never re-key it.
     Unresolved { failure: Failure },
@@ -119,12 +120,55 @@ pub struct Intent {
     pub enqueued_ms: u64,
 }
 
+/// The point in the database's history reached by an authorized success.
+/// A snapshot can cover it after retention has removed the receipt.
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub struct IntentAcknowledgement {
+    pub incarnation: u64,
+    pub revision: u64,
+    pub position: u64,
+}
+
+impl IntentAcknowledgement {
+    pub(crate) fn covered(self, read: &crate::storage::ReadTxn, db: &[u8]) -> Result<bool> {
+        use crate::storage::meta;
+
+        if self.incarnation == 0 || (self.position == 0 && self.revision == 0) {
+            return Ok(false);
+        }
+        let history = crate::placement::History::read(read, db)?;
+        // A move carries revisions forward but starts a different log.
+        Ok(history.holds(self.incarnation)
+            && read.meta_u64(db, meta::REVISION)? >= self.revision
+            && (history.incarnation != self.incarnation
+                || read.meta_u64(db, meta::APPLIED_LOG)? >= self.position))
+    }
+}
+
 impl Intent {
     // Only the server can authorize a standalone replay. If sync got
     // there first, remember the arrival separately from the result.
     // Key by enqueue sequence so a reused request ID starts clean.
     pub(crate) fn arrival_key(&self) -> Vec<u8> {
         [b"arrival\0".as_slice(), &sequence_key(self.sequence)].concat()
+    }
+
+    pub(crate) fn acknowledgement_key(&self) -> Vec<u8> {
+        [b"ack\0".as_slice(), &sequence_key(self.sequence)].concat()
+    }
+
+    /// Return the original successful revision once this replica includes
+    /// the write. Older acknowledged rows can only settle from a receipt.
+    pub fn covered_revision(&self, read: &crate::storage::ReadTxn) -> Result<Option<u64>> {
+        if self.status != IntentStatus::Acknowledged {
+            return Ok(None);
+        }
+        let Some(bytes) = read.meta(INTENT_DB, &self.acknowledgement_key())? else {
+            return Ok(None);
+        };
+        let ack: IntentAcknowledgement = serde_json::from_slice(&bytes)
+            .map_err(|error| Error::corrupt(format!("intent acknowledgement: {error}")))?;
+        Ok(ack.covered(read, &self.db)?.then_some(ack.revision))
     }
 
     /// Sync has already seen this submission's effects. Keep retrying the

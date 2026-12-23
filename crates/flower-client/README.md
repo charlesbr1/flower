@@ -257,16 +257,25 @@ disconnecting. A synced database can also supply its replicated identity.
 repeated enqueueing of that identity returns the same handle. Reusing an identity
 for different work is refused. `intent(handle)` reports its lifecycle.
 
+Only one `submit_pending` run at a time sends requests from a device engine.
+An overlapping call returns the pending count without sending another request.
+Dropping the active run releases the device for a retry.
+
 Retired epochs, lost history, legacy unscoped intents and unrecorded
-`identity_conflict` responses become `Unresolved`. A retry under a different
-principal cannot establish what happened to the original delivery.
-They block later submissions and the preview prefix until the application calls
-`resolve` with evidence of commitment or failure. They are not automatically
-pruned or assigned new identities. Acknowledged effects remain previewed until
-their receipts arrive through sync-down. If a standalone receipt arrives
-first, preview stops at that intent and the device remembers the arrival
-even after receipt collection. Retry a lost reply with the original identity
-and credentials so the server can authorize the outcome.
+`identity_conflict` or `outcome_unavailable` responses become `Unresolved`.
+A retry under a different principal cannot establish what happened to the
+original delivery. Unresolved intents block later submissions and the
+preview prefix until the application calls `resolve` with evidence of
+commitment or failure. They are never automatically pruned or assigned new
+identities.
+
+The device saves the revision and position of an acknowledged write. Its
+preview ends when sync delivers the receipt or a snapshot of the same history
+covers the write, even if the server has already collected the receipt.
+Older acknowledgements without saved coordinates still need the receipt.
+If a standalone receipt arrives first, preview stops at that intent and the
+device remembers the arrival even after receipt collection. Retry a lost reply
+with the original identity and credentials so the server can authorize the outcome.
 
 Sync batches require `version`, `since`, ordered entries, covered position and
 incarnation. The shared protocol validator checks coverage even for empty

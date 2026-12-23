@@ -7,9 +7,10 @@ use crate::queue::receipt_identity;
 use flower_engine::{
     batch::Applied,
     error::{Error, HostResult},
-    intent::IntentStatus,
+    intent::{IntentAcknowledgement, IntentStatus},
     json::parse_value,
     patch::Patch,
+    placement::{self, PlacementEffect},
     retention::request_fingerprint,
     retry::{HASH_LEN, Outcome, Receipt},
     storage::{ReadTxn, StagedWrite, meta},
@@ -26,7 +27,7 @@ pub(super) struct Pending {
 struct Submission {
     identity: Vec<u8>,
     fingerprint: Option<[u8; HASH_LEN]>,
-    covered_revision: Option<u64>,
+    acknowledgement: Option<IntentAcknowledgement>,
 }
 
 impl Pending {
@@ -46,7 +47,7 @@ impl Pending {
                 {
                     return Ok(());
                 }
-                let covered_revision = intent.covered_revision(read)?;
+                let acknowledgement = intent.acknowledgement(read)?;
                 let identity = intent.identity;
                 let receipt = receipt_identity(&identity)?;
                 // An f2 session stores its owner separately. Recompute the
@@ -68,7 +69,7 @@ impl Pending {
                     Submission {
                         identity,
                         fingerprint,
-                        covered_revision,
+                        acknowledgement,
                     },
                 );
                 Ok(())
@@ -81,9 +82,9 @@ impl Pending {
     /// A crash between separate commits could leave an old overlay on disk.
     pub(super) fn install(engine: &Engine, staged: &StagedWrite) -> Result<(), FlowerError> {
         let read = staged.read();
-        Self::load_in(engine, &read)?.reconcile_in(&read, |id, next| {
-            Engine::settle_intent_in(staged, id, next).map_err(engine_err)
-        })
+        Self::load_in(engine, &read)?
+            .reconcile_in(&read, |id, next| Engine::settle_intent_in(staged, id, next))
+            .map_err(engine_err)
     }
 
     /// Reconcile any receipts left by an older client.
@@ -96,10 +97,11 @@ impl Pending {
         self.reconcile_in(&read, |id, next| {
             let write = match &staged {
                 Some(write) => write,
-                None => staged.insert(engine.store().begin_staged().map_err(engine_err)?),
+                None => staged.insert(engine.store().begin_staged()?),
             };
-            Engine::settle_intent_in(write, id, next).map_err(engine_err)
-        })?;
+            Engine::settle_intent_in(write, id, next)
+        })
+        .map_err(engine_err)?;
         if let Some(write) = staged {
             write.commit().map_err(engine_err)?;
         }
@@ -109,24 +111,43 @@ impl Pending {
     fn reconcile_in(
         &self,
         read: &ReadTxn,
-        mut settle: impl FnMut(&[u8], IntentStatus) -> Result<(), FlowerError>,
-    ) -> Result<(), FlowerError> {
-        for (db, pending) in &self.by_db {
-            for (receipt, submission) in pending {
-                let next = if let Some(revision) = submission.covered_revision {
-                    // This snapshot covers the authorized write even if
-                    // the server no longer retains the receipt.
-                    Some(IntentStatus::Committed { revision })
-                } else if let Some(bytes) = read.get_receipt(db, receipt).map_err(engine_err)? {
-                    submission
-                        .outcome(&bytes, || read.meta_u64(db, meta::REVISION))
-                        .map_err(engine_err)?
-                } else {
-                    None
-                };
-                if let Some(next) = next {
-                    settle(&submission.identity, next)?;
-                }
+        mut settle: impl FnMut(&[u8], IntentStatus) -> HostResult<()>,
+    ) -> HostResult<()> {
+        for db in self.by_db.keys() {
+            // A snapshot or a previous pull can end midway through an
+            // import. Wait until the destination publishes the whole image.
+            if placement::modules_ready(read, db)? {
+                self.reconcile_db(read, db, &mut settle)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn reconcile_db(
+        &self,
+        read: &ReadTxn,
+        db: &[u8],
+        mut settle: impl FnMut(&[u8], IntentStatus) -> HostResult<()>,
+    ) -> HostResult<()> {
+        let Some(pending) = self.by_db.get(db) else {
+            return Ok(());
+        };
+        for (receipt, submission) in pending {
+            // Check coverage against the installed image. Its lineage and
+            // revision can change during this pull, even after collection.
+            let next = if let Some(ack) = submission.acknowledgement
+                && ack.covered(read, db)?
+            {
+                Some(IntentStatus::Committed {
+                    revision: ack.revision,
+                })
+            } else if let Some(bytes) = read.get_receipt(db, receipt)? {
+                submission.outcome(&bytes, || read.meta_u64(db, meta::REVISION))?
+            } else {
+                None
+            };
+            if let Some(next) = next {
+                settle(&submission.identity, next)?;
             }
         }
         Ok(())
@@ -161,6 +182,15 @@ impl Pending {
                 for (step, (_, revision)) in checked.patches.iter().zip(&outcome.revisions) {
                     self.patch(staged, &step.patch, *revision)?;
                 }
+            }
+            Applied::Placement {
+                db,
+                effect: PlacementEffect::Activated,
+                ..
+            } => {
+                self.reconcile_db(&staged.read(), db, |id, next| {
+                    Engine::settle_intent_in(staged, id, next)
+                })?;
             }
             _ => {}
         }

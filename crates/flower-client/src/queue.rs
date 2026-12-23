@@ -360,7 +360,22 @@ impl IntentQueue {
                             .await?;
                         break;
                     }
-                    self.mark(intent, IntentStatus::Failed { failure }).await?;
+                    let mut engine = self.engine.lock().await;
+                    let Some(row) = current(&engine, &intent.identity, intent.sequence)? else {
+                        break;
+                    };
+                    // Authorization can fail before the server looks up a
+                    // receipt. That refusal says nothing about an earlier
+                    // submission, or a receipt synced during this POST.
+                    if !receipt_recorded && row.status == IntentStatus::Submitted {
+                        let read = engine.store().begin_read().map_err(engine_err)?;
+                        if intent.status == IntentStatus::Submitted
+                            || row.awaiting_authorization(&read).map_err(engine_err)?
+                        {
+                            break;
+                        }
+                    }
+                    Self::mark_current(&mut engine, &row, IntentStatus::Failed { failure })?;
                     failed_business += 1;
                 }
                 Err(error) => return Err(error),
@@ -476,12 +491,20 @@ impl IntentQueue {
         let Some(row) = current(&engine, &intent.identity, intent.sequence)? else {
             return Ok(());
         };
+        Self::mark_current(&mut engine, &row, status)
+    }
+
+    fn mark_current(
+        engine: &mut Engine,
+        row: &Intent,
+        status: IntentStatus,
+    ) -> Result<(), FlowerError> {
         // Sync can already have applied this outcome during the POST.
         if status == row.status {
             return Ok(());
         }
         engine
-            .mark_intent(&intent.identity, status)
+            .mark_intent(&row.identity, status)
             .map_err(engine_err)
     }
 }
@@ -491,6 +514,92 @@ mod tests {
     use super::*;
     use crate::testing::{MockReply, MockTransport};
     use flower_engine::GroupStore;
+
+    #[tokio::test]
+    async fn an_unrecorded_refusal_cannot_overwrite_an_uncertain_delivery() {
+        enum Arrival {
+            BeforeRetry,
+            DuringPost,
+            AfterRefusal,
+        }
+        for arrival in [
+            Arrival::BeforeRetry,
+            Arrival::DuringPost,
+            Arrival::AfterRefusal,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = GroupStore::create(dir.path().join("device.redb")).unwrap();
+            let mut engine = Engine::new(store);
+            let first = flower_protocol::request_id(9, 1, &[7; 32]);
+            let later = flower_protocol::request_id(9, 1, &[8; 32]);
+            for id in [&first, &later] {
+                engine
+                    .enqueue_intent(
+                        b"db",
+                        "app/put",
+                        &Value::Null,
+                        id.as_bytes(),
+                        &[0; 32],
+                        None,
+                        2,
+                    )
+                    .unwrap();
+            }
+            let observe = |engine: &Engine| {
+                let staged = engine.store().begin_staged().unwrap();
+                Engine::settle_intent_in(
+                    &staged,
+                    first.as_bytes(),
+                    IntentStatus::Committed { revision: 17 },
+                )
+                .unwrap();
+                staged.commit().unwrap();
+            };
+            // A receipt racing the first POST must protect it too, even
+            // though the initial queue snapshot still says Queued.
+            if !matches!(arrival, Arrival::DuringPost) {
+                engine
+                    .mark_intent(first.as_bytes(), IntentStatus::Submitted)
+                    .unwrap();
+            }
+            if matches!(arrival, Arrival::BeforeRetry) {
+                observe(&engine);
+            }
+            let engine = Arc::new(tokio::sync::Mutex::new(engine));
+            let (mut refusal, held) = MockReply::event_stream(
+                r#"{"ok":false,"code":"deadline_exceeded","message":"hook timed out"}"#,
+            );
+            refusal.status = 422;
+            let mock = MockTransport::scripted([
+                refusal,
+                MockReply::json(
+                    200,
+                    &serde_json::json!({
+                        "ok": true, "value": null, "revision": 17, "position": 20, "duplicate": true
+                    }),
+                ),
+            ]);
+            let queue = IntentQueue::new(mock.client(), engine.clone());
+            let mut run = std::pin::pin!(queue.submit_pending(2));
+            assert!(futures_util::poll!(&mut run).is_pending());
+            if matches!(arrival, Arrival::DuringPost) {
+                observe(&*engine.lock().await);
+            }
+            drop(held);
+            let result = run.await.unwrap();
+            assert_eq!(result.failed_business, 0);
+            assert_eq!(result.still_pending, 2);
+            assert_eq!(mock.requests().len(), 1);
+            assert_eq!(queue.prune_finished(0).await.unwrap(), 0);
+            if matches!(arrival, Arrival::AfterRefusal) {
+                observe(&*engine.lock().await);
+            }
+            assert_eq!(queue.submit_pending(1).await.unwrap().submitted, 1);
+            let intents = engine.lock().await.list_intents(None).unwrap();
+            assert_eq!(intents[0].status, IntentStatus::Committed { revision: 17 });
+            assert_eq!(intents[1].status, IntentStatus::Queued);
+        }
+    }
 
     #[tokio::test]
     async fn concurrent_queues_share_one_submission_until_completion_or_cancellation() {

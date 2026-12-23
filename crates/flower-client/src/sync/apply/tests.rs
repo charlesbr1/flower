@@ -242,6 +242,161 @@ async fn synced_receipt_settles_before_collection_in_the_same_raft_entry() {
     );
 }
 
+fn moved_database(source: &GroupStore, legacy: &[u8]) -> WireBatch {
+    use flower_engine::{
+        movement,
+        placement::{PlacementCommand, Stage},
+        retry::Committed,
+    };
+
+    // The source's lineage travels with the rows, but its log position does not.
+    let write = source.begin_write().unwrap();
+    write
+        .set_meta(DB, meta::HISTORY_LINEAGE, &9u64.to_be_bytes())
+        .unwrap();
+    write.set_meta_u64(DB, meta::REVISION, 3).unwrap();
+    let receipt = Receipt {
+        result: Some(Outcome::Value(b"null".to_vec())),
+        fingerprint: [0; 32],
+        floor: 1,
+        expires_at: 0,
+        committed: Some(Committed {
+            revision: 2,
+            position: 12,
+        }),
+    };
+    let key = crate::queue::receipt_identity(legacy).unwrap();
+    write
+        .put_receipt(DB, &key, &receipt.encode().unwrap())
+        .unwrap();
+    write.commit().unwrap();
+    let read = source.begin_read().unwrap();
+    let page = movement::export_page(&read, DB, None, usize::MAX).unwrap();
+    let rows = flower_engine::hex::encode(&movement::encode_changes(&page.changes));
+    let digest = movement::digest(&read, DB).unwrap().hex();
+    let mut delta = batch(0, 5);
+    delta.entries[0].write = WireWrite::Incarnation {
+        incarnation: 11,
+        proposed_ms: 1,
+    };
+    let commands = [
+        PlacementCommand::ImportBegin {
+            epoch: 2,
+            op: "m".into(),
+            source: "east".into(),
+            stage: Stage::Rest,
+            keep: false,
+        },
+        PlacementCommand::ImportRows {
+            epoch: 2,
+            op: "m".into(),
+            page: 0,
+            rows,
+        },
+        PlacementCommand::ImportSeal {
+            epoch: 2,
+            op: "m".into(),
+            revision: 3,
+            digest,
+        },
+        PlacementCommand::Activate {
+            epoch: 2,
+            op: "m".into(),
+        },
+    ];
+    let mut follows = Head::Entry(1);
+    for (entry, command) in delta.entries[1..].iter_mut().zip(commands) {
+        let seq = entry.index;
+        entry.write = WireWrite::Batch {
+            items: vec![BatchItem::Placement {
+                db: DB.to_vec(),
+                command,
+            }],
+            follows,
+            writer: 1,
+            seq,
+            proposed_ms: seq,
+        };
+        follows = Head::Batch { writer: 1, seq };
+    }
+    delta
+}
+
+#[tokio::test]
+async fn activation_settles_imported_receipts_and_writes_covered_by_the_move() {
+    use flower_engine::intent::IntentAcknowledgement;
+    for split in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("device.redb");
+        let client = SyncClient::test_device(GroupStore::create(&path).unwrap());
+        let legacy = flower_protocol::request_id(9, 1, &[7; 32]);
+        let collected = flower_protocol::request_id(9, 1, &[8; 32]);
+        let source = GroupStore::create(dir.path().join("source.redb")).unwrap();
+        let mut delta = moved_database(&source, legacy.as_bytes());
+        if split {
+            let mut first = batch(0, 3);
+            first.entries = delta.entries.drain(..3).collect();
+            delta.since = 3;
+            client.apply_batch(&first).await.unwrap();
+        }
+        {
+            let mut engine = client.engine.lock().await;
+            for id in [&legacy, &collected] {
+                engine
+                    .enqueue_intent(
+                        DB,
+                        "app/put",
+                        &flower_sdk::Value::Null,
+                        id.as_bytes(),
+                        &[0; 32],
+                        None,
+                        2,
+                    )
+                    .unwrap();
+                engine
+                    .mark_intent(id.as_bytes(), IntentStatus::Submitted)
+                    .unwrap();
+            }
+            engine
+                .mark_intent(legacy.as_bytes(), IntentStatus::Acknowledged)
+                .unwrap();
+            let ack = if split {
+                // A replay at the destination can arrive while rows are still importing.
+                IntentAcknowledgement {
+                    incarnation: 11,
+                    revision: 1,
+                    position: 0,
+                }
+            } else {
+                IntentAcknowledgement {
+                    incarnation: 9,
+                    revision: 1,
+                    position: 11,
+                }
+            };
+            engine
+                .acknowledge_intent(collected.as_bytes(), ack)
+                .unwrap();
+        }
+        if split {
+            // Neither receipt nor revision is conclusive before activation.
+            client.apply_batch(&batch(3, 0)).await.unwrap();
+            let intents = client.engine.lock().await.list_intents(None).unwrap();
+            assert!(
+                intents
+                    .iter()
+                    .all(|i| i.status == IntentStatus::Acknowledged)
+            );
+        }
+        client.apply_batch(&delta).await.unwrap();
+        drop(client);
+        let engine = Engine::new(GroupStore::open(&path).unwrap());
+        let intents = engine.list_intents(None).unwrap();
+        assert_eq!(intents[0].status, IntentStatus::Committed { revision: 2 });
+        assert_eq!(intents[1].status, IntentStatus::Committed { revision: 1 });
+    }
+}
+
 #[tokio::test]
 async fn incremental_writes_cannot_replace_device_metadata_or_intents() {
     let dir = tempfile::tempdir().unwrap();

@@ -273,10 +273,14 @@ identities.
 The device saves the revision and position of an acknowledged write. Its
 preview ends when sync delivers the receipt or a snapshot of the same history
 covers the write, even if the server has already collected the receipt.
+When a database moves, the replica checks receipts and acknowledged revisions
+as it activates the imported database.
 Older acknowledgements without saved coordinates still need the receipt.
 If a standalone receipt arrives first, preview stops at that intent and the
 device remembers the arrival even after receipt collection. Retry a lost reply
 with the original identity and credentials so the server can authorize the outcome.
+If authorization times out before the server can look up the receipt, the
+intent stays pending and continues to block later submissions.
 
 Upgrade device clients before restarting the cluster on peer wire 11.
 This client accepts both version 1 and version 2 sync batches and continues

@@ -130,10 +130,16 @@ pub struct IntentAcknowledgement {
 }
 
 impl IntentAcknowledgement {
-    pub(crate) fn covered(self, read: &crate::storage::ReadTxn, db: &[u8]) -> Result<bool> {
+    /// Does this view of the database already contain the authorized write?
+    pub fn covered(self, read: &crate::storage::ReadTxn, db: &[u8]) -> Result<bool> {
         use crate::storage::meta;
 
-        if self.incarnation == 0 || (self.position == 0 && self.revision == 0) {
+        // A replay can name the destination and position zero before
+        // this device has finished importing the rows at that revision.
+        if self.incarnation == 0
+            || (self.position == 0 && self.revision == 0)
+            || !crate::placement::modules_ready(read, db)?
+        {
             return Ok(false);
         }
         let history = crate::placement::History::read(read, db)?;
@@ -157,9 +163,12 @@ impl Intent {
         [b"ack\0".as_slice(), &sequence_key(self.sequence)].concat()
     }
 
-    /// Return the original successful revision once this replica includes
-    /// the write. Older acknowledged rows can only settle from a receipt.
-    pub fn covered_revision(&self, read: &crate::storage::ReadTxn) -> Result<Option<u64>> {
+    /// Read the position to check against a newly installed database.
+    /// Older acknowledged rows can only settle from a receipt.
+    pub fn acknowledgement(
+        &self,
+        read: &crate::storage::ReadTxn,
+    ) -> Result<Option<IntentAcknowledgement>> {
         if self.status != IntentStatus::Acknowledged {
             return Ok(None);
         }
@@ -168,6 +177,14 @@ impl Intent {
         };
         let ack: IntentAcknowledgement = serde_json::from_slice(&bytes)
             .map_err(|error| Error::corrupt(format!("intent acknowledgement: {error}")))?;
+        Ok(Some(ack))
+    }
+
+    /// Return the original successful revision once this replica includes the write.
+    pub fn covered_revision(&self, read: &crate::storage::ReadTxn) -> Result<Option<u64>> {
+        let Some(ack) = self.acknowledgement(read)? else {
+            return Ok(None);
+        };
         Ok(ack.covered(read, &self.db)?.then_some(ack.revision))
     }
 

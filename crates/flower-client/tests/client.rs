@@ -2421,23 +2421,9 @@ async fn scoped_request_ids_and_retry_sessions_over_http() {
     assert_eq!(business_code(refused), "retry_session_closed");
 }
 
-#[tokio::test]
-async fn retry_under_another_principal_does_not_decide_a_lost_reply() {
+async fn submit_first_intent_as_alice(served: &Served, engine: &tokio::sync::Mutex<Engine>) {
     use flower_engine::intent::IntentStatus;
 
-    let (dir, served) = serve_node(true).await;
-    let client = admin_client(&served.base);
-    seed_rows(&client, &[]).await;
-    let engine = device_engine(dir.path(), "device.redb");
-    let queue = IntentQueue::new(client.clone(), engine.clone());
-    initialize_queue(&served, &client, &queue).await;
-    let args = obj(vec![("key", s(&k("once"))), ("title", s("first"))]);
-    for _ in 0..2 {
-        queue
-            .enqueue(b"db", "app", "put", &args, None)
-            .await
-            .unwrap();
-    }
     let first = engine.lock().await.list_intents(None).unwrap().remove(0);
     engine
         .lock()
@@ -2454,7 +2440,7 @@ async fn retry_under_another_principal_does_not_decide_a_lost_reply() {
             serde_json::json!({
                 "db": "db", "module": "app", "name": "put",
                 "idempotency_key": std::str::from_utf8(&first.identity).unwrap(),
-                "args": {"key": k("once"), "title": "first"},
+                "args": flower_protocol::json::to_json(&first.args).unwrap(),
                 "principal": {"subject": "alice"}
             })
             .to_string(),
@@ -2463,12 +2449,15 @@ async fn retry_under_another_principal_does_not_decide_a_lost_reply() {
         .await
         .unwrap();
     assert_eq!(response.status().as_u16(), 200);
-    let sync = sync_client(&served.base, engine.clone(), device_builder());
-    sync.sync_catch_up(64).await.unwrap();
-    assert_eq!(
-        device_get(&engine, "once").await,
-        obj(vec![("title", s("first"))])
-    );
+}
+
+async fn assert_retry_stays_unresolved(
+    queue: &IntentQueue,
+    engine: &tokio::sync::Mutex<Engine>,
+    code: &str,
+) {
+    use flower_engine::intent::IntentStatus;
+
     let result = queue.submit_pending(2).await.unwrap();
     assert_eq!(
         (
@@ -2480,10 +2469,87 @@ async fn retry_under_another_principal_does_not_decide_a_lost_reply() {
     );
     let intents = engine.lock().await.list_intents(None).unwrap();
     assert!(matches!(&intents[0].status,
-        IntentStatus::Unresolved { failure } if failure.code == "identity_conflict"
+        IntentStatus::Unresolved { failure } if failure.code == code
     ));
     assert_eq!(intents[1].status, IntentStatus::Queued);
     assert_eq!(queue.prune_finished(0).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn retry_under_another_principal_does_not_decide_a_lost_reply() {
+    let (dir, served) = serve_node(true).await;
+    let client = admin_client(&served.base);
+    seed_rows(&client, &[]).await;
+    let engine = device_engine(dir.path(), "device.redb");
+    let queue = IntentQueue::new(client.clone(), engine.clone());
+    initialize_queue(&served, &client, &queue).await;
+    let args = obj(vec![("key", s(&k("once"))), ("title", s("first"))]);
+    for _ in 0..2 {
+        queue
+            .enqueue(b"db", "app", "put", &args, None)
+            .await
+            .unwrap();
+    }
+    submit_first_intent_as_alice(&served, &engine).await;
+    let sync = sync_client(&served.base, engine.clone(), device_builder());
+    sync.sync_catch_up(64).await.unwrap();
+    assert_eq!(
+        device_get(&engine, "once").await,
+        obj(vec![("title", s("first"))])
+    );
+    assert_retry_stays_unresolved(&queue, &engine, "identity_conflict").await;
+}
+
+#[tokio::test]
+async fn forbidden_session_retry_before_sync_does_not_decide_a_lost_reply() {
+    let (dir, served) = serve_node(true).await;
+    let client = admin_client(&served.base);
+    seed_rows(&client, &[]).await;
+    let engine = device_engine(dir.path(), "device.redb");
+    let queue = IntentQueue::new(client.clone(), engine.clone());
+    initialize_queue(&served, &client, &queue).await;
+    let args = obj(vec![("key", s(&k("once"))), ("title", s("first"))]);
+    let alice = CallOptions {
+        principal: Some(flower_sdk::Principal::new("alice".to_string(), None, None).unwrap()),
+        ..CallOptions::default()
+    };
+    let id = [7; 16];
+    served
+        .node
+        .open_retry_session(b"db", "app", id, &alice)
+        .await
+        .unwrap()
+        .unwrap();
+    let identity = client
+        .retry_identity("db", &RequestOptions::default())
+        .await
+        .unwrap();
+    let key = flower_protocol::session_request_id(identity.incarnation, identity.epoch, &id, 1);
+    let fingerprint =
+        flower_engine::retention::request_fingerprint("app", "put", &args, None).unwrap();
+    // Insert the persisted session request directly. IntentQueue::enqueue
+    // mints a fresh standalone identity for each new request.
+    engine
+        .lock()
+        .await
+        .enqueue_intent(
+            b"db",
+            "app/put",
+            &args,
+            key.as_bytes(),
+            &fingerprint,
+            None,
+            2,
+        )
+        .unwrap();
+    queue
+        .enqueue(b"db", "app", "put", &args, None)
+        .await
+        .unwrap();
+    submit_first_intent_as_alice(&served, &engine).await;
+
+    // Retry before sync can deliver Alice's receipt.
+    assert_retry_stays_unresolved(&queue, &engine, "retry_session_forbidden").await;
 }
 
 #[tokio::test]

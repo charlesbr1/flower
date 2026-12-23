@@ -65,6 +65,7 @@ pub fn unresolved_outcome(code: &str) -> bool {
             | "retry_session_closed"
             | "retry_session_unknown"
             | "retry_session_mismatch"
+            | "retry_session_forbidden"
             | "outcome_unavailable"
     )
 }

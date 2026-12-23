@@ -294,21 +294,31 @@ test("a decided refusal to replay a released receipt leaves the original action 
   assert.equal(error.position, 4n);
 });
 
-test("an identity conflict leaves an earlier delivery unknown unless a receipt proves refusal", () => {
-  const conflict = {
-    ok: false,
-    code: "identity_conflict",
-    message: "different owner",
-    revision: 3,
-  };
-  const execution = (fields) =>
-    decodeCall(JSON.stringify({ ...conflict, ...fields }), http(422), true).error.execution;
-  assert.equal(execution({ position: 0 }), "unknown");
-  assert.equal(execution({ position: 7 }), "unknown");
-  assert.equal(execution({ duplicate: true }), "unknown");
-  assert.equal(execution({ position: 7, receipt_recorded: true }), "decided");
-  assert.equal(execution({ position: 7, duplicate: true }), "decided");
-});
+for (const code of ["identity_conflict", "retry_session_forbidden"]) {
+  test(`${code} leaves an earlier delivery unknown unless a receipt proves refusal`, () => {
+    const message = "different owner";
+    const conflict = { ok: false, code, message, revision: 3 };
+    const decode = (fields) =>
+      decodeCall(JSON.stringify({ ...conflict, ...fields }), http(422), true).error;
+    const problem = {
+      status: 422,
+      code,
+      message,
+      origin: "application",
+      execution: "decided",
+      retryable: false,
+    };
+    const refused = decode({ position: 0, problem });
+    assert.equal(refused.code, code);
+    assert.equal(refused.execution, "unknown");
+    assert.equal(refused.reportedExecution, "decided");
+    assert.equal(decode({ position: 0 }).execution, "unknown");
+    assert.equal(decode({ position: 7 }).execution, "unknown");
+    assert.equal(decode({ duplicate: true }).execution, "unknown");
+    assert.equal(decode({ position: 7, receipt_recorded: true }).execution, "decided");
+    assert.equal(decode({ position: 7, duplicate: true }).execution, "decided");
+  });
+}
 
 test("effective backoff honors Retry-After on both Flower and gateway responses", (t) => {
   const now = Date.UTC(2026, 11, 1, 0, 0, 0);

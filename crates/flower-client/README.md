@@ -261,8 +261,9 @@ Only one `submit_pending` run at a time sends requests from a device engine.
 An overlapping call returns the pending count without sending another request.
 Dropping the active run releases the device for a retry.
 
-Retired epochs, lost history, legacy unscoped intents and unrecorded
-`identity_conflict` or `outcome_unavailable` responses become `Unresolved`.
+Retired epochs, lost history and legacy unscoped intents become `Unresolved`.
+The same applies when Flower returns `identity_conflict`, `retry_session_forbidden`
+or `outcome_unavailable` without recording the outcome.
 A retry under a different principal cannot establish what happened to the
 original delivery. Unresolved intents block later submissions and the
 preview prefix until the application calls `resolve` with evidence of

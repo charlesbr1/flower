@@ -9,7 +9,7 @@ use fixtures::{
 };
 
 use flower_engine::engine::{
-    ApplyOutcome, CallOptions, Engine, MutationOptions, PrepareOutcome, RetryIdentity,
+    ApplyOutcome, CallOptions, Engine, MultiStep, MutationOptions, PrepareOutcome, RetryIdentity,
 };
 use flower_engine::intent::IntentStatus;
 use flower_engine::preview::default_preview_options;
@@ -41,6 +41,8 @@ fn cells_manifest() -> Value {
             arr(vec![
                 definition("put", "mutation"),
                 definition("fail", "mutation"),
+                definition("echo", "mutation"),
+                definition("fail_with_details", "mutation"),
                 definition("get", "query"),
             ]),
         ),
@@ -111,6 +113,10 @@ fn cells_runtime() -> ClosureRuntime<impl Guest> {
                 Ok(s("put-ok"))
             }
             (CallKind::Mutation, "fail") => Err(fail("BOOM", "it broke")),
+            (CallKind::Mutation, "echo") => Ok(args.clone()),
+            (CallKind::Mutation, "fail_with_details") => {
+                Err(flower_sdk::fail_with("BOOM", "it broke", args.clone()))
+            }
             (CallKind::Query, "get") => {
                 let Value::Object(map) = args else {
                     return Err(fail("TYPE_MISMATCH", "get takes an object"));
@@ -180,6 +186,59 @@ fn unwrap_patch(outcome: PrepareOutcome) -> flower_engine::lane::PreparedPatch {
         PrepareOutcome::Patch(prepared) => prepared,
         _ => panic!("prepare short-circuited"),
     }
+}
+
+#[test]
+fn prepare_only_proposes_results_readable_by_older_members() {
+    let (mut engine, path) = setup("literal-result");
+    let options = retry_options(b"literal", 3);
+    let marker = "$serde_json::private::RawValue";
+    for method in ["echo", "fail_with_details"] {
+        // Old readers either fail at apply (42) or silently decode null.
+        for field in [n(42.0), s("null")] {
+            let args = obj(vec![("metadata", arr(vec![obj(vec![(marker, field)])]))]);
+            let failure = engine
+                .prepare_mutation(b"db", "app", method, &args, &options)
+                .expect_err("an incompatible result must never become a patch");
+            assert_eq!(failure.code, flower_sdk::error::codes::INVALID_VALUE);
+        }
+    }
+    assert_eq!(applied(&engine, b"db"), 0);
+    let steps = [MultiStep {
+        db: b"db".to_vec(),
+        module: "app".into(),
+        method: "echo".into(),
+        args: obj(vec![(marker, n(42.0))]),
+    }];
+    assert_eq!(
+        engine
+            .prepare_transaction_multi(&steps, &default_mutation())
+            .unwrap_err()
+            .code,
+        flower_sdk::error::codes::INVALID_VALUE,
+    );
+    assert_eq!(
+        engine
+            .invoke_transaction_multi(&steps, &default_mutation())
+            .unwrap(),
+        arr(vec![steps[0].args.clone()]),
+    );
+    // The marker is only special as the first field of an object.
+    let safe = obj(vec![("!", s(marker)), (marker, n(42.0))]);
+    let prepared = unwrap_patch(
+        engine
+            .prepare_mutation(b"db", "app", "echo", &safe, &options)
+            .unwrap(),
+    );
+    assert_eq!(
+        engine
+            .apply_patch(&prepared.patch, 1)
+            .unwrap()
+            .result
+            .unwrap(),
+        safe
+    );
+    teardown(engine, path);
 }
 
 #[test]

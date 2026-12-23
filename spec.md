@@ -531,6 +531,8 @@ Guest ABI/value contracts are explicit: key encoding, number rendering, request 
 
 ## Values, schemas and errors
 
+State machine 17 has a compatibility restriction on replicated mutation results and failure details. Older members can misread an object whose first key in canonical order is `$serde_json::private::RawValue`. Preparation rejects such a result at any nesting depth with `INVALID_VALUE` before proposing the write. Stored records, existing log entries and query results still decode field names literally.
+
 ### `FlowerType`: the typed wire contract
 
 ```rust

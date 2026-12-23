@@ -4094,10 +4094,13 @@ impl Engine {
         crate::patch::check_transaction_size(bytes.len())?;
         // No memory store here: the outcome is only cacheable once
         // consensus accepts the proposal.
-        Ok(PrepareOutcome::Patch(lane::PreparedPatch {
-            patch: bytes,
-            outcome: Ok(combined),
-        }))
+        Ok(PrepareOutcome::Patch(
+            lane::PreparedPatch {
+                patch: bytes,
+                outcome: Ok(combined),
+            }
+            .for_replication()?,
+        ))
     }
 
     /// Run a multi-database transaction over local-only databases,
@@ -4225,7 +4228,8 @@ impl Engine {
                 receipt: None,
                 expected_revision: Some(expected),
             };
-            let prepared = lane::prepare(&read, &mut session, &self.env(&step.db), target, commit)?;
+            let prepared =
+                lane::prepare_step(&read, &mut session, &self.env(&step.db), target, commit)?;
             fuel = fuel.saturating_sub(granted.saturating_sub(session.fuel_left()));
             match prepared.outcome {
                 Ok(value) => {

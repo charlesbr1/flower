@@ -354,6 +354,18 @@ pub fn prepare(
     target: Target,
     commit: CommitSpec,
 ) -> Result<PreparedPatch, Failure> {
+    prepare_step(read, session, env, target, commit)?.for_replication()
+}
+
+// Local multi-database transactions share step evaluation. Check the
+// combined result only when the transaction will actually be proposed.
+pub(crate) fn prepare_step(
+    read: &ReadTxn,
+    session: &mut Invocation,
+    env: &Env,
+    target: Target,
+    commit: CommitSpec,
+) -> Result<PreparedPatch, Failure> {
     let outcome = execute_top_level(read, session, env, target)?;
     let mut host = Host::new(read, session, env);
     match outcome {
@@ -452,7 +464,7 @@ pub fn prepare_task(
     if let Some((collection, key)) = clear {
         host.session.staged.stage_record(collection, key, None);
     }
-    match prepare_finish(&mut host, commit, value) {
+    match prepare_finish(&mut host, commit, value).and_then(PreparedPatch::for_replication) {
         Ok(prepared) => Ok(TaskRun::Ran(prepared)),
         Err(failure) if infrastructure(&failure) => Err(failure),
         Err(failure) => Ok(TaskRun::Failed(failure)),
@@ -488,7 +500,7 @@ pub fn prepare_task_error(
         Ok(value) => value,
         Err(failure) => return task_failure(&mut host, failure),
     };
-    match prepare_finish(&mut host, commit, value) {
+    match prepare_finish(&mut host, commit, value).and_then(PreparedPatch::for_replication) {
         Ok(prepared) => Ok(TaskRun::Ran(prepared)),
         Err(failure) if infrastructure(&failure) => Err(failure),
         Err(failure) => Ok(TaskRun::Failed(failure)),
@@ -734,7 +746,8 @@ pub fn prepare_transaction(
         Planned::Completed(results) => prepare_finish(&mut host, commit, Value::Array(results)),
         // The receipt replicates instead of committing.
         Planned::Aborted(failure) => prepare_failure_patch(&mut host, commit.receipt, &failure),
-    }
+    }?
+    .for_replication()
 }
 
 /// Finish a successful top level: poison fails the lane, then queries
@@ -793,6 +806,44 @@ pub struct PreparedPatch {
     pub patch: Vec<u8>,
     /// The evaluated value or business failure.
     pub outcome: Result<Value, Failure>,
+}
+
+impl PreparedPatch {
+    pub(crate) fn for_replication(self) -> Result<Self, Failure> {
+        match &self.outcome {
+            Ok(value) => check_replicated_result(value)?,
+            Err(failure) => {
+                if let Some(details) = &failure.details {
+                    check_replicated_result(details)?;
+                }
+            }
+        }
+        Ok(self)
+    }
+}
+
+// Earlier state-machine-17 members decode patch results through serde_json::Value
+// with raw_value enabled. They treat this first key as a type marker and can
+// reject the entry at apply or replay a different result. Check only newly
+// prepared outcomes, after rendering has bounded the depth. Existing logs and
+// stored rows still need to decode literally.
+fn check_replicated_result(value: &Value) -> Result<(), Failure> {
+    match value {
+        Value::Object(fields) => {
+            if fields
+                .first_key_value()
+                .is_some_and(|(key, _)| key == "$serde_json::private::RawValue")
+            {
+                return Err(fail(
+                    codes::INVALID_VALUE,
+                    "state machine 17 cannot replicate a result object starting with $serde_json::private::RawValue",
+                ));
+            }
+            fields.values().try_for_each(check_replicated_result)
+        }
+        Value::Array(items) => items.iter().try_for_each(check_replicated_result),
+        _ => Ok(()),
+    }
 }
 
 /// Finish a successful prepare: run the rounds without committing and

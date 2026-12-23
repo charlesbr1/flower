@@ -92,6 +92,21 @@ test("an uncertain prepared send and a fresh conflict do not establish the first
   assert.equal((await prepared.send()).error.kind, "entity-conflict");
 });
 
+test("a hook refusal before admission only releases a first guarded attempt", () => {
+  const response = { headers, status: 422 };
+  for (const code of ["deadline_exceeded", "budget_exhausted"]) {
+    const body = JSON.stringify({ ok: false, code, message: "hook limit" });
+    assert.deepEqual(classifyReply(body, response, "db", false, true), {
+      state: "blocked",
+      uncertain: false,
+      reason: "admission_refused",
+    });
+    const retry = classifyReply(body, response, "db", true, true);
+    assert.equal(retry.state, "verify");
+    assert.equal(retry.uncertain, true);
+  }
+});
+
 test("a fresh guarded refusal with a reserved guest code cannot resolve a lost delivery", () => {
   const response = { headers, status: 422 };
   const receipt = {

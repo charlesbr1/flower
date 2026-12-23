@@ -153,6 +153,16 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
   return createPagingClient<Q, M>(options);
 }
 
+type OfflinePageOptions<P, A, T, E> = OfflineWatchOptions<T, E> &
+  PagePlan<P, A, T> & {
+    /** Open the saved view without sending anonymous requests. */
+    requireCredentials?: boolean;
+    /** Application refusal when a continuation belongs to another principal. */
+    scopeChangeCode?: string;
+    /** Check for a newer saved view when polling the action journal. */
+    refreshOnProjection?: boolean;
+  };
+
 // The delivery example also needs to follow cursors before publishing a
 // snapshot. Keep the collector internal until more guests share its contract.
 export function createPagingClient<Q extends Contract<Q>, M extends Contract<M>>(
@@ -161,7 +171,7 @@ export function createPagingClient<Q extends Contract<Q>, M extends Contract<M>>
   watchOfflinePages<K extends Alias<Q>, T>(
     name: K,
     args: NoInfer<Args<Q, K>>,
-    options: OfflineWatchOptions<T, Q[K]["errors"]> & PagePlan<Q[K]["result"], Args<Q, K>, T>,
+    options: OfflinePageOptions<Q[K]["result"], Args<Q, K>, T, Q[K]["errors"]>,
   ): OfflineSubscription<T>;
 } {
   const { db, module, credentials } = options;
@@ -468,20 +478,22 @@ export function createPagingClient<Q extends Contract<Q>, M extends Contract<M>>
     watchOfflinePages<K extends Alias<Q>, T>(
       name: K,
       args: NoInfer<Args<Q, K>>,
-      options: OfflineWatchOptions<T, Q[K]["errors"]> & PagePlan<Q[K]["result"], Args<Q, K>, T>,
+      options: OfflinePageOptions<Q[K]["result"], Args<Q, K>, T, Q[K]["errors"]>,
     ) {
       const owner = identity.signal;
       const { signal } = options;
       const scope = scopeKey(endpoint, db, module, options.scope);
       if (owner.aborted || signal?.aborted) return { latest: undefined, cancel() {} };
       const request = body(name, args, { deltas: false });
+      const cacheOnly = options.requireCredentials && lastCredentials === undefined;
       const key = viewKey(options.version, name, serialize({ args: options.cacheArgs }));
       return startOfflineWatch<T, Q[K]["errors"]>(
         scope,
         key,
         request.owner,
-        (observer, denied) =>
-          watchPages<Q[K]["result"], Args<Q, K>, T, Q[K]["errors"]>(
+        (observer, denied) => {
+          if (cacheOnly) return { latest: undefined, cancel() {} };
+          return watchPages<Q[K]["result"], Args<Q, K>, T, Q[K]["errors"]>(
             (page) => watchPayload(request, page, denied),
             (next, signal) =>
               call<Q[K]["result"], Q[K]["errors"]>(
@@ -493,7 +505,8 @@ export function createPagingClient<Q extends Contract<Q>, M extends Contract<M>>
               ),
             options,
             observer,
-          ),
+          );
+        },
         options,
         signal,
       );

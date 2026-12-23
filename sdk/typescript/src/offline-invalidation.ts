@@ -8,6 +8,7 @@ interface Notice {
 
 interface Listener extends Notice {
   clear(): void;
+  refresh?(): Promise<void>;
   recheck(matchingErasure?: boolean, resume?: boolean): void;
 }
 
@@ -137,6 +138,10 @@ export function listen(listener: Listener) {
 
 export function clearLocalScope(scope: string) {
   for (const listener of matching({ scope })) listener.clear();
+}
+
+export async function refreshProjectedViews(scope: string) {
+  await Promise.all(matching({ scope }).map((listener) => listener.refresh?.()));
 }
 
 export function announce(notice: Notice, origin?: Listener["recheck"]) {

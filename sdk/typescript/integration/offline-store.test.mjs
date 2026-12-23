@@ -38,6 +38,33 @@ test("IndexedDB bounds cached views and fences old writers across connections", 
     first.view,
   );
 
+  // An idle projection checks the lease on each poll. Only a strictly newer
+  // revision of the same history should require copying the entire payload.
+  assert.deepEqual(
+    await b.evaluate(async ({ lease, view }) => {
+      const { offlineStore } = await import("/sdk/offline-store.js");
+      const { history, revision } = view.snapshot;
+      const get = IDBObjectStore.prototype.get;
+      let payloadReads = 0;
+      IDBObjectStore.prototype.get = function (key) {
+        if (this.name === "views") payloadReads++;
+        return get.call(this, key);
+      };
+      try {
+        const same = await offlineStore.read(lease, { history, revision });
+        const other = await offlineStore.read(lease, {
+          history: { ...history, incarnation: "2" },
+          revision: 1n,
+        });
+        const newer = await offlineStore.read(lease, { history, revision: revision - 1n });
+        return { same, other, newer, payloadReads };
+      } finally {
+        IDBObjectStore.prototype.get = get;
+      }
+    }, first),
+    { same: undefined, other: undefined, newer: first.view, payloadReads: 1 },
+  );
+
   // The stale tab keeps its lease. Re-admitting the same user and view must
   // create a distinct generation, even if the old tab missed every notification.
   const second = await b.evaluate(async (lease) => {

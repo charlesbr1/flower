@@ -227,11 +227,17 @@ pub fn route_page(
     ctx: &mut QueryCtx<'_, '_>,
     limit: u32,
     after: Option<String>,
+    expected_driver: Option<String>,
 ) -> Result<RoutePage> {
     let driver = ctx
         .principal()?
         .ok_or_else(|| fail("UNAUTHENTICATED", "driver required"))?
         .subject;
+    // A grant can change between requests, before the live watch reports
+    // reauthorization. Never apply the first driver's cursor to a new range.
+    if expected_driver.is_some_and(|expected| expected != driver) {
+        return Err(fail("DRIVER_CHANGED", "route driver changed"));
+    }
     if !(1..=MAX_SCAN_LIMIT).contains(&limit) {
         return Err(fail(
             "INVALID_ARGUMENT",
@@ -264,7 +270,7 @@ pub fn route_snapshot(ctx: &mut QueryCtx<'_, '_>) -> Result<Snapshot> {
     let mut after = None;
     let mut parcels = Vec::new();
     loop {
-        let page = route_page(ctx, MAX_SCAN_LIMIT, after)?;
+        let page = route_page(ctx, MAX_SCAN_LIMIT, after, None)?;
         parcels.extend(page.parcels);
         after = page.cursor;
         if after.is_none() {

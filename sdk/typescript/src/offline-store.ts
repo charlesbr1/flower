@@ -541,16 +541,27 @@ async function evictionKey(views: IDBObjectStore, savedKey: string[], count: num
 }
 
 type SnapshotOrder = Pick<WatchSnapshot<unknown>, "history" | "revision" | "reset">;
+type ViewOrder = Pick<LeaseRecord, "history" | "revision">;
 
 function sameHistory(a: SnapshotOrder["history"], b: SnapshotOrder["history"]) {
   return a?.group === b?.group && a?.incarnation === b?.incarnation;
+}
+
+export function newerInHistory(next: ViewOrder, previous: ViewOrder) {
+  return (
+    !!next.history &&
+    sameHistory(next.history, previous.history) &&
+    next.revision !== undefined &&
+    previous.revision !== undefined &&
+    next.revision > previous.revision
+  );
 }
 
 // Only a reset may switch subscriptions, including to/from a server without
 // history metadata. Two unidentified revisions are incomparable.
 export function superseded(
   snapshot: SnapshotOrder,
-  previous: { history?: SnapshotOrder["history"]; revision?: bigint },
+  previous: ViewOrder,
   resetBaseline = false,
 ): boolean {
   if (previous.history === undefined) return false;
@@ -638,9 +649,11 @@ export const offlineStore = {
     });
   },
 
-  read<T>(lease: ViewLease): Promise<StoredView<T> | undefined> {
+  read<T>(lease: ViewLease, newerThan?: ViewOrder): Promise<StoredView<T> | undefined> {
     return transaction([LEASES, VIEWS], "readonly", async (tx) => {
       const owner = await requireCurrent(tx, lease);
+      // Projection polls normally need only the compact lease, even for large views.
+      if (newerThan && !newerInHistory(owner, newerThan)) return undefined;
       const record: StoredView<T> | undefined = await result(
         tx.objectStore(VIEWS).get(address(lease)),
       );

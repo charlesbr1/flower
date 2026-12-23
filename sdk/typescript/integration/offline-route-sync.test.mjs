@@ -33,11 +33,12 @@ async function mount(page, session, maxRouteBytes) {
         return request(url, options);
       };
       const main = document.body.appendChild(document.createElement("main"));
-      mountDeliveryScreen(main, {
+      window.routeSession = session;
+      window.screenHandle = mountDeliveryScreen(main, {
         endpoint: location.origin,
         db: "sdk",
         module: "routes",
-        session: () => session,
+        session: () => window.routeSession,
         signal: new AbortController().signal,
         pageSize: 2,
         maxRouteBytes,
@@ -64,6 +65,103 @@ async function displayed(page, parcels, partial = false) {
   for (let visible = 2; visible < parcels.length && (await more.isVisible()); visible += 2)
     await more.click();
   assert.deepEqual(await page.evaluate(() => window.stops()), parcels);
+}
+
+async function routeFixture(t) {
+  const dispatch = routes();
+  const driver = randomUUID();
+  const credentials = randomUUID();
+  const digest = hash("sha256", credentials);
+  const grant = (driver) => call(dispatch, "mutate", "grant", { digest, driver });
+  const stops = [0, 1, 2].map((i) => `${driver}-${i}`);
+  const assign = (parcels) => call(dispatch, "mutate", "assign_batch", { parcels, driver });
+  await grant(driver);
+  t.after(() => grant(null));
+  await assign(stops.slice(0, 2));
+  t.after(() => call(dispatch, "mutate", "assign_batch", { parcels: stops, driver: "archive" }));
+  const proxy = await harness(t);
+  const browser = await profile(t, proxy.url);
+  const session = { account: driver, credentials };
+  return { browser, session, stops, grant, extend: () => assign(stops.slice(2)) };
+}
+
+test("a locally signed-in tab can read the cache without revoking an authenticated tab", async (t) => {
+  const { browser, session, stops, extend } = await routeFixture(t);
+  await mount(browser.page, session);
+  await displayed(browser.page, stops.slice(0, 2));
+  const peer = await browser.page.context().newPage();
+  await peer.goto(browser.page.url());
+  const watches = [];
+  peer.on("request", (req) => {
+    if (new URL(req.url()).pathname === "/v1/watch") watches.push(req);
+  });
+  await mount(peer, { account: session.account });
+  await peer.getByText(/Dernière tournée enregistrée/).waitFor();
+  await displayed(peer, stops.slice(0, 2));
+  assert.equal(watches.length, 0);
+  await extend();
+  await displayed(browser.page, stops);
+  await peer.evaluate(async (session) => {
+    window.routeSession = session;
+    await window.screenHandle.credentialsChanged();
+  }, session);
+  await peer.getByText("Tournée confirmée par Flower", { exact: true }).waitFor();
+  await displayed(peer, stops);
+  assert.ok(watches.length > 0);
+});
+
+for (const first of ["continuation", "watch"]) {
+  test(`a changed driver clears the saved route when the ${first} responds first`, async (t) => {
+    const { browser, session, stops, grant, extend } = await routeFixture(t);
+    // Gate the real HTTP and SSE responses independently during a refresh.
+    const page = browser.page;
+    await page.evaluate((first) => {
+      const request = window.fetch.bind(window);
+      window.fetch = async (url, options) => {
+        const path = new URL(url, location.href).pathname;
+        if (path === "/v1/watch" && first === "continuation") {
+          const response = await request(url, options);
+          const body = response.body.pipeThrough(
+            new TransformStream({
+              async transform(chunk, controller) {
+                if (window.holdStream) await window.holdStream.promise;
+                controller.enqueue(chunk);
+              },
+            }),
+          );
+          return new Response(body, response);
+        }
+        if (window.pausePage && path === "/v1/query" && JSON.parse(options.body).args.after) {
+          window.holdStream = Promise.withResolvers();
+          window.pageSignal = options.signal;
+          await new Promise((resolve) => {
+            window.sendPage = resolve;
+          });
+        }
+        return request(url, options);
+      };
+    }, first);
+    await mount(page, session);
+    await displayed(page, stops.slice(0, 2));
+    await page.evaluate(() => {
+      window.pausePage = true;
+    });
+    await extend();
+    await page.waitForFunction(() => !!window.sendPage);
+    await grant(randomUUID());
+    if (first === "continuation") await page.evaluate(() => window.sendPage());
+    await page.getByText("Synchronisation interrompue.", { exact: true }).waitFor();
+    assert.deepEqual(await page.evaluate(() => window.stops()), []);
+    await page.evaluate(() => {
+      window.holdStream.resolve();
+      window.sendPage();
+    });
+    if (first === "watch") assert.equal(await page.evaluate(() => window.pageSignal.aborted), true);
+    const offline = await browser.open(true);
+    await mount(offline, session);
+    await offline.getByText("Aucune tournée enregistrée.", { exact: true }).waitFor();
+    assert.deepEqual(await offline.evaluate(() => window.stops()), []);
+  });
 }
 
 test("the delivery screen replaces a whole route when only a later page changes", {

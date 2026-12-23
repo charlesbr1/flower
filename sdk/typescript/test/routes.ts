@@ -6,7 +6,7 @@ export interface Queries {
   "delivery_proof": { args: { "intent": string; }; result: ({ "parcel": string; "intent": string; "driver": string; } | null); errors: Json };
   "driver_count": { args: { "driver": string; }; result: number; errors: Json };
   "my_route": { args: {  }; result: Array<string>; errors: Json };
-  "route_page": { args: { "limit": number; "after"?: (string | null); }; result: { "driver": string; "parcels": Array<string>; "version": string; "cursor": (string | null); }; errors: Json };
+  "route_page": { args: { "limit": number; "after"?: (string | null); "expected_driver"?: (string | null); }; result: { "driver": string; "parcels": Array<string>; "version": string; "cursor": (string | null); }; errors: Json };
   "route_snapshot": { args: {  }; result: { "driver": string; "parcels": Array<string>; "complete": boolean; }; errors: Json };
   "search_route": { args: { "prefix": string; }; result: { "remaining": Array<string>; "pending": Array<string>; "complete": boolean; }; errors: Json };
 }

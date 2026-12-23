@@ -22,6 +22,7 @@ import {
 import type { Alias, Args, Contract } from "./client.js";
 import { normalizeEndpoint } from "./endpoint.js";
 import { encodeExpectedRevision, freezeArgs, type Json } from "./json.js";
+import { refreshProjectedViews } from "./offline-invalidation.js";
 import { type OfflineScope, scopeKey } from "./offline-key.js";
 import {
   type CallMetadata,
@@ -522,6 +523,13 @@ export function createActionQueue<M extends Contract<M>>(
         readSession();
         const rows = await actionStore.heads(scope, keys, batchSize, projection);
         readSession();
+        if (projection) {
+          // A peer may have saved a newer view and removed its receipt between
+          // two polls, leaving an apparently unchanged journal. Check the view
+          // after this read and before publishing heads or suppressing duplicates.
+          await refreshProjectedViews(scope);
+          readSession();
+        }
         const heads = new Map<string, Listed<M> | undefined>();
         for (const [i, key] of keys.entries()) {
           const row = rows[i];

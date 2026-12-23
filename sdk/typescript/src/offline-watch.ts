@@ -8,6 +8,7 @@ import {
 import { announce, clearLocalScope, listen, revocationStamp } from "./offline-invalidation.js";
 import type { OfflineScope } from "./offline-key.js";
 import {
+  newerInHistory,
   offlineStore,
   readErasureFence,
   StaleView,
@@ -98,7 +99,10 @@ export function startOfflineWatch<T, E>(
   key: string,
   identity: AbortSignal,
   subscribe: (options: WatchOptions<T, E>, onAccessRefused: () => void) => WatchSubscription<T>,
-  options: Pick<OfflineWatchOptions<T, E>, "onState" | "onError" | "onStorageError">,
+  options: Pick<OfflineWatchOptions<T, E>, "onState" | "onError" | "onStorageError"> & {
+    scopeChangeCode?: string;
+    refreshOnProjection?: boolean;
+  },
   external?: AbortSignal,
   store = offlineStore,
 ): OfflineSubscription<T> {
@@ -196,6 +200,16 @@ export function startOfflineWatch<T, E>(
     return stamp === revocationStamp() && fence === readErasureFence();
   }
 
+  async function refresh() {
+    if (!active || refused || !lease || !order.history || writing || pending) return;
+    // A peer can save a newer view while the read is in flight. Check again
+    // against our latest in-memory order before publishing the disk copy.
+    await restore(
+      (entry) => !!entry && !writing && !pending && newerInHistory(entry.snapshot, order),
+      order,
+    );
+  }
+
   async function recheck(matchingErasure = false, resumed = false) {
     // A targeted notice can retire a pending denial before its body arrives,
     // even when Web Storage cannot supply a stamp.
@@ -219,23 +233,7 @@ export function startOfflineWatch<T, E>(
             stamp === undefined ? observedOrder : undefined,
           );
       if (!current) clearStaleLease();
-      else if (resumed && lease && order.history) {
-        // A frozen tab may miss both a receipt and its explicit removal
-        // after another tab saved a newer view. Adopt that view on resume,
-        // but only within this history and while no live write is pending.
-        await restore((entry) => {
-          const next = entry?.snapshot;
-          return (
-            !!next?.history &&
-            !writing &&
-            !pending &&
-            next.history.group === order.history?.group &&
-            next.history.incarnation === order.history.incarnation &&
-            order.revision !== undefined &&
-            next.revision > order.revision
-          );
-        });
-      }
+      else if (resumed) await refresh();
     } catch (error) {
       if (refused) return;
       storageError(error);
@@ -294,10 +292,13 @@ export function startOfflineWatch<T, E>(
     }
   }
 
-  async function restore(show: (entry?: StoredView<T>) => boolean = () => !received) {
+  async function restore(
+    show: (entry?: StoredView<T>) => boolean = () => !received,
+    newerThan?: typeof order,
+  ) {
     let entry: StoredView<T> | undefined;
     try {
-      if (lease) entry = await store.read<T>(lease);
+      if (lease) entry = await store.read<T>(lease, newerThan);
     } catch (error) {
       if (error instanceof StaleView) return clearStaleLease();
       storageError(error);
@@ -498,7 +499,11 @@ export function startOfflineWatch<T, E>(
     onError(error, reconnecting) {
       if (!active || streamEnded) return;
       streamEnded = !reconnecting;
-      const wholeScope = isWatchScopeChanged(error);
+      const wholeScope =
+        isWatchScopeChanged(error) ||
+        (options.scopeChangeCode !== undefined &&
+          error.kind === "business" &&
+          error.code === options.scopeChangeCode);
       if (
         refused ||
         wholeScope ||
@@ -590,6 +595,7 @@ export function startOfflineWatch<T, E>(
       scope,
       key,
       clear,
+      ...(options.refreshOnProjection && { refresh }),
       recheck,
     });
     identity.addEventListener("abort", retire, { once: true });

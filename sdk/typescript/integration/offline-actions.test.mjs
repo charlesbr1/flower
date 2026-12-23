@@ -482,6 +482,63 @@ test("the installed Marquer livré screen keeps a pending gesture next to the ca
   assert.equal(await count(parcel), 0);
 });
 
+async function disconnectedRouteTab(page, proxy) {
+  const idle = await page.context().newPage();
+  await idle.goto(proxy.url);
+  await idle.evaluate(() => {
+    window.BroadcastChannel = undefined;
+    const request = window.fetch.bind(window);
+    window.fetch = (url, options) =>
+      new URL(url, location.href).pathname.endsWith("/v1/watch")
+        ? Promise.reject(new TypeError("disconnected"))
+        : request(url, options);
+  });
+  return idle;
+}
+
+test("a disconnected tab catches up after missing both a delivery and its removal", {
+  timeout: 45_000,
+}, async (t) => {
+  const { browser, proxy, parcel } = await fixture(t);
+  const page = browser.page;
+  await mountExample(page);
+  await page.getByText("Tournée confirmée par Flower").waitFor();
+  await page.getByRole("searchbox").fill(parcel);
+  const idle = await disconnectedRouteTab(page, proxy);
+  await mountExample(idle);
+  await idle.getByRole("searchbox").fill(parcel);
+  const button = idle.getByRole("button", { name: "Marquer livré" });
+  await button.waitFor();
+  // Hold the next projection read until the journal looks identical to the
+  // previous poll. No broadcast or back/forward cache event prompts a reload.
+  await idle.evaluate(async () => {
+    const { actionStore } = await import("/sdk/action-store.js");
+    const heads = actionStore.heads;
+    const started = Promise.withResolvers();
+    const paused = Promise.withResolvers();
+    window.resumePoll = paused.resolve;
+    actionStore.heads = async (...args) => {
+      started.resolve();
+      await paused.promise;
+      return heads(...args);
+    };
+    window.dispatchEvent(new Event("focus"));
+    await started.promise;
+  });
+  await page.getByRole("button", { name: "Marquer livré" }).click();
+  page.once("dialog", (dialog) => dialog.accept());
+  await page.getByRole("button", { name: "Effacer du journal" }).click();
+  await page.getByText(/Action effacée du journal local/).waitFor();
+  assert.equal(await button.count(), 1);
+  await idle.evaluate(() => {
+    window.resumePoll();
+    window.dispatchEvent(new Event("focus"));
+  });
+  await idle.getByText("À livrer : 0 · En attente : 0", { exact: true }).waitFor();
+  assert.equal(await button.count(), 0);
+  assert.equal(proxy.mutationCount, 1);
+});
+
 test("receipts ahead of the watch survive journal paging and offline restart until reassignment", async (t) => {
   const { browser, proxy, parcel } = await fixture(t);
   const other = `${parcel}-second`;
@@ -517,15 +574,7 @@ test("receipts ahead of the watch survive journal paging and offline restart unt
   await page.getByRole("button", { name: "Actions suivantes" }).click();
   await page.getByText(new RegExp(`${other} · Livraison confirmée`)).waitFor();
   assert.equal(await forget(page).count(), 0);
-  const idle = await page.context().newPage();
-  await idle.goto(proxy.url);
-  await idle.evaluate(() => {
-    const request = window.fetch.bind(window);
-    window.fetch = (url, options) =>
-      new URL(url, location.href).pathname.endsWith("/v1/watch")
-        ? Promise.reject(new TypeError("disconnected"))
-        : request(url, options);
-  });
+  const idle = await disconnectedRouteTab(page, proxy);
   await mount(idle);
   await filtered(idle, 0);
   await assign(other);
@@ -537,12 +586,7 @@ test("receipts ahead of the watch survive journal paging and offline restart unt
   page.once("dialog", (dialog) => dialog.accept());
   await forget(page).click();
   await page.getByText(/Action effacée du journal local/).waitFor();
-  // The idle tab missed the new route. Clearing a receipt in the other tab
-  // cannot make its old route actionable. Resume adopts the newer disk copy.
-  await filtered(idle, 0);
-  await idle.evaluate(() =>
-    window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true })),
-  );
+  // A normal poll adopts the saved reassignment, even without broadcasts.
   await filtered(idle, 1);
   assert.equal(proxy.mutationCount, 2);
 });

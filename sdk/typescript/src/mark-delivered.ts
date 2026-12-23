@@ -11,7 +11,7 @@ import type { OfflineSubscription } from "./offline-watch.js";
 type Delivery = { parcel: string; intent: string; driver: string };
 type Route = { driver: string; parcels: string[]; complete: boolean };
 type RoutePage = Pick<Route, "driver" | "parcels"> & VersionedPage;
-type PageArgs = { limit: number; after?: string | null };
+type PageArgs = { limit: number; after?: string | null; expected_driver?: string | null };
 type Gesture = { parcel: string; intent: string; driver: string };
 type LegacyGesture = Omit<Gesture, "driver"> & { driver?: never };
 type Search = { prefix: string };
@@ -133,7 +133,7 @@ async function collectRoute(
     if (typeof after !== "string" || !after || !page.parcels.length || cursors.has(after))
       throw new Error("Invalid route cursor");
     cursors.add(after);
-    page = await next({ limit, after });
+    page = await next({ limit, after, expected_driver: first.driver });
   }
 }
 
@@ -613,6 +613,9 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
       {
         scope,
         version: "route-model-v2",
+        requireCredentials: true,
+        scopeChangeCode: "DRIVER_CHANGED",
+        refreshOnProjection: true,
         cacheArgs: {},
         pageTimeoutMs,
         retryDelayMs,

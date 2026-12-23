@@ -3,7 +3,7 @@ import test from "node:test";
 import { setImmediate as settled } from "node:timers/promises";
 import { createClient } from "@flower-local/browser";
 import { prepareErasure, withScopeLock } from "../dist/offline-admission.js";
-import { markRevocation } from "../dist/offline-invalidation.js";
+import { markRevocation, refreshProjectedViews } from "../dist/offline-invalidation.js";
 import { offlineStore, StaleView } from "../dist/offline-store.js";
 import { invalidateOfflineScope, startOfflineWatch } from "../dist/offline-watch.js";
 import { credentialsUnavailable } from "../dist/watch.js";
@@ -75,7 +75,7 @@ function memoryStore(initial) {
   };
 }
 
-function openWatch(t, store, signal, key = "routes", render = () => {}) {
+function openWatch(t, store, signal, key = "routes", render = () => {}, policy = {}) {
   const states = [];
   const firstState = Promise.withResolvers();
   const firstError = Promise.withResolvers();
@@ -94,6 +94,7 @@ function openWatch(t, store, signal, key = "routes", render = () => {}) {
       return { cancel() {}, latest: undefined };
     },
     {
+      ...policy,
       onState: (state) => {
         states.push(state);
         firstState.resolve();
@@ -382,6 +383,17 @@ test("resuming with unchanged Web Storage keeps an online watch during IndexedDB
     assert.deepEqual(view.subscription.latest, { kind: "empty" }, failure);
     view.subscription.cancel();
   }
+});
+
+test("journal polling leaves unrelated live watches in the same scope confirmed", async (t) => {
+  const store = memoryStore();
+  const view = await observe(t, store, undefined, "profile");
+  view.events.onSnapshot(snapshot("live"));
+  await settled();
+  store.entry = { snapshot: snapshot("another tab", 2n), confirmedAt: 12 };
+  await refreshProjectedViews("local-alice");
+  assert.equal(view.subscription.latest.kind, "confirmed");
+  assert.equal(view.subscription.latest.snapshot.value, "live");
 });
 
 test("a server response wins even while the old IndexedDB read is still pending", async (t) => {
@@ -929,6 +941,24 @@ test("abort suppresses all late reads, callbacks and writes", async (t) => {
     false,
   );
   assert.equal(store.entry, undefined);
+});
+
+test("only the configured driver refusal invalidates a paged view's whole scope", async (t) => {
+  for (const [policy, code, revoked] of [
+    [{ scopeChangeCode: "DRIVER_CHANGED" }, "DRIVER_CHANGED", true],
+    [{ scopeChangeCode: "DRIVER_CHANGED" }, "INVALID_ARGUMENT", false],
+    [{}, "DRIVER_CHANGED", false],
+  ]) {
+    const store = memoryStore({ snapshot: snapshot("private route"), confirmedAt: 123 });
+    const erase = t.mock.method(store, "invalidateScope");
+    const view = await observe(t, store, undefined, "routes", undefined, policy);
+    view.events.onError({ kind: "business", status: 422, code }, false);
+    await settled();
+    assert.equal(erase.mock.callCount(), Number(revoked));
+    assert.equal(view.subscription.latest.kind, revoked ? "empty" : "cached");
+    assert.equal(store.entry === undefined, revoked);
+    view.subscription.cancel();
+  }
 });
 
 test("watch_scope_changed fences all watches in the old scope before a late callback", async (t) => {

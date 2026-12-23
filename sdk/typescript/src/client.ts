@@ -165,6 +165,11 @@ type OfflinePageOptions<P, A, T, E> = OfflineWatchOptions<T, E> &
     refreshOnProjection?: boolean;
   };
 
+interface PageCallbacks {
+  onHeaders(response: Response): void;
+  onAccessRefused(): void;
+}
+
 // The delivery example also needs to follow cursors before publishing a
 // snapshot. Keep the collector internal until more guests share its contract.
 export function createPagingClient<Q extends Contract<Q>, M extends Contract<M>>(
@@ -303,14 +308,14 @@ export function createPagingClient<Q extends Contract<Q>, M extends Contract<M>>
     requestBody: ReturnType<typeof body>,
     signal: AbortSignal | undefined,
     atLeast?: ReturnType<typeof encodeReadBound>,
-    onAccessRefused?: () => void,
+    page?: PageCallbacks,
   ): Promise<CallResult<T, E>>;
   async function call<T, E>(
     path: "query" | "mutate",
     { owner, payload }: ReturnType<typeof body>,
     signal: AbortSignal | undefined,
     atLeast?: ReturnType<typeof encodeReadBound>,
-    onAccessRefused?: () => void,
+    page?: PageCallbacks,
   ): Promise<CallResult<T, E>> {
     if (owner.aborted) return { ok: false, error: identityChanged("not_started") };
     if (signal?.aborted) return { ok: false, error: cancelled(signal, "not_started") };
@@ -334,10 +339,11 @@ export function createPagingClient<Q extends Contract<Q>, M extends Contract<M>>
         void reply.body?.cancel().catch(() => {});
         throw controller.signal.reason;
       }
-      if (onAccessRefused && (reply.status === 401 || reply.status === 403)) {
+      page?.onHeaders(reply);
+      if (page && (reply.status === 401 || reply.status === 403)) {
         // A continuation denial revokes the whole assembled view. Don't wait
         // for its body or let a timeout restart the subscription.
-        onAccessRefused();
+        page.onAccessRefused();
         void reply.body?.cancel().catch(() => {});
         return {
           ok: false,
@@ -497,7 +503,7 @@ export function createPagingClient<Q extends Contract<Q>, M extends Contract<M>>
       if (owner.aborted || signal?.aborted)
         return { latest: undefined, cancel() {}, isSaved: async () => false };
       const { owner: session, credential } = currentCredentials();
-      const cacheOnly = options.requireCredentials && credential === undefined;
+      const cacheOnly = options.requireCredentials && credential == null;
       const key = viewKey(options.version, name, serialize({ args: options.cacheArgs }));
       return startOfflineWatch<T, Q[K]["errors"]>(
         scope,
@@ -519,14 +525,11 @@ export function createPagingClient<Q extends Contract<Q>, M extends Contract<M>>
                 page,
                 denied,
               ),
-            (next, signal) =>
-              call<Q[K]["result"], Q[K]["errors"]>(
-                "query",
-                body(name, next),
-                signal,
-                undefined,
-                denied,
-              ),
+            (next, signal, onHeaders) =>
+              call<Q[K]["result"], Q[K]["errors"]>("query", body(name, next), signal, undefined, {
+                onHeaders,
+                onAccessRefused: denied,
+              }),
             options,
             observer,
           );
@@ -546,8 +549,7 @@ export function createPagingClient<Q extends Contract<Q>, M extends Contract<M>>
       if (signal.aborted) return { ok: false, error: cancelled(signal, "not_started") };
       // Check the same snapshot that goes on the wire, even for a rotating provider.
       const session = currentCredentials();
-      if (session.credential === undefined)
-        return { ok: false, error: unavailableCredentialsError() };
+      if (session.credential == null) return { ok: false, error: unavailableCredentialsError() };
       return call("query", body(name, args, {}, session), signal);
     },
     async query<K extends Alias<Q>>(

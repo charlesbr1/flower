@@ -18,8 +18,8 @@ export interface VersionedPage {
 export interface PagePlan<P, A, T> {
   /** Logical view parameters. Transport page size and cursors do not identify data. */
   cacheArgs: Json;
-  /** Check each first page before retaining an older view during a download. */
-  matchesScope?(first: P): boolean;
+  /** Check live first pages and saved views against the same principal. */
+  matchesScope?(value: P | T): boolean;
   /** The continuation must have the same version as the first page. */
   collect(first: P, next: (args: A) => Promise<P>): Promise<T>;
   /** Time allowed per continuation, including the response body. */
@@ -30,12 +30,12 @@ export interface PagePlan<P, A, T> {
   onSyncing?(): void;
 }
 
-// A new connection can start under another principal without a scope-change
-// event from the previous stream. This local refusal also revokes sibling views.
+// A peer or a new connection can observe another principal before the current
+// stream notices the change. This local refusal also revokes sibling views.
 export const pageScopeChanged = Object.freeze({
   kind: "authorization",
   code: "client_page_scope_changed",
-  message: "The first page belongs to a different principal",
+  message: "The paged view belongs to a different principal",
   execution: "not_started",
   retryable: false,
 } as const);
@@ -44,7 +44,11 @@ export const pageScopeChanged = Object.freeze({
 // page cancels the old traversal. Only a finished traversal reaches the cache.
 export function watchPages<P, A, T, E>(
   subscribe: (observer: WatchOptions<P, E>) => WatchSubscription<P>,
-  read: (args: A, signal: AbortSignal) => Promise<CallResult<P, E>>,
+  read: (
+    args: A,
+    signal: AbortSignal,
+    onHeaders: (response: Response) => void,
+  ) => Promise<CallResult<P, E>>,
   plan: PagePlan<P, A, T>,
   observer: WatchOptions<T, E>,
 ): WatchSubscription<T> {
@@ -105,9 +109,17 @@ export function watchPages<P, A, T, E>(
             once: true,
           });
         });
-        const result = await Promise.race([read(args, request.signal), aborted]).catch((cause) => {
+        // The deadline can win the race while the body is stalled. Retain
+        // Retry-After even when the transport never settles after abort.
+        let response: Response | undefined;
+        const reading = read(args, request.signal, (reply) => {
+          response = reply;
+        });
+        const result = await Promise.race([reading, aborted]).catch((cause) => {
           failure = transportError(
             request.signal.aborted ? new Error("Page request timed out") : cause,
+            "unknown",
+            response,
           );
           throw failure;
         });

@@ -127,6 +127,44 @@ test("a cache-only tab follows a reassignment after the last parcel departs", as
   await displayed(peer, stops.slice(2));
 });
 
+test("a cache-only tab rejects a peer's newer route for a different driver", async (t) => {
+  const { browser, session, stops, grant } = await routeFixture(t);
+  const page = browser.page;
+  const peer = await page.context().newPage();
+  await peer.goto(page.url());
+  // Both watches open before either tab has a saved driver. Delay the peer's
+  // first request until the same login has been reassigned.
+  await peer.evaluate(() => {
+    const request = window.fetch.bind(window);
+    window.fetch = async (url, options) => {
+      if (new URL(url, location.href).pathname === "/v1/watch") {
+        window.expectedDriver = JSON.parse(options.body).args.expected_driver;
+        await new Promise((resolve) => {
+          window.sendWatch = resolve;
+        });
+      }
+      return request(url, options);
+    };
+  });
+  await mount(peer, session);
+  await peer.waitForFunction(() => !!window.sendWatch);
+  assert.equal(await peer.evaluate(() => window.expectedDriver), null);
+  await mount(page, session);
+  await displayed(page, stops.slice(0, 2));
+  // Reopen without credentials so the only driver check is against the cache.
+  await page.reload();
+  await mount(page, { account: session.account });
+  await displayed(page, stops.slice(0, 2));
+  const replacement = randomUUID();
+  await call(routes(), "mutate", "assign", { parcel: stops[2], driver: replacement });
+  await grant(replacement);
+  await peer.evaluate(() => window.sendWatch());
+  await page.getByText("Synchronisation interrompue.", { exact: true }).waitFor();
+  assert.deepEqual(await page.evaluate(() => window.stops()), []);
+  assert.equal(await page.evaluate((id) => window.renders.flat().includes(id), stops[2]), false);
+  await peer.getByText("Aucune tournée enregistrée.", { exact: true }).waitFor();
+});
+
 for (const mode of ["reconnect", "restart"]) {
   test(`a changed driver on ${mode} clears the old route before a failing second page`, async (t) => {
     const { browser, proxy, session, stops, grant } = await routeFixture(t);

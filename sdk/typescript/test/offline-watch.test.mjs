@@ -396,6 +396,45 @@ test("journal polling leaves unrelated live watches in the same scope confirmed"
   assert.equal(view.subscription.latest.snapshot.value, "live");
 });
 
+test("a saved route for a different driver revokes the scope before publication or receipt removal", async (t) => {
+  for (const when of ["opening", "poll", "superseded write", "receipt removal"]) {
+    const saved = (driver, revision) => ({
+      snapshot: snapshot({ driver }, revision),
+      confirmedAt: 12,
+    });
+    const other = saved("Karim", 3n);
+    const store = memoryStore(when === "opening" ? other : saved("Alice", 1n));
+    const erase = t.mock.method(store, "invalidateScope");
+    const view = openWatch(t, store, undefined, "routes", undefined, {
+      refreshOnProjection: true,
+      matchesScope: (value) => value.driver === "Alice",
+    });
+    await settled();
+    if (when === "opening") {
+      assert.equal(view.events, undefined, "a refused cache must not start a watch");
+    } else {
+      assert.equal(view.subscription.latest.snapshot.value.driver, "Alice");
+      store.entry = other;
+      if (when === "poll") await refreshProjectedViews("local-alice");
+      if (when === "superseded write") {
+        store.save = async () => false;
+        view.events.onSnapshot(snapshot({ driver: "Alice" }, 2n));
+      }
+      if (when === "receipt removal") assert.equal(await view.subscription.isSaved(), false);
+      await settled();
+    }
+    assert.ok(
+      view.states.every((s) => s.snapshot?.value.driver !== "Karim"),
+      when,
+    );
+    assert.equal(view.subscription.latest.kind, "empty", when);
+    assert.equal(view.errors[0]?.error.code, "client_page_scope_changed", when);
+    assert.equal(erase.mock.callCount(), 1, when);
+    assert.equal(store.entry, undefined, when);
+    view.subscription.cancel();
+  }
+});
+
 test("a server response wins even while the old IndexedDB read is still pending", async (t) => {
   const old = { snapshot: snapshot(["former stop"]), confirmedAt: 12 };
   const gate = Promise.withResolvers();

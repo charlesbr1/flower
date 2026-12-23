@@ -1,11 +1,91 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { setImmediate as settled } from "node:timers/promises";
+import { createPagingClient } from "../dist/client.js";
 import { createClient } from "../dist/index.js";
 import { offlineStore } from "../dist/offline-store.js";
 
 const address = { endpoint: "https://flower.test", db: "db", module: "routes" };
 const view = { scope: { account: "local-alice" }, version: "1" };
+
+test("a null credential snapshot opens the saved route without sending watches or proofs", async (t) => {
+  const entry = { snapshot: { value: ["saved"], revision: 1n, reset: true }, confirmedAt: 123 };
+  t.mock.method(offlineStore, "claim", async (scope, key) => ({ scope, key, generation: "one" }));
+  t.mock.method(offlineStore, "read", async () => entry);
+  t.mock.method(offlineStore, "ifCurrent", async (_lease, effect) => {
+    effect();
+    return true;
+  });
+  const send = t.mock.fn(async () => new Response(null, { status: 403 }));
+  for (const credentials of [null, { toJSON: () => null }]) {
+    const app = createPagingClient({ ...address, credentials: () => credentials, fetch: send });
+    const sub = app.watchOfflinePages("route", () => ({}), {
+      ...view,
+      cacheArgs: {},
+      requireCredentials: true,
+      scopeChangeCode: "DRIVER_CHANGED",
+      onState() {},
+    });
+    t.after(() => sub.cancel());
+    await settled();
+    assert.deepEqual(sub.latest, { kind: "cached", ...entry });
+    const proof = await app.queryWithCredentials("proof", {}, new AbortController().signal);
+    assert.equal(proof.error.code, "client_credentials_unavailable");
+    assert.equal(proof.error.execution, "not_started");
+    assert.equal(send.mock.callCount(), 0);
+  }
+});
+
+test("a timed-out page body preserves Retry-After before restarting the watch", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const requests = [];
+  const errors = [];
+  const app = createPagingClient({
+    ...address,
+    fetch: async (url) => {
+      requests.push(url.pathname);
+      if (url.pathname === "/v1/query")
+        return new Response(new ReadableStream(), {
+          status: 429,
+          headers: { "Retry-After": "120" },
+        });
+      const event = { revision: 1, value: { version: "v1", cursor: "next" } };
+      return new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(
+              new TextEncoder().encode(`event: snapshot\ndata: ${JSON.stringify(event)}\n\n`),
+            );
+          },
+        }),
+        { headers: { "content-type": "text/event-stream" } },
+      );
+    },
+  });
+  const sub = app.watchOfflinePages("route", () => ({}), {
+    ...view,
+    cacheArgs: {},
+    pageTimeoutMs: 30,
+    retryDelayMs: 10,
+    maxRetryDelayMs: 100,
+    collect: (first, next) => next({ cursor: first.cursor }),
+    onState() {},
+    onError: (error) => errors.push(error),
+  });
+  t.after(() => sub.cancel());
+  await settled();
+  assert.deepEqual(requests, ["/v1/watch", "/v1/query"]);
+  t.mock.timers.tick(30);
+  await settled();
+  assert.equal(errors[0].status, 429);
+  assert.equal(errors[0].retryAfterMs, 120_000n);
+  t.mock.timers.tick(119_999);
+  await settled();
+  assert.equal(requests.length, 2);
+  t.mock.timers.tick(1);
+  await settled();
+  assert.deepEqual(requests, ["/v1/watch", "/v1/query", "/v1/watch", "/v1/query"]);
+});
 
 test("sign-out while obtaining the old scope cannot open it with the next account", async (t) => {
   const claim = t.mock.method(offlineStore, "claim", async () => ({ generation: "old" }));

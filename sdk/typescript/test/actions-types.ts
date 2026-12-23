@@ -1,4 +1,4 @@
-import { createActionQueue } from "@flower-local/browser/actions";
+import { createActionQueue, type ListedAction } from "@flower-local/browser/actions";
 import type {
   DeliveryMutations,
   DeliveryQueries,
@@ -71,8 +71,23 @@ export async function recover(endpoint: string) {
     receipt.refusal.declared("UNDECLARED");
     return refusal?.message;
   }
+  const knownAlias = (name: keyof Mutations) => name;
+  queue.observeHead("42", (row) => {
+    if (!row) return;
+    // @ts-expect-error The lane head may come from an older contract.
+    knownAlias(row.alias);
+    if (row.compatible) knownAlias(row.alias);
+  });
   const list = await queue.page();
   for (const row of list.items) {
+    // @ts-expect-error An old or unreadable entry has no guaranteed mutation alias.
+    knownAlias(row.alias);
+    if (!row.compatible) {
+      const incompatible: ListedAction<Mutations> = row;
+      const absent: undefined = incompatible.receipt;
+      return absent;
+    }
+    knownAlias(row.alias);
     if (row.alias === "mark_delivered" && row.receipt?.state === "confirmed")
       return row.receipt.value.intent;
   }

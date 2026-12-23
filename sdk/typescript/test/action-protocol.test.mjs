@@ -146,13 +146,15 @@ test("prepare and enqueue freeze the args member once under its true JSON key", 
   assert.equal(JSON.parse(first).credentials, "fresh");
   assert.equal(JSON.parse(first).args.amount, 2);
   assert.equal(calls, 2);
-  assert.throws(() => actionBody("d", "m", "deliver", '{},"principal":{}', key, null, null));
-  assert.throws(() => actionBody("d", "m", "deliver", wire, key, "1e4", null));
-  assert.throws(() => actionBody("d", "m", "deliver", wire, "plain-key", null, null));
+  assert.throws(() => actionBody("d", "m", "deliver", '{},"principal":{}', key, null, "fresh"));
+  assert.throws(() => actionBody("d", "m", "deliver", wire, key, "1e4", "fresh"));
+  assert.throws(() => actionBody("d", "m", "deliver", wire, "plain-key", null, "fresh"));
+  for (const absent of [undefined, null, { toJSON: () => null }])
+    assert.throws(() => actionBody("d", "m", "deliver", wire, key, null, absent), /credentials/);
   if (JSON.rawJSON) {
     const exact = freezeArgs({ n: JSON.rawJSON(max) });
     assert.ok(
-      actionBody("d", "m", "deliver", exact, key, null, null).includes(`"args":{"n":${max}}`),
+      actionBody("d", "m", "deliver", exact, key, null, "fresh").includes(`"args":{"n":${max}}`),
     );
   }
 });

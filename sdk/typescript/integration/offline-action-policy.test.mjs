@@ -258,6 +258,34 @@ test("replaced history requires a new gesture; changing contracts never re-arms 
   });
 });
 
+test("journal pages and lane heads identify aliases from an earlier contract", async (t) => {
+  const page = await policyPage(t);
+  const result = await page.evaluate(async () => {
+    await q.enqueue("legacyAlias", { seq: 1 });
+    await drain();
+    await q.enqueue("legacyAlias", { seq: 2 }, { orderKey: "parcel" });
+    openQueue("v2");
+    await q.enqueue("deliver", { seq: 3 }, { orderKey: "parcel" });
+    const describe = (row) => [row.alias, row.compatible, row.status, Boolean(row.receipt)];
+    const rows = (await q.page()).items.map(describe);
+    const head = await new Promise((resolve) => {
+      const stop = q.observeProjection(["parcel"], 0n, (heads) => {
+        stop();
+        resolve(describe(heads.get("parcel")));
+      });
+    });
+    return { rows, head };
+  });
+  assert.deepEqual(result, {
+    rows: [
+      ["legacyAlias", false, "confirmed", false],
+      ["legacyAlias", false, "blocked", false],
+      ["deliver", true, "queued", false],
+    ],
+    head: ["legacyAlias", false, "blocked", false],
+  });
+});
+
 test("overlapping contract versions dispatch their own work and share parcel order", async (t) => {
   const page = await policyPage(t);
   const result = await page.evaluate(async () => {
@@ -600,8 +628,10 @@ test("a worker without credentials cannot hold due actions for a signed-in peer"
     offline.pause();
     const states = [];
     // Lose credentials before probing, during the probe and after taking a claim.
-    for (const phase of ["missing", "probe", "claim"]) {
+    for (const phase of ["missing", "null", "probe", "claim", "encoded-null"]) {
       const saved = await q.enqueue("deliver", { phase }, { orderKey: "parcel" });
+      if (phase === "null") local.credentials = null;
+      if (phase === "encoded-null") local.credentials = { toJSON: () => null };
       if (phase === "probe") local.credentials = "temporary";
       if (phase === "claim")
         local.credentials = {
@@ -615,7 +645,8 @@ test("a worker without credentials cannot hold due actions for a signed-in peer"
       offline.pause();
       const own = await offline.get("deliver", saved.id);
       const shared = await q.get("deliver", saved.id);
-      if (!!shared.requestId !== (phase === "claim")) throw new Error("Unexpected claim");
+      if (!!shared.requestId !== (phase === "claim" || phase === "encoded-null"))
+        throw new Error("Unexpected claim");
       await drain();
       const done = await q.get("deliver", saved.id);
       states.push([
@@ -631,9 +662,9 @@ test("a worker without credentials cannot hold due actions for a signed-in peer"
     return { states, requests, sent: calls.map((c) => c.args.phase) };
   });
   assert.deepEqual(result, {
-    states: Array(3).fill(["auth", "queued", "never-sent", 0, "confirmed", 1]),
-    requests: ["/mount/v1/retry", "/mount/v1/retry"],
-    sent: ["missing", "probe", "claim"],
+    states: Array(5).fill(["auth", "queued", "never-sent", 0, "confirmed", 1]),
+    requests: Array(3).fill("/mount/v1/retry"),
+    sent: ["missing", "null", "probe", "claim", "encoded-null"],
   });
 });
 

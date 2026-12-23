@@ -110,6 +110,7 @@ export function startOfflineWatch<T, E>(
   subscribe: (options: WatchOptions<T, E>, onAccessRefused: () => void) => WatchSubscription<T>,
   options: Pick<OfflineWatchOptions<T, E>, "onState" | "onError" | "onStorageError"> & {
     scopeChangeCode?: string;
+    matchesScope?(value: T): boolean;
     refreshOnProjection?: boolean;
   },
   external?: AbortSignal,
@@ -301,6 +302,15 @@ export function startOfflineWatch<T, E>(
     }
   }
 
+  // Two tabs may open before either has a saved principal. A later revision
+  // in the same history can still belong to a different principal.
+  function matchesSavedScope(snapshot: WatchSnapshot<T>) {
+    if (options.matchesScope?.(snapshot.value) !== false) return true;
+    streamEnded = true;
+    void reportRefusal(pageScopeChanged, true);
+    return false;
+  }
+
   async function restore(
     show: (entry?: StoredView<T>) => boolean = () => !received,
     newerThan?: typeof order,
@@ -321,7 +331,7 @@ export function startOfflineWatch<T, E>(
     }
     const cached = entry;
     await deliver("disk", () => {
-      if (show(cached)) {
+      if (show(cached) && matchesSavedScope(cached.snapshot)) {
         missingPeerBaseline = false;
         rememberOrder(cached.snapshot);
         publish({ kind: "cached", ...cached });
@@ -582,10 +592,11 @@ export function startOfflineWatch<T, E>(
     if (!active) return;
     // A paged watch needs the saved principal before opening its first stream.
     // Ordinary watches can race the payload read against the live response.
-    const restoreFirst = options.scopeChangeCode !== undefined;
+    const restoreFirst =
+      options.matchesScope !== undefined || options.scopeChangeCode !== undefined;
     if (restoreFirst) {
       await restore();
-      if (!active) return;
+      if (!active || refused) return;
     }
     watch = subscribe(observer, () => {
       // The HTTP status confirms denial before the typed error body is available.
@@ -611,10 +622,12 @@ export function startOfflineWatch<T, E>(
       const stored = await store.read<T>(lease);
       return (
         active &&
+        !refused &&
         latest === displayed &&
         stored?.snapshot.history?.group === history.group &&
         stored.snapshot.history.incarnation === history.incarnation &&
-        stored.snapshot.revision >= revision
+        stored.snapshot.revision >= revision &&
+        matchesSavedScope(stored.snapshot)
       );
     },
     cancel,

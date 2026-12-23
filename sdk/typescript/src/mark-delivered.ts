@@ -1,5 +1,5 @@
 import { ActionJournalFull, actionLimits } from "./action-store.js";
-import { type ActionSession, type ActionSnapshot, createActionQueue } from "./actions.js";
+import { type ActionSession, createActionQueue, type ListedAction } from "./actions.js";
 import { createPagingClient } from "./client.js";
 import type { Json } from "./json.js";
 import { defaultOfflineModelBytes, loadOfflineModel, type OfflineModel } from "./offline-model.js";
@@ -37,7 +37,7 @@ export interface DeliveryQueries {
   delivery_proof: { args: { intent: string }; result: Delivery | null; errors: Json };
 }
 
-type Action = ActionSnapshot<"mark_delivered", Delivery, Refusal>;
+type Action = ListedAction<DeliveryMutations>;
 const contract = "routes-delivery-v2";
 
 export const deliveryDefaults = Object.freeze({
@@ -267,7 +267,7 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
     if (active()) notice.textContent = "Opération interrompue. Consultez le journal local.";
   }
   function gestureOf(row: Action): Gesture | undefined {
-    if (row.contract !== contract || row.alias !== "mark_delivered" || !row.argsJson) return;
+    if (!row.compatible || row.alias !== "mark_delivered" || !row.argsJson) return;
     const args = JSON.parse(row.argsJson) as Partial<Gesture> | null;
     if (
       typeof args?.parcel !== "string" ||
@@ -588,10 +588,7 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
     let expectedDriver = snapshot?.driver;
     watch = app.watchOfflinePages<"route_page", Route>(
       "route_page",
-      () => {
-        expectedDriver ??= snapshot?.driver;
-        return { limit: pageSize, expected_driver: expectedDriver ?? null };
-      },
+      () => ({ limit: pageSize, expected_driver: expectedDriver ?? null }),
       {
         scope,
         version: "route-model-v2",
@@ -602,9 +599,10 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
         pageTimeoutMs,
         retryDelayMs,
         maxRetryDelayMs,
-        matchesScope(first) {
-          expectedDriver ??= first.driver;
-          return first.driver === expectedDriver;
+        matchesScope(value) {
+          if (typeof value?.driver !== "string" || !value.driver) return false;
+          expectedDriver ??= value.driver;
+          return value.driver === expectedDriver;
         },
         collect: (first, next) => collectRoute(first, next, pageSize, maxRouteBytes),
         onSyncing() {

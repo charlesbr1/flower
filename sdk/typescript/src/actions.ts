@@ -33,7 +33,7 @@ import {
 } from "./protocol.js";
 
 export interface ActionSession extends OfflineScope {
-  /** Omit while signed in locally but unable to authenticate with Flower. */
+  /** Omit or set to null while signed in locally but unable to authenticate with Flower. */
   credentials?: Json;
 }
 
@@ -72,7 +72,7 @@ export type ActionReceipt<T, E> = {
   metadata?: CallMetadata;
 } & ({ state: "confirmed"; value: T } | { state: "rejected"; refusal: ActionRefusal<E> });
 
-export interface ActionSnapshot<K extends string, T, E> {
+interface ActionFields<K extends string> {
   readonly id: string;
   readonly intentId?: string;
   readonly alias: K;
@@ -91,20 +91,31 @@ export interface ActionSnapshot<K extends string, T, E> {
   readonly proof?: string;
   /** Position of the query that established a confirmed business effect. */
   readonly proofToken?: ReadToken;
-  readonly receipt?: ActionReceipt<T, E>;
   readonly metadata?: CallMetadata;
 }
+interface IncompatibleAction<K extends string = string> extends ActionFields<K> {
+  readonly compatible: false;
+  readonly receipt?: never;
+}
+interface CurrentAction<K extends string, T, E> extends ActionFields<K> {
+  readonly compatible: true;
+  readonly receipt?: ActionReceipt<T, E>;
+}
+export type ActionSnapshot<K extends string, T, E> = CurrentAction<K, T, E> | IncompatibleAction<K>;
 type Snapshot<M extends Contract<M>, K extends Alias<M>> = ActionSnapshot<
   K,
   M[K]["result"],
   M[K]["errors"]
 >;
-type Listed<M extends Contract<M>> = { [K in Alias<M>]: Snapshot<M, K> }[Alias<M>];
+/** Journal reads include rows from other contracts and unreadable envelopes.
+ * Check compatible before using the alias to select a mutation handler. */
+export type ListedAction<M extends Contract<M>> =
+  { [K in Alias<M>]: Snapshot<M, K> }[Alias<M>] | IncompatibleAction;
 
 export type { ActionPageOptions } from "./action-store.js";
 
 interface ActionPage<M extends Contract<M>> {
-  items: Listed<M>[];
+  items: ListedAction<M>[];
   next?: number;
 }
 
@@ -140,10 +151,13 @@ export interface ActionQueue<M extends Contract<M>> {
   ): () => void;
   waiting(): Promise<ActionGate | undefined>;
   observeWaiting(callback: (gate: ActionGate | undefined) => void): () => void;
-  observeHead(orderKey: string, callback: (action: Listed<M> | undefined) => void): () => void;
+  observeHead(
+    orderKey: string,
+    callback: (action: ListedAction<M> | undefined) => void,
+  ): () => void;
   observeHeads(
     orderKeys: readonly string[],
-    callback: (heads: ReadonlyMap<string, Listed<M> | undefined>) => void,
+    callback: (heads: ReadonlyMap<string, ListedAction<M> | undefined>) => void,
     batchSize?: number,
   ): () => void;
   /** Read heads and newer confirmations together. Match the view's history before projecting. */
@@ -151,8 +165,8 @@ export interface ActionQueue<M extends Contract<M>> {
     orderKeys: readonly string[],
     afterRevision: bigint,
     callback: (
-      heads: ReadonlyMap<string, Listed<M> | undefined>,
-      confirmed: readonly Listed<M>[],
+      heads: ReadonlyMap<string, ListedAction<M> | undefined>,
+      confirmed: readonly ListedAction<M>[],
     ) => void,
     batchSize?: number,
   ): () => void;
@@ -275,7 +289,7 @@ export function createActionQueue<M extends Contract<M>>(
   function credentials() {
     const owner = readSession();
     try {
-      return owner.credentials;
+      return owner.credentials ?? undefined;
     } catch {
       return undefined;
     }
@@ -355,9 +369,16 @@ export function createActionQueue<M extends Contract<M>>(
     globalThis.document?.removeEventListener("visibilitychange", foreground);
   }
 
-  function snapshot<K extends Alias<M>>(row: StoredAction): Snapshot<M, K> {
+  // Only an alias-specific read can narrow the alias of a foreign row.
+  function snapshot<K extends Alias<M>>(row: StoredAction, alias: K): Snapshot<M, K>;
+  function snapshot(row: StoredAction): ListedAction<M>;
+  function snapshot<K extends Alias<M>>(
+    row: StoredAction,
+    alias?: K,
+  ): Snapshot<M, K> | IncompatibleAction {
     readSession();
-    const base = {
+    if (alias !== undefined && row.alias !== alias) throw new Error("Action alias mismatch");
+    const fields = {
       id: row.id,
       contract: row.contract,
       ...(row.version === 1 && { argsJson: row.argsJson }),
@@ -366,7 +387,6 @@ export function createActionQueue<M extends Contract<M>>(
         expectedIncarnation: row.expectedIncarnation,
       }),
       ...(row.precondition !== undefined && { expectedRevision: BigInt(row.precondition) }),
-      alias: row.alias as K,
       generation: row.generation,
       sequence: row.sequence,
       status: row.status,
@@ -378,9 +398,11 @@ export function createActionQueue<M extends Contract<M>>(
       ...(row.proof !== undefined && { proof: row.proof }),
       ...(row.proofToken !== undefined && { proofToken: row.proofToken }),
     };
-    if (row.contract !== contract)
+    if (row.version === 0 || row.contract !== contract)
       return {
-        ...base,
+        ...fields,
+        alias: row.alias,
+        compatible: false,
         status:
           row.certainty === "decided" || row.status === "cancelled" || row.status === "retired"
             ? row.status
@@ -388,6 +410,7 @@ export function createActionQueue<M extends Contract<M>>(
         ...(row.receipt?.metadata && { metadata: row.receipt.metadata }),
         reason: row.version === 0 ? row.reason : "contract_changed",
       };
+    const base = { ...fields, alias: row.alias as K, compatible: true as const };
     if (
       credentialRetryAt &&
       (row.status === "queued" || row.status === "retry") &&
@@ -441,7 +464,7 @@ export function createActionQueue<M extends Contract<M>>(
   }
   async function get<K extends Alias<M>>(alias: K, id: string) {
     const row = await load(alias, id);
-    const value = row && snapshot<K>(row);
+    const value = row && snapshot(row, alias);
     readSession();
     return value;
   }
@@ -449,7 +472,7 @@ export function createActionQueue<M extends Contract<M>>(
     readSession();
     const result = await actionStore.page(scope, opts);
     readSession();
-    const items = result.items.map((row) => snapshot(row) as Listed<M>);
+    const items = result.items.map((row) => snapshot(row));
     readSession();
     return { ...result, items };
   }
@@ -503,8 +526,8 @@ export function createActionQueue<M extends Contract<M>>(
   function observeHeads(
     orderKeys: readonly string[],
     callback: (
-      heads: ReadonlyMap<string, Listed<M> | undefined>,
-      confirmed: readonly Listed<M>[],
+      heads: ReadonlyMap<string, ListedAction<M> | undefined>,
+      confirmed: readonly ListedAction<M>[],
     ) => void,
     batchSize: number = actionLimits.page,
     after?: bigint,
@@ -529,15 +552,15 @@ export function createActionQueue<M extends Contract<M>>(
           await refreshProjectedViews(scope);
           readSession();
         }
-        const heads = new Map<string, Listed<M> | undefined>();
+        const heads = new Map<string, ListedAction<M> | undefined>();
         for (const [i, key] of keys.entries()) {
           const row = rows[i];
-          heads.set(key, row && (snapshot(row) as Listed<M>));
+          heads.set(key, row && snapshot(row));
         }
-        const confirmed: Listed<M>[] = [];
+        const confirmed: ListedAction<M>[] = [];
         if (projection) {
           for (const row of projection.confirmed.values()) {
-            if (row) confirmed.push(snapshot(structuredClone(row)) as Listed<M>);
+            if (row) confirmed.push(snapshot(structuredClone(row)));
           }
         }
         readSession();
@@ -603,7 +626,7 @@ export function createActionQueue<M extends Contract<M>>(
       readSession();
       changed();
       wake();
-      const value = snapshot<K>(row);
+      const value = snapshot(row, alias);
       readSession();
       return value;
     } finally {
@@ -729,8 +752,7 @@ export function createActionQueue<M extends Contract<M>>(
       const latest = credentials();
       if (
         latest === undefined ||
-        ((latest !== creds || (latest !== null && typeof latest === "object")) &&
-          encode(latest) !== body) ||
+        ((latest !== creds || typeof latest === "object") && encode(latest) !== body) ||
         generation !== credentialGeneration
       )
         throw new Error("credentials_unavailable");

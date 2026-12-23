@@ -307,7 +307,7 @@ In this snippet `app` is a routes client using the same login. Flower authentica
 
 ### Scheduling, sessions and storage
 
-If a tab has no credentials or cannot encode them before dispatch, only that worker reports an `auth` wait. A signed-in tab can immediately send the same pending action. A server-imposed wait still applies across the scope. A confirmed reconciliation can include the proof query's `readToken`. The queue checks the database and incarnation and retains it as `proofToken` so projections can use the proof even after a restart.
+If a tab has no credentials or cannot encode them before dispatch, only that worker reports an `auth` wait. Both omitted credentials and JSON `null` count as absent. A signed-in tab can immediately send the same pending action. A server-imposed wait still applies across the scope. A confirmed reconciliation can include the proof query's `readToken`. The queue checks the database and incarnation and retains it as `proofToken` so projections can use the proof even after a restart.
 
 Give dependent actions the same `orderKey`, for example the parcel ID. Calls to the same queue with that order key retain their invocation order, including when an argument getter enqueues another gesture. Across tabs, the journal’s committed insertion order establishes the sequence. The earliest unfinished action holds it until resolved. A blocked or uncertain parcel can coexist with deliveries for other parcels. Each worker considers up to 16 eligible actions per batch and submits sequentially. A scope shares four active dispatch leases across its tabs. A stalled lease can expire after eight seconds. Another tab can send the identical request while an old reply is in flight. IndexedDB generation checks fence late owners. Flower's scoped receipt protects the business effect.
 
@@ -322,6 +322,8 @@ IndexedDB keeps independent references for the action list, intention IDs and or
 Handle a rejected `enqueue` before displaying local confirmation. Failed reads and background writes surface through the returned promises or `onError("action_storage_unavailable")`. A transaction which fails to save a server receipt leaves the earlier claim recoverable. Observers see terminal outcomes after successful storage. A committed IndexedDB transaction survives the normal close/reopen cycle. Site-data clearing, browser eviction, private-profile deletion or device loss can remove the journal. Deploy the application on HTTPS or loopback with IndexedDB and Web Crypto.
 
 Supply a new `contract` version whenever wire shape **or meaning** changes. Each worker dispatches only actions from its own contract. It shows unfinished actions from other contracts as `blocked` with reason `contract_changed`, leaving their stored state intact. A tab with the matching contract can still send eligible actions. An unfinished action holds its `orderKey` across versions. Keep the server compatible with outstanding commands and lock obsolete workers before retiring a contract.
+
+Pages, head observers and projections return `ListedAction<M>` entries. Check `row.compatible` before using `row.alias` to select a handler from the current contract. Entries from another contract and unreadable entries have `compatible: false`, a string alias that may be empty and no typed receipt.
 
 Inspect the old version under its own contract, cancel a never-sent action or reconcile an unknown effect before replacing it. Restore the matching decoders to read decided outcomes. Unknown or invalid journal formats are exposed for inspection under an opaque ID. A migration must preserve content, scope, possible execution and key. Changing any of these requires an explicit new gesture.
 
@@ -346,7 +348,7 @@ const screen = mountDeliveryScreen(document.getElementById("routes")!, {
 
 [Build and serve the model](#query-saved-data-with-a-rust-model) for local search and preview counts. The first page carries a per-driver version. Assignments, reassignments and deliveries update the affected drivers’ versions in the same transaction. This wakes a watch even if only a later page changes.
 
-The browser sends the saved driver when opening or reconnecting a watch and the first page’s driver with each cursor. It checks the database history, driver and version of each response. If the guest reports `DRIVER_CHANGED` or the first page names a different driver, the screen clears the old account’s saved views immediately. A newer first page cancels the previous download. Only a finished traversal or an explicitly byte-limited result replaces the saved view. An access refusal clears it.
+The browser sends the saved driver when opening or reconnecting a watch and the first page’s driver with each cursor. It checks the database history, driver and version of each response. If the guest reports `DRIVER_CHANGED`, or a first page or a route saved by another tab names a different driver, the screen clears the old account’s saved views immediately. A newer first page cancels the previous download. Only a finished traversal or an explicitly byte-limited result replaces the saved view. An access refusal clears it.
 
 The example exports `deliveryDefaults` and `deliverySettings(overrides)`. Pass any of these positive integer settings to `mountDeliveryScreen`.
 

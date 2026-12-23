@@ -114,15 +114,10 @@ export function actionBody(
   // A stored token must be exactly one JSON value before interpolation in the
   // envelope. Do not stringify the parse result: JS can round valid wire numbers.
   JSON.parse(argsWire);
-  return frozenMutationBody(
-    db,
-    module,
-    name,
-    argsWire,
-    key,
-    expectedRevision,
-    snapshotCredentials(credentials),
-  );
+  // Flower treats a JSON null as absent, including when produced by toJSON.
+  const snapshot = snapshotCredentials(credentials);
+  if (snapshot == null) throw new TypeError("Offline actions require credentials");
+  return frozenMutationBody(db, module, name, argsWire, key, expectedRevision, snapshot);
 }
 
 export interface ActionRefusal {

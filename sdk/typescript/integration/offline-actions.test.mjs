@@ -539,6 +539,44 @@ test("a disconnected tab catches up after missing both a delivery and its remova
   assert.equal(proxy.mutationCount, 1);
 });
 
+test("an offline tab on the old history cannot discard a new delivery confirmation", async (t) => {
+  const { browser, mounts, proxy, parcel } = await fixture(t);
+  const old = browser.page;
+  await mountExample(old);
+  await old.getByText("Tournée confirmée par Flower").waitFor();
+  // Keep the old history on screen while the same URL starts serving
+  // another database. Only the new tab has credentials for delivery.
+  const closed = proxy.closed();
+  await old.evaluate(async () => {
+    delete window.screenSession.credentials;
+    await window.screenHandle.credentialsChanged();
+  });
+  await closed;
+  await old.getByText(/Dernière tournée enregistrée/).waitFor();
+
+  const other = routes(tokens.dispatcher, mounts["/b"]);
+  await call(other, "mutate", "assign", { parcel, driver });
+  mounts["/a"] = mounts["/b"];
+  const page = await old.context().newPage();
+  await page.goto(proxy.url);
+  await mountExample(page);
+  await page.getByText("Tournée confirmée par Flower").waitFor();
+  await page.getByRole("searchbox").fill(parcel);
+  proxy.disconnect();
+  await page.getByText(/Dernière tournée enregistrée/).waitFor();
+  await page.getByRole("button", { name: "Marquer livré" }).click();
+  for (const tab of [page, old]) {
+    await tab.getByText(/Livraison confirmée/).waitFor();
+    assert.equal(await tab.getByRole("button", { name: "Effacer du journal" }).count(), 0);
+  }
+  assert.equal(await call(other, "query", "delivery_count", { parcel, driver }), 1);
+  const offline = await browser.open(true);
+  await mountExample(offline);
+  await offline.getByRole("searchbox").fill(parcel);
+  await offline.getByText("À livrer : 0 · En attente : 0", { exact: true }).waitFor();
+  assert.equal(await offline.getByRole("button", { name: "Marquer livré" }).count(), 0);
+});
+
 test("receipts ahead of the watch survive journal paging and offline restart until reassignment", async (t) => {
   const { browser, proxy, parcel } = await fixture(t);
   const other = `${parcel}-second`;
@@ -568,8 +606,21 @@ test("receipts ahead of the watch survive journal paging and offline restart unt
   assert.equal(await count(parcel), 1);
   assert.equal(await count(other), 1);
   page = await browser.open(true);
+  await page.evaluate(async () => {
+    const { actionStore } = await import("/sdk/action-store.js");
+    const heads = actionStore.heads;
+    const gate = Promise.withResolvers();
+    window.readHeads = gate.resolve;
+    actionStore.heads = async (...args) => {
+      await gate.promise;
+      return heads(...args);
+    };
+  });
   await mount(page);
   await page.getByText(/Dernière tournée enregistrée/).waitFor();
+  await page.getByText(/Lecture du journal local/).waitFor();
+  assert.equal(await page.locator("main > ul").first().getByRole("listitem").count(), 0);
+  await page.evaluate(() => window.readHeads());
   await filtered(page, 0);
   await page.getByRole("button", { name: "Actions suivantes" }).click();
   await page.getByText(new RegExp(`${other} · Livraison confirmée`)).waitFor();

@@ -4,7 +4,7 @@ import { createPagingClient } from "./client.js";
 import type { Json } from "./json.js";
 import { defaultOfflineModelBytes, loadOfflineModel, type OfflineModel } from "./offline-model.js";
 import type { VersionedPage } from "./offline-pages.js";
-import type { OfflineSubscription } from "./offline-watch.js";
+import type { SavedViewSubscription } from "./offline-watch.js";
 
 // Public subset of the routes guest. The pack test checks this signature against
 // the generated manifest. A production app imports its own generated contract.
@@ -263,7 +263,7 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
   let stopHeads: (() => void) | undefined;
   const recording = new Set<string>();
   let stop = () => {};
-  let watch: OfflineSubscription<Route> | undefined;
+  let watch: SavedViewSubscription<Route> | undefined;
   function active() {
     if (state !== "open") return false;
     if (currentSession()) return true;
@@ -385,7 +385,9 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
   function observeRoute() {
     stopHeads?.();
     heads = new Map();
-    if (!snapshot?.parcels.length) return;
+    // Poll the saved view even after the last parcel departs. A peer can
+    // save a reassignment while this tab has no credentials for a watch.
+    if (!snapshot) return;
     stopHeads = queue.observeProjection(
       snapshot.parcels,
       revision,
@@ -427,13 +429,14 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
   function canForget(row: Action) {
     if (row.status !== "confirmed")
       return row.status === "rejected" || row.status === "cancelled" || row.status === "retired";
-    // The local confirmation protects an older cached route until a later
-    // snapshot is safely on disk. A failed view write is not such a snapshot.
+    // A disconnected tab may still show the previous history. Its revision
+    // cannot establish that the current history has caught up.
     return (
       snapshot &&
       incarnation &&
       !storageFailed &&
-      (!confirmedHere(row) || confirmedRevision(row) <= revision)
+      confirmedHere(row) &&
+      confirmedRevision(row) <= revision
     );
   }
   function sameHistory(row: Action): boolean {
@@ -445,13 +448,17 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
   }
   // Only the first outstanding gesture for each parcel can be previewed.
   // Read these independently of the visible page of the action journal.
-  function preview(): string[] {
-    prefix.disabled = !model || !snapshot;
+  function preview(): string[] | undefined {
+    prefix.disabled = !model || !snapshot || heads.size !== snapshot.parcels.length;
     if (!snapshot) {
       summary.textContent = "";
       return [];
     }
     const partial = snapshot.complete ? "" : " · Tournée partielle";
+    if (heads.size !== snapshot.parcels.length) {
+      summary.textContent = `Lecture du journal local…${partial}`;
+      return;
+    }
     const route = delivered.size
       ? { ...snapshot, parcels: snapshot.parcels.filter((parcel) => !delivered.has(parcel)) }
       : snapshot;
@@ -476,10 +483,7 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
         outstanding.sort((a, b) => a.sequence - b.sequence).map(({ gesture }) => gesture),
         { prefix: prefix.value },
       );
-      summary.textContent =
-        heads.size === snapshot.parcels.length
-          ? `À livrer : ${result.remaining.length} · En attente : ${result.pending.length}${partial}`
-          : `Lecture du journal local…${partial}`;
+      summary.textContent = `À livrer : ${result.remaining.length} · En attente : ${result.pending.length}${partial}`;
       return result.remaining.concat(result.pending);
     } catch {
       summary.textContent = `Aperçu indisponible. Tournée sans filtre.${partial}`;
@@ -487,8 +491,15 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
     }
   }
 
-  function render() {
+  function renderRoute() {
     const matches = preview();
+    if (!matches) {
+      // Keep the last projected list read-only until its replacement is
+      // ready. A cold start must never expose unprojected saved stops.
+      more.hidden = true;
+      for (const button of route.querySelectorAll("button")) button.disabled = true;
+      return;
+    }
     more.hidden = matches.length <= visible;
     const list = document.createDocumentFragment();
     for (const parcel of matches.slice(0, visible)) {
@@ -534,6 +545,9 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
       list.append(li);
     }
     route.replaceChildren(list);
+  }
+  function render() {
+    renderRoute();
     actions.replaceChildren(
       ...page.map((row) => {
         const gesture = gestureOf(row);
@@ -576,6 +590,14 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
             )
               return;
             try {
+              if (row.status === "confirmed") {
+                const saved = await watch?.isSaved();
+                if (!active()) return;
+                if (!saved || !canForget(row)) {
+                  notice.textContent = "Actualisez la tournée avant d’effacer cette livraison.";
+                  return;
+                }
+              }
               await queue.forget("mark_delivered", row.id);
               if (active()) notice.textContent = "Action effacée du journal local.";
             } catch {
@@ -607,9 +629,13 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
     if (!active()) return;
     watch?.cancel();
     let failed = false;
+    let expectedDriver = snapshot?.driver;
     watch = app.watchOfflinePages<"route_page", Route>(
       "route_page",
-      { limit: pageSize },
+      () => {
+        expectedDriver ??= snapshot?.driver;
+        return { limit: pageSize, expected_driver: expectedDriver ?? null };
+      },
       {
         scope,
         version: "route-model-v2",
@@ -620,6 +646,10 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
         pageTimeoutMs,
         retryDelayMs,
         maxRetryDelayMs,
+        matchesScope(first) {
+          expectedDriver ??= first.driver;
+          return first.driver === expectedDriver;
+        },
         collect: (first, next) => collectRoute(first, next, pageSize, maxRouteBytes),
         onSyncing() {
           if (active()) syncing.textContent = "Synchronisation de la tournée en cours…";
@@ -657,6 +687,7 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
             history?.group !== group
           ) {
             delivered.clear();
+            route.replaceChildren();
           } else {
             for (const [parcel, at] of delivered) if (at <= revision) delivered.delete(parcel);
           }

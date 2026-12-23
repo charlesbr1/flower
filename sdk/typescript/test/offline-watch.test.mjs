@@ -605,6 +605,22 @@ test("a superseded same-history response cannot replace the newer view on screen
   );
 });
 
+test("retiring a receipt requires a saved payload covering the displayed history", async (t) => {
+  const store = memoryStore({ snapshot: snapshot("route", 5n), confirmedAt: 123 });
+  const { subscription } = await observe(t, store);
+  assert.equal(await subscription.isSaved(), true);
+  store.entry = { snapshot: snapshot("updated", 6n), confirmedAt: 124 };
+  assert.equal(await subscription.isSaved(), true);
+  store.entry = { snapshot: snapshot("replaced", 7n, "2"), confirmedAt: 125 };
+  assert.equal(await subscription.isSaved(), false);
+  store.entry = { snapshot: snapshot("older", 4n), confirmedAt: 126 };
+  assert.equal(await subscription.isSaved(), false);
+  store.entry = undefined;
+  assert.equal(await subscription.isSaved(), false);
+  subscription.cancel();
+  assert.equal(await subscription.isSaved(), false);
+});
+
 test("an evicted or unreadable cache cannot clear the last live result after a superseded write", async (t) => {
   for (const unreadable of [false, true]) {
     const store = memoryStore();

@@ -82,7 +82,7 @@ async function routeFixture(t) {
   const proxy = await harness(t);
   const browser = await profile(t, proxy.url);
   const session = { account: driver, credentials };
-  return { browser, session, stops, grant, extend: () => assign(stops.slice(2)) };
+  return { browser, proxy, session, stops, grant, extend: () => assign(stops.slice(2)) };
 }
 
 test("a locally signed-in tab can read the cache without revoking an authenticated tab", async (t) => {
@@ -109,6 +109,81 @@ test("a locally signed-in tab can read the cache without revoking an authenticat
   await displayed(peer, stops);
   assert.ok(watches.length > 0);
 });
+
+test("a cache-only tab follows a reassignment after the last parcel departs", async (t) => {
+  const { browser, session, stops, extend } = await routeFixture(t);
+  const page = browser.page;
+  await mount(page, session);
+  await displayed(page, stops.slice(0, 2));
+  const peer = await page.context().newPage();
+  await peer.goto(page.url());
+  await mount(peer, { account: session.account });
+  await displayed(peer, stops.slice(0, 2));
+  await call(routes(), "mutate", "assign_batch", { parcels: stops.slice(0, 2), driver: "archive" });
+  await displayed(page, []);
+  await displayed(peer, []);
+  await extend();
+  await displayed(page, stops.slice(2));
+  await displayed(peer, stops.slice(2));
+});
+
+for (const mode of ["reconnect", "restart"]) {
+  test(`a changed driver on ${mode} clears the old route before a failing second page`, async (t) => {
+    const { browser, proxy, session, stops, grant } = await routeFixture(t);
+    let page = browser.page;
+    const intercept = (target) =>
+      target.evaluate((mode) => {
+        const request = window.fetch.bind(window);
+        window.continuations = 0;
+        window.fetch = async (url, options) => {
+          if (!window.remapped) return request(url, options);
+          const path = new URL(url, location.href).pathname;
+          if (path === "/v1/watch") {
+            const body = JSON.parse(options.body);
+            window.expectedDriver = body.args.expected_driver;
+            if (mode === "reconnect") {
+              // Exercise the client check even if a server returns the new
+              // principal's first page instead of refusing the original driver.
+              delete body.args.expected_driver;
+              options = { ...options, body: JSON.stringify(body) };
+            }
+          }
+          if (path === "/v1/query" && JSON.parse(options.body).args.after) {
+            window.continuations++;
+            return new Response("Unavailable", { status: 503 });
+          }
+          return request(url, options);
+        };
+      }, mode);
+    if (mode === "reconnect") await intercept(page);
+    await mount(page, session);
+    await displayed(page, stops.slice(0, 2));
+    if (mode === "reconnect") {
+      proxy.disconnect();
+      await page.getByText(/Dernière tournée enregistrée/).waitFor();
+    } else await browser.close();
+    const replacement = randomUUID();
+    await call(routes(), "mutate", "assign_batch", { parcels: stops, driver: replacement });
+    await grant(replacement);
+    if (mode === "restart") {
+      page = await browser.open();
+      await intercept(page);
+    }
+    await page.evaluate(() => {
+      window.remapped = true;
+    });
+    if (mode === "restart") await mount(page, session);
+    else proxy.reconnect();
+    await page.getByText("Synchronisation interrompue.", { exact: true }).waitFor();
+    assert.equal(await page.evaluate(() => window.expectedDriver), session.account);
+    assert.equal(await page.evaluate(() => window.continuations), 0);
+    assert.deepEqual(await page.evaluate(() => window.stops()), []);
+    const offline = await browser.open(true);
+    await mount(offline, session);
+    await offline.getByText("Aucune tournée enregistrée.", { exact: true }).waitFor();
+    assert.deepEqual(await offline.evaluate(() => window.stops()), []);
+  });
+}
 
 for (const first of ["continuation", "watch"]) {
   test(`a changed driver clears the saved route when the ${first} responds first`, async (t) => {

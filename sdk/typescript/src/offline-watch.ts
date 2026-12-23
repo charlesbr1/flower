@@ -7,6 +7,7 @@ import {
 } from "./offline-admission.js";
 import { announce, clearLocalScope, listen, revocationStamp } from "./offline-invalidation.js";
 import type { OfflineScope } from "./offline-key.js";
+import { pageScopeChanged } from "./offline-pages.js";
 import {
   newerInHistory,
   offlineStore,
@@ -50,17 +51,25 @@ export interface OfflineSubscription<T> {
   cancel(): void;
 }
 
+/** Internal guard for an application retiring evidence that protects a saved view. */
+export interface SavedViewSubscription<T> extends OfflineSubscription<T> {
+  isSaved(): Promise<boolean>;
+}
+
 // A retained, finished subscription should own only its terminal state. In
 // particular it must release the observer, credential provider and wired request.
-function subscriptionHandle<T>(source: OfflineSubscription<T> | undefined) {
+function subscriptionHandle<T>(source: SavedViewSubscription<T> | undefined) {
   let terminal: OfflineView<T> | undefined;
-  const subscription: OfflineSubscription<T> = {
+  const subscription: SavedViewSubscription<T> = {
     get latest() {
       return source ? source.latest : terminal;
     },
     cancel() {
       source?.cancel();
       terminal = undefined;
+    },
+    isSaved() {
+      return source?.isSaved() ?? Promise.resolve(false);
     },
   };
   return {
@@ -105,7 +114,7 @@ export function startOfflineWatch<T, E>(
   },
   external?: AbortSignal,
   store = offlineStore,
-): OfflineSubscription<T> {
+): SavedViewSubscription<T> {
   let active = true;
   let refused = false;
   let erasing: Promise<ErasureReceipt | undefined> | undefined;
@@ -501,6 +510,7 @@ export function startOfflineWatch<T, E>(
       streamEnded = !reconnecting;
       const wholeScope =
         isWatchScopeChanged(error) ||
+        error === pageScopeChanged ||
         (options.scopeChangeCode !== undefined &&
           error.kind === "business" &&
           error.code === options.scopeChangeCode);
@@ -570,14 +580,19 @@ export function startOfflineWatch<T, E>(
       } else if (!sameLiveSession()) admissionChanged();
     });
     if (!active) return;
-    // Acquire the session generation before the first request. The snapshot
-    // and the (possibly much slower) payload read can then race independently.
+    // A paged watch needs the saved principal before opening its first stream.
+    // Ordinary watches can race the payload read against the live response.
+    const restoreFirst = options.scopeChangeCode !== undefined;
+    if (restoreFirst) {
+      await restore();
+      if (!active) return;
+    }
     watch = subscribe(observer, () => {
       // The HTTP status confirms denial before the typed error body is available.
       if (active && !streamEnded) beginRefusal(false);
     });
     if (!active) watch.cancel();
-    else if (!refused) void restore();
+    else if (!refused && !restoreFirst) void restore();
   }
 
   const handle = subscriptionHandle<T>({
@@ -585,6 +600,22 @@ export function startOfflineWatch<T, E>(
       // Retiring one watch can call application code before sibling listeners run.
       if (external?.aborted || (identity.aborted && latest?.kind !== "empty")) return undefined;
       return latest;
+    },
+    async isSaved() {
+      const displayed = latest;
+      if (!lease || !displayed || displayed.kind === "empty") return false;
+      const { history, revision } = displayed.snapshot;
+      if (!history) return false;
+      // Another tab can reset the saved history while this screen is offline.
+      // A lease alone also survives eviction of the payload.
+      const stored = await store.read<T>(lease);
+      return (
+        active &&
+        latest === displayed &&
+        stored?.snapshot.history?.group === history.group &&
+        stored.snapshot.history.incarnation === history.incarnation &&
+        stored.snapshot.revision >= revision
+      );
     },
     cancel,
   });

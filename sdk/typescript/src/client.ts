@@ -13,6 +13,7 @@ import {
   invalidateOfflineScope,
   type OfflineSubscription,
   type OfflineWatchOptions,
+  type SavedViewSubscription,
   startOfflineWatch,
 } from "./offline-watch.js";
 import {
@@ -157,7 +158,7 @@ type OfflinePageOptions<P, A, T, E> = OfflineWatchOptions<T, E> &
   PagePlan<P, A, T> & {
     /** Open the saved view without sending anonymous requests. */
     requireCredentials?: boolean;
-    /** Application refusal when a continuation belongs to another principal. */
+    /** Application refusal when a page belongs to another principal. */
     scopeChangeCode?: string;
     /** Check for a newer saved view when polling the action journal. */
     refreshOnProjection?: boolean;
@@ -170,9 +171,9 @@ export function createPagingClient<Q extends Contract<Q>, M extends Contract<M>>
 ): FlowerClient<Q, M> & {
   watchOfflinePages<K extends Alias<Q>, T>(
     name: K,
-    args: NoInfer<Args<Q, K>>,
+    firstPage: () => NoInfer<Args<Q, K>>,
     options: OfflinePageOptions<Q[K]["result"], Args<Q, K>, T, Q[K]["errors"]>,
-  ): OfflineSubscription<T>;
+  ): SavedViewSubscription<T>;
 } {
   const { db, module, credentials } = options;
   const endpoint = normalizeEndpoint(options.endpoint);
@@ -477,24 +478,37 @@ export function createPagingClient<Q extends Contract<Q>, M extends Contract<M>>
     },
     watchOfflinePages<K extends Alias<Q>, T>(
       name: K,
-      args: NoInfer<Args<Q, K>>,
+      firstPage: () => NoInfer<Args<Q, K>>,
       options: OfflinePageOptions<Q[K]["result"], Args<Q, K>, T, Q[K]["errors"]>,
     ) {
       const owner = identity.signal;
       const { signal } = options;
       const scope = scopeKey(endpoint, db, module, options.scope);
-      if (owner.aborted || signal?.aborted) return { latest: undefined, cancel() {} };
-      const request = body(name, args, { deltas: false });
-      const cacheOnly = options.requireCredentials && lastCredentials === undefined;
+      if (owner.aborted || signal?.aborted)
+        return { latest: undefined, cancel() {}, isSaved: async () => false };
+      const { owner: session, credential } = currentCredentials();
+      const cacheOnly = options.requireCredentials && credential === undefined;
       const key = viewKey(options.version, name, serialize({ args: options.cacheArgs }));
       return startOfflineWatch<T, Q[K]["errors"]>(
         scope,
         key,
-        request.owner,
+        session,
         (observer, denied) => {
           if (cacheOnly) return { latest: undefined, cancel() {} };
           return watchPages<Q[K]["result"], Args<Q, K>, T, Q[K]["errors"]>(
-            (page) => watchPayload(request, page, denied),
+            (page) =>
+              startWatch(
+                (signal) => {
+                  // Rebuild the first-page guard on every SSE reconnect, even
+                  // when the original request predated the first saved view.
+                  const { payload } = body(name, firstPage(), { deltas: false });
+                  signal.throwIfAborted();
+                  return post("watch", payload, signal);
+                },
+                session,
+                page,
+                denied,
+              ),
             (next, signal) =>
               call<Q[K]["result"], Q[K]["errors"]>(
                 "query",

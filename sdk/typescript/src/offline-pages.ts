@@ -18,6 +18,8 @@ export interface VersionedPage {
 export interface PagePlan<P, A, T> {
   /** Logical view parameters. Transport page size and cursors do not identify data. */
   cacheArgs: Json;
+  /** Check each first page before retaining an older view during a download. */
+  matchesScope?(first: P): boolean;
   /** The continuation must have the same version as the first page. */
   collect(first: P, next: (args: A) => Promise<P>): Promise<T>;
   /** Time allowed per continuation, including the response body. */
@@ -27,6 +29,16 @@ export interface PagePlan<P, A, T> {
   /** Called while assembling a new view. The last saved view remains intact. */
   onSyncing?(): void;
 }
+
+// A new connection can start under another principal without a scope-change
+// event from the previous stream. This local refusal also revokes sibling views.
+export const pageScopeChanged = Object.freeze({
+  kind: "authorization",
+  code: "client_page_scope_changed",
+  message: "The first page belongs to a different principal",
+  execution: "not_started",
+  retryable: false,
+} as const);
 
 // Keep reading the live stream during continuation requests. A newer first
 // page cancels the old traversal. Only a finished traversal reaches the cache.
@@ -123,6 +135,7 @@ export function watchPages<P, A, T, E>(
     }
     try {
       if (!version || typeof version !== "string") throw new Error("Missing page version");
+      if (plan.matchesScope?.(value) === false) return restart(pageScopeChanged);
       if (page.cursor !== null) plan.onSyncing?.();
       const result = await plan.collect(value, next);
       if (signal.aborted) return;

@@ -376,7 +376,7 @@ mod tests {
 
     fn batch<W>(index: u64, bytes: Vec<u8>) -> flower_protocol::SyncBatch<W> {
         flower_protocol::SyncBatch {
-            version: flower_protocol::STATE_MACHINE_VERSION,
+            version: 1,
             since: 0,
             current: index,
             incarnation: 11,
@@ -439,37 +439,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn incompatible_sync_cannot_seed_a_fresh_replica() {
+    async fn only_version_one_can_seed_a_fresh_replica() {
         let dir = tempfile::tempdir().unwrap();
         let source = source(&dir);
         let mut client = device(&dir);
-        let snapshot = image(&source, &[b"one"], 9, false);
-        // State machine 17 advertised protocol version 1 for both kinds
-        // of sync response. A fresh replica cannot rely on history checks.
-        for version in [1, flower_protocol::STATE_MACHINE_VERSION + 1] {
-            for with_snapshot in [false, true] {
-                let mut header = batch::<()>(9, Vec::new());
-                header.version = version;
-                if !with_snapshot {
-                    header.snapshot = None;
-                }
-                let mut body = transport::batch_prefix(&header).unwrap();
-                if with_snapshot {
-                    body.extend_from_slice(&snapshot);
-                }
-                client.transport = MockTransport::scripted([MockReply {
-                    body: MockBody::Full(body),
-                    ..MockReply::ok(serde_json::Value::Null)
-                }]);
-                assert!(matches!(
-                    client.sync_once(32).await,
-                    Err(FlowerError::Unsupported(_))
-                ));
-                assert_eq!(client.position().await.unwrap(), 0);
-                assert_eq!(client.incarnation().await.unwrap(), 0);
-                let read = client.engine.lock().await.store().begin_read().unwrap();
-                assert_eq!(read.meta(b"one", b"data").unwrap(), None);
-            }
+        for mut incompatible in [delta(), batch(9, image(&source, &[b"one"], 9, false))] {
+            incompatible.version = 2;
+            assert!(matches!(
+                client.apply_batch(&incompatible).await,
+                Err(FlowerError::Unsupported(_))
+            ));
+            assert_eq!(client.position().await.unwrap(), 0);
+            assert_eq!(client.incarnation().await.unwrap(), 0);
+            let read = client.engine.lock().await.store().begin_read().unwrap();
+            assert_eq!(read.meta(b"one", b"data").unwrap(), None);
         }
         client.transport = replacement(&source, &[b"one"], 9);
         assert!(client.sync_once(32).await.unwrap().snapshot);

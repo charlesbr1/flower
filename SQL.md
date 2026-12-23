@@ -435,7 +435,7 @@ executes reads; the engine manifest loader rebinds at deployment.
 ## Compatibility and deployment
 
 Host operations 35/36, named plans, scoped SDK endpoints and decimal schemas
-were introduced in **state_machine 10**. Named INNER and LEFT JOINs use **state_machine 18**.
+were introduced in **state_machine 10**. Named INNER and LEFT JOINs use **state_machine 17**.
 Every cluster member validates and executes plans and must use the same
 state-machine version. The peer protocol is **raft_wire 10**, the stored
 value format is **4**, and the snapshot format is **1**. To upgrade across

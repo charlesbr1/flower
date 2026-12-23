@@ -278,11 +278,10 @@ If a standalone receipt arrives first, preview stops at that intent and the
 device remembers the arrival even after receipt collection. Retry a lost reply
 with the original identity and credentials so the server can authorize the outcome.
 
-Sync batches require `version`, `since`, ordered entries, covered position and
+Sync batches require `version: 1`, `since`, ordered entries, covered position and
 incarnation. The shared protocol validator checks coverage even for empty
-batches and snapshots. Upgrade servers and replicas together. The batch
-`version` must match the replica's state machine, including on the first
-pull. Rebuild device replicas after restoring a cluster into a new history.
+batches and snapshots. Existing version 1 replicas can continue from their
+saved positions.
 
 For new contracts, `Nullable<T>` means a required member that may be null;
 `Omittable<T>` means an absent or present member. Combine them when both states

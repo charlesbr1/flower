@@ -34,7 +34,7 @@ fn patch(revision: u64) -> Patch {
 
 fn batch(since: u64, count: u64) -> WireBatch {
     WireBatch {
-        version: flower_protocol::STATE_MACHINE_VERSION,
+        version: 1,
         since,
         current: since + count,
         incarnation: 11,

@@ -411,11 +411,10 @@ impl SyncClient {
             current: position,
             snapshot: false,
         };
-        if batch.version != flower_protocol::STATE_MACHINE_VERSION {
+        if batch.version != flower_protocol::VERSION {
             return Err(FlowerError::Unsupported(format!(
-                "sync state machine version {}, expected {}",
-                batch.version,
-                flower_protocol::STATE_MACHINE_VERSION
+                "sync version {}",
+                batch.version
             )));
         }
         let before = read_position(engine)?;

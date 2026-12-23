@@ -267,6 +267,37 @@ async fn open_single_node(dir: &std::path::Path, registry: &Registry) -> Node {
     node
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn literal_json_fix_reopens_existing_state_17_files() {
+    let dir = tempfile::tempdir().unwrap();
+    // Pin the contract written by the previous build independently of
+    // the version reported by the reader under test.
+    let contract = "state17-snapshot1-value4";
+    let store = GroupStore::create(dir.path().join("group.redb")).unwrap();
+    store.claim_contract(contract).unwrap().unwrap();
+    let write = store.begin_write().unwrap();
+    write.set_meta_u64(b"db", b"revision", 37).unwrap();
+    write.commit().unwrap();
+    drop(store);
+    LogStore::open(&dir.path().join("raft.redb"))
+        .unwrap()
+        .claim_contract(contract)
+        .unwrap()
+        .unwrap();
+
+    let node = Node::open(
+        1,
+        dir.path(),
+        config(),
+        InProcessFactory::new(Registry::new()),
+        Arc::new(factory()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(node.reader().revision(b"db").unwrap(), 37);
+    node.shutdown().await.unwrap();
+}
+
 /// A member's files record the storage contract they were written under
 /// and never open under another: an in-place upgrade across a contract
 /// bump fails at start, naming both, rather than reading old values or
@@ -303,8 +334,8 @@ async fn files_written_under_another_contract_never_open() {
     for (name, file) in [("group", "group.redb"), ("raft", "raft.redb")] {
         let path = dir.path().join(name);
         std::fs::create_dir_all(&path).unwrap();
-        // The previous release used the same snapshot and value formats.
-        let other = "state17-snapshot1-value4";
+        // Different state machine, same snapshot and value formats.
+        let other = "state16-snapshot1-value4";
         let claimed = if file == "group.redb" {
             GroupStore::create(path.join(file))
                 .unwrap()

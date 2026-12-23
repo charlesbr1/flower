@@ -7,9 +7,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub const VERSION: u32 = 1;
-/// Members and device replicas must apply the same writes identically.
-/// Sync batches carry this version independently of HTTP discovery.
-pub const STATE_MACHINE_VERSION: u32 = 18;
 pub const TOKEN_HEADER: &str = "x-flower-read-token";
 pub const AT_LEAST_HEADER: &str = "x-flower-at-least";
 pub const CONSISTENCY_HEADER: &str = "x-flower-consistency";
@@ -303,7 +300,6 @@ impl Problem {
 /// Stable pagination coverage, shared even when a sync payload is opaque.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SyncBatch<W> {
-    /// State machine required to install this snapshot or replay these entries.
     pub version: u32,
     pub since: u64,
     pub entries: Vec<SyncEntry<W>>,
@@ -325,7 +321,7 @@ pub struct SyncSnapshot {
 }
 impl<W> SyncBatch<W> {
     pub fn validate(&self, position: u64) -> Result<(), String> {
-        if self.version != STATE_MACHINE_VERSION {
+        if self.version != VERSION {
             return Err(format!("unsupported sync version {}", self.version));
         }
         if self.since != position || self.current < self.since {

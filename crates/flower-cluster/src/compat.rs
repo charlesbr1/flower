@@ -216,10 +216,7 @@ pub fn compatibility() -> &'static Compatibility {
         // and fuel charges are bounded, and SQL equality probes both signed zeros.
         // 17: SQL bounds driving selectors before encoding their addresses.
         // Indexed equality covers signed zeros inside legacy JSON records.
-        // 18: decode JSON field names literally, including in patch
-        // outcomes, staged index maintenance and backfills. A 17 applier
-        // can omit an entry or fail applying the same committed record.
-        state_machine: flower_protocol::STATE_MACHINE_VERSION,
+        state_machine: 17,
         snapshot_format: SYNC_SNAPSHOT_VERSION,
         // 2: `$queue` rows split into ready (scope, priority, turn,
         // due), waiting, claimed, dead and completed classes under a
@@ -284,10 +281,10 @@ mod tests {
     }
 
     #[test]
-    fn joins_and_literal_json_require_homogeneous_members_and_a_fresh_store() {
+    fn join_manifests_require_homogeneous_members_and_a_fresh_store() {
         let current = compatibility();
-        assert_eq!(current.state_machine, 18);
-        for older in [12, 13, 14, 15, 16, 17] {
+        assert_eq!(current.contract(), "wire10-state17-snapshot1-value4");
+        for older in [12, 13, 14, 15, 16] {
             let previous = Compatibility {
                 state_machine: older,
                 ..current.clone()

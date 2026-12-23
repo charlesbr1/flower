@@ -129,15 +129,9 @@ cargo flower membership \
 
 <p>Members compare a <strong>compatibility contract</strong> covering how entries apply, how snapshots and values encode, and how peers frame messages. <code>cargo flower membership</code> also reports the runtime and build versions for diagnostics.</p>
 
-<pre><code class="language-console">compatibility=wire10-state18-snapshot1-value4 runtime=wasmtime-49.0.7 build=0.0.20261105</code></pre>
+<pre><code class="language-console">compatibility=wire10-state17-snapshot1-value4 runtime=wasmtime-49.0.7 build=0.0.20261105</code></pre>
 
-<p><strong>From state machine 17 to 18, plan an offline upgrade.</strong> Version 18 treats JSON field names literally. Version 17 could misread <code>$serde_json::private::RawValue</code> and build a different index from the same records. The two versions refuse to share a group or open each other’s files.</p>
-
-<ol>
-  <li>Stop writes and let in-flight work finish across all groups. Take a final full backup of each group with the old build and record the manifest names from <code>cargo flower backup list</code>.</li>
-  <li>Stop every member. With the new build, <a href="backups.html#restore">restore</a> each group’s final full backup into fresh directories on its members. Use <code>--manifest &lt;manifest&gt;</code> to select the same backup for every member of that group and skip replay of older archived entries.</li>
-  <li>Bootstrap the restored members together. Verify database revisions and rebuild any indexes affected by the old decoding before resuming writes. A restore starts a <a href="backups.html#after-a-restore">new history</a>. Rebuild device replicas and reconcile outstanding work from the previous history.</li>
-</ol>
+<p>The JSON decoding fix keeps the existing state machine 17 files and history. Older builds can misread objects whose first key is <code>$serde_json::private::RawValue</code>. If you use that key, finish upgrading members and device replicas before writing or backfilling those rows. Check any indexes built from affected data.</p>
 
 <ul>
   <li><strong>Same contract.</strong> Move leadership away from the member, stop it, start the new binary on the same directory, and wait for readiness and catch-up before proceeding to the next member. This also applies to a runtime upgrade that preserves Flower’s guest validation and execution rules.</li>
@@ -147,7 +141,7 @@ cargo flower membership \
 
 <p>New Raft images use Zstandard and bounded delta-encoded Parquet batches for collections. A replacement needs room beside the current image until it is durable. Existing JSON images stay readable. To keep the option of an immediate downgrade, start every new member with <code>FLOWER_STORAGE_FORMAT=legacy</code>. After verifying the cluster, roll members one at a time with the default <code>compact</code>. Before serving, each member rewrites existing records with local field IDs and retained Raft entries with CBOR and Zstandard. Both rewrites resume after interruption and preserve revisions and log positions.</p>
 
-<p>Upgrade device clients with the servers. Each <code>/v1/sync</code> batch carries the server’s state machine version. Devices reject incompatible batches and snapshots before adopting a history, even on the first pull. A device can still finish installing a snapshot from its old local journal. Finish pending installs before downgrading a client, as older clients cannot resume the new runtime reload marker.</p>
+<p>The <code>/v1/sync</code> endpoint keeps the existing binary framing and version 1 batches. A device can still finish installing a snapshot from its old local journal. Finish pending installs before downgrading a client, as older clients cannot resume the new runtime reload marker.</p>
 
 <p>For large snapshots, direct <code>/v1/sync</code> requests to a member hosting the group. It streams from the open Raft image and limits concurrent snapshot encoders to the process’s available parallelism. When all are busy, retry the 503 after the indicated delay. A late read or checksum error interrupts the body. Retry the sync from the last durable position. A forwarded response must fit a single frame on both peers. If the serving peer reports <code>502 sync_too_large</code>, retry directly against a member hosting the group.</p>
 

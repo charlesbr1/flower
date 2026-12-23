@@ -1226,7 +1226,7 @@ fn staged_backfills_and_dual_writes_index_literal_json_fields() {
         let applied = engine.apply_patch(&prepared.patch, position).unwrap();
         assert_eq!(applied.result, Ok(Value::Null));
     };
-    // A state-machine-17 applier could silently skip this entry as null.
+    // Older builds could silently skip this entry as null.
     put(&mut engine, "old", s("null"), 1);
     let target = notes(vec![index("by_metadata", vec!["metadata"])]);
     let stage = engine

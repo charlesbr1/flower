@@ -38,7 +38,7 @@ fn published_golden_cases_match_the_runtime_contracts() {
     let schema: Value = serde_json::from_str(WIRE_SCHEMA).unwrap();
     assert_eq!(
         schema["$defs"]["SyncBatch"]["properties"]["version"]["const"],
-        STATE_MACHINE_VERSION
+        VERSION
     );
     assert_eq!(
         schema["$schema"],

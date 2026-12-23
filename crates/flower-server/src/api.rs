@@ -947,7 +947,7 @@ impl CallResponse {
             positions: positions_from(response),
             details: None,
             duplicate: response.duplicate,
-            receipt_recorded: response.receipt_recorded || response.duplicate,
+            receipt_recorded: response.receipt_recorded,
             read_token: None,
         })
     }
@@ -1000,7 +1000,20 @@ pub(crate) fn value_to_json(value: &Value) -> Result<serde_json::Value, ApiError
     flower_protocol::json::to_json(value).map_err(render_failure)
 }
 
-/// Map a patch/mutation write response to the call contract.
+/// A duplicate mutation replays a recorded outcome even when the original
+/// receipt predates position tracking. A transaction can instead replay a
+/// coordinator abort, including a size refusal that must still answer 413.
+fn mutation_response_from(
+    response: &flower_cluster::types::WriteResponse,
+) -> Result<CallResponse, ApiError> {
+    let mut call = response_from(response)?;
+    if !call.ok && call.duplicate {
+        call.receipt_recorded = true;
+    }
+    Ok(call)
+}
+
+/// Map a write response to the call contract.
 pub(crate) fn response_from(
     response: &flower_cluster::types::WriteResponse,
 ) -> Result<CallResponse, ApiError> {
@@ -1227,7 +1240,7 @@ async fn post_mutate(
         )
         .await
         .map_err(ApiError::node)?;
-    let mut result = response_from(&response)?;
+    let mut result = mutation_response_from(&response)?;
     result.read_token = state
         .node
         .read_token(
@@ -2299,6 +2312,28 @@ mod tests {
     }
 
     #[test]
+    fn oversized_transaction_abort_stays_a_413_on_replay() {
+        use flower_cluster::types::WriteResponse;
+        use flower_engine::patch::TRANSACTION_TOO_LARGE;
+        let failure = flower_sdk::fail(TRANSACTION_TOO_LARGE, "decision exceeds the byte limit");
+        let bytes = render(&flower_sdk::abi::encode_err(&failure)).unwrap();
+        let mut response = WriteResponse::failure(bytes, 0, 0);
+        for replay in [false, true] {
+            response.duplicate = replay;
+            let call = response_from(&response).ok().unwrap();
+            assert_eq!(call.code.as_deref(), Some(TRANSACTION_TOO_LARGE));
+            assert_eq!(call.duplicate, replay);
+            assert!(!call.receipt_recorded);
+            let body = serde_json::to_vec(&call).unwrap();
+            let status = call.into_response().status();
+            assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+            let problem = flower_protocol::Problem::from_body(status.as_u16(), &body, None);
+            assert_eq!(problem.origin, flower_protocol::Origin::Protocol);
+            assert_eq!(problem.execution, flower_protocol::Execution::NotStarted);
+        }
+    }
+
+    #[test]
     fn recorded_guest_refusals_retain_their_receipt_across_code_collisions() {
         use flower_cluster::types::WriteResponse;
         for code in [
@@ -2314,7 +2349,7 @@ mod tests {
             for replay in [false, true] {
                 response.receipt_recorded = !replay;
                 response.duplicate = replay;
-                let call = response_from(&response)
+                let call = mutation_response_from(&response)
                     .ok()
                     .expect("a decided business refusal");
                 assert_eq!(call.code.as_deref(), Some(code));
@@ -2332,7 +2367,7 @@ mod tests {
             response.duplicate = false;
             if crate::groups::placement_status(code).is_some() {
                 assert!(matches!(
-                    response_from(&response),
+                    mutation_response_from(&response),
                     Err(ApiError::Failure { .. })
                 ));
             }

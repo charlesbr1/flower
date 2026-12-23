@@ -38,6 +38,21 @@ fn numbers_and_literal_fields_stay_distinct_even_with_arbitrary_precision() {
 }
 
 #[test]
+fn canonical_numbers_round_trip_through_stored_and_wire_json() {
+    // The first two values are adjacent f64s. The SDK renders f64::MAX
+    // as a 309-digit integer.
+    for number in [1.0000000000000007, 1.0000000000000009, f64::MAX] {
+        let value = flower_sdk::Value::Number(number);
+        let text = value.canonical_json().unwrap();
+        assert_eq!(json::parse_value(text.as_bytes()).unwrap(), value);
+        assert_eq!(
+            json::parse_json(text.as_bytes()).unwrap().as_f64(),
+            Some(number)
+        );
+    }
+}
+
+#[test]
 fn requests_decode_numbers_and_literal_keys_before_any_buffering() {
     use request::{MutationRequest, QueryRequest, TransactionRequest, WatchRequest};
 

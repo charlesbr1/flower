@@ -167,6 +167,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn preview_preserves_adjacent_numbers_and_canonical_maximum() {
+        let mut b = Buffers::default();
+        for value in [1.0000000000000007, 1.0000000000000009, f64::MAX] {
+            let input = value.to_string();
+            b.input(input.len())
+                .unwrap()
+                .copy_from_slice(input.as_bytes());
+            // Return the bits so a second JSON float conversion cannot mask a misread.
+            assert_ne!(b.evaluate(|n: f64| Some(n.to_bits())), 0);
+            assert_eq!(
+                serde_json::from_slice::<u64>(b.output()).unwrap(),
+                value.to_bits()
+            );
+        }
+    }
+
+    #[test]
     fn rejects_bad_lengths_and_consumes_only_new_input() {
         let mut b = Buffers::default();
         assert!(b.input(0).is_none());

@@ -896,9 +896,8 @@ fn for_each_timed(
 
 /// Encode an item value as canonical JSON bytes.
 pub(crate) fn encode_item(item: &QueueItem) -> Result<Vec<u8>, Error> {
-    let json = |value: &Value| -> Result<serde_json::Value, Error> {
-        serde_json::from_slice(&crate::json::render(value)?)
-            .map_err(|_| Error::corrupt("queue value"))
+    let json = |value: &Value| {
+        flower_protocol::json::to_json(value).map_err(|_| Error::corrupt("queue value"))
     };
     let text = |value: &Option<String>| {
         value
@@ -976,17 +975,15 @@ pub(crate) fn encode_item(item: &QueueItem) -> Result<Vec<u8>, Error> {
 /// fences, turns or names lack those fields and read with defaults.
 fn decode_item(key: &[u8], bytes: &[u8]) -> Result<QueueItem, Error> {
     let (class, id) = decode_state_key(key)?;
-    let value: serde_json::Value =
-        serde_json::from_slice(bytes).map_err(|_| Error::corrupt("queue item is not JSON"))?;
+    let value = flower_protocol::json::parse_json(bytes)
+        .map_err(|_| Error::corrupt("queue item is not JSON"))?;
     let get = |name: &str| {
         value
             .get(name)
             .ok_or_else(|| Error::corrupt("queue item misses a field"))
     };
     let from_json = |field: &serde_json::Value| {
-        crate::json::parse_value(
-            &serde_json::to_vec(field).map_err(|_| Error::corrupt("queue value"))?,
-        )
+        flower_protocol::json::from_json(field).map_err(|_| Error::corrupt("queue value"))
     };
     let payload = from_json(get("payload")?)?;
     let state = ItemState::parse(

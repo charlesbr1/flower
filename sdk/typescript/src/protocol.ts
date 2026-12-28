@@ -173,28 +173,18 @@ export function hasUnpairedSurrogate(text: string): boolean {
   return /[\uD800-\uDFFF]/u.test(text);
 }
 
-// A reviver makes the parser retain source information for every field,
-// even in application payloads. Validate those fields after a plain parse.
-function validate(value: unknown): void {
-  if (typeof value === "number" && !Number.isFinite(value))
-    throw new TypeError("JSON number exceeds the finite Flower number range");
-  if (typeof value === "string" && hasUnpairedSurrogate(value))
-    throw new TypeError("Flower strings must contain Unicode scalar values");
-  if (Array.isArray(value)) {
-    for (const element of value) validate(element);
-  } else if (value !== null && typeof value === "object") {
-    for (const key in value) {
-      if (!Object.hasOwn(value, key)) continue;
-      if (hasUnpairedSurrogate(key))
-        throw new TypeError("Flower strings must contain Unicode scalar values");
-      validate((value as WireObject)[key]);
-    }
-  }
-}
-
 export function parseWireObject(text: string, frame?: "snapshot" | "patch"): WireObject {
-  const body = object(JSON.parse(text));
-  validate(body);
+  const body = object(
+    JSON.parse(text, (key, value: unknown) => {
+      if (hasUnpairedSurrogate(key) || (typeof value === "string" && hasUnpairedSurrogate(value))) {
+        throw new TypeError("Flower strings must contain Unicode scalar values");
+      }
+      if (typeof value === "number" && !Number.isFinite(value)) {
+        throw new TypeError("JSON number exceeds the finite Flower number range");
+      }
+      return value;
+    }),
+  );
   captureFields(text, body, text.indexOf("{"), true, frame);
   return body;
 }
